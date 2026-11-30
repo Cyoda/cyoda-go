@@ -6,7 +6,7 @@ require (
 	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261125162956-3630052d025d
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/gjson v1.20.5
+	github.com/tidwall/gjson v1.20.7
 )
 
 require (
