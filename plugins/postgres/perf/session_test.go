@@ -1,0 +1,174 @@
+//go:build perf
+
+package perf
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	spi "github.com/cyoda/cyoda-go-spi"
+
+	"github.com/cyoda/cyoda-go/plugins/postgres"
+)
+
+// A session is the plugin as production builds it — postgres.NewStoreFactory
+// over a pool, with a transaction manager — connected as the owner role. Its
+// pool carries a pgx tracer, so a measurement can record every statement the
+// plugin's own code sends, with its arguments and its client-side duration.
+// That is how the catalog gets the REAL SQL: the plugin builds it, the tracer
+// reads it off the wire, and nothing is copied by hand.
+
+type capturedStmt struct {
+	SQL  string
+	Args []any
+	Dur  time.Duration
+	Err  string
+}
+
+// recorder collects the statements issued under one context.
+type recorder struct {
+	mu    sync.Mutex
+	stmts []capturedStmt
+}
+
+func (r *recorder) add(s capturedStmt) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stmts = append(r.stmts, s)
+}
+
+func (r *recorder) list() []capturedStmt {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]capturedStmt(nil), r.stmts...)
+}
+
+type recorderKey struct{}
+type traceStartKey struct{}
+
+type traceStart struct {
+	sql   string
+	args  []any
+	start time.Time
+}
+
+// withRecorder returns a context whose statements r records.
+func withRecorder(ctx context.Context, r *recorder) context.Context {
+	return context.WithValue(ctx, recorderKey{}, r)
+}
+
+// captureTracer is the pool's pgx.QueryTracer. It records only statements
+// issued under a context carrying a recorder.
+type captureTracer struct{}
+
+func (captureTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if ctx.Value(recorderKey{}) == nil {
+		return ctx
+	}
+	args := append([]any(nil), data.Args...)
+	return context.WithValue(ctx, traceStartKey{}, traceStart{sql: data.SQL, args: args,
+		start: time.Now()}) // realtime: statement duration measurement
+}
+
+func (captureTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	r, ok := ctx.Value(recorderKey{}).(*recorder)
+	if !ok {
+		return
+	}
+	st, ok := ctx.Value(traceStartKey{}).(traceStart)
+	if !ok {
+		return
+	}
+	s := capturedStmt{SQL: st.sql, Args: st.args,
+		Dur: time.Since(st.start)} // realtime: statement duration measurement
+	if data.Err != nil {
+		s.Err = data.Err.Error()
+	}
+	r.add(s)
+}
+
+// session is one connection set to the dataset.
+type session struct {
+	pool    *pgxpool.Pool
+	factory *postgres.StoreFactory
+}
+
+// v1Generator is the plugin's production id generator: google/uuid v1.
+type v1Generator struct{}
+
+func (v1Generator) NewTimeUUID() [16]byte {
+	id, _ := uuid.NewUUID()
+	return [16]byte(id)
+}
+
+// openSession builds the plugin over a traced pool on dsn. The pool carries
+// the shipped statement and idle-in-transaction ceilings (5 min), like a
+// deployment's.
+func openSession(ctx context.Context, dsn string, maxConns int32) (*session, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse perf DSN: %s", scrubDSN(err.Error(), dsn))
+	}
+	cfg.MaxConns = maxConns
+	cfg.MinConns = 0
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "300000"
+	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "300000"
+	cfg.ConnConfig.Tracer = captureTracer{}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open perf pool: %s", scrubDSN(err.Error(), dsn))
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping perf pool: %s", scrubDSN(err.Error(), dsn))
+	}
+	f := postgres.NewStoreFactory(pool)
+	f.InitTransactionManager(v1Generator{})
+	return &session{pool: pool, factory: f}, nil
+}
+
+func (s *session) close() {
+	if s != nil && s.factory != nil {
+		_ = s.factory.Close()
+	}
+}
+
+// writer is the principal every harness write is attributed to: an
+// on-behalf-of M2M client acting for a user, the only access model cyoda-go
+// serves.
+func tenantCtx(ctx context.Context, tenant, user, client string) context.Context {
+	return spi.WithUserContext(ctx, &spi.UserContext{
+		UserID: user, UserName: user, Kind: spi.PrincipalUser,
+		Tenant:   spi.Tenant{ID: spi.TenantID(tenant), Name: tenant},
+		Roles:    []string{"ROLE_ADMIN"},
+		Executor: &spi.Principal{ID: client, Kind: spi.PrincipalService},
+	})
+}
+
+// migrate applies the plugin's own migrations (postgres.Migrate, the
+// production code path) as the owner role.
+func (s *session) migrate() error {
+	return postgres.Migrate(s.pool)
+}
+
+// isControlStmt reports statements that are transaction control or session
+// setup rather than work: they are not explained.
+func isControlStmt(sql string) bool {
+	t := strings.ToLower(strings.TrimSpace(sql))
+	for _, p := range []string{"begin", "commit", "rollback", "savepoint", "release", "set ", "select set_config("} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,301 @@
+//go:build perf
+
+package perf
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+// The harness drives Docker through testcontainers-go, which the plugin's
+// tests already use. Each dataset lives in one container and one named
+// volume, both named after CYODA_PERF_CONTAINER, so a later run reuses them by
+// name. The data directory is on the volume — on disk in the Docker VM, not
+// tmpfs. Ryuk (testcontainers' reaper) is disabled for the harness: it would
+// remove a dataset the moment the run ends, and the harness removes what it
+// created itself (pgContainer.drop) unless asked to keep it.
+
+const (
+	ownerRole  = "cyoda" // non-superuser owner of the database, as production connects
+	dbName     = "cyoda"
+	labelOwner = "cyoda.perf.owner-password"
+	labelSuper = "cyoda.perf.super-password"
+	labelPerf  = "cyoda.perf"
+	dataMount  = "/var/lib/postgresql"
+)
+
+// pgContainer is a running harness container.
+type pgContainer struct {
+	Name    string
+	Volume  string
+	Created bool // this run created it
+	c       testcontainers.Container
+	image   string
+}
+
+func randomSecret() string {
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// disableReaper keeps testcontainers from starting Ryuk. It must run before
+// the first testcontainers call of the process, which reads its config once.
+func disableReaper() {
+	_ = os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true")
+}
+
+// ensureContainer starts the dataset's container, creating it and its volume
+// when they do not exist. A container of that name that the harness did not
+// make is refused.
+func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
+	disableReaper()
+	pc := &pgContainer{Name: c.Container, Volume: c.Container + "-data", image: c.Image}
+	superPW, ownerPW := randomSecret(), randomSecret()
+	req := testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Name:         pc.Name,
+			Image:        c.Image,
+			Env:          map[string]string{"POSTGRES_PASSWORD": superPW},
+			Labels:       map[string]string{labelPerf: "1", labelOwner: ownerPW, labelSuper: superPW},
+			ExposedPorts: []string{"5432/tcp"},
+			Mounts:       testcontainers.ContainerMounts{testcontainers.VolumeMount(pc.Volume, dataMount)},
+			Cmd: []string{
+				"-c", "shared_buffers=" + c.SharedBuffers,
+				"-c", "effective_cache_size=" + c.EffectiveCache,
+				"-c", "max_wal_size=1GB",
+			},
+			HostConfigModifier: func(hc *container.HostConfig) {
+				hc.Memory = parseBytes(c.Memory)
+				hc.ShmSize = 512 << 20
+				// Loopback only: the harness database is never reachable from
+				// the network.
+				hc.PortBindings = network.PortMap{network.MustParsePort("5432/tcp"): {
+					{HostIP: netip.MustParseAddr("127.0.0.1")}}}
+			},
+			WaitingFor: wait.ForExec([]string{"pg_isready", "-q", "-U", "postgres", "-h", "127.0.0.1"}).
+				WithStartupTimeout(2 * time.Minute),
+		},
+		Started: true,
+		Reuse:   true,
+	}
+	tc, err := testcontainers.GenericContainer(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("start container %s: %w", pc.Name, err)
+	}
+	pc.c = tc
+	info, err := tc.Inspect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if info.Config.Labels[labelPerf] != "1" {
+		return nil, fmt.Errorf("container %s exists and is not a perf-harness container; refusing to use it", pc.Name)
+	}
+	// A reused container keeps the passwords it was created with; when they are
+	// this run's, this run created it.
+	pc.Created = info.Config.Labels[labelOwner] == ownerPW
+	if err := pc.waitReady(ctx); err != nil {
+		return nil, err
+	}
+	if pc.Created {
+		// The owner role and database: a non-superuser that owns the
+		// database, as production connects. The password is random hex, so it
+		// needs no quoting.
+		admin, err := pc.connectAdmin(ctx, "postgres")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = admin.Close(context.Background()) }()
+		if _, err := admin.Exec(ctx, "CREATE ROLE "+ownerRole+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '"+ownerPW+"'"); err != nil {
+			return nil, errors.New("create owner role failed")
+		}
+		if _, err := admin.Exec(ctx, "CREATE DATABASE "+dbName+" OWNER "+ownerRole); err != nil {
+			return nil, fmt.Errorf("create database: %w", err)
+		}
+	}
+	return pc, nil
+}
+
+func parseBytes(s string) int64 {
+	s = strings.ToLower(strings.TrimSpace(s))
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "g"):
+		mult, s = 1<<30, strings.TrimSuffix(s, "g")
+	case strings.HasSuffix(s, "m"):
+		mult, s = 1<<20, strings.TrimSuffix(s, "m")
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return int64(n * float64(mult))
+}
+
+// exec runs cmd in the container and returns its output.
+func (pc *pgContainer) exec(ctx context.Context, cmd ...string) (string, error) {
+	code, r, err := pc.c.Exec(ctx, cmd, tcexec.Multiplexed())
+	if err != nil {
+		return "", err
+	}
+	out, _ := io.ReadAll(r)
+	if code != 0 {
+		return string(out), fmt.Errorf("%s exited %d", cmd[0], code)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// waitReady waits until the server answers a query. pg_isready alone can pass
+// while the image's init script runs its temporary server.
+func (pc *pgContainer) waitReady(ctx context.Context) error {
+	deadline := time.Now().Add(2 * time.Minute) // realtime: container start-up wait
+	for {
+		if _, err := pc.exec(ctx, "psql", "-U", "postgres", "-h", "127.0.0.1", "-qtAc", "SELECT 1"); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) { // realtime: container start-up wait
+			return fmt.Errorf("container %s not ready after 2m", pc.Name)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// dsn returns the connection string for user (ownerRole or "postgres") and
+// database. The host port is read on every call: Docker may assign a new one
+// when the container restarts.
+func (pc *pgContainer) dsn(ctx context.Context, user, database string) (string, error) {
+	info, err := pc.c.Inspect(ctx)
+	if err != nil {
+		return "", err
+	}
+	pw := info.Config.Labels[labelSuper]
+	if user == ownerRole {
+		pw = info.Config.Labels[labelOwner]
+	}
+	port, err := pc.c.MappedPort(ctx, "5432/tcp")
+	if err != nil {
+		return "", err
+	}
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(user, pw), Host: "127.0.0.1:" + port.Port(),
+		Path: "/" + database, RawQuery: "sslmode=disable"}
+	return u.String(), nil
+}
+
+func (pc *pgContainer) connectAdmin(ctx context.Context, database string) (*pgx.Conn, error) {
+	dsn, err := pc.dsn(ctx, "postgres", database)
+	if err != nil {
+		return nil, err
+	}
+	return connect(ctx, dsn)
+}
+
+// restart stops and starts the container, which empties shared_buffers. The
+// Docker VM's page cache survives it unless dropCaches is set.
+func (pc *pgContainer) restart(ctx context.Context, dropCaches bool) error {
+	timeout := time.Minute
+	if err := pc.c.Stop(ctx, &timeout); err != nil {
+		return err
+	}
+	if dropCaches {
+		if err := dropVMPageCache(ctx, pc.image); err != nil {
+			return err
+		}
+	}
+	if err := pc.c.Start(ctx); err != nil {
+		return err
+	}
+	return pc.waitReady(ctx)
+}
+
+// dropVMPageCache empties the Docker VM's page cache from a privileged
+// throwaway container. It affects every container on the VM (their caches
+// refill), so it is opt-in.
+func dropVMPageCache(ctx context.Context, image string) error {
+	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:              image,
+			Entrypoint:         []string{"sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"},
+			HostConfigModifier: func(hc *container.HostConfig) { hc.Privileged = true },
+			WaitingFor:         wait.ForExit().WithExitTimeout(time.Minute),
+		},
+		Started: true,
+	})
+	if c != nil {
+		defer func() { _ = c.Terminate(context.Background()) }()
+	}
+	if err != nil {
+		return fmt.Errorf("drop VM page cache: %w", err)
+	}
+	st, err := c.State(ctx)
+	if err != nil {
+		return err
+	}
+	if st.ExitCode != 0 {
+		return fmt.Errorf("drop VM page cache: exit %d", st.ExitCode)
+	}
+	return nil
+}
+
+// drop removes the container and its volume.
+func (pc *pgContainer) drop(ctx context.Context) error {
+	return pc.c.Terminate(ctx, testcontainers.RemoveVolumes(pc.Volume))
+}
+
+// freeBytes is the free space of the file system the data directory is on:
+// the Docker VM's disk.
+func (pc *pgContainer) freeBytes(ctx context.Context) (int64, error) {
+	out, err := pc.exec(ctx, "df", "-Pk", dataMount)
+	if err != nil {
+		return 0, err
+	}
+	lines := strings.Split(out, "\n")
+	f := strings.Fields(lines[len(lines)-1])
+	if len(f) < 4 {
+		return 0, fmt.Errorf("unexpected df output: %q", out)
+	}
+	kb, err := strconv.ParseInt(f[3], 10, 64)
+	return kb * 1024, err
+}
+
+// connect opens one connection.
+func connect(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(cctx, dsn)
+	if err != nil {
+		// pgx connect errors can render the DSN; report without its password.
+		return nil, errors.New("connect to the perf database failed: " + scrubDSN(err.Error(), dsn))
+	}
+	return conn, nil
+}
+
+// scrubDSN removes the password of dsn from s.
+func scrubDSN(s, dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "(error text withheld)"
+	}
+	if pw, ok := u.User.Password(); ok && pw != "" {
+		s = strings.ReplaceAll(s, pw, "***")
+	}
+	return s
+}
