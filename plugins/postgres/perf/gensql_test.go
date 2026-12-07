@@ -94,7 +94,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
                  'price', round((perf_harness.u(s, m * 100 + g, i, 26 + k * 1000) * 500)::numeric, 2),
                  'desc', perf_harness.filler(s, m * 100 + g, i * 1000 + k, 64)) ORDER BY g)
                 FROM generate_series(1, p.nl) g),
-    'notes', perf_harness.filler(s, m * 1000003 + i, 100000 + k, size - 520 - 150 * p.nl))
+    'notes', perf_harness.filler(s, m * 1000003 + i, 100000 + k, size - 1070 - 150 * p.nl))
   FROM p
 $$;
 

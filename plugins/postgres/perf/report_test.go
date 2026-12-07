@@ -1,0 +1,151 @@
+//go:build perf
+
+package perf
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// runResult is the machine-readable result of one run (results.json).
+type runResult struct {
+	RunID      string            `json:"runId"`
+	StartedAt  time.Time         `json:"startedAt"`
+	Scenario   string            `json:"scenario"`
+	Tier       string            `json:"tier"`
+	Container  string            `json:"container"`
+	ColdMode   string            `json:"coldMode"`
+	Reps       int               `json:"reps"`
+	Layouts    []layoutInfo      `json:"layouts"`
+	Dataset    *datasetInfo      `json:"dataset"`
+	NewTenant  map[string]any    `json:"newTenant,omitempty"`
+	Settings   map[string]string `json:"settings"`
+	Results    []entryResult     `json:"results"`
+	Notes      []string          `json:"notes,omitempty"`
+	FinishedAt time.Time         `json:"finishedAt"`
+}
+
+type layoutInfo struct {
+	Name     string  `json:"name"`
+	Overlay  string  `json:"overlay,omitempty"`
+	Down     string  `json:"down,omitempty"`
+	ApplySec float64 `json:"applySeconds,omitempty"`
+}
+
+// writeResults writes results.json and report.md into dir.
+func writeResults(dir string, r *runResult) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	j, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "results.json"), j, 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "report.md"), []byte(markdown(r)), 0o644)
+}
+
+func markdown(r *runResult) string {
+	var b strings.Builder
+	p := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
+	p("# cyoda-go PostgreSQL perf run %s\n\n", r.RunID)
+	p("Scenario **%s**, tier **%s**, container `%s`, %d repetitions per measurement. Cold: %s.\n\n",
+		r.Scenario, r.Tier, r.Container, r.Reps, r.ColdMode)
+	if d := r.Dataset; d != nil {
+		p("## Dataset\n\n")
+		reused := ""
+		if d.Reused {
+			reused = " (reused)"
+		}
+		p("Generated %s%s in %.0f s. %d entities per model over %v; mean versions %.2f; %s on disk (estimate %s).\n\n",
+			d.GeneratedAt.Format(time.RFC3339), reused, d.GenerateSecs, d.Params.Entities, d.Params.Models,
+			float64(d.Stats["versionsPer1000Entities"])/1000, gib(d.DatabaseBytes), gib(d.EstimateBytes))
+		p("Shape check: %d version rows and %d current rows matched the API-written sample on %d keys each, %d mismatches.\n\n",
+			d.Shape.VersionPairs, d.Shape.EntityPairs, d.Shape.ProfileKeys, len(d.Shape.Mismatches))
+		p("| stat | value |\n|---|---|\n")
+		for _, k := range []string{"entities", "liveEntities", "versions", "deletedVersions", "recreatedEntities", "avgDocTextBytes", "avgDocStoredBytes"} {
+			p("| %s | %d |\n", k, d.Stats[k])
+		}
+		p("\n| table | rows | heap | toast | indexes | total |\n|---|---|---|---|---|---|\n")
+		for _, t := range d.Tables {
+			p("| %s | %d | %s | %s | %s | %s |\n", t.Table, t.Rows, mib(t.HeapBytes), mib(t.ToastBytes), mib(t.IndexBytes), mib(t.TotalBytes))
+		}
+		p("\n")
+	}
+	if len(r.NewTenant) > 0 {
+		p("New tenant: %v\n\n", r.NewTenant)
+	}
+	p("Settings: ")
+	var keys []string
+	for k, v := range r.Settings {
+		keys = append(keys, k+"="+v)
+	}
+	sort.Strings(keys)
+	p("%s\n\n", strings.Join(keys, ", "))
+	for _, n := range r.Notes {
+		p("> %s\n\n", n)
+	}
+
+	p("## Methods (warm, wall time of the plugin call)\n\n")
+	p("| layout | tenant | entry | median ms | min | max | error |\n|---|---|---|---|---|---|---|\n")
+	for _, e := range r.Results {
+		p("| %s | %s | %s | %.2f | %.2f | %.2f | %s |\n", e.Layout, e.TenantRole, e.Entry, e.MethodMs, e.MethodMinMs, e.MethodMaxMs, trunc(e.MethodError, 60))
+	}
+	p("\n## Statements\n\nExecution time is EXPLAIN ANALYZE's, median of the repetitions; buffers are shared hit/read of the first. " +
+		"`client` is the pgx-measured time of the statement inside the warm method calls (median, summed per call).\n\n")
+	p("| layout | tenant | entry | # | plan | median ms | plan ms | hit/read | rows | client ms | plan summary |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
+	for _, e := range r.Results {
+		for _, s := range e.Statements {
+			rowsFor := func(pr planResult, label string) {
+				exec := fmt.Sprintf("%.3f", pr.MedianExec)
+				if !pr.Analyzed {
+					exec = "n/a"
+				}
+				summary := pr.Summary
+				if pr.Error != "" {
+					summary = "(" + trunc(pr.Error, 80) + ") " + summary
+				}
+				p("| %s | %s | %s | %d | %s | %s | %.3f | %d/%d | %.0f | %.3f | %s |\n", e.Layout, e.TenantRole, e.Entry, s.Index,
+					label, exec, pr.MedianPlan, pr.SharedHit, pr.SharedRead, pr.Rows, s.ClientMedian, mdEscape(trunc(summary, 240)))
+			}
+			for _, pr := range s.Plans {
+				rowsFor(pr, pr.Mode)
+			}
+			if s.Cold != nil {
+				rowsFor(*s.Cold, "cold custom")
+			}
+		}
+	}
+	p("\n## SQL\n\n")
+	seen := map[string]bool{}
+	for _, e := range r.Results {
+		for _, s := range e.Statements {
+			key := e.Entry + "#" + fmt.Sprint(s.Index)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			p("**%s #%d** (%s)\n\n```sql\n%s\n```\n\n", e.Entry, s.Index, strings.Join(s.ArgTypes, ", "), strings.TrimSpace(s.SQL))
+		}
+	}
+	return b.String()
+}
+
+func mib(b int64) string { return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20)) }
+
+func trunc(s string, n int) string {
+	r := []rune(strings.Join(strings.Fields(s), " "))
+	if len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return string(r)
+}
+
+func mdEscape(s string) string { return strings.ReplaceAll(s, "|", "\\|") }

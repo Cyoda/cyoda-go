@@ -1,0 +1,182 @@
+# PostgreSQL plugin performance harness
+
+A manual harness that answers performance questions about the PostgreSQL
+plugin on one agreed data profile, with the plugin's own statements. It exists
+because recommendations drawn from hand-written SQL on small, in-memory,
+history-free data have been wrong.
+
+**It is never part of CI or of any automated test run.** Every file carries
+`//go:build perf`, so `go build`, `go vet`, `go test`, `make test`,
+`make test-full`, `make race` and every CI job leave it out. No Makefile target
+or workflow refers to it. It runs only by hand.
+
+## Running it
+
+Docker must be running, with the `postgres:18-alpine` image present locally.
+From this directory:
+
+```sh
+# Generate (or reuse) the dataset, measure, write the report, drop the dataset.
+go test -tags perf -run '^TestPerf$' -timeout 0 -v .
+
+# The generator's gate on its own.
+go test -tags perf -run '^TestShapeCheck' -timeout 0 -v .
+```
+
+Every parameter is an environment variable:
+
+| variable | default | meaning |
+|---|---|---|
+| `CYODA_PERF_ACTION` | `run` | `run` (prepare, measure, report), `generate` (prepare and keep), `drop` (remove the container and volume) |
+| `CYODA_PERF_SCENARIO` | `single` | `single`, `many-small`, `one-large`, `new-tenant` |
+| `CYODA_PERF_TIER` | `S` | `S`, `M`, `L` (below) |
+| `CYODA_PERF_ENTITIES` | tier's | entities per model, over all tenants |
+| `CYODA_PERF_MODELS` | `3` | models (`order`, `customer`, `shipment`, `invoice`, `ticket`) |
+| `CYODA_PERF_VERSIONS_MEAN` | `6` | mean versions per entity |
+| `CYODA_PERF_DELETE_RATE` / `_RECREATE_RATE` | `0.02` / `0.5` | entities with a delete; share of those saved again |
+| `CYODA_PERF_ZIPF_S` | `1.2` | skew of the state distribution |
+| `CYODA_PERF_SEED` | `1` | generator seed |
+| `CYODA_PERF_TIMELINE_DAYS` | `365` | span of the history, ending an hour before generation |
+| `CYODA_PERF_SMALL_TENANTS` | `200` / `100` | many-small: tenants; one-large: small tenants |
+| `CYODA_PERF_LARGE_SHARE` | `0.5` | one-large: the large tenant's share |
+| `CYODA_PERF_NEW_TENANT_SHARE` | `0.1` | new-tenant: its size relative to `ENTITIES` |
+| `CYODA_PERF_SCHED_RATE` | `0.02` | live entities with a waiting scheduled task |
+| `CYODA_PERF_SEARCH_JOBS` | `3` | finished search jobs per measured tenant |
+| `CYODA_PERF_CONTAINER` | `cyoda-perf-<shape>-<tier>` | container (and `<name>-data` volume) of the dataset |
+| `CYODA_PERF_KEEP` | `0` | `1` keeps the container and volume after the run |
+| `CYODA_PERF_IMAGE` | `postgres:18-alpine` | server image |
+| `CYODA_PERF_SHARED_BUFFERS` | `256MB` | `shared_buffers` |
+| `CYODA_PERF_EFFECTIVE_CACHE_SIZE` | `1GB` | `effective_cache_size` |
+| `CYODA_PERF_MEMORY` | `2g` | container memory limit; bounds its page cache too |
+| `CYODA_PERF_DISK_BUDGET_GB` / `_RESERVE_GB` | `12` / `4` | largest dataset; free VM disk kept for other work |
+| `CYODA_PERF_OVERLAYS` | none | comma-separated SQL files, one candidate layout each |
+| `CYODA_PERF_REPS` | `5` | repetitions; results are medians |
+| `CYODA_PERF_COLD` | `1` | measure cold (one restart per catalog entry) |
+| `CYODA_PERF_DROP_CACHES` | `0` | `1` also drops the Docker VM's page cache on each restart; affects every container on the VM |
+| `CYODA_PERF_OUT` | `$TMPDIR/cyoda-perf` | results directory; each run writes `<run id>/results.json` and `report.md` |
+
+Generation is the slow part, so keep a dataset you will measure again:
+`CYODA_PERF_KEEP=1` on the first run, then the same variables (the container
+name follows from scenario and tier) on later runs. A container whose dataset
+was generated with other parameters is refused, not overwritten. Remove it
+with `CYODA_PERF_ACTION=drop`.
+
+The harness drives Docker through testcontainers-go with its reaper disabled,
+so a kept dataset survives the run. A sandbox that blocks the Docker socket
+blocks the harness.
+
+## The profile
+
+- **Tenants.** `single`: one tenant (the common case). `many-small`: the same
+  data spread over many small tenants. `one-large`: one large tenant among many
+  small ones. `new-tenant`: the single dataset plus a tenant loaded at run time
+  with autovacuum off on `entities`, `entity_versions`, `unique_claims` and
+  `scheduled_tasks` and no `ANALYZE`, so the planner's statistics have not
+  sampled it; the run deletes it and resets autovacuum afterwards.
+- **Models.** Three by default, with 12, 6 and 18 workflow states; states are
+  drawn Zipf-skewed, so a few dominate. `order` declares a unique key on
+  `$.ref`, so `unique_claims` holds a row per live order.
+- **Documents.** 2–10 KB of realistic JSON (customer, address, amounts, tags,
+  order lines, notes), skewed toward the small end; text fields are base64 of
+  SHA-512 digests, so they do not compress and are stored out of line in
+  TOAST, as large real documents are. `_meta` is exactly what the plugin
+  writes.
+- **History.** About 5.5 versions per entity on average (geometric), with
+  deletes and re-creates at a small rate, each version committed at its own
+  stamp; stamps increase per entity and spread over a year. Each table is
+  loaded in commit-stamp order: `entity_versions` as commits append, `entities`
+  by last update (a row is rewritten on every update).
+- **Small tables** are written through the plugin's API: models, scheduled
+  tasks (`ReconcileForEntity`), search jobs and their results.
+- **Server.** PostgreSQL 18 with its data on a Docker volume (disk, not tmpfs),
+  the schema from the plugin's own migrations (`postgres.Migrate`), connected as
+  a non-superuser role that owns the database, as production connects. Small
+  `shared_buffers` and a container memory limit make the larger tiers behave
+  larger than memory. Autovacuum is on; the fresh load is vacuumed and
+  analysed once, the state a long-running database is in.
+
+## Tiers
+
+Sizes are entities per model, summed over tenants, three models. The disk
+model (`estimateDatasetBytes`) was calibrated on generated datasets: about
+38 KB per entity on disk (5.5 versions of ~4.6 KB stored documents plus rows and
+indexes); the estimate adds 15%.
+
+| tier | per model | entities | estimate | vs. 256 MB shared_buffers |
+|---|---|---|---|---|
+| S | 7,500 | 22,500 | 0.90 GiB | ~3.6x |
+| M | 25,000 | 75,000 | 3.0 GiB | ~12x |
+| L | 75,000 | 225,000 | 9.0 GiB | ~36x |
+
+Before generating, the harness refuses a dataset whose estimate plus 1.5 GiB of
+WAL exceeds `CYODA_PERF_DISK_BUDGET_GB`, or the VM's free space less
+`CYODA_PERF_DISK_RESERVE_GB`.
+
+## The shape check
+
+The bulk rows are set-based SQL (`gensql_test.go`), so they are only as good as
+their likeness to what the plugin writes. Before every generation the harness
+proves it: in a scratch database it writes a sample tenant through the plugin's
+own entity store and transaction manager — one transaction per version, with
+saves, deletes, re-creates and unique claims — and generates a twin tenant
+from the same plan with the bulk SQL. `compareShape` pairs the two tenants'
+rows by model, ref and version and compares 23 keys per version row (the
+`_meta` key set, key types and values, the domain digest, identity relations,
+v1-UUID formats, stamp order and relations, version numbering, stored size and
+compression) and the current rows' relations and claims. Any mismatch refuses
+the generation. `TestShapeCheckDetectsWrongBulkRows` shows the check fails on
+16 kinds of wrong bulk row.
+
+## Measurement
+
+The catalog (`catalog_test.go`) calls the plugin's methods: `Get`, `Exists`,
+`Count`, `CountByState` (plain and filtered), `GetPage` (first and deep),
+`Search` (pushed-down conditions built by `spi.ConditionToFilter` from
+wire-syntax conditions, as the engine does; ORDER BY; LIMIT), grouped
+statistics and the `Iterate` path a conditioned aggregate falls back to, the
+point-in-time variants, `GetAsAt`, version metadata, version by transaction,
+update/create/delete transactions with their commit stamp and unique claims,
+the scheduler's `ClaimDue` and `Query` pages, and search-job result pages.
+
+A pgx tracer on the session's pool records the SQL and arguments the plugin
+sends, so every statement is the plugin's own, including dynamically built
+SQL. For each entry:
+
+- **Method time**: wall time of the call, warm, median of the repetitions,
+  after an unrecorded priming call.
+- **Per statement**: `PREPARE`, then `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+  EXECUTE` with the captured arguments under `plan_cache_mode` forced to
+  custom and to generic, median of the repetitions; plan shape, rows, indexes,
+  sequential scans and shared buffers hit/read. Each execution runs in a
+  savepoint that is rolled back. A write's replay runs after its transaction
+  committed, against the rows as they then are; a replay that cannot run
+  (an insert of a key that now exists) shows the plan without ANALYZE. The
+  pgx-measured time of the statement inside the real call is reported next to
+  it.
+- **Cold**: after a container restart (empty `shared_buffers`), one custom
+  execution of each statement. The Docker VM's page cache survives a restart
+  unless `CYODA_PERF_DROP_CACHES=1`; the report says which.
+
+## Candidate layouts
+
+`CYODA_PERF_OVERLAYS` names SQL files applied after the migrations, one layout
+each; the catalog runs on `current` first and then on each overlay, side by
+side in one report. An overlay `x.sql` with an `x.down.sql` next to it is
+reverted after its layout; one without stays applied. `overlays/` holds an
+example.
+
+## Output
+
+`results.json` holds everything: dataset parameters, sizes and shape-check
+result, settings, and per layout, tenant, entry and statement the timings,
+buffers, plan summaries and full plans. `report.md` is the readable summary
+(tier, layout, scenario, statement, plan mode, median ms, buffers, plan).
+
+## Limits
+
+- `sm_audit_events` is not generated: the commit stamp's audit update runs
+  against an empty table.
+- `submit_times` holds only the harness's own commits: the history ends an hour
+  before generation, beyond the table's one-hour retention.
+- Write entries change the dataset slightly on every run (a few updated,
+  created and deleted entities per repetition).

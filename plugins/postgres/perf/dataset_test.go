@@ -1,0 +1,307 @@
+//go:build perf
+
+package perf
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// datasetParams identify a dataset: a container whose dataset was generated
+// with other parameters is not reused.
+type datasetParams struct {
+	Shape          string   `json:"shape"`
+	Tier           string   `json:"tier"`
+	Entities       int      `json:"entitiesPerModel"`
+	Models         []string `json:"models"`
+	VersionsMean   float64  `json:"versionsMean"`
+	DeleteRate     float64  `json:"deleteRate"`
+	RecreateRate   float64  `json:"recreateRate"`
+	ZipfS          float64  `json:"zipfS"`
+	Seed           int64    `json:"seed"`
+	TimelineDays   int      `json:"timelineDays"`
+	SmallTenants   int      `json:"smallTenants"`
+	LargeShare     float64  `json:"largeShare"`
+	SchedRate      float64  `json:"schedRate"`
+	SharedBuffers  string   `json:"sharedBuffers"`
+	EffectiveCache string   `json:"effectiveCacheSize"`
+}
+
+func paramsOf(c Config) datasetParams {
+	p := datasetParams{Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
+		DeleteRate: c.DeleteRate, RecreateRate: c.RecreateRate, ZipfS: c.ZipfS, Seed: c.Seed,
+		TimelineDays: c.TimelineDays, SchedRate: c.SchedRate,
+		SharedBuffers: c.SharedBuffers, EffectiveCache: c.EffectiveCache}
+	if p.Shape != ScenarioSingle {
+		p.SmallTenants = c.SmallTenants
+	}
+	if p.Shape == ScenarioOneLarge {
+		p.LargeShare = c.LargeShare
+	}
+	for _, m := range c.Models {
+		p.Models = append(p.Models, m.Name)
+	}
+	return p
+}
+
+// datasetInfo is what the generator recorded about a dataset.
+type datasetInfo struct {
+	Params        datasetParams    `json:"params"`
+	T0us          int64            `json:"t0us"`
+	T1us          int64            `json:"t1us"`
+	GeneratedAt   time.Time        `json:"generatedAt"`
+	GenerateSecs  float64          `json:"generateSeconds"`
+	EstimateBytes int64            `json:"estimateBytes"`
+	Shape         shapeResult      `json:"shapeCheck"`
+	Stats         map[string]int64 `json:"stats"`
+	Tables        []tableSize      `json:"tables"`
+	DatabaseBytes int64            `json:"databaseBytes"`
+	Reused        bool             `json:"reused"`
+}
+
+type tableSize struct {
+	Table      string `json:"table"`
+	Rows       int64  `json:"rows"`
+	HeapBytes  int64  `json:"heapBytes"`
+	ToastBytes int64  `json:"toastBytes"`
+	IndexBytes int64  `json:"indexBytes"`
+	TotalBytes int64  `json:"totalBytes"`
+}
+
+// checkBudget refuses a dataset that would not fit: its estimated size plus
+// WAL headroom must fit the budget and the VM's free space less the reserve
+// other work needs.
+func checkBudget(ctx context.Context, pc *pgContainer, c Config, entities int) (int64, error) {
+	est := estimateDatasetBytes(c, entities)
+	need := est + walHeadroomBytes
+	if need > c.DiskBudgetBytes {
+		return est, fmt.Errorf("dataset needs about %s (estimate %s + WAL %s), over the budget of %s; choose a smaller tier or CYODA_PERF_ENTITIES",
+			gib(need), gib(est), gib(walHeadroomBytes), gib(c.DiskBudgetBytes))
+	}
+	free, err := pc.freeBytes(ctx)
+	if err != nil {
+		return est, err
+	}
+	if need > free-c.DiskReserve {
+		return est, fmt.Errorf("dataset needs about %s but the Docker VM has %s free and %s is reserved for other work",
+			gib(need), gib(free), gib(c.DiskReserve))
+	}
+	return est, nil
+}
+
+func gib(b int64) string { return fmt.Sprintf("%.2f GiB", float64(b)/(1<<30)) }
+
+// readDataset returns the recorded dataset, or nil when there is none.
+func readDataset(ctx context.Context, conn *pgx.Conn) (*datasetInfo, bool, error) {
+	var exists bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass('perf_harness.dataset') IS NOT NULL`).Scan(&exists); err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return nil, false, nil
+	}
+	var info []byte
+	var complete bool
+	err := conn.QueryRow(ctx, `SELECT coalesce(info, jsonb_build_object('params', params)), complete FROM perf_harness.dataset WHERE id = 1`).Scan(&info, &complete)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var d datasetInfo
+	if err := json.Unmarshal(info, &d); err != nil {
+		return nil, false, err
+	}
+	return &d, complete, nil
+}
+
+// prepareDataset reuses the container's dataset when it was generated with
+// the same parameters, or generates it: budget check, shape check, then the
+// bulk load.
+func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*datasetInfo, error) {
+	dsn, err := pc.dsn(ctx, ownerRole, dbName)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := connect(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+
+	want := paramsOf(c)
+	if d, complete, err := readDataset(ctx, conn); err != nil {
+		return nil, err
+	} else if d != nil {
+		if !reflect.DeepEqual(d.Params, want) {
+			got, _ := json.Marshal(d.Params)
+			return nil, fmt.Errorf("container %s holds a dataset generated with other parameters (%s); drop it (CYODA_PERF_ACTION=drop) or name another CYODA_PERF_CONTAINER", pc.Name, got)
+		}
+		if !complete {
+			return nil, fmt.Errorf("container %s holds an incomplete dataset (an earlier generation stopped); drop it with CYODA_PERF_ACTION=drop", pc.Name)
+		}
+		log("reusing the dataset in %s (generated %s)", pc.Name, d.GeneratedAt.Format(time.RFC3339))
+		d.Reused = true
+		return d, nil
+	}
+
+	est, err := checkBudget(ctx, pc, c, c.Entities)
+	if err != nil {
+		return nil, err
+	}
+	log("dataset %s/%s: %d entities per model x %d models, estimated %s", want.Shape, want.Tier, c.Entities, len(c.Models), gib(est))
+
+	// The gate: the bulk generator runs only if its rows match rows the
+	// plugin's API wrote.
+	sdb, err := prepareShapeDB(ctx, pc, c, 200, log)
+	if err != nil {
+		return nil, fmt.Errorf("shape check: %w", err)
+	}
+	shape, err := compareShape(ctx, sdb.conn, apiSampleTenant, genSampleTenant)
+	sdb.close()
+	if err != nil {
+		return nil, fmt.Errorf("shape check: %w", err)
+	}
+	if len(shape.Mismatches) > 0 {
+		return nil, fmt.Errorf("shape check failed, the bulk generator is not allowed:\n%s", strings.Join(shape.Mismatches, "\n"))
+	}
+	log("shape check passed: %d version rows and %d current rows match the API-written sample on %d keys",
+		shape.VersionPairs, shape.EntityPairs, shape.ProfileKeys)
+
+	start := time.Now() // realtime: generation duration
+	sess, err := openSession(ctx, dsn, 16)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.close()
+	if err := sess.migrate(); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	if err := installHarness(ctx, conn); err != nil {
+		return nil, err
+	}
+	pj, _ := json.Marshal(want)
+	if _, err := conn.Exec(ctx, `INSERT INTO perf_harness.dataset (id, params) VALUES (1, $1)`, pj); err != nil {
+		return nil, err
+	}
+
+	p := paramsFrom(c, time.Now().Add(-time.Hour)) // realtime: the history ends an hour before generation, so no submit_times rows are due
+	tenants := c.Tenants()
+	var ids []string
+	for _, t := range tenants {
+		if err := saveModels(ctx, sess, t.ID, c.Models); err != nil {
+			return nil, err
+		}
+		if err := planTenant(ctx, conn, t.ID, structSeed(c.Seed, t.ID), c.Models, t.Entities, p); err != nil {
+			return nil, err
+		}
+		ids = append(ids, t.ID)
+	}
+	log("plan materialised for %d tenant(s); loading", len(tenants))
+	if err := loadFromPlan(ctx, conn, ids, log); err != nil {
+		return nil, err
+	}
+	for _, t := range ids {
+		if err := loadClaims(ctx, conn, t, c.Models); err != nil {
+			return nil, err
+		}
+	}
+	// The stamp floor above every generated stamp, as migration 000016 seeds
+	// it from stored stamps.
+	if _, err := conn.Exec(ctx, `SELECT setval('cyoda_stamp_floor', greatest(
+		(SELECT last_value FROM cyoda_stamp_floor), (SELECT max(stamp_us) FROM perf_harness.plan_rows)), true)`); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Exec(ctx, `TRUNCATE perf_harness.plan_rows`); err != nil {
+		return nil, err
+	}
+	armed := 0
+	for _, t := range ids {
+		n, err := armScheduledTasks(ctx, sess, conn, t, c.SchedRate, c.Seed)
+		if err != nil {
+			return nil, err
+		}
+		armed += n
+	}
+	for _, mt := range c.MeasuredTenants() {
+		if mt.ID == newTenantID {
+			continue
+		}
+		if _, err := createSearchJobs(ctx, sess, conn, mt.ID, c.Models[0].Name, c.SearchJobs, 10000); err != nil {
+			return nil, err
+		}
+	}
+	log("claims, %d scheduled tasks and search jobs written; VACUUM (ANALYZE)", armed)
+	// A long-running database has been vacuumed and analysed by autovacuum;
+	// this brings the fresh load to that state.
+	if _, err := conn.Exec(ctx, `VACUUM (ANALYZE)`); err != nil {
+		return nil, err
+	}
+	info := &datasetInfo{Params: want, T0us: p.T0us, T1us: p.T1us,
+		GeneratedAt:   time.Now().UTC(),            // realtime: generation record
+		GenerateSecs:  time.Since(start).Seconds(), // realtime: generation duration
+		EstimateBytes: est, Shape: shape}
+	if err := describeDataset(ctx, conn, info); err != nil {
+		return nil, err
+	}
+	ij, _ := json.Marshal(info)
+	if _, err := conn.Exec(ctx, `UPDATE perf_harness.dataset SET complete = true, info = $1 WHERE id = 1`, ij); err != nil {
+		return nil, err
+	}
+	log("dataset generated in %.0fs: %s on disk (estimate %s)", info.GenerateSecs, gib(info.DatabaseBytes), gib(est))
+	return info, nil
+}
+
+// describeDataset measures the dataset: table sizes, row counts and the
+// profile's distribution figures.
+func describeDataset(ctx context.Context, conn *pgx.Conn, info *datasetInfo) error {
+	info.Tables = nil
+	for _, t := range []string{"entities", "entity_versions", "unique_claims", "scheduled_tasks", "search_jobs", "search_job_results", "models"} {
+		var ts tableSize
+		ts.Table = t
+		if err := conn.QueryRow(ctx, `SELECT c.reltuples::bigint, pg_relation_size(c.oid),
+				coalesce(pg_total_relation_size(nullif(c.reltoastrelid, 0)), 0),
+				pg_indexes_size(c.oid), pg_total_relation_size(c.oid)
+			FROM pg_class c WHERE c.oid = $1::regclass`, t).Scan(&ts.Rows, &ts.HeapBytes, &ts.ToastBytes, &ts.IndexBytes, &ts.TotalBytes); err != nil {
+			return fmt.Errorf("size of %s: %w", t, err)
+		}
+		info.Tables = append(info.Tables, ts)
+	}
+	if err := conn.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&info.DatabaseBytes); err != nil {
+		return err
+	}
+	info.Stats = map[string]int64{}
+	var entities, live, versions, deletes, recreates, docBytes, storedBytes int64
+	if err := conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE NOT deleted) FROM entities`).Scan(&entities, &live); err != nil {
+		return err
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE doc->'_meta'->>'change_type' = 'DELETED') FROM entity_versions`).Scan(&versions, &deletes); err != nil {
+		return err
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM entities e WHERE NOT e.deleted AND EXISTS (
+		SELECT 1 FROM entity_versions v WHERE v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id
+		  AND v.doc->'_meta'->>'change_type' = 'DELETED')`).Scan(&recreates); err != nil {
+		return err
+	}
+	if err := conn.QueryRow(ctx, `SELECT coalesce(avg(octet_length(doc::text)), 0)::bigint, coalesce(avg(pg_column_size(doc)), 0)::bigint
+		FROM entity_versions TABLESAMPLE SYSTEM (5)`).Scan(&docBytes, &storedBytes); err != nil {
+		return err
+	}
+	info.Stats["entities"] = entities
+	info.Stats["liveEntities"] = live
+	info.Stats["versions"] = versions
+	info.Stats["versionsPer1000Entities"] = versions * 1000 / max(entities, 1)
+	info.Stats["deletedVersions"] = deletes
+	info.Stats["recreatedEntities"] = recreates
+	info.Stats["avgDocTextBytes"] = docBytes
+	info.Stats["avgDocStoredBytes"] = storedBytes
+	return nil
+}
