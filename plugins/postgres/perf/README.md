@@ -161,7 +161,10 @@ SQL. For each entry:
 
 `CYODA_PERF_OVERLAYS` names SQL files applied after the migrations, one layout
 each; the catalog runs on `current` first and then on each overlay, side by
-side in one report. An overlay `x.sql` with an `x.down.sql` next to it is
+side in one report. Layouts are measured one after the other, so caches and
+background work differ between them: the entries an overlay cannot affect show
+the run's noise floor, and plan shape and buffer counts compare more reliably
+than milliseconds. An overlay `x.sql` with an `x.down.sql` next to it is
 reverted after its layout; one without stays applied. `overlays/` holds an
 example.
 
