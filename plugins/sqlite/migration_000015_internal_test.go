@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -522,6 +523,108 @@ func TestMigration15_RefusesNullMeta(t *testing.T) {
 				if !m15HasColumn(t, db, view, "meta") {
 					t.Errorf("view %s changed by the refused migration", view)
 				}
+			}
+		})
+	}
+}
+
+// m15Rows renders every row of entities and entity_versions with the bytes of
+// its meta and data BLOBs, for comparing the stored data before and after a
+// refused migration.
+func m15Rows(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	for _, q := range []string{
+		`SELECT 'entities', entity_id, version, deleted, hex(meta), hex(data) FROM entities ORDER BY entity_id`,
+		`SELECT 'entity_versions', entity_id, version, change_type, hex(meta), hex(data) FROM entity_versions ORDER BY entity_id, version`,
+	} {
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("read rows: %v", err)
+		}
+		for rows.Next() {
+			var table, id, extra, meta, data string
+			var version int64
+			if err := rows.Scan(&table, &id, &version, &extra, &meta, &data); err != nil {
+				t.Fatalf("scan row: %v", err)
+			}
+			fmt.Fprintf(&b, "%s %s/%d %s meta=%s data=%s\n", table, id, version, extra, meta, data)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close rows: %v", err)
+		}
+	}
+	return b.String()
+}
+
+// A row the copy cannot fill fails migration 15 inside its transaction, after
+// the views are dropped and the new tables are written. The transaction stays
+// open on the migration's connection; the store closes that connection when a
+// migration fails, and SQLite discards it. Reopened, the file holds the
+// version-14 tables, indexes, views and rows exactly as before, with the
+// version left dirty at 15.
+func TestMigration15_RefusesUnfillableRowInsideTheTransaction(t *testing.T) {
+	cases := []struct {
+		name, corrupt, wantErr string
+	}{
+		{
+			// A live version whose meta has no creation date.
+			name:    "live version without creation date",
+			corrupt: `UPDATE entity_versions SET meta = jsonb_remove(meta, '$.creation_date') WHERE entity_id = 'e-twice' AND version = 2`,
+			wantErr: "NOT NULL constraint failed: entity_versions_new.created_at",
+		},
+		{
+			// A deleted entity with no DELETED version: no delete to record.
+			// The copy fails on entities_new, after entity_versions_new is full.
+			name:    "deleted entity without a DELETED version",
+			corrupt: `DELETE FROM entity_versions WHERE entity_id = 'e-del' AND version = 2`,
+			wantErr: "NOT NULL constraint failed: entities_new.",
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), fmt.Sprintf("m15-unfillable-%d.db", i))
+			open := func() *sql.DB {
+				t.Helper()
+				db, err := sql.Open("sqlite3", "file:"+path)
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				db.SetMaxOpenConns(1)
+				return db
+			}
+
+			db := open()
+			migrateTo(t, db, 14)
+			m15SeedAt14(t, db)
+			if _, err := db.Exec(tc.corrupt); err != nil {
+				t.Fatalf("corrupt the row: %v", err)
+			}
+			wantSchema, wantRows := m15Schema(t, db), m15Rows(t, db)
+
+			if err := m15MigrateErr(t, db, 15); err == nil {
+				t.Fatal("migration 15 converted a row the copy cannot fill; it must refuse")
+			} else if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("migration 15 failed with %v; want %q from the copy", err, tc.wantErr)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close after the refusal: %v", err)
+			}
+
+			db = open()
+			if v, dirty := m15Version(t, db); v != 15 || !dirty {
+				t.Errorf("schema version after the refusal = %d (dirty %v), want 15 dirty", v, dirty)
+			}
+			if got := m15Schema(t, db); got != wantSchema {
+				t.Errorf("schema after the refused migration differs from version 14:\n got\n%s\n want\n%s", got, wantSchema)
+			}
+			var n int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('entities_new', 'entity_versions_new')`).Scan(&n); err != nil || n != 0 {
+				t.Errorf("new tables left behind = %d (err %v), want none", n, err)
+			}
+			if got := m15Rows(t, db); got != wantRows {
+				t.Errorf("rows after the refused migration differ:\n got\n%s\n want\n%s", got, wantRows)
 			}
 		})
 	}
