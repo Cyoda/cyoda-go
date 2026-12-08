@@ -70,9 +70,6 @@ func entityDataOut(doc []byte) ([]byte, error) {
 	if err := json.Unmarshal(doc, &m); err != nil {
 		return nil, fmt.Errorf("failed to decode entity document: %w", err)
 	}
-	if m == nil {
-		return nil, fmt.Errorf("entity document is not a JSON object")
-	}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode entity data: %w", err)

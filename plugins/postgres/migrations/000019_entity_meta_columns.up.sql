@@ -136,3 +136,8 @@ ALTER TABLE entity_versions
 CREATE INDEX entities_state_idx
     ON entities (tenant_id, model_name, model_version, state)
     WHERE NOT deleted;
+
+-- The rewrite changed every row: refresh the planner's statistics now rather
+-- than wait for autovacuum.
+ANALYZE entities;
+ANALYZE entity_versions;

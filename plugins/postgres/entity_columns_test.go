@@ -69,9 +69,11 @@ func TestEntityDataOut_EmptyObjectIsData(t *testing.T) {
 }
 
 // TestEntityDataOut_RefusesNonObject pins that a stored document that is not
-// an object fails the read instead of being returned as data.
+// an object fails the read instead of being returned as data. (A JSON null
+// document cannot be stored: the write path refuses it, and 000019 refuses
+// any document that is not an object.)
 func TestEntityDataOut_RefusesNonObject(t *testing.T) {
-	for _, doc := range []string{`null`, `[1]`, ``} {
+	for _, doc := range []string{`[1]`, ``} {
 		if _, err := entityDataOut([]byte(doc)); err == nil {
 			t.Errorf("entityDataOut(%q) returned no error", doc)
 		}
