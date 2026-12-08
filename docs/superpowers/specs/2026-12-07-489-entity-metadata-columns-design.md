@@ -20,7 +20,7 @@ The Cassandra plugin already stores its metadata in columns and needs no schema 
 - G2. An entity whose data has a top-level `_meta` field round-trips unchanged on every backend.
 - G3. A data-source condition on `$._meta...` (a model that declares a `_meta` field) matches the entity's own data on every backend, including `IS_NULL` / `NOT_NULL`, in search and grouped statistics.
 - G4. A statement that needs only metadata reads no document: count, count by state, grouped statistics by state only, the point-in-time liveness check, the transaction-id check, version history metadata.
-- G5. A statement that evaluates the document decompresses it once per row, however many expressions reference it, and returns the stored column; a statement that needs the document only for output reads it once (PostgreSQL; SQLite where measurement shows repeated reads cost pages, §5.6).
+- G5. A statement that evaluates the document decompresses it once per row, however many expressions reference it, and returns the stored column; a statement that needs the document only for output reads it once. On SQLite an index-served order reads each document once in all cases (§5.6).
 - G6. The migration converts existing rows in place on both backends. A migration test proves it.
 - G7. Metadata search, sort and grouping (`SourceMeta`) return the same results as before.
 
@@ -128,7 +128,7 @@ A conformance case with an entity whose reachable-empty fields are empty pins fi
 ### 5.5 Indexes
 
 - PostgreSQL: drop `entities_state_idx`; create `(tenant_id, model_name, model_version, state) WHERE NOT deleted` with a plain `CREATE INDEX` in the conversion migration (§3), plus a grandfather entry in `migration_index_guard_test.go` with its reason. The conversion already rewrites every row of the table, so the index build adds no new lock period. `idx_ev_transaction` and other indexes are unchanged.
-- SQLite: add the same state index on `entities`. SQLite has no expression index on `meta` to drop.
+- SQLite: add the same state index on `entities` as `idx_entities_state … WHERE deleted = 0`, the spelling the count statements use, so SQLite answers a count by state from the index alone (`USING COVERING INDEX`). SQLite has no expression index on `meta` to drop.
 - #749 may later reorder these with every other index.
 
 ### 5.6 Reading the document once per row
@@ -144,8 +144,13 @@ Requirement (G5): a statement that evaluates the document (a data condition, sor
   - A statement that needs the document only for output names the stored column once and reads it once.
 - Metadata predicates, the tenant/model predicates, the index-ordered `ORDER BY entity_id` and `LIMIT` stay where they can still reject rows and stop the scan before any document is read. Only rows that reach a data predicate, a data sort key or the output have their document read.
 - `document_once_sql_test.go` pins the statement shapes and plans. `pit_plan_test.go` pins one version probe per entity on `idx_ev_bitemporal` for the point-in-time forms. `entity_page_plan_test.go` pins the paging plans. The perf harness covers a selective metadata filter with `LIMIT`, default-ordered paging, field searches with two to four leaves and a data sort key, grouped statistics with data group keys and aggregates, and the point-in-time base.
-- **SQLite.** The builder measures whether repeated `json_extract(data, …)` on one row re-reads overflow pages. If it does, the same pattern applies; if SQLite already caches the column value, nothing changes and the measurement is recorded in the PR.
-- The point-in-time base on SQLite projects `json(ev.data)` as text and references it again outside; that becomes a single read of the BLOB.
+- **SQLite.** On a rowid table, SQLite keeps a large column value it has read from overflow pages for the rest of the row, so further `json_extract(data, …)` references to the same row read no more pages. Both entity tables are rowid tables:
+  - `entity_versions` is not `WITHOUT ROWID`. In a `WITHOUT ROWID` table the whole record is the b-tree key, so a record larger than the cell limit reloads its overflow chain on every key comparison of every seek, and the column cache does not apply.
+  - `data` is the last column of both tables, so a metadata column is read without walking the overflow chain of the document before it.
+  - A statement whose order an index serves (`ORDER BY entity_id` on current state, in either direction) is one statement that reads each document once.
+  - Any other ordered full-row read orders and pages over keys in an inner query and reads `data` only for the chosen rows, so the sort carries keys, never documents. A row that is both evaluated and returned has its document read once more at output.
+  - Point-in-time and in-transaction statements evaluate the stored BLOB directly and call `json()` once, for output.
+  - `document_once_sql_test.go`, `current_rows_test.go` and `pit_rows_test.go` pin the statement shapes, the plans and the order, paging and filter semantics.
 
 ### 5.7 Migrations
 
@@ -156,7 +161,7 @@ Requirement (G5): a statement that evaluates the document (a data condition, sor
 4. Set `NOT NULL`, with **no defaults**: every writer names every column, and a write that leaves one out fails instead of storing `''` (this also makes a write from an older binary fail rather than store a deleted version that reads as live).
 5. Drop `entities_state_idx`; create the state index (§5.5).
 
-**SQLite 000015 (one `BEGIN; … COMMIT;`):** drop the two `*_readable` views; add the columns (`NOT NULL DEFAULT ''` for text — SQLite needs a default for `ADD COLUMN NOT NULL`; it runs as one process, so no other binary writes during the change); fill them from `json_extract(json(COALESCE(meta, 'missing-meta')), '$.…')`, so that a NULL `meta` (a corrupt row, refused by today's reader, `entity_store.go:145-148`) makes `json()` fail and aborts the migration, the mechanism `grouped_stats.go:419` already uses; drop `meta` from both tables; recreate the views without `meta`; add the state index.
+**SQLite 000015:** before its transaction, the file refuses a row with a NULL `meta` (a corrupt row, refused by today's reader); the refusal changes nothing. Then, in one `BEGIN; … COMMIT;`, it rebuilds `entities` and `entity_versions` by SQLite's table-rebuild procedure (create the new table, copy, drop the old one, rename, recreate every index), because `ADD COLUMN` can only append and `data` must be the last column (§5.6). The new tables keep `STRICT` and their primary keys; `entity_versions` is a rowid table (§5.6). The copy fills the columns from `json_extract(meta, '$.…')` by the rules below. The two `*_readable` views are recreated without `meta`, and the state index is added (§5.5).
 - Tombstone versions: kind and executor from the tombstone BLOB; `change_type` and `user_id` are already columns; `state` and `created_at` from the version before it, or from the `entities` row for a version-1 tombstone (a same-transaction create-then-delete, `txmanager.go:486-522`); the tombstone BLOB has neither. Live versions take `created_at` from their BLOB's `creation_date`. The migration test seeds a version-1 tombstone.
 - Deleted `entities` rows: today a SQLite delete never updates `entities.meta`, so their BLOB holds the last save's change type and transaction. They take `change_type = 'DELETED'` and the transaction id, user, kind and executor of their latest tombstone version; `transition` is `''` (as a PostgreSQL delete clears it); `state` comes from the BLOB (a delete keeps the state).
 - A NULL `state`, `transition` or `transaction_id` (BLOB omitted the key) becomes `''`, which is what memory and PostgreSQL report.
