@@ -351,9 +351,10 @@ tenant predicate; that was not so, and `000014` records the correction.
 
 ## Data model and schema
 
-The postgres plugin uses a normalized relational schema with JSONB
-columns for flexible document storage and GIN indexes on the JSONB
-columns where search requires it.
+The postgres plugin uses a normalized relational schema. The entity's
+domain data is a JSONB document (`doc`); the entity's metadata is typed
+columns. The document holds domain data only, so a data field named `_meta`
+is an ordinary field. The plugin creates no GIN index on `doc`.
 
 **Bi-temporal versioning:** `entity_versions` is the append-only
 history table:
@@ -370,7 +371,14 @@ CREATE TABLE entity_versions (
     wall_clock_time  TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     transaction_id   TEXT        NOT NULL DEFAULT '',            -- 000012
     creation_date    TIMESTAMPTZ NOT NULL,                     -- 000012; no default since 000017
-    doc              JSONB       NOT NULL,
+    state                TEXT    NOT NULL,                     -- 000019; no default
+    transition           TEXT    NOT NULL,                     -- 000019
+    change_type          TEXT    NOT NULL,                     -- 000019
+    change_user          TEXT    NOT NULL,                     -- 000019
+    change_user_kind     TEXT    NOT NULL,                     -- 000019
+    change_executor_id   TEXT    NOT NULL,                     -- 000019
+    change_executor_kind TEXT    NOT NULL,                     -- 000019
+    doc              JSONB,                                    -- NULL on a DELETED version
     PRIMARY KEY (tenant_id, entity_id, version),
     FOREIGN KEY (tenant_id, entity_id)
         REFERENCES entities (tenant_id, entity_id) ON DELETE RESTRICT  -- 000012
@@ -403,10 +411,9 @@ CREATE TABLE entity_versions (
 - `transaction_id` — the transaction that committed the row, stamped by
   the store and never taken from the caller; the empty string for a
   non-transactional write. The commit phase finds its own rows by it
-  (`idx_ev_transaction`), and so does `GetVersionByTransaction`: the
-  column and the document's `_meta.transaction_id` always carry the same
-  id, since a write outside a transaction stores the empty id and ignores
-  the caller's. The read is committed-only and matches at most one row.
+  (`idx_ev_transaction`), and so does `GetVersionByTransaction`. A write
+  outside a transaction stores the empty id and ignores the caller's. The
+  read is committed-only and matches at most one row.
 - `creation_date` — the commit instant of the transaction that *created*
   the entity, carried onto every later revision. A later transaction
   never restamps it.
@@ -414,16 +421,35 @@ CREATE TABLE entity_versions (
 `entities` carries the same pair of columns for the current row
 (`creation_date`, `last_modified`, both migration `000012`).
 
-**Temporal values live in columns, not in the document.** The documents no
-longer carry `creation_date` / `last_modified_date` copies, and every read
-path projects the columns alongside `doc`. (`_meta.transaction_id` stays in
-the document, beside the column that carries the same id.)
-This is
-what makes the commit-phase stamp a narrow-column `UPDATE` rather than a
-rewrite of every JSONB document the transaction touched, which would
-roughly double a transaction's write volume and end `entity_versions`'
-append-only property. Migration `000012` backfills the columns from the
-documents before writes stop populating them.
+**Metadata lives in columns, not in the document.** `doc` holds the
+entity's domain data only. Each metadata field is a column on `entities`
+and on `entity_versions`:
+
+| Column | Meaning |
+|---|---|
+| `state` | the entity's workflow state |
+| `transition` | the transition the version was saved with; `''` on a `DELETED` version |
+| `change_type` | `CREATED`, `UPDATED` or `DELETED` |
+| `change_user`, `change_user_kind` | who made the change, and the kind of identity |
+| `change_executor_id`, `change_executor_kind` | the compute member that ran it, when one did |
+| `transaction_id` | the transaction that committed the row (on `entities` since `000019`) |
+| `creation_date`, `last_modified` | the commit instants (`000012`; `last_modified` is `transaction_time` on a version) |
+
+All are `NOT NULL` with no default, so a write that omits one fails. A
+`DELETED` version has `change_type = 'DELETED'` and a `NULL` `doc`; its
+`state` is the entity's state when it was deleted. A deleted entity keeps its
+`entities` row with `deleted = true`.
+
+Because the commit-phase stamp touches narrow columns only, it is an
+`UPDATE` of those columns rather than a rewrite of every JSONB document the
+transaction wrote, which would roughly double a transaction's write volume
+and end `entity_versions`' append-only property.
+
+A statement that evaluates a document decompresses it once per row, however
+many expressions read it. A statement that needs only metadata reads no
+document. The state index is
+`entities_state_idx ON entities (tenant_id, model_name, model_version, state)
+WHERE NOT deleted`.
 
 A single-entity as-at read probes the version chain:
 
@@ -667,6 +693,16 @@ returned an error is closed instead of going back to the pool.
   it and builds five indexes in one implicit transaction under
   `ACCESS EXCLUSIVE`. No other table is locked. The table holds one row per
   armed timer.
+- **Migration `000019` blocks readers and writers of `entities` and
+  `entity_versions`** while it runs. It adds the metadata columns, fills them
+  from each document's `_meta` block, removes the block, and rebuilds the
+  state index, all in one implicit transaction under `ACCESS EXCLUSIVE`. Its
+  duration scales with the number of rows and versions. A row whose document
+  has no `_meta` object makes the migration fail and change nothing. The index
+  is a plain `CREATE INDEX` for the reason given for `000013`. The down
+  migration writes the `_meta` block back, and refuses, changing nothing, a
+  database that holds a document with a top-level `_meta` data field; it does
+  not restore the data of a deleted version.
 
 ## When to use / when not to use
 

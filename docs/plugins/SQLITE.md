@@ -53,12 +53,27 @@ Mirrors the PostgreSQL logical schema with SQLite optimisations:
 - JSONB columns stored as `BLOB` with `jsonb()` / `json()` functions —
   2-5× faster `json_extract()` than TEXT JSON. Plugin asserts
   `sqlite_version() >= 3.45.0` at startup.
-- `STRICT` tables + `WITHOUT ROWID` on append-only tables (e.g.
-  `entity_versions`). The `entities` table keeps its rowid because it
-  is UPSERT-heavy and `WITHOUT ROWID` would rewrite the clustered row
-  on every update.
+- `STRICT` tables. A table with a large BLOB column is a rowid table with
+  the BLOB column last, so a read that needs only the other columns never
+  reads the BLOB's overflow pages, and a read of the BLOB reads it once per
+  row. `entities`, `entity_versions`, `models`, `kv_store`, `messages`,
+  `sm_audit_events` and `search_jobs` are such tables. Tables without a large
+  BLOB (for example `search_job_results`) stay `WITHOUT ROWID`.
 - INTEGER timestamps (Unix nanoseconds) — 15-25% smaller, 15-30% faster
   point lookups than TEXT timestamps.
+
+**Entity metadata is columns.** `entities` and `entity_versions` hold each
+metadata field in a column of its own (state, transition, change type, change
+user and executor, transaction id, creation and submit times). `data` holds the
+entity's domain data only and is the last column. A deleted version is
+`change_type = 'DELETED'` with a `NULL` `data`; `entities.deleted` marks a
+deleted entity. The state index is `idx_entities_state` on `entities (tenant_id,
+model_name, model_version, state) WHERE deleted = 0`. `entities_readable` and
+`entity_versions_readable` expose the columns and the decoded `data`.
+`entity_versions` is a rowid table whose primary key
+`(tenant_id, entity_id, version)` is a unique index. A statement that evaluates
+`data` reads it once per row; an `ORDER BY entity_id` over current state is
+served by `idx_entities_model_id` and reads each document once.
 
 **Models.** `models` holds each model's state, change level and base
 schema; `model_schema_extensions` is the append-only log of its schema
@@ -93,6 +108,15 @@ transaction.
 Migrations via `golang-migrate` with embedded SQL files — same pattern
 as the postgres plugin. Runs automatically on startup when
 `CYODA_SQLITE_AUTO_MIGRATE=true` (the default).
+
+- `000015` moves entity metadata from the `meta` BLOB into columns and
+  rebuilds `entities` and `entity_versions` with `data` last. It converts
+  existing rows in place, locks both tables while it runs, and recreates the
+  indexes and the two `*_readable` views. A row whose `meta` is `NULL` makes
+  it fail and change nothing.
+- `000016` converts `models`, `kv_store`, `messages`, `sm_audit_events` and
+  `search_jobs` from `WITHOUT ROWID` to rowid tables, with their BLOB columns
+  last.
 
 ## Canonical entity-ID order
 

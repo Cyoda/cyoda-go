@@ -52,8 +52,33 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   records those). With it, the help's segregation-of-duties recipe reads the
   newest history entry instead of a copy of the submitter in the entity's data.
 
+### Changed
+
+- **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
+  migration `000019` and SQLite migration `000015` move each entity's state,
+  transition, change type, attribution and transaction id out of the stored
+  document into columns, and convert existing rows in place. Both lock the
+  entity tables while they convert. A PostgreSQL row whose document has no
+  `_meta` block, or a SQLite row whose `meta` is NULL, makes the migration
+  fail and change nothing. The PostgreSQL state index is now on the `state`
+  column. PostgreSQL's down migration refuses a database that holds a
+  top-level `_meta` data field. A deleted PostgreSQL version keeps no
+  document.
+- **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
+  (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
+  `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
+  columns are now last, so a read that needs no BLOB does not read it.
+- **The meta-field names below the API are the six the API accepts.** The
+  SPI filter kernel and the SQLite plugin no longer accept storage-key
+  aliases such as `entity_id`, `version` or `created_at`.
+
 ### Fixed
 
+- **PostgreSQL keeps a top-level `_meta` field in entity data.** The engine's
+  metadata block used to replace it. A data path under `_meta` now reads the
+  entity's own data.
+- **A SQLite read as at an instant after the entity was deleted reports
+  not-found.** It returned a server error.
 - **A scheduled firing records its own transition name.** The version a
   scheduled firing made kept the transition name of the request before it, so
   an entity read showed that stale name in `meta.transitionForLatestSave`; so
