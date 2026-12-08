@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -125,10 +126,14 @@ func TestGroupedByState_ReadsStateIndexOnly(t *testing.T) {
 	defer f.Close()
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	model := spi.ModelRef{EntityName: "M", ModelVersion: "1"}
-	for name, plan := range map[string]sqlPlan{
+	for name, filter := range map[string]spi.Filter{
 		"unfiltered":   {},
-		"state filter": {where: "state = ?", args: []any{"S"}},
+		"state filter": {Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "S", Declared: []spi.DataType{spi.String}},
 	} {
+		plan, err := planFor(filter)
+		if err != nil {
+			t.Fatalf("%s: planFor: %v", name, err)
+		}
 		q, args, db := s.groupedAggregateQuery(model, []string{"state"},
 			[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
 			spi.GroupedAggregationsOptions{MaxBuckets: 10})
@@ -136,19 +141,54 @@ func TestGroupedByState_ReadsStateIndexOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: explain: %v\n%s", name, err, q)
 		}
-		var plan []string
+		var steps []string
 		for rows.Next() {
 			var id, parent, notused int
 			var detail string
 			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
 				t.Fatalf("scan: %v", err)
 			}
-			plan = append(plan, detail)
+			steps = append(steps, detail)
 		}
 		_ = rows.Close()
-		if !strings.Contains(strings.Join(plan, "\n"), "USING COVERING INDEX idx_entities_state") {
-			t.Errorf("%s: grouping by state does not read idx_entities_state alone:\n%s\n%s", name, q, strings.Join(plan, "\n"))
+		if !strings.Contains(strings.Join(steps, "\n"), "USING COVERING INDEX idx_entities_state") {
+			t.Errorf("%s: grouping by state does not read idx_entities_state alone:\n%s\n%s", name, q, strings.Join(steps, "\n"))
 		}
+	}
+}
+
+// Every statement on live entities spells the liveness term deleted = 0, as
+// the partial indexes on entities do (idx_entities_model, idx_entities_state):
+// SQLite uses a partial index only for a statement whose WHERE contains the
+// index's term as written, so a statement spelled NOT deleted silently loses
+// both indexes.
+func TestLiveEntityPredicate_SpelledAsThePartialIndexes(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	notDeleted := regexp.MustCompile(`(?i)\bNOT\s+deleted\b`)
+	checked := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		checked++
+		for i, line := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "//") {
+				continue
+			}
+			if notDeleted.MatchString(line) {
+				t.Errorf("%s:%d spells the liveness term NOT deleted; use deleted = 0:\n%s", f, i+1, line)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no production source files found")
 	}
 }
 
