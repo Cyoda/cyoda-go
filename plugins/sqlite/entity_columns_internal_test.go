@@ -27,18 +27,21 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	model := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
 	at := time.UnixMicro(1000)
 
+	// search builds a base's full-row search statement.
 	type base struct {
 		name        string
-		query       string
-		args        []any
-		prefix      string
+		search      func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error)
 		pointInTime *time.Time
 	}
-	current, currentArgs := s.searchCurrentStateBase(opts)
-	snapshot, snapshotArgs := s.searchSnapshotBase(opts, timeToMicro(at))
 	bases := []base{
-		{"current", current, currentArgs, "", nil},
-		{"version", snapshot, snapshotArgs, "ev", &at},
+		{"current", func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
+			q, args := s.searchCurrentStateBase(opts)
+			orderBy, err := orderByClause(order, "")
+			return q + " AND (" + plan.where + ")" + orderBy, append(args, plan.args...), err
+		}, nil},
+		{"version", func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
+			return s.snapshotRowsQuery(opts, timeToMicro(at), plan, order, -1, 0)
+		}, &at},
 	}
 
 	if len(metaFieldColumn) != 6 {
@@ -51,9 +54,9 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 				if err != nil {
 					t.Fatalf("planFor: %v", err)
 				}
-				order, err := orderByClause([]spi.OrderSpec{{Source: spi.SourceMeta, Path: name}}, b.prefix)
+				search, searchArgs, err := b.search(plan, []spi.OrderSpec{{Source: spi.SourceMeta, Path: name}})
 				if err != nil {
-					t.Fatalf("orderByClause: %v", err)
+					t.Fatalf("search statement: %v", err)
 				}
 				grouped, groupedArgs, _ := s.groupedAggregateQuery(model, []string{"state"},
 					[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
@@ -62,7 +65,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 					q    string
 					args []any
 				}{
-					{b.query + " AND (" + plan.where + ")" + order, append(append([]any{}, b.args...), plan.args...)},
+					{search, searchArgs},
 					{grouped, groupedArgs},
 				}
 				for _, st := range stmts {

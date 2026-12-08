@@ -73,14 +73,17 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 	switch proj {
 	case projectIDState:
 		query, args = s.snapshotIDStateBase(opts, timeToMicro(tx.SnapshotTime))
+		if plan.where != "" {
+			query += " AND (" + plan.where + ")"
+			args = append(args, plan.args...)
+		}
+		query += " ORDER BY ev.entity_id"
 	default:
-		query, args = s.searchSnapshotBase(opts, timeToMicro(tx.SnapshotTime))
+		query, args, err = s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, nil, -1, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if plan.where != "" {
-		query += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
-	}
-	query += " ORDER BY ev.entity_id"
 
 	// Snapshot the transaction's view: buffered adds for this model that
 	// match, and the set of ids whose committed row must be suppressed —
@@ -202,7 +205,7 @@ func (o *txOverlay) Close() error {
 	return rows.Close()
 }
 
-// snapshotIDStateBase is searchSnapshotBase's projection twin: the same
+// snapshotIDStateBase is snapshotRowsQuery's id/state twin: the same
 // latest-version-at-snapshot base (snapshotBase over versionMetaAsEntity),
 // selecting only the entity id and the state — no data. Its derived table ev carries every
 // metadata column under its entity name, so a metadata plan.where fragment

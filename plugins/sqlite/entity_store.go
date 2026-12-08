@@ -512,7 +512,7 @@ func (s *entityStore) liveAtSnapshot(ctx context.Context, entityID string, snaps
 // Snapshot-time convention: submit_time <= snapshotTime (non-strict).
 // This matches the memory plugin's !v.submitTime.After(snapshotTime) and is
 // used consistently across getSnapshot, the tx overlay (tx_overlay.go),
-// DeleteAll tx, searchPointInTimeBase, GetAsAt, and getPageAsAt.
+// DeleteAll tx, snapshotRowsQuery (point-in-time search, iterate and page), and GetAsAt.
 func (s *entityStore) getSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (*spi.Entity, error) {
 	snapshotMicro := timeToMicro(snapshotTime)
 	row := s.db.QueryRowContext(ctx, getSnapshotQuery,
@@ -1121,15 +1121,16 @@ func (s *entityStore) getPageDirect(ctx context.Context, modelRef spi.ModelRef, 
 	return page, nil
 }
 
-// getPageAsAt is the asAt!=nil path: a committed-only snapshot join
-// (searchSnapshotBase — the same base query getSnapshot/the tx overlay
-// (tx_overlay.go) use), paged via ORDER BY ev.entity_id
-// LIMIT/OFFSET. Ignores any ambient transaction, reading committed-only state.
+// getPageAsAt is the asAt!=nil path: the committed-only snapshot statement
+// (snapshotRowsQuery, which the tx overlay (tx_overlay.go) and point-in-time
+// search also run), paged in entity_id order by LIMIT/OFFSET. Ignores any
+// ambient transaction, reading committed-only state.
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
 	searchOpts := spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}
-	query, args := s.searchSnapshotBase(searchOpts, timeToMicro(asAt))
-	query += " ORDER BY ev.entity_id LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
+	query, args, err := s.snapshotRowsQuery(searchOpts, timeToMicro(asAt), sqlPlan{}, nil, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("GetPage: %w", err)
+	}
 
 	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {

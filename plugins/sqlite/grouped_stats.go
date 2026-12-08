@@ -50,7 +50,7 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // the same evaluateFilter() used by Search.
 //
 // PointInTime (when non-nil) walks entity_versions at the requested snapshot
-// time, matching the convention used by searchPointInTimeBase.
+// time (snapshotRowsQuery), matching getSnapshot and GetAsAt.
 //
 // In-tx semantics (D11 RYW): when a transaction is active and PointInTime
 // is NOT set, the iterator streams the same overlay
@@ -111,24 +111,22 @@ func (s *entityStore) Iterate(
 	var baseArgs []any
 	pointInTime := opts.PointInTime != nil
 	if pointInTime {
-		baseQuery, baseArgs = s.searchPointInTimeBase(searchOpts)
+		baseQuery, baseArgs, err = s.snapshotRowsQuery(searchOpts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, -1, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Iterate: %w", err)
+		}
 	} else {
 		baseQuery, baseArgs = s.searchCurrentStateBase(searchOpts)
+		if plan.where != "" {
+			baseQuery += " AND (" + plan.where + ")"
+			baseArgs = append(baseArgs, plan.args...)
+		}
+		orderBy, err := orderByClause(opts.OrderBy, "")
+		if err != nil {
+			return nil, fmt.Errorf("Iterate: %w", err)
+		}
+		baseQuery += orderBy
 	}
-
-	if plan.where != "" {
-		baseQuery += " AND (" + plan.where + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-	orderPrefix := ""
-	if pointInTime {
-		orderPrefix = "ev"
-	}
-	orderBy, err := orderByClause(opts.OrderBy, orderPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("Iterate: %w", err)
-	}
-	baseQuery += orderBy
 
 	// Non-tx iteration streams from the dedicated reader connection (readDB),
 	// not the writer db: an Iterate caller may hold rows open across an

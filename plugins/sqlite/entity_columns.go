@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -61,7 +62,20 @@ func tombstoneColumns(state, txID string, a spi.WriteAttribution) metaColumns {
 // data BLOB is read as JSON text. A version base (versionAsEntity) projects
 // entity_versions under the same names, so one scanner and one name→column
 // table (metaFieldColumn) serve the current-state and the version reads.
-const entityColumnList = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, created_at, updated_at, json(data) AS data`
+const entityColumnList = entityMetaColumns + `, json(data) AS data`
+
+// entityMetaColumns is entityColumnList without the data.
+const entityMetaColumns = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, created_at, updated_at`
+
+// qualifiedColumns is columns (a list of names, as entityMetaColumns) with
+// each name qualified by alias.
+func qualifiedColumns(alias, columns string) string {
+	names := strings.Split(columns, ", ")
+	for i, n := range names {
+		names[i] = alias + "." + n
+	}
+	return strings.Join(names, ", ")
+}
 
 // evEntityColumnList is entityColumnList qualified with the alias ev, for a
 // version base.
