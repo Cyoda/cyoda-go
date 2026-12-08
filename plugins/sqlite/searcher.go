@@ -148,12 +148,13 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 
 // currentRowsQuery returns the statement selecting full rows (scanEntity's
 // shape) of the current version of each live entity of the model that plan's
-// WHERE admits, ordered by order (orderByClause's order), at most limit of
+// WHERE admits, ordered by order (orderKeys's order), at most limit of
 // them (-1: no bound). Current-state Search and Iterate run it.
 //
-// In entity_id order (no order given) idx_entities_model_id serves the order,
-// nothing is sorted and each row's data is read once, for output. Any sort key
-// needs a sort, so the statement is late-materialised (lateRowsQuery).
+// When the order is entity_id alone, in either direction (no order given, or
+// an explicit id order), idx_entities_model_id serves it: the statement sorts
+// nothing and reads each row's data once, for output. Any other order needs a
+// sort, so the statement is late-materialised (lateRowsQuery).
 func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, order []spi.OrderSpec, limit int) (string, []any, error) {
 	base := func(projection string) (string, []any) {
 		return `SELECT ` + projection + `
@@ -161,7 +162,11 @@ func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, ord
 		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`,
 			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
 	}
-	if len(order) > 0 {
+	keys, err := orderKeys(order, "")
+	if err != nil {
+		return "", nil, err
+	}
+	if !entityIDOrder(keys) {
 		return lateRowsQuery(base, "", "rowid", "entities", plan, order, limit, 0)
 	}
 	query, args := base(entityColumnList)
@@ -169,16 +174,19 @@ func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, ord
 		query += " AND (" + plan.where + ")"
 		args = append(args, plan.args...)
 	}
-	orderBy, err := orderByClause(nil, "")
-	if err != nil {
-		return "", nil, err
-	}
-	query += orderBy
+	query += orderByClause(keys)
 	if limit >= 0 {
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
 	return query, args, nil
+}
+
+// entityIDOrder reports whether keys (orderKeys's keys, built with no table
+// prefix) order by entity_id alone, in either direction, in its stored
+// (binary) collation: the order an index ending in entity_id serves.
+func entityIDOrder(keys []orderKey) bool {
+	return len(keys) == 1 && (keys[0].expr == "entity_id" || keys[0].expr == "entity_id COLLATE BINARY")
 }
 
 // snapshotBase selects projection from the latest non-deleted version of
@@ -202,11 +210,12 @@ func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.S
 
 // snapshotRowsQuery returns the statement selecting full rows (scanEntity's
 // shape) of the latest non-deleted version of each entity of the model as of
-// snapshotMicro that plan's WHERE admits, ordered by order (orderByClause's
+// snapshotMicro that plan's WHERE admits, ordered by order (orderKeys's
 // order), at most limit of them (-1: no bound) after skipping offset. Every
 // point-in-time and in-transaction full-row read runs it, so they all agree
-// with getSnapshot. No index serves the order of the latest-version join, so
-// the statement is always late-materialised (lateRowsQuery).
+// with getSnapshot. No index serves any order of the latest-version join, not
+// even entity_id order (the join is driven by the submit-time index and
+// sorts), so the statement is always late-materialised (lateRowsQuery).
 func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro int64, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
 	base := func(projection string) (string, []any) {
 		return s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)
@@ -239,24 +248,22 @@ func lateRowsQuery(base func(projection string) (string, []any), prefix, ridExpr
 		columns = qualifiedColumns(prefix, entityMetaColumns)
 	}
 	projection := columns + ", " + ridExpr + " AS rid"
-	innerOrder := make([]string, len(keys))
-	outerOrder := make([]string, len(keys))
+	outerKeys := make([]orderKey, len(keys))
 	for i, k := range keys {
 		projection += fmt.Sprintf(", %s AS ok_%d", k.expr, i)
-		innerOrder[i] = k.expr + k.suffix
-		outerOrder[i] = fmt.Sprintf("k.ok_%d%s", i, k.suffix)
+		outerKeys[i] = orderKey{expr: fmt.Sprintf("k.ok_%d", i), suffix: k.suffix}
 	}
 	query, args := base(projection)
 	if plan.where != "" {
 		query += " AND (" + plan.where + ")"
 		args = append(args, plan.args...)
 	}
-	query += " ORDER BY " + strings.Join(innerOrder, ", ") + " LIMIT ? OFFSET ?"
+	query += orderByClause(keys) + " LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 	query = `SELECT ` + qualifiedColumns("k", entityMetaColumns) + `, json(d.data) AS data
 	         FROM (` + query + `) k
-	         CROSS JOIN ` + table + ` d ON d.rowid = k.rid
-	         ORDER BY ` + strings.Join(outerOrder, ", ")
+	         CROSS JOIN ` + table + ` d ON d.rowid = k.rid` +
+		orderByClause(outerKeys)
 	return query, args, nil
 }
 
@@ -437,36 +444,33 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 	return results, nil
 }
 
-// orderByClause builds a SQL ORDER BY clause from order. Shared by Search
-// (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
-// are the same []spi.OrderSpec type.
-//
-//   - When order is empty, defaults to "ORDER BY entity_id". For Search this
-//     is the documented canonical default; for Iterate an empty OrderBy means
-//     "unspecified" per the Iterate doc, and a deterministic order is a
-//     conformant (if stronger-than-required) choice within "unspecified".
-//   - Each clause gets NULLS LAST so absent/null values sort after real values
-//     regardless of ASC/DESC.
-//   - A entity_id tiebreaker is appended unless the last OrderSpec already
-//     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
-//   - tablePrefix is prepended to column references (e.g., "ev" for PIT queries).
-func orderByClause(order []spi.OrderSpec, tablePrefix string) (string, error) {
-	keys, err := orderKeys(order, tablePrefix)
-	if err != nil {
-		return "", err
-	}
+// orderByClause returns " ORDER BY " and keys, each followed by its suffix.
+func orderByClause(keys []orderKey) string {
 	clauses := make([]string, len(keys))
 	for i, k := range keys {
 		clauses[i] = k.expr + k.suffix
 	}
-	return " ORDER BY " + strings.Join(clauses, ", "), nil
+	return " ORDER BY " + strings.Join(clauses, ", ")
 }
 
-// orderKey is one key of orderByClause's ORDER BY: its expression and what
-// follows it (direction and NULLS LAST).
+// orderKey is one ORDER BY key: its expression and what follows it
+// (direction and NULLS LAST).
 type orderKey struct{ expr, suffix string }
 
-// orderKeys returns the keys of orderByClause's ORDER BY, in order.
+// orderKeys returns the ORDER BY keys of a full-row read in order (the
+// OrderBy of Search and of Iterate, the same []spi.OrderSpec type), for
+// currentRowsQuery and lateRowsQuery.
+//
+//   - When order is empty, the one key is entity_id. For Search this is the
+//     documented canonical default; for Iterate an empty OrderBy means
+//     "unspecified" per the Iterate doc, and a deterministic order is a
+//     conformant (if stronger-than-required) choice within "unspecified".
+//   - Each requested key gets NULLS LAST so absent/null values sort after real
+//     values regardless of ASC/DESC.
+//   - An entity_id tiebreaker is appended unless the last OrderSpec already
+//     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
+//   - tablePrefix qualifies column references (e.g., "ev" for the
+//     point-in-time base).
 func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	idCol := "entity_id"
 	if tablePrefix != "" {

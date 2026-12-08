@@ -66,8 +66,9 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 //
 // OrderBy: empty means order is unspecified (a deterministic entity_id
 // order is still emitted — a conformant choice within "unspecified"); a
-// non-empty OrderBy is honoured via orderByClause (shared with Search) on
-// the non-tx/PIT SQL paths. A non-empty OrderBy with an ambient transaction
+// non-empty OrderBy is honoured on the non-tx and point-in-time paths by the
+// statements Search runs (currentRowsQuery, snapshotRowsQuery), which order
+// by orderKeys. A non-empty OrderBy with an ambient transaction
 // is unsupported per the EntityStore.Iterate doc — rejected up front, before either
 // tx branch below runs.
 func (s *entityStore) Iterate(

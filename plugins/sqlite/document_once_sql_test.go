@@ -12,42 +12,40 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// TestSnapshotBaseProjectsBlob pins how the point-in-time statements read
-// the data. The version base exposes the data as stored (the JSONB BLOB);
-// filter, sort, group and aggregate expressions read that BLOB directly, and
-// json() turns it into text only where a statement outputs the data. A base
-// that projected json(ev.data) would have every data expression above it
-// render the document as text and parse it again. The full-row statement is
+// TestGroupedAtInstantReadsBlob pins how the grouped-aggregate statement at
+// an instant reads the data: its group, aggregate and filter expressions read
+// the version's data as stored (the JSONB BLOB) and nothing renders it as text
+// (json()). A version base that projected json(ev.data) would have every data
+// expression above it render the document as text and parse it again. The
+// point-in-time full-row statement is
 // TestSnapshotRowsQuery_OrdersKeysThenReadsData's.
-func TestSnapshotBaseProjectsBlob(t *testing.T) {
+func TestGroupedAtInstantReadsBlob(t *testing.T) {
 	s := &entityStore{tenantID: "t1"}
 	model := spi.ModelRef{EntityName: "m", ModelVersion: "1"}
 	at := time.UnixMicro(1_000_000)
 
-	t.Run("grouped aggregate at an instant reads the BLOB", func(t *testing.T) {
-		groupExpr, _, err := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "g"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		agg, err := aggregateExprToSQL(spi.AggregateExpr{Op: spi.AggSum, Field: "x"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		q, _, _ := s.groupedAggregateQuery(model, []string{groupExpr},
-			[]string{groupExpr + " AS gk_0", "COUNT(*) AS gs_count", agg + " AS agg_0"}, plan,
-			spi.GroupedAggregationsOptions{PointInTime: &at, MaxBuckets: 10})
-		if strings.Contains(q, "json(") {
-			t.Fatalf("grouped point-in-time statement renders the data as text (json()); "+
-				"its group, aggregate and filter expressions must read the BLOB:\n%s", q)
-		}
-		if !strings.Contains(q, "json_extract(data, '$.g')") || !strings.Contains(q, "json_extract(data, '$.x')") {
-			t.Fatalf("grouped point-in-time statement lost its data expressions:\n%s", q)
-		}
-	})
+	groupExpr, _, err := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg, err := aggregateExprToSQL(spi.AggregateExpr{Op: spi.AggSum, Field: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, _, _ := s.groupedAggregateQuery(model, []string{groupExpr},
+		[]string{groupExpr + " AS gk_0", "COUNT(*) AS gs_count", agg + " AS agg_0"}, plan,
+		spi.GroupedAggregationsOptions{PointInTime: &at, MaxBuckets: 10})
+	if strings.Contains(q, "json(") {
+		t.Fatalf("grouped point-in-time statement renders the data as text (json()); "+
+			"its group, aggregate and filter expressions must read the BLOB:\n%s", q)
+	}
+	if !strings.Contains(q, "json_extract(data, '$.g')") || !strings.Contains(q, "json_extract(data, '$.x')") {
+		t.Fatalf("grouped point-in-time statement lost its data expressions:\n%s", q)
+	}
 }
 
 // TestSnapshotRowsQuery_OrdersKeysThenReadsData pins late materialisation of
@@ -109,20 +107,29 @@ func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("default order reads the data once, unsorted", func(t *testing.T) {
-		q, args, err := s.currentRowsQuery(opts, plan, nil, 11)
-		if err != nil {
-			t.Fatalf("currentRowsQuery: %v", err)
-		}
-		if strings.Count(q, "json(") != 1 || regexp.MustCompile(`FROM\s*\(`).MatchString(q) {
-			t.Errorf("want one statement over entities with json() once:\n%s", q)
-		}
-		for _, r := range queryPlan(t, f.db, q, args) {
-			if strings.HasPrefix(r.detail, "USE TEMP B-TREE") {
-				t.Errorf("default order must be index-served, got %s:\n%s", r.detail, q)
+	for _, tc := range []struct {
+		name  string
+		order []spi.OrderSpec
+	}{
+		{"default order", nil},
+		{"entity_id order", []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta}}},
+		{"entity_id order, descending", []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta, Desc: true}}},
+	} {
+		t.Run(tc.name+" reads the data once, unsorted", func(t *testing.T) {
+			q, args, err := s.currentRowsQuery(opts, plan, tc.order, 11)
+			if err != nil {
+				t.Fatalf("currentRowsQuery: %v", err)
 			}
-		}
-	})
+			if strings.Count(q, "json(") != 1 || regexp.MustCompile(`FROM\s*\(`).MatchString(q) {
+				t.Errorf("want one statement over entities with json() once:\n%s", q)
+			}
+			for _, r := range queryPlan(t, f.db, q, args) {
+				if strings.HasPrefix(r.detail, "USE TEMP B-TREE") {
+					t.Errorf("entity_id order must be index-served, got %s:\n%s", r.detail, q)
+				}
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name  string
 		order []spi.OrderSpec

@@ -29,21 +29,33 @@ func TestCurrentRows_OrderLimitAndFilter(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	spitest.EnsureLockedModel(t, factory, ctx, ref)
 	store, _ := factory.EntityStore(ctx)
+	// doc is an entity's data: n, its id, and "m" when n >= 1.
+	doc := func(id string, n int) string {
+		if n >= 1 {
+			return fmt.Sprintf(`{"n":%d,"id":%q,"m":1}`, n, id)
+		}
+		return fmt.Sprintf(`{"n":%d,"id":%q}`, n, id)
+	}
 	save := func(id string, n int) {
 		t.Helper()
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
-			Data: []byte(fmt.Sprintf(`{"n":%d,"id":%q}`, n, id)),
+			Data: []byte(doc(id, n)),
 		}); err != nil {
 			t.Fatalf("Save %s: %v", id, err)
 		}
 		clock.Advance(time.Millisecond)
 	}
-	// Current n: e1=3 e2=7 e3=3 e5=0; e4 is deleted. Created in the order
-	// e3, e1, e5, e2, e4.
+	// Current n: e1=3 e2=7 e3=3 e5=0 e6=-1; e4 is deleted. Created in the
+	// order e3, e1, e5, e6, e2, e4. The filters n >= 1 and "m is not null"
+	// drop e5 and e6, which sort first in ascending n: a bound applied before
+	// the filter would return a short or wrong page. "m is not null" is an
+	// exact filter, so the statement carries the bound (n >= 1 is re-checked
+	// in Go and is never bounded in SQL).
 	save("e3", 3)
 	save("e1", 3)
 	save("e5", 0)
+	save("e6", -1)
 	save("e2", 1)
 	save("e4", 5)
 	save("e2", 7)
@@ -53,8 +65,10 @@ func TestCurrentRows_OrderLimitAndFilter(t *testing.T) {
 
 	nAtLeast1 := spi.Filter{Op: spi.FilterGte, Source: spi.SourceData, Path: "n", Value: json.Number("1"), Declared: []spi.DataType{spi.Integer}}
 	byNDesc := []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}}
+	byNAsc := []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric}}
+	hasM := spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceData, Path: "m"}
 	wantData := map[string]string{
-		"e1": `{"n":3,"id":"e1"}`, "e2": `{"n":7,"id":"e2"}`, "e3": `{"n":3,"id":"e3"}`, "e5": `{"n":0,"id":"e5"}`,
+		"e1": doc("e1", 3), "e2": doc("e2", 7), "e3": doc("e3", 3), "e5": doc("e5", 0), "e6": doc("e6", -1),
 	}
 	checkData := func(what string, got []*spi.Entity) {
 		t.Helper()
@@ -71,7 +85,13 @@ func TestCurrentRows_OrderLimitAndFilter(t *testing.T) {
 	}
 	assertIDOrder(t, got, []string{"e2", "e1", "e3"})
 	checkData("Search", got)
-	if _, err := store.Search(ctx, nAtLeast1, spi.SearchOptions{ModelName: "item", ModelVersion: "1", Limit: 2, OrderBy: byNDesc}); !errors.Is(err, spi.ErrSearchResultLimitExceeded) {
+	exact, err := store.Search(ctx, hasM, spi.SearchOptions{ModelName: "item", ModelVersion: "1", Limit: 3, OrderBy: byNAsc})
+	if err != nil {
+		t.Fatalf("Search at the limit: %v", err)
+	}
+	assertIDOrder(t, exact, []string{"e1", "e3", "e2"})
+	checkData("Search at the limit", exact)
+	if _, err := store.Search(ctx, hasM, spi.SearchOptions{ModelName: "item", ModelVersion: "1", Limit: 2, OrderBy: byNAsc}); !errors.Is(err, spi.ErrSearchResultLimitExceeded) {
 		t.Errorf("Search over the limit: err = %v, want ErrSearchResultLimitExceeded", err)
 	}
 
@@ -80,7 +100,7 @@ func TestCurrentRows_OrderLimitAndFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search by creationDate: %v", err)
 	}
-	assertIDOrder(t, byCreation, []string{"e2", "e5", "e1", "e3"})
+	assertIDOrder(t, byCreation, []string{"e2", "e6", "e5", "e1", "e3"})
 	checkData("Search by creationDate", byCreation)
 
 	it, err := store.Iterate(ctx, ref, nAtLeast1, spi.IterateOptions{OrderBy: []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric}}})
