@@ -357,7 +357,8 @@ columns. The document holds domain data only, so a data field named `_meta`
 is an ordinary field. The plugin creates no GIN index on `doc`.
 
 **Bi-temporal versioning:** `entity_versions` is the append-only
-history table:
+history table (columns grouped by meaning, not in their physical order:
+the columns `000019` adds follow `doc`):
 
 ```sql
 CREATE TABLE entity_versions (
@@ -452,14 +453,17 @@ document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
 
-A single-entity as-at read probes the version chain:
+A single-entity as-at read probes the version chain, then reports not-found
+when the version at the instant is the entity's deletion:
 
 ```sql
-SELECT doc, creation_date, transaction_time FROM entity_versions
-WHERE tenant_id = $1 AND entity_id = $2
-  AND valid_time <= $3
-ORDER BY valid_time DESC, transaction_time DESC, version DESC
-LIMIT 1;
+SELECT <entity columns> FROM (
+  SELECT <version columns> FROM entity_versions ev
+  WHERE ev.tenant_id = $1 AND ev.entity_id = $2
+    AND ev.valid_time <= $3
+  ORDER BY ev.valid_time DESC, ev.transaction_time DESC, ev.version DESC
+  LIMIT 1) v
+WHERE change_type <> 'DELETED';
 ```
 
 `version DESC` is the final key, so the order is total. Committed versions
