@@ -93,8 +93,8 @@ func m16TableOptions(t *testing.T, db *sql.DB, table string) (strict, withoutRow
 
 // m16Schema renders the schema of the rebuilt tables: each column in order
 // (name, type, not-null, default, key position), the table options (STRICT,
-// WITHOUT ROWID), the primary-key columns, and every index on them with its
-// SQL, whitespace-normalised. Table SQL is not compared as text: a rebuild
+// WITHOUT ROWID), every index on them with its SQL, whitespace-normalised,
+// and every trigger on and view over them. Table SQL is not compared as text: a rebuild
 // renames the table, and SQLite then stores the name quoted.
 func m16Schema(t *testing.T, db *sql.DB) string {
 	t.Helper()
@@ -122,12 +122,50 @@ func m16Schema(t *testing.T, db *sql.DB) string {
 		}
 		rows.Close()
 	}
-	var triggers int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type IN ('trigger', 'view') AND tbl_name IN ('models', 'kv_store', 'messages', 'sm_audit_events', 'search_jobs')`).Scan(&triggers); err != nil {
-		t.Fatalf("count triggers: %v", err)
-	}
-	fmt.Fprintf(&b, "triggers and views: %d\n", triggers)
+	b.WriteString(m16Dependents(t, db))
 	return b.String()
+}
+
+// m16Dependents renders every trigger on, and every view that names, one of
+// the rebuilt tables. A view's tbl_name in sqlite_master is its own name, so
+// views are found by their SQL.
+func m16Dependents(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	for _, tb := range m16RowidTables {
+		rows, err := db.Query(`SELECT type, name FROM sqlite_master
+			WHERE (type = 'trigger' AND tbl_name = ?1)
+			   OR (type = 'view' AND sql LIKE '%' || ?1 || '%')
+			ORDER BY type, name`, tb.name)
+		if err != nil {
+			t.Fatalf("dependents of %s: %v", tb.name, err)
+		}
+		for rows.Next() {
+			var typ, name string
+			if err := rows.Scan(&typ, &name); err != nil {
+				t.Fatalf("scan dependents: %v", err)
+			}
+			fmt.Fprintf(&b, "%s %s on %s\n", typ, name, tb.name)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("dependents rows: %v", err)
+		}
+		rows.Close()
+	}
+	return b.String()
+}
+
+// m16Indexes renders every index on table (name and whitespace-normalised
+// SQL), in name order.
+func m16Indexes(objects map[string]string) string {
+	var lines []string
+	for k, v := range objects {
+		if strings.HasPrefix(k, "index:") {
+			lines = append(lines, k+" "+strings.Join(strings.Fields(v), " "))
+		}
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
 }
 
 // m16ColumnsByName renders each column's definition (type, not-null,
@@ -193,27 +231,31 @@ func TestMigration16_DocumentTablesAreRowidTables(t *testing.T) {
 			t.Errorf("%s: strict=%d without_rowid=%d, want STRICT with rowid", tb.name, strict, wr)
 		}
 		var pk string
-		if err := db.QueryRow(`SELECT group_concat(ii.name, ',') FROM pragma_index_list(?) il, pragma_index_info(il.name) ii
+		if err := db.QueryRow(`SELECT group_concat(ii.name, ',' ORDER BY il.name, ii.seqno) FROM pragma_index_list(?) il, pragma_index_info(il.name) ii
 			WHERE il.origin = 'pk' AND il."unique" = 1`, tb.name).Scan(&pk); err != nil || pk != tb.pk {
 			t.Errorf("%s primary-key index columns = %q (err %v), want %s", tb.name, pk, err, tb.pk)
 		}
 		if got, want := m16ColumnsByName(tableInfo(t, db, tb.name)), m16ColumnsByName(beforeCols[tb.name]); got != want {
 			t.Errorf("%s columns changed:\n got %s\nwant %s", tb.name, got, want)
 		}
-		after := schemaObjects(t, db, tb.name)
+		// The indexes are version 15's plus the primary key's: a WITHOUT
+		// ROWID table is its own primary-key b-tree and has no index row for
+		// it; a rowid table's primary key is the implicit autoindex.
+		wantObjects := map[string]string{"index:sqlite_autoindex_" + tb.name + "_1": ""}
 		for k, v := range beforeObjects[tb.name] {
-			if strings.HasPrefix(k, "table:") {
-				continue
-			}
-			if got, ok := after[k]; !ok {
-				t.Errorf("%s on %s was lost by the rebuild", k, tb.name)
-			} else if strings.Join(strings.Fields(got), " ") != strings.Join(strings.Fields(v), " ") {
-				t.Errorf("%s on %s changed:\n got %s\nwant %s", k, tb.name, got, v)
-			}
+			wantObjects[k] = v
+		}
+		if got, want := m16Indexes(schemaObjects(t, db, tb.name)), m16Indexes(wantObjects); got != want {
+			t.Errorf("%s indexes differ from version 15:\n got\n%s\nwant\n%s", tb.name, got, want)
 		}
 		if got := m16Rows(t, db, tb.name, tb.pk); got != before[tb.name] {
 			t.Errorf("%s rows changed:\n got\n%s\nwant\n%s", tb.name, got, before[tb.name])
 		}
+	}
+	// No trigger is on, and no view names, a rebuilt table: the rebuild has
+	// none to carry over.
+	if got := m16Dependents(t, db); got != "" {
+		t.Errorf("triggers and views on the rebuilt tables:\n%s", got)
 	}
 	for _, name := range m16SmallRowTables {
 		if strict, wr := m16TableOptions(t, db, name); strict != 1 || wr != 1 {
