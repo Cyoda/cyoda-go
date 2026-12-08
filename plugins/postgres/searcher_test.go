@@ -102,6 +102,28 @@ func TestPGSearcher_RejectsUnevaluableFilter(t *testing.T) {
 	}
 }
 
+// TestPGSearcher_RejectsUnknownMetaPath: a meta filter path outside the
+// canonical meta vocabulary (a storage column name, here) is refused by
+// spi.Prepare with ErrUnevaluableLeaf — the same class on every backend.
+func TestPGSearcher_RejectsUnknownMetaPath(t *testing.T) {
+	for _, path := range []string{"version", "entity_id"} {
+		t.Run(path, func(t *testing.T) {
+			store, ctx := setupSearcher(t)
+			_, err := searcherOf(t, store).Search(ctx,
+				spi.Filter{
+					Op: spi.FilterEq, Source: spi.SourceMeta, Path: path,
+					Value: "1", Declared: []spi.DataType{spi.String},
+				}, baseOpts())
+			if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
+			}
+			if errors.Is(err, spi.ErrInvalidFilterPath) {
+				t.Errorf("err = %v, want the unevaluable-leaf class, not ErrInvalidFilterPath", err)
+			}
+		})
+	}
+}
+
 func TestPGSearcher_GtNumeric(t *testing.T) {
 	store, ctx := setupSearcher(t)
 	got, err := searcherOf(t, store).Search(ctx,

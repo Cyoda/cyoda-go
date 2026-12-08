@@ -563,6 +563,27 @@ func TestSqliteGroupedAggregate_StdevClassification(t *testing.T) {
 		}
 	})
 
+	// An unknown meta filter path is refused by spi.Prepare, the same class
+	// postgres and memory answer, and that refusal also comes before the
+	// stdev decline.
+	t.Run("UnknownMetaPathBeatsStdevDecline", func(t *testing.T) {
+		_, store, ctx := gsNewStore(t)
+		gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0})
+
+		ga := store.(spi.GroupedAggregator)
+		_, err := ga.GroupedAggregate(ctx, gsModel,
+			[]spi.GroupExpr{{Kind: spi.GroupExprState}},
+			spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "version", Value: "1", Declared: []spi.DataType{spi.String}},
+			spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: stdev},
+		)
+		if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			t.Fatalf("got %v, want ErrUnevaluableLeaf", err)
+		}
+		if errors.Is(err, spi.ErrAggregationNotPushdownable) {
+			t.Errorf("an unknown meta path must not be reported as a pushdown decline: %v", err)
+		}
+	})
+
 	t.Run("ValidPathStillDeclinesStdev", func(t *testing.T) {
 		_, store, ctx := gsNewStore(t)
 		gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0, "tag": "x"})
@@ -570,7 +591,7 @@ func TestSqliteGroupedAggregate_StdevClassification(t *testing.T) {
 		ga := store.(spi.GroupedAggregator)
 		_, err := ga.GroupedAggregate(ctx, gsModel,
 			[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-			spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "tag", Value: "x"},
+			spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "tag", Value: "x", Declared: []spi.DataType{spi.String}},
 			spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: stdev},
 		)
 		if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
@@ -1034,9 +1055,8 @@ func TestSqliteGroupedAggregate_NonScalarNestedPathCoercesToNull(t *testing.T) {
 // nothing, bucketing every entity as null: a wrong-but-available answer to a
 // question the caller never asked.
 //
-// Validation now sits with validateFilterPaths, after the PIT early-return
-// (PointInTimeBeatsMalformedPath above pins that precedence) and before every
-// other decline.
+// Validation now sits with validateFilterPaths, before every decline, point in
+// time or not (MalformedPathAtAnInstantIsAPathError above pins the instant).
 func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t *testing.T) {
 	badGroup := []spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "foo';x"}}
 	goodGroup := []spi.GroupExpr{{Kind: spi.GroupExprState}}

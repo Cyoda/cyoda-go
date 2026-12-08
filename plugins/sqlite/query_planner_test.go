@@ -814,17 +814,16 @@ func TestPlanQuery_MetaColumnMapping(t *testing.T) {
 
 // TestPlanQuery_StorageNameIsNotAMetaName: the meta vocabulary is the six
 // canonical names. A storage column name used as a meta name has no column
-// under that name, and planning on it fails rather than reading anything.
+// under that name: planning a filter on it fails in spi.Prepare
+// (ErrUnevaluableLeaf, as on every backend) rather than reading anything,
+// and a sort on it is an invalid path.
 func TestPlanQuery_StorageNameIsNotAMetaName(t *testing.T) {
 	for _, path := range []string{"entity_id", "version", "created_at", "updated_at",
 		"model_name", "model_version", "change_type", "transaction_id"} {
 		t.Run(path, func(t *testing.T) {
 			f := spi.Filter{Op: spi.FilterIsNull, Path: path, Source: spi.SourceMeta}
-			if plan, err := planQuery(f); err == nil {
-				t.Errorf("planQuery(meta %q) = %q, want an error", path, plan.where)
-			}
-			if err := validateFilterPaths(f); !errors.Is(err, ErrInvalidFilterPath) {
-				t.Errorf("validateFilterPaths(meta %q) = %v, want ErrInvalidFilterPath", path, err)
+			if plan, err := planQuery(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("planQuery(meta %q) = %q, %v; want ErrUnevaluableLeaf", path, plan.where, err)
 			}
 			if err := validateOrderSpecs([]spi.OrderSpec{{Source: spi.SourceMeta, Path: path}}); !errors.Is(err, ErrInvalidFilterPath) {
 				t.Errorf("validateOrderSpecs(meta %q) = %v, want ErrInvalidFilterPath", path, err)

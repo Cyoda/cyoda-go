@@ -232,6 +232,14 @@ func (s *entityStore) GroupedAggregate(
 	if err := validateGroupAndAggregatePaths(groupBy, opts.Aggregations); err != nil {
 		return nil, err
 	}
+	// Planning runs spi.Prepare, which refuses a filter it cannot evaluate (an
+	// unknown meta path, an operand fitting no declared type, ...). It too
+	// comes before the stdev decline, for the same reason as path validation.
+	// Zero-value Filter means "match all" (same convention as Iterate).
+	plan, err := planFor(filter)
+	if err != nil {
+		return nil, fmt.Errorf("GroupedAggregate: %w", err)
+	}
 
 	// D9: sqlite has no native STDDEV and the single-pass formula is
 	// numerically unsafe. Decline so service layer uses Welford in-memory.
@@ -239,11 +247,6 @@ func (s *entityStore) GroupedAggregate(
 		if a.Op == spi.AggStdev {
 			return nil, spi.ErrAggregationNotPushdownable
 		}
-	}
-	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter)
-	if err != nil {
-		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
 	if plan.postFilter != nil {
 		// A SQL GROUP BY can't safely apply a residual filter after the

@@ -71,13 +71,6 @@ func validateFilterPaths(f spi.Filter) error {
 	if f.Path == "" {
 		return nil
 	}
-	if f.Source == spi.SourceMeta {
-		// A meta path names a metadata column; there is no other kind.
-		if _, ok := metaFieldColumn[f.Path]; !ok {
-			return fmt.Errorf("%w: unknown meta field %q", ErrInvalidFilterPath, f.Path)
-		}
-		return nil
-	}
 	return validateJSONPath(f.Path)
 }
 

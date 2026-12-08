@@ -149,9 +149,9 @@ func scanEntity(row interface{ Scan(...any) error }) (*spi.Entity, error) {
 
 // metaFieldColumn maps each meta field name a filter or sort may name to its
 // column. Both bases expose these names: entities directly, a version base
-// through versionAsEntity. It is also the allow-list validateFilterPaths and
-// validateOrderSpecs apply to meta paths. A meta name not in it has no
-// column, and planning a filter or sort on it is an error.
+// through versionAsEntity. It is also the allow-list validateOrderSpecs
+// applies to meta sort paths. A meta name not in it has no column, and
+// planning a filter or sort on it is an error.
 var metaFieldColumn = map[string]string{
 	"id":                      "entity_id",
 	"state":                   "state",
