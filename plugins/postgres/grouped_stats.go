@@ -432,13 +432,12 @@ func (s *entityStore) GroupedAggregate(
 		selectParts = append(selectParts, fmt.Sprintf("%s AS agg_%d", aggSQL, i))
 	}
 
-	args := []any{string(s.tenantID), model.EntityName, model.ModelVersion}
+	args := groupedBaseArgs(string(s.tenantID), model.EntityName, model.ModelVersion, opts.PointInTime)
 	var qr Querier = s.q
 	if opts.PointInTime != nil {
-		args = append(args, *opts.PointInTime)
 		qr = s.committedQuerier()
 	}
-	q := groupedAggregateFrom(selectParts, opts.PointInTime != nil, len(opts.Aggregations) == 0, groupExprs, plan.where)
+	q := groupedAggregateFrom(selectParts, opts.PointInTime != nil, len(opts.Aggregations) == 0, groupExprs, plan.where, len(args))
 	if plan.where != "" {
 		args = append(args, plan.args...)
 	}
@@ -531,14 +530,15 @@ func (s *entityStore) GroupedAggregate(
 // docColumnRE matches the document column as a whole word.
 var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
 
-// groupedBaseArgCount is the number of placeholders the statement's base
-// consumes: tenant, model name, model version, and at an instant the instant.
-// GroupedAggregate binds exactly this many arguments ahead of the filter's.
-func groupedBaseArgCount(pit bool) int {
-	if pit {
-		return 4
+// groupedBaseArgs are the arguments GroupedAggregate binds ahead of the
+// filter's: tenant, model name, model version, and at an instant the instant.
+// Its length is the number of placeholders the statement's base consumes.
+func groupedBaseArgs(tenant, modelName, modelVersion string, pointInTime *time.Time) []any {
+	args := []any{tenant, modelName, modelVersion}
+	if pointInTime != nil {
+		args = append(args, *pointInTime)
 	}
-	return 3
+	return args
 }
 
 // groupedAggregateFrom builds GroupedAggregate's statement up to (not
@@ -554,10 +554,9 @@ func groupedBaseArgCount(pit bool) int {
 // neither a group expression nor the filter names doc) runs over the base that
 // projects none, so the plan reads no document.
 //
-// The filter's own placeholders are shifted past the ones the base consumes
-// (groupedBaseArgCount).
-func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExprs []string, where string) string {
-	baseArgs := groupedBaseArgCount(pit)
+// baseArgs is the number of placeholders the base consumes (len of
+// groupedBaseArgs); the filter's own placeholders are shifted past them.
+func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExprs []string, where string, baseArgs int) string {
 	q := "SELECT " + strings.Join(selectParts, ", ")
 	if pit {
 		base := pitBaseQueryTemplate

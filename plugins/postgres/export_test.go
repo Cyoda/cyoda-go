@@ -372,12 +372,23 @@ func VersionMetadataQueryForTest() string {
 // meta filter fragment.
 func GroupedStateCountQueryForTest(pit bool) string {
 	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprState})
-	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "state = $1") + " GROUP BY " + expr
+	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "state = $1", len(groupedTestBaseArgs(pit))) + " GROUP BY " + expr
 }
 
 // GroupedDataPathQueryForTest is the same statement grouped by a data path:
 // it legitimately reads the document.
 func GroupedDataPathQueryForTest(pit bool) string {
 	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "tag"})
-	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "") + " GROUP BY " + expr
+	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "", len(groupedTestBaseArgs(pit))) + " GROUP BY " + expr
+}
+
+// groupedTestBaseArgs are GroupedAggregate's base arguments with placeholder
+// values, from the same function production builds them with.
+func groupedTestBaseArgs(pit bool) []any {
+	var at *time.Time
+	if pit {
+		t := time.Unix(0, 0)
+		at = &t
+	}
+	return groupedBaseArgs("t", "m", "1", at)
 }
