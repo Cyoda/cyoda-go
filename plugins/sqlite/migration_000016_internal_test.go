@@ -1,0 +1,208 @@
+package sqlite
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// m16RowidTables are the tables whose rows hold a document: each becomes a
+// rowid table at version 16, its primary key (these columns) a unique index.
+var m16RowidTables = []struct{ name, pk string }{
+	{"models", "tenant_id,model_name,model_version"},
+	{"kv_store", "tenant_id,namespace,key"},
+	{"messages", "tenant_id,message_id"},
+	{"sm_audit_events", "tenant_id,entity_id,event_id"},
+	{"search_jobs", "tenant_id,job_id"},
+}
+
+// m16SmallRowTables stay WITHOUT ROWID: their rows are a few short keys and
+// integers.
+var m16SmallRowTables = []string{"search_job_results", "submit_times", "scheduled_task_marks", "scheduler_owners"}
+
+// m16Seed writes rows into every table the migration rebuilds, at version 15:
+// small ones and ones far larger than a page, and NULLs where a column takes
+// them.
+func m16Seed(t *testing.T, db *sql.DB) {
+	t.Helper()
+	big := strings.Repeat("x", 9000)
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO models (tenant_id, model_name, model_version, doc) VALUES ('t1', 'small', '1', jsonb('{"a":1}'))`, nil},
+		{`INSERT INTO models (tenant_id, model_name, model_version, doc) VALUES ('t1', 'big', '1', jsonb(json_object('schema', ?)))`, []any{big}},
+		{`INSERT INTO kv_store (tenant_id, namespace, key, value) VALUES ('t1', 'workflow', 'small.1', X'00')`, nil},
+		{`INSERT INTO kv_store (tenant_id, namespace, key, value) VALUES ('t1', 'workflow', 'big.1', ?)`, []any{[]byte(big)}},
+		{`INSERT INTO kv_store (tenant_id, namespace, key, value) VALUES ('t2', 'keys', 'empty', X'')`, nil},
+		{`INSERT INTO messages (tenant_id, message_id, header, metadata, payload) VALUES ('t1', 'm1', jsonb('{"Subject":"s"}'), jsonb('{}'), X'0102')`, nil},
+		{`INSERT INTO messages (tenant_id, message_id, header, metadata, payload) VALUES ('t1', 'm2', jsonb('{}'), jsonb('{}'), ?)`, []any{[]byte(big)}},
+		{`INSERT INTO sm_audit_events (tenant_id, entity_id, event_id, transaction_id, timestamp, doc) VALUES ('t1', 'e1', 'ev1', 'tx1', 10, jsonb('{"eventType":"STATE_MACHINE_START"}'))`, nil},
+		{`INSERT INTO sm_audit_events (tenant_id, entity_id, event_id, transaction_id, timestamp, doc) VALUES ('t1', 'e1', 'ev2', NULL, 11, jsonb(json_object('reason', ?)))`, []any{big}},
+		{`INSERT INTO search_jobs (tenant_id, job_id, status, model_name, model_version, condition, point_in_time, search_opts, result_count, error, create_time, finish_time, calc_time_ms, heartbeat_time, epoch, released, stale_claims)
+			VALUES ('t1', 'j1', 'SUCCESSFUL', 'M', '1', ?, 5, X'7B7D', 3, 'e', 6, 7, 8, 9, 2, 1, 4)`, []any{[]byte(big)}},
+		{`INSERT INTO search_jobs (tenant_id, job_id, model_name, model_version, point_in_time, create_time) VALUES ('t1', 'j2', 'M', '1', 5, 6)`, nil},
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s.q, s.args...); err != nil {
+			t.Fatalf("seed: %v\n%s", err, s.q)
+		}
+	}
+}
+
+// m16Rows renders every row of table, in primary-key order, each value with
+// its storage class.
+func m16Rows(t *testing.T, db *sql.DB, table, pk string) string {
+	t.Helper()
+	cols := tableInfo(t, db, table)
+	exprs := make([]string, len(cols))
+	for i, c := range cols {
+		exprs[i] = fmt.Sprintf("typeof(%q) || ':' || quote(%q)", c.Name, c.Name)
+	}
+	rows, err := db.Query(`SELECT ` + strings.Join(exprs, ` || ' ' || `) + ` FROM ` + table + ` ORDER BY ` + pk)
+	if err != nil {
+		t.Fatalf("read %s: %v", table, err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatalf("scan %s: %v", table, err)
+		}
+		b.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows %s: %v", table, err)
+	}
+	return b.String()
+}
+
+func m16TableOptions(t *testing.T, db *sql.DB, table string) (strict, withoutRowid int) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = ?`, table).Scan(&strict, &withoutRowid); err != nil {
+		t.Fatalf("table_list %s: %v", table, err)
+	}
+	return strict, withoutRowid
+}
+
+// m16Schema renders the schema of the rebuilt tables: each column in order
+// (name, type, not-null, default, key position), the table options (STRICT,
+// WITHOUT ROWID), the primary-key columns, and every index on them with its
+// SQL, whitespace-normalised. Table SQL is not compared as text: a rebuild
+// renames the table, and SQLite then stores the name quoted.
+func m16Schema(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	for _, tb := range m16RowidTables {
+		b.WriteString(tb.name + ":\n")
+		for _, c := range tableInfo(t, db, tb.name) {
+			fmt.Fprintf(&b, "  %d %s %s notnull=%d default=%v pk=%d\n", c.CID, c.Name, c.Type, c.NotNull, c.Default, c.PK)
+		}
+		strict, wr := m16TableOptions(t, db, tb.name)
+		fmt.Fprintf(&b, "  strict=%d without_rowid=%d\n", strict, wr)
+		rows, err := db.Query(`SELECT name, coalesce(sql, '') FROM sqlite_master WHERE type = 'index' AND tbl_name = ? ORDER BY name`, tb.name)
+		if err != nil {
+			t.Fatalf("sqlite_master %s: %v", tb.name, err)
+		}
+		for rows.Next() {
+			var name, text string
+			if err := rows.Scan(&name, &text); err != nil {
+				t.Fatalf("scan sqlite_master: %v", err)
+			}
+			fmt.Fprintf(&b, "  index %s: %s\n", name, strings.Join(strings.Fields(text), " "))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("sqlite_master rows: %v", err)
+		}
+		rows.Close()
+	}
+	var triggers int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type IN ('trigger', 'view') AND tbl_name IN ('models', 'kv_store', 'messages', 'sm_audit_events', 'search_jobs')`).Scan(&triggers); err != nil {
+		t.Fatalf("count triggers: %v", err)
+	}
+	fmt.Fprintf(&b, "triggers and views: %d\n", triggers)
+	return b.String()
+}
+
+// At version 16 the tables whose rows hold a document are rowid tables
+// (STRICT, no WITHOUT ROWID), each primary key a unique index, with their
+// columns, indexes and rows as version 15 had them. A WITHOUT ROWID table is
+// an index b-tree: a record larger than about a quarter of a page spills to
+// overflow pages, interior cells hold whole records, and every key comparison
+// of a seek or a range scan reads the record's overflow pages. The tables whose
+// rows stay small keep WITHOUT ROWID.
+func TestMigration16_DocumentTablesAreRowidTables(t *testing.T) {
+	db := openMigrationDB(t, "m16-rowid.db")
+	migrateTo(t, db, 15)
+	m16Seed(t, db)
+	before := map[string]string{}
+	beforeCols := map[string][]sqliteColumn{}
+	beforeObjects := map[string]map[string]string{}
+	for _, tb := range m16RowidTables {
+		before[tb.name] = m16Rows(t, db, tb.name, tb.pk)
+		beforeCols[tb.name] = tableInfo(t, db, tb.name)
+		beforeObjects[tb.name] = schemaObjects(t, db, tb.name)
+	}
+
+	migrateTo(t, db, 16)
+
+	for _, tb := range m16RowidTables {
+		if strict, wr := m16TableOptions(t, db, tb.name); strict != 1 || wr != 0 {
+			t.Errorf("%s: strict=%d without_rowid=%d, want STRICT with rowid", tb.name, strict, wr)
+		}
+		var pk string
+		if err := db.QueryRow(`SELECT group_concat(ii.name, ',') FROM pragma_index_list(?) il, pragma_index_info(il.name) ii
+			WHERE il.origin = 'pk' AND il."unique" = 1`, tb.name).Scan(&pk); err != nil || pk != tb.pk {
+			t.Errorf("%s primary-key index columns = %q (err %v), want %s", tb.name, pk, err, tb.pk)
+		}
+		if got := fmt.Sprint(tableInfo(t, db, tb.name)); got != fmt.Sprint(beforeCols[tb.name]) {
+			t.Errorf("%s columns changed:\n got %s\nwant %s", tb.name, got, fmt.Sprint(beforeCols[tb.name]))
+		}
+		after := schemaObjects(t, db, tb.name)
+		for k, v := range beforeObjects[tb.name] {
+			if strings.HasPrefix(k, "table:") {
+				continue
+			}
+			if got, ok := after[k]; !ok {
+				t.Errorf("%s on %s was lost by the rebuild", k, tb.name)
+			} else if strings.Join(strings.Fields(got), " ") != strings.Join(strings.Fields(v), " ") {
+				t.Errorf("%s on %s changed:\n got %s\nwant %s", k, tb.name, got, v)
+			}
+		}
+		if got := m16Rows(t, db, tb.name, tb.pk); got != before[tb.name] {
+			t.Errorf("%s rows changed:\n got\n%s\nwant\n%s", tb.name, got, before[tb.name])
+		}
+	}
+	for _, name := range m16SmallRowTables {
+		if strict, wr := m16TableOptions(t, db, name); strict != 1 || wr != 1 {
+			t.Errorf("%s: strict=%d without_rowid=%d, want STRICT, WITHOUT ROWID (small rows)", name, strict, wr)
+		}
+	}
+}
+
+// The down migration restores the version-15 layout of the rebuilt tables:
+// WITHOUT ROWID, the same columns, indexes and rows.
+func TestMigration16_DownRestoresLayout(t *testing.T) {
+	db := openMigrationDB(t, "m16-down.db")
+	migrateTo(t, db, 15)
+	m16Seed(t, db)
+	before := map[string]string{}
+	for _, tb := range m16RowidTables {
+		before[tb.name] = m16Rows(t, db, tb.name, tb.pk)
+	}
+	migrateTo(t, db, 16)
+	migrateTo(t, db, 15)
+
+	fresh := openMigrationDB(t, "m16-fresh15.db")
+	migrateTo(t, fresh, 15)
+	if got, want := m16Schema(t, db), m16Schema(t, fresh); got != want {
+		t.Errorf("schema after down differs from a fresh version 15:\n got\n%s\n want\n%s", got, want)
+	}
+	for _, tb := range m16RowidTables {
+		if got := m16Rows(t, db, tb.name, tb.pk); got != before[tb.name] {
+			t.Errorf("%s rows changed across up and down:\n got\n%s\nwant\n%s", tb.name, got, before[tb.name])
+		}
+	}
+}
