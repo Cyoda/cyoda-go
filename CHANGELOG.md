@@ -57,17 +57,19 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
   migration `000019` and SQLite migration `000015` move each entity's state,
   transition, change type, attribution and transaction id out of the stored
-  document into columns, and convert existing rows in place. Both lock the
-  entity tables while they convert. A PostgreSQL row whose document has no
-  `_meta` block, or a SQLite row whose `meta` is NULL, makes the migration
-  fail and change nothing. The PostgreSQL state index is now on the `state`
+  document into columns, and convert existing rows in place. The entity
+  tables are unavailable while they convert. A PostgreSQL row whose document
+  is not a JSON object or has no `_meta` block, or a SQLite row whose `meta`
+  is NULL, makes the migration fail and change nothing. The PostgreSQL state index is now on the `state`
   column. PostgreSQL's down migration refuses a database that holds a
   top-level `_meta` data field. A deleted PostgreSQL version keeps no
   document.
 - **A search, iterate or grouped-stats statement evaluates each entity's
   document once per row.** It no longer decompresses (PostgreSQL) or
   re-reads (SQLite) the document for each condition, sort key, group key or
-  aggregate that names it. Sorts carry keys, not documents. Counts and other
+  aggregate that names it. Sorts carry keys, not documents. A row the
+  statement also returns has its document read once more for the output, on
+  PostgreSQL always and on SQLite when no index serves the order. Counts and other
   statements that need only metadata read no document.
 - **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and

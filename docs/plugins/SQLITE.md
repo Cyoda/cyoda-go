@@ -72,8 +72,10 @@ model_name, model_version, state) WHERE deleted = 0`. `entities_readable` and
 `entity_versions_readable` expose the columns and the decoded `data`.
 `entity_versions` is a rowid table whose primary key
 `(tenant_id, entity_id, version)` is a unique index. A statement that evaluates
-`data` reads it once per row; an `ORDER BY entity_id` over current state is
-served by `idx_entities_model_id` and reads each document once.
+`data` evaluates it once per row; a row it also returns, in an order no index
+serves, has its `data` read once more for the output. An `ORDER BY entity_id`
+over current state is served by `idx_entities_model_id` and reads each
+document once.
 
 **Models.** `models` holds each model's state, change level and base
 schema; `model_schema_extensions` is the append-only log of its schema
@@ -112,7 +114,7 @@ as the postgres plugin. Runs automatically on startup when
 - `000015` moves entity metadata from the `meta` BLOB into columns and
   rebuilds `entities` and `entity_versions` with `data` last;
   `entity_versions` becomes a rowid table. It converts
-  existing rows in place, locks both tables while it runs, and recreates the
+  existing rows in place in one write transaction, and recreates the
   indexes and the two `*_readable` views. A row whose `meta` is `NULL` makes
   it fail and change nothing.
 - `000016` converts `models`, `kv_store`, `messages`, `sm_audit_events` and

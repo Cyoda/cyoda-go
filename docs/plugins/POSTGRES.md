@@ -446,7 +446,8 @@ transaction wrote, which would roughly double a transaction's write volume
 and end `entity_versions`' append-only property.
 
 A statement that evaluates a document decompresses it once per row, however
-many expressions read it. A statement that needs only metadata reads no
+many expressions read it; a row it also returns has its document read once
+more for the output. A statement that needs only metadata reads no
 document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
@@ -698,7 +699,8 @@ returned an error is closed instead of going back to the pool.
   from each document's `_meta` block, removes the block, and rebuilds the
   state index, all in one implicit transaction under `ACCESS EXCLUSIVE`. Its
   duration scales with the number of rows and versions. A row whose document
-  has no `_meta` object makes the migration fail and change nothing. The index
+  is not a JSON object, or has no `_meta` object, makes the migration fail and
+  change nothing. The index
   is a plain `CREATE INDEX` for the reason given for `000013`. The down
   migration writes the `_meta` block back, and refuses, changing nothing, a
   database that holds a document with a top-level `_meta` data field; it does
