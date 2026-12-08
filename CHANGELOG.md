@@ -35,6 +35,21 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `Entity/OneVersionPerTx/TransitionIsLastWrite`. A storage plugin that does
   not meet them fails its conformance run.
 
+- **SPI.** A meta-field path in a `Filter` is one of the six names
+  `MetaFieldNames()` returns: `id`, `state`, `creationDate`, `lastUpdateTime`,
+  `transitionForLatestSave`, `transactionId`. The filter kernel and the SQLite
+  and PostgreSQL plugins no longer accept storage-key aliases such as
+  `entity_id`, `version` or `created_at`; `Prepare` refuses one with
+  `ErrUnevaluableLeaf`. Migration: build meta filters from the six names. The
+  API never sent the aliases.
+
+- **SPI.** An entity's `Data` is the client's data only, and an as-at read
+  after the entity's delete is not-found. New conformance cases:
+  `Entity/DataFieldNamedMetaRoundTrips` (a top-level `_meta` field in the data
+  is stored and returned unchanged) and `Entity/GetAsAt/AfterDelete`
+  (`GetAsAt` at an instant after the delete returns `ErrNotFound`). A storage
+  plugin that does not meet them fails its conformance run.
+
 ### Added
 
 - **The change history records the transition each version's request named.**
@@ -82,9 +97,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
-- **The meta-field names below the API are the six the API accepts.** The
-  SPI filter kernel and the SQLite and PostgreSQL plugins no longer accept
-  storage-key aliases such as `entity_id`, `version` or `created_at`.
 
 ### Fixed
 
@@ -107,11 +119,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A PostgreSQL delete tombstone records no transition.** It kept the
   previous version's transition name, while the memory and sqlite backends
   recorded none. No backend records a transition on a tombstone now.
-- **sqlite fails a read of an entity or version whose meta is NULL.** It read
-  the row back without error and without its meta fields (tenant, state,
-  transition, attribution) on `Get`, search, grouped stats, the transaction
-  overlay and version metadata, where PostgreSQL fails the read. Every sqlite
-  read that returns an entity, a version or its metadata now fails on NULL meta, as it already did on unparseable or empty meta.
 - **`cyoda help` describes `transitionForLatestSave` as it behaves.** `crud`
   said a create stores the literal `"workflow"` (it stores `loopback`), and
   its example showed `"UPDATE"`, which reads as a change type rather than a
