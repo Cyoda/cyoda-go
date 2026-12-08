@@ -64,6 +64,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   column. PostgreSQL's down migration refuses a database that holds a
   top-level `_meta` data field. A deleted PostgreSQL version keeps no
   document.
+- **A search, iterate or grouped-stats statement evaluates each entity's
+  document once per row.** It no longer decompresses (PostgreSQL) or
+  re-reads (SQLite) the document for each condition, sort key, group key or
+  aggregate that names it. Sorts carry keys, not documents. Counts and other
+  statements that need only metadata read no document.
 - **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
