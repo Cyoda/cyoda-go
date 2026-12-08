@@ -181,6 +181,14 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 	}
 	entity = &e
 
+	// The document to store: the data itself, or {} for empty data. Checked
+	// before any statement runs, so data that is not a JSON object writes
+	// nothing.
+	doc, err := validateEntityData(entity.Data)
+	if err != nil {
+		return 0, err
+	}
+
 	tid := string(s.tenantID)
 	eid := entity.Meta.ID
 
@@ -243,7 +251,7 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 	// wrote this entity replaces its pending version instead of adding one.
 	if pendingVersion != nil {
 		pending.version = *pendingVersion
-		return s.replacePendingSave(ctx, entity, ambientTxID, pending, dbNow, wallClockTime)
+		return s.replacePendingSave(ctx, entity, doc, ambientTxID, pending, dbNow, wallClockTime)
 	}
 
 	// Atomically upsert the entities row, incrementing version in the database
@@ -273,9 +281,11 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 	// TestPostgres_DeleteConcurrent_NonTx_OneWinner and
 	// TestPostgres_DeleteConcurrent_TxJoined_OneWinner.
 	//
-	// We insert a placeholder doc first, then update it below once we know the
-	// version. The (xmax = 0) expression is true for newly inserted rows and
-	// false for updated rows, letting us distinguish CREATED vs UPDATED.
+	// The statement writes the document and every metadata column, so the row
+	// is written once. change_type is CREATED on insert and UPDATED in the
+	// DO UPDATE arm; the version is 1 or the stored version plus one. The
+	// (xmax = 0) expression is true for a newly inserted row and false for an
+	// updated one, which tells the version row below which of the two it is.
 	//
 	// The WHERE guard is the enforcement point for spi.ErrEntityModelMismatch:
 	// an entity's model reference is fixed at creation and never rewritten by
@@ -295,21 +305,34 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 	// updated at all". Without a business clock dbNow is the value the column
 	// defaults would give (CURRENT_TIMESTAMP); with one, the defaults would be
 	// the wrong clock.
+	cols := metaColumnsOf(entity.Meta)
 	var nextVersion int64
 	var isNew bool
-	err := s.q.QueryRow(ctx,
-		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-		 VALUES ($1, $2, $3, $4, 1, false, 'null'::jsonb, $5, $5)
+	err = s.q.QueryRow(ctx,
+		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified,
+		                       state, transition, change_type, change_user, change_user_kind,
+		                       change_executor_id, change_executor_kind, transaction_id)
+		 VALUES ($1, $2, $3, $4, 1, false, $6, $5, $5, $7, $8, 'CREATED', $9, $10, $11, $12, $13)
 		 ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
 		   version = entities.version + 1,
 		   deleted = false,
-		   doc = entities.doc,
-		   last_modified = $5
+		   doc = EXCLUDED.doc,
+		   last_modified = $5,
+		   state = EXCLUDED.state,
+		   transition = EXCLUDED.transition,
+		   change_type = 'UPDATED',
+		   change_user = EXCLUDED.change_user,
+		   change_user_kind = EXCLUDED.change_user_kind,
+		   change_executor_id = EXCLUDED.change_executor_id,
+		   change_executor_kind = EXCLUDED.change_executor_kind,
+		   transaction_id = EXCLUDED.transaction_id
 		 WHERE entities.model_name = EXCLUDED.model_name
 		   AND entities.model_version = EXCLUDED.model_version
 		 RETURNING version, (xmax = 0)`,
 		tid, eid,
-		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion, dbNow).Scan(&nextVersion, &isNew)
+		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion, dbNow, doc,
+		cols.State, cols.Transition, cols.ChangeUser, cols.ChangeUserKind,
+		cols.ChangeExecutorID, cols.ChangeExecutorKind, cols.TransactionID).Scan(&nextVersion, &isNew)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// The upsert's WHERE guard refused: the stored entity belongs to
@@ -340,52 +363,14 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 	// that from the upsert itself, which matters outside a transaction: at
 	// READ COMMITTED a writer that lost an insert race updates a row its
 	// statement snapshot cannot see, so a lookup of earlier versions would
-	// find none and wrongly report CREATED. The dates are columns, not part
-	// of the document (entity_doc.go), so they are not set on the copy.
+	// find none and wrongly report CREATED.
 	setSaveChangeType(entity, isNew)
-
-	// Marshal document with the now-known version.
-	doc, err := marshalEntityDoc(entity, false)
-	if err != nil {
-		return 0, fmt.Errorf("failed to marshal entity doc: %w", err)
-	}
-
-	// Update the entities row with the final marshaled document.
-	_, err = s.q.Exec(ctx,
-		`UPDATE entities SET doc = $1 WHERE tenant_id = $2 AND entity_id = $3`,
-		doc, tid, eid)
-	if err != nil {
-		return 0, fmt.Errorf("failed to update entity doc: %w", err)
-	}
 
 	// Insert version row. valid_time and transaction_time take dbNow, the
 	// provisional value, until the commit stamp replaces them.
-	//
-	// wall_clock_time records the physical moment of insertion, for debugging
-	// and analysis; nothing reads it. Under a test clock (spi.WithClock) it
-	// keeps physical time, so it differs from the business times.
-	//
-	// creation_date is sourced from the entities row's own creation_date via
-	// a sub-select on (tenant_id, entity_id) rather than dbNow: dbNow is THIS
-	// transaction's stamp, correct for a version-1 insert (the entities row
-	// was just given that exact value by the upsert above) but wrong for
-	// every later version of an updated entity, which must report the
-	// entity's ORIGINAL creation instant, not the instant of the update that
-	// produced this particular version. The entities row already exists and
-	// already holds the right value by the time this statement runs, whether
-	// this is version 1 (just inserted) or a later version (never touched by
-	// any UPDATE — see the entities upsert above, which never sets
-	// creation_date on conflict).
-	_, err = s.q.Exec(ctx,
-		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, wall_clock_time, transaction_id, creation_date, doc)
-		 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8,
-		         (SELECT creation_date FROM entities WHERE tenant_id = $1 AND entity_id = $2),
-		         $9)`,
-		tid, eid,
-		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion,
-		nextVersion, dbNow, wallClockTime, ambientTxID, doc)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert entity version: %w", err)
+	if err := s.insertVersion(ctx, tid, eid, entity.Meta.ModelRef, nextVersion, dbNow, wallClockTime,
+		doc, metaColumnsOf(entity.Meta)); err != nil {
+		return 0, err
 	}
 
 	if err := s.maintainClaims(ctx, entity); err != nil {
@@ -473,19 +458,69 @@ const saveTimesQuery = `WITH pending AS (
 		EXISTS (SELECT 1 FROM entity_versions p, pending
 		         WHERE p.tenant_id = $2 AND p.entity_id = $3 AND p.version < pending.version)`
 
+// insertVersion adds a version row: the document (nil for a deleted version,
+// which stores NULL) and every metadata column.
+//
+// wall_clock_time records the physical moment of insertion, for debugging
+// and analysis; nothing reads it. Under a test clock (spi.WithClock) it
+// keeps physical time, so it differs from the business times.
+//
+// creation_date is sourced from the entities row's own creation_date via a
+// sub-select on (tenant_id, entity_id) rather than dbNow: dbNow is THIS
+// transaction's stamp, correct for a version-1 insert (the entities row was
+// just given that exact value by saveOn's upsert) but wrong for every later
+// version, which must report the entity's ORIGINAL creation instant — a
+// tombstone included, which reports when the entity was CREATED, not when it
+// was deleted. The entities row already exists and holds the right value by
+// the time this statement runs: no UPDATE ever sets creation_date on conflict.
+func (s *entityStore) insertVersion(ctx context.Context, tid, entityID string, mref spi.ModelRef, version int64,
+	dbNow, wallClockTime time.Time, doc []byte, cols metaColumns) error {
+	if _, err := s.q.Exec(ctx,
+		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version,
+		                              valid_time, transaction_time, wall_clock_time, transaction_id, creation_date, doc,
+		                              state, transition, change_type, change_user, change_user_kind,
+		                              change_executor_id, change_executor_kind)
+		 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8,
+		         (SELECT creation_date FROM entities WHERE tenant_id = $1 AND entity_id = $2),
+		         $9, $10, $11, $12, $13, $14, $15, $16)`,
+		tid, entityID, mref.EntityName, mref.ModelVersion, version,
+		dbNow, wallClockTime, cols.TransactionID, docArg(doc),
+		cols.State, cols.Transition, cols.ChangeType, cols.ChangeUser, cols.ChangeUserKind,
+		cols.ChangeExecutorID, cols.ChangeExecutorKind); err != nil {
+		return fmt.Errorf("failed to insert entity version: %w", err)
+	}
+	return nil
+}
+
+// docArg is the document parameter for a version row: NULL for a deleted
+// version (nil doc), the document otherwise.
+func docArg(doc []byte) any {
+	if doc == nil {
+		return nil
+	}
+	return doc
+}
+
 // replacePendingVersionRow writes a replacing write's version into the
 // pending version's entity_versions row, in place: every column the version
-// INSERT writes, except the key and creation_date, which the replaced row
-// already holds correctly (the entity's original creation instant). The dates
-// are the same provisional values the INSERT takes, and the commit stamp,
-// which finds the row by transaction_id, corrects them in the same way.
-func (s *entityStore) replacePendingVersionRow(ctx context.Context, tid, entityID string, mref spi.ModelRef, version int64, txID string, doc []byte, dbNow, wallClockTime time.Time) error {
+// INSERT writes, except the key, transaction_id (the key's match) and
+// creation_date, which the replaced row already holds correctly (the entity's
+// original creation instant). doc is nil when the replacing write is a delete,
+// which stores NULL. The dates are the same provisional values the INSERT
+// takes, and the commit stamp, which finds the row by transaction_id, corrects
+// them in the same way.
+func (s *entityStore) replacePendingVersionRow(ctx context.Context, tid, entityID string, mref spi.ModelRef, version int64,
+	txID string, doc []byte, cols metaColumns, dbNow, wallClockTime time.Time) error {
 	if _, err := s.q.Exec(ctx,
 		`UPDATE entity_versions SET model_name = $1, model_version = $2, doc = $3,
-		        valid_time = $4, transaction_time = $4, wall_clock_time = $5
+		        valid_time = $4, transaction_time = $4, wall_clock_time = $5,
+		        state = $10, transition = $11, change_type = $12, change_user = $13,
+		        change_user_kind = $14, change_executor_id = $15, change_executor_kind = $16
 		  WHERE tenant_id = $6 AND entity_id = $7 AND version = $8 AND transaction_id = $9`,
-		mref.EntityName, mref.ModelVersion, doc, dbNow, wallClockTime,
-		tid, entityID, version, txID); err != nil {
+		mref.EntityName, mref.ModelVersion, docArg(doc), dbNow, wallClockTime,
+		tid, entityID, version, txID,
+		cols.State, cols.Transition, cols.ChangeType, cols.ChangeUser,
+		cols.ChangeUserKind, cols.ChangeExecutorID, cols.ChangeExecutorKind); err != nil {
 		return fmt.Errorf("failed to replace pending version: %w", err)
 	}
 	return nil
@@ -495,33 +530,36 @@ func (s *entityStore) replacePendingVersionRow(ctx context.Context, tid, entityI
 // already written the entity: the save replaces that transaction's pending
 // version in place and keeps its number, so the transaction still records one
 // version of the entity. It runs only inside a caller's transaction, which
-// stamps the rows at commit (TransactionManager.stampCommitInstant).
+// stamps the rows at commit (TransactionManager.stampCommitInstant). doc is
+// the document saveOn validated.
 //
 // The write set needs no update: the write that made the pending version
 // recorded the entity, or, for an entity this transaction created, had no
 // committed version to record.
-func (s *entityStore) replacePendingSave(ctx context.Context, entity *spi.Entity, txID string, pending pendingVersionRow, dbNow, wallClockTime time.Time) (int64, error) {
+func (s *entityStore) replacePendingSave(ctx context.Context, entity *spi.Entity, doc []byte, txID string, pending pendingVersionRow, dbNow, wallClockTime time.Time) (int64, error) {
 	tid := string(s.tenantID)
 	eid := entity.Meta.ID
 
 	entity.Meta.Version = pending.version
 	setSaveChangeType(entity, !pending.prior)
-
-	doc, err := marshalEntityDoc(entity, false)
-	if err != nil {
-		return 0, fmt.Errorf("failed to marshal entity doc: %w", err)
-	}
+	cols := metaColumnsOf(entity.Meta)
 
 	// The model guard is the upsert's (see saveOn): an entity's model is
 	// fixed at creation, also within the transaction that created it. The
 	// row exists and this transaction holds its lock (saveTimesQuery), so a
-	// row the UPDATE does not match is a row of a different model.
+	// row the UPDATE does not match is a row of a different model. The row
+	// keeps its version: the replaced write already set it.
 	tag, err := s.q.Exec(ctx,
-		`UPDATE entities SET deleted = false, doc = $1, last_modified = $2
+		`UPDATE entities SET deleted = false, doc = $1, last_modified = $2,
+		        state = $7, transition = $8, change_type = $9, change_user = $10,
+		        change_user_kind = $11, change_executor_id = $12, change_executor_kind = $13,
+		        transaction_id = $14
 		  WHERE tenant_id = $3 AND entity_id = $4
 		    AND model_name = $5 AND model_version = $6`,
 		doc, dbNow, tid, eid,
-		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion)
+		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion,
+		cols.State, cols.Transition, cols.ChangeType, cols.ChangeUser,
+		cols.ChangeUserKind, cols.ChangeExecutorID, cols.ChangeExecutorKind, cols.TransactionID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to update entity: %w", err)
 	}
@@ -530,7 +568,7 @@ func (s *entityStore) replacePendingSave(ctx context.Context, entity *spi.Entity
 	}
 
 	if err := s.replacePendingVersionRow(ctx, tid, eid, entity.Meta.ModelRef, pending.version,
-		txID, doc, dbNow, wallClockTime); err != nil {
+		txID, doc, cols, dbNow, wallClockTime); err != nil {
 		return 0, err
 	}
 
@@ -912,19 +950,19 @@ func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 	if tx := spi.GetTransaction(ctx); tx != nil {
 		ambientTxID = tx.ID
 	}
-	var doc []byte
 	var maxVersion int64
-	var creationDate, lastModified time.Time
+	var mref spi.ModelRef
+	var state string
 	var replacesPending bool
 	err := s.q.QueryRow(ctx,
-		`SELECT e.doc, e.version, e.creation_date, e.last_modified,
+		`SELECT e.version, e.model_name, e.model_version, e.state,
 		        EXISTS (SELECT 1 FROM entity_versions v
 		                 WHERE v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id
 		                   AND v.version = e.version AND $3 <> '' AND v.transaction_id = $3)
 		   FROM entities e
 		  WHERE e.tenant_id = $1 AND e.entity_id = $2 AND NOT e.deleted
 		    FOR UPDATE OF e`,
-		tid, entityID, ambientTxID).Scan(&doc, &maxVersion, &creationDate, &lastModified, &replacesPending)
+		tid, entityID, ambientTxID).Scan(&maxVersion, &mref.EntityName, &mref.ModelVersion, &state, &replacesPending)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("ENTITY_NOT_FOUND: entity %s not found: %w", entityID, spi.ErrNotFound)
@@ -934,11 +972,6 @@ func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 
 	if s.tm != nil {
 		s.tm.recordWriteIfInTx(ctx, entityID, maxVersion)
-	}
-
-	current, err := unmarshalEntityDoc(doc, creationDate, lastModified)
-	if err != nil {
-		return fmt.Errorf("failed to unmarshal entity for delete: %w", err)
 	}
 
 	nextVersion := maxVersion + 1
@@ -957,89 +990,69 @@ func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 		return fmt.Errorf("failed to get DB timestamps: %w", err)
 	}
 
-	// Prepare delete entity.
+	// The tombstone's metadata. A delete has no data: the version row stores
+	// no document, and the entities row keeps the one it has.
 	//
-	// Attribution: stamp the tombstone from the DELETER's own attribution
-	// (spi.AttributionFor(ctx) — the caller of THIS Delete, i.e. the
-	// stager), never re-marshal the PRIOR doc's ChangeUser/ChangeUserKind/
-	// ChangeExecutor as-is — those describe the entity's previous writer,
-	// not who deleted it. Unlike memory/sqlite, postgres executes this
-	// DELETE (and its tombstone version insert) immediately in SQL — there
-	// is no buffer/flush split — so the ctx in scope here already IS the
-	// stager's; no separate stage-time-vs-commit-time distinction applies.
+	// Attribution is the DELETER's own (spi.AttributionFor(ctx) — the caller
+	// of THIS Delete, i.e. the stager), never the previous version's: those
+	// describe the entity's previous writer, not who deleted it. Unlike
+	// memory/sqlite, postgres executes this delete (and its tombstone version
+	// insert) immediately in SQL — there is no buffer/flush split — so the ctx
+	// in scope here already IS the stager's.
+	//
+	// The state is the entity's state when it was deleted. The transition is
+	// empty: a tombstone is not a transition's result.
+	//
+	// The transaction id is the DELETING transaction's, empty for a
+	// non-transactional delete, matching Save's non-tx convention and memory's
+	// tombstone semantics — GetVersionByTransaction's empty-txID pre-query
+	// rejection means an empty stamp here never matches. The commit phase
+	// finds its own rows by it — see saveOn's note on why only a transaction
+	// that actually commits these rows may appear there.
 	attributed, executor := spi.AttributionFor(ctx)
-	current.Meta.Version = nextVersion
-	current.Meta.ChangeType = "DELETED"
-	// The tombstone is not a transition's result: drop the name carried over
-	// from the previous version's _meta.
-	current.Meta.TransitionForLatestSave = ""
-	current.Meta.ChangeUser = attributed.ID
-	current.Meta.ChangeUserKind = attributed.Kind
-	current.Meta.ChangeExecutor = executor
-	// current.Meta.LastModifiedDate is deliberately left as read from the
-	// pre-delete row: marshalEntityDoc no longer serializes it (the column is
-	// the source of truth), so stamping it here would be dead Go state with no
-	// observable effect. The real last_modified column is stamped at this
-	// write's commit — stampOwnCommitInstant below, or
-	// TransactionManager.Commit's stamp inside a caller's transaction.
-	// TransactionID: same rationale as attribution above — the tombstone
-	// must record the DELETING transaction's own ID, not carry over the
-	// PRIOR write's (`current` was unmarshaled from the pre-delete doc, so
-	// its TransactionID is stale unless overwritten here). Empty for a
-	// non-transactional delete, matching Save's non-tx convention and
-	// memory's tombstone semantics — GetVersionByTransaction's empty-txID
-	// pre-query rejection means an empty stamp here never matches.
-	//
-	// ambientTxID carries the same value into the entity_versions
-	// transaction_id COLUMN, which the commit phase finds its own rows by —
-	// see saveOn's note on why only a transaction that actually commits these
-	// rows may appear there.
-	current.Meta.TransactionID = ambientTxID
-
-	deleteDoc, err := marshalEntityDoc(current, true)
-	if err != nil {
-		return fmt.Errorf("failed to marshal delete doc: %w", err)
+	cols := metaColumns{
+		State:              state,
+		Transition:         "",
+		ChangeType:         "DELETED",
+		ChangeUser:         attributed.ID,
+		ChangeUserKind:     string(attributed.Kind),
+		ChangeExecutorID:   executor.ID,
+		ChangeExecutorKind: string(executor.Kind),
+		TransactionID:      ambientTxID,
 	}
 
 	if replacesPending {
-		if err := s.replacePendingVersionRow(ctx, tid, entityID, current.Meta.ModelRef, nextVersion,
-			ambientTxID, deleteDoc, dbNow, wallClockTime); err != nil {
+		if err := s.replacePendingVersionRow(ctx, tid, entityID, mref, nextVersion,
+			ambientTxID, nil, cols, dbNow, wallClockTime); err != nil {
 			return err
 		}
 	} else {
-		// Insert delete version. The entities row lock is already held — taken
-		// by the point-lookup above, before version was read — so this
-		// INSERT's version number cannot collide with a concurrent delete's:
-		// any other writer of this row is still waiting on that earlier
-		// statement.
-		//
-		// creation_date is sourced from the entities row's own creation_date
-		// via a sub-select, exactly as saveOn's version insert does — see that
-		// statement's comment. The tombstone must report when the entity was
-		// CREATED, not when it was deleted.
-		_, err = s.q.Exec(ctx,
-			`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, wall_clock_time, transaction_id, creation_date, doc)
-			 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8,
-			         (SELECT creation_date FROM entities WHERE tenant_id = $1 AND entity_id = $2),
-			         $9)`,
-			tid, entityID,
-			current.Meta.ModelRef.EntityName, current.Meta.ModelRef.ModelVersion,
-			nextVersion, dbNow, wallClockTime, ambientTxID, deleteDoc)
-		if err != nil {
-			return fmt.Errorf("failed to insert delete version: %w", err)
+		// The entities row lock is already held — taken by the point-lookup
+		// above, before version was read — so this INSERT's version number
+		// cannot collide with a concurrent delete's: any other writer of this
+		// row is still waiting on that earlier statement.
+		if err := s.insertVersion(ctx, tid, entityID, mref, nextVersion, dbNow, wallClockTime, nil, cols); err != nil {
+			return fmt.Errorf("delete: %w", err)
 		}
 	}
 
-	// Update entities table to mark deleted — the row lock this statement
-	// would otherwise take is already held (the point-lookup above).
-	// last_modified is set to dbNow — the same provisional value the row
-	// already uses — for the same reason the saveOn upsert's ON CONFLICT DO
-	// UPDATE now does: a delete without it would leave LastModifiedDate
-	// frozen at the entity's creation forever, not merely stale by the
-	// transaction's own lifetime.
+	// Mark the entities row deleted — the row lock this statement would
+	// otherwise take is already held (the point-lookup above). The document
+	// is not read or written. last_modified is set to dbNow — the same
+	// provisional value the row already uses — for the same reason the saveOn
+	// upsert's ON CONFLICT DO UPDATE does: a delete without it would leave
+	// LastModifiedDate frozen at the entity's creation forever, not merely
+	// stale by the transaction's own lifetime. The real last_modified is
+	// stamped at this write's commit — stampOwnCommitInstant below, or
+	// TransactionManager.Commit's stamp inside a caller's transaction.
 	_, err = s.q.Exec(ctx,
-		`UPDATE entities SET version = $1, deleted = true, doc = $2, last_modified = $5 WHERE tenant_id = $3 AND entity_id = $4`,
-		nextVersion, deleteDoc, tid, entityID, dbNow)
+		`UPDATE entities SET version = $1, deleted = true, change_type = 'DELETED', transition = '',
+		        state = $5, transaction_id = $6, change_user = $7, change_user_kind = $8,
+		        change_executor_id = $9, change_executor_kind = $10, last_modified = $4
+		  WHERE tenant_id = $2 AND entity_id = $3`,
+		nextVersion, tid, entityID, dbNow,
+		cols.State, cols.TransactionID, cols.ChangeUser, cols.ChangeUserKind,
+		cols.ChangeExecutorID, cols.ChangeExecutorKind)
 	if err != nil {
 		return fmt.Errorf("failed to mark entity deleted: %w", err)
 	}
