@@ -10,9 +10,17 @@
 -- create the new table, copy, drop the old one, rename, recreate its indexes
 -- and views) so that data is their LAST column. A reader of a column stored
 -- after a large data BLOB walks the BLOB's overflow pages to reach it; with
--- data last, reading metadata never reads the document. No table has a
--- foreign key to either table, and neither has a trigger, so the rebuild
--- needs no foreign-key or trigger handling.
+-- data last, reading metadata never reads the document.
+--
+-- entity_versions becomes a rowid table (it was WITHOUT ROWID), its primary
+-- key a unique index. A WITHOUT ROWID table stores whole records in its
+-- b-tree's interior cells: with a document larger than a cell, every key
+-- comparison of a primary-key seek reads the document's overflow pages, and
+-- each reference to data in a statement reads them again. A rowid table keeps
+-- records in its leaves only, and SQLite reads a large column once per row.
+--
+-- No table has a foreign key to either table, and neither has a trigger, so
+-- the rebuild needs no foreign-key or trigger handling.
 
 -- A meta BLOB that is NULL is a corrupt row, which the readers of this
 -- version refuse. json() rejects the substituted text, so the migration fails
@@ -49,7 +57,7 @@ CREATE TABLE entity_versions_new (
     submit_time          INTEGER NOT NULL,
     data                 BLOB,
     PRIMARY KEY (tenant_id, entity_id, version)
-) STRICT, WITHOUT ROWID;
+) STRICT;
 
 -- A key the BLOB omitted (its text keys are omitempty) is ''. A DELETED
 -- version's BLOB holds only the delete's attribution kind and executor. Its

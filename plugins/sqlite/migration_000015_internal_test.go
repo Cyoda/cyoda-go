@@ -303,15 +303,35 @@ func TestMigration15_DataIsTheLastColumn(t *testing.T) {
 	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = 'entities'`).Scan(&strict, &wr); err != nil || strict != 1 || wr != 0 {
 		t.Errorf("entities: strict=%d without_rowid=%d (err %v), want STRICT with rowid", strict, wr, err)
 	}
-	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = 'entity_versions'`).Scan(&strict, &wr); err != nil || strict != 1 || wr != 1 {
-		t.Errorf("entity_versions: strict=%d without_rowid=%d (err %v), want STRICT, WITHOUT ROWID", strict, wr, err)
-	}
 	// No table references either one, so the rebuild needs no foreign-key
 	// handling.
 	var refs int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
 		WHERE m.type = 'table' AND fk."table" IN ('entities', 'entity_versions')`).Scan(&refs); err != nil || refs != 0 {
 		t.Errorf("foreign keys referencing entities/entity_versions = %d (err %v), want none", refs, err)
+	}
+}
+
+// At version 15 entity_versions is a rowid table (STRICT, no WITHOUT ROWID)
+// whose primary key is a unique index. A WITHOUT ROWID table keeps whole
+// records in its b-tree's interior cells, so with a large document every key
+// comparison of a primary-key seek reads the document's overflow pages, and
+// every reference to data in a statement reads them again; SQLite caches a
+// large column value for the current row only on a rowid table.
+func TestMigration15_EntityVersionsIsARowidTable(t *testing.T) {
+	db := openMigrationDB(t, "m15-rowid.db")
+	migrateTo(t, db, 14)
+	m15SeedAt14(t, db)
+	migrateTo(t, db, 15)
+
+	var strict, wr int
+	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = 'entity_versions'`).Scan(&strict, &wr); err != nil || strict != 1 || wr != 0 {
+		t.Errorf("entity_versions: strict=%d without_rowid=%d (err %v), want STRICT with rowid", strict, wr, err)
+	}
+	var pkIndex string
+	if err := db.QueryRow(`SELECT group_concat(ii.name, ',') FROM pragma_index_list('entity_versions') il, pragma_index_info(il.name) ii
+		WHERE il.origin = 'pk' AND il."unique" = 1`).Scan(&pkIndex); err != nil || pkIndex != "tenant_id,entity_id,version" {
+		t.Errorf("entity_versions primary-key index columns = %q (err %v), want tenant_id,entity_id,version", pkIndex, err)
 	}
 }
 

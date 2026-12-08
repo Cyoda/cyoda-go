@@ -685,19 +685,10 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 		// Stage every committed id of the model visible at the snapshot —
 		// ids only, no payload bytes. Reads on readDB (see tx_overlay.go
 		// for why an in-tx snapshot read on readDB is correct).
-		snapshotMicro := timeToMicro(tx.SnapshotTime)
-		rows, err := s.readDB.QueryContext(ctx,
-			`SELECT ev.entity_id
-			 FROM entity_versions ev
-			 INNER JOIN (
-			     SELECT entity_id, MAX(version) AS max_ver
-			     FROM entity_versions
-			     WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?
-			     GROUP BY entity_id
-			 ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-			 WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`,
-			string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, snapshotMicro,
-			string(s.tenantID))
+		query, args := s.snapshotBase("ev.entity_id", versionMetaAsEntity,
+			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion},
+			timeToMicro(tx.SnapshotTime))
+		rows, err := s.readDB.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("query snapshot ids for deleteAll: %w", err)
 		}
