@@ -59,35 +59,46 @@ ALTER TABLE entity_versions
   ALTER COLUMN doc DROP NOT NULL;
 
 -- A key the block left out becomes '': version 18 omitted the attribution
--- kind and executor when they were empty. Every SET expression reads the row
--- as it was before this UPDATE, so the document is read before "_meta" is
--- removed from it.
+-- kind and executor when they were empty.
+--
+-- Every reference to doc reads the document again, a large one from its TOAST
+-- table. Each row's document is read twice, however many columns its block
+-- fills: once for the "_meta" block (m) and once for the domain data without
+-- it (d). The columns read m, a small value computed once per row; OFFSET 0
+-- keeps the planner from folding m back into a doc->'_meta' per column. Every
+-- expression reads the row as it was before this UPDATE.
 UPDATE entities SET
-  state                = COALESCE(doc->'_meta'->>'state', ''),
-  transition           = COALESCE(doc->'_meta'->>'transition', ''),
-  change_type          = CASE WHEN deleted
-                              THEN 'DELETED'
-                              ELSE COALESCE(doc->'_meta'->>'change_type', '') END,
-  change_user          = COALESCE(doc->'_meta'->>'change_user', ''),
-  change_user_kind     = COALESCE(doc->'_meta'->>'change_user_kind', ''),
-  change_executor_id   = COALESCE(doc->'_meta'->>'change_executor_id', ''),
-  change_executor_kind = COALESCE(doc->'_meta'->>'change_executor_kind', ''),
-  transaction_id       = COALESCE(doc->'_meta'->>'transaction_id', ''),
-  doc                  = doc - '_meta';
+  (state, transition, change_type, change_user, change_user_kind,
+   change_executor_id, change_executor_kind, transaction_id, doc) =
+  (SELECT COALESCE(c.m->>'state', ''),
+          COALESCE(c.m->>'transition', ''),
+          CASE WHEN deleted
+               THEN 'DELETED'
+               ELSE COALESCE(c.m->>'change_type', '') END,
+          COALESCE(c.m->>'change_user', ''),
+          COALESCE(c.m->>'change_user_kind', ''),
+          COALESCE(c.m->>'change_executor_id', ''),
+          COALESCE(c.m->>'change_executor_kind', ''),
+          COALESCE(c.m->>'transaction_id', ''),
+          c.d
+     FROM (SELECT doc->'_meta' AS m, doc - '_meta' AS d OFFSET 0) c);
 
 UPDATE entity_versions SET
-  state                = COALESCE(doc->'_meta'->>'state', ''),
-  transition           = COALESCE(doc->'_meta'->>'transition', ''),
-  change_type          = CASE WHEN COALESCE((doc->'_meta'->>'deleted')::boolean, false)
-                              THEN 'DELETED'
-                              ELSE COALESCE(doc->'_meta'->>'change_type', '') END,
-  change_user          = COALESCE(doc->'_meta'->>'change_user', ''),
-  change_user_kind     = COALESCE(doc->'_meta'->>'change_user_kind', ''),
-  change_executor_id   = COALESCE(doc->'_meta'->>'change_executor_id', ''),
-  change_executor_kind = COALESCE(doc->'_meta'->>'change_executor_kind', ''),
-  doc                  = CASE WHEN COALESCE((doc->'_meta'->>'deleted')::boolean, false)
-                              THEN NULL
-                              ELSE doc - '_meta' END;
+  (state, transition, change_type, change_user, change_user_kind,
+   change_executor_id, change_executor_kind, doc) =
+  (SELECT COALESCE(c.m->>'state', ''),
+          COALESCE(c.m->>'transition', ''),
+          CASE WHEN COALESCE((c.m->>'deleted')::boolean, false)
+               THEN 'DELETED'
+               ELSE COALESCE(c.m->>'change_type', '') END,
+          COALESCE(c.m->>'change_user', ''),
+          COALESCE(c.m->>'change_user_kind', ''),
+          COALESCE(c.m->>'change_executor_id', ''),
+          COALESCE(c.m->>'change_executor_kind', ''),
+          CASE WHEN COALESCE((c.m->>'deleted')::boolean, false)
+               THEN NULL
+               ELSE c.d END
+     FROM (SELECT doc->'_meta' AS m, doc - '_meta' AS d OFFSET 0) c);
 
 ALTER TABLE entities
   ALTER COLUMN state                SET NOT NULL,
