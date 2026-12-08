@@ -83,8 +83,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
 - **The meta-field names below the API are the six the API accepts.** The
-  SPI filter kernel and the SQLite plugin no longer accept storage-key
-  aliases such as `entity_id`, `version` or `created_at`.
+  SPI filter kernel and the SQLite and PostgreSQL plugins no longer accept
+  storage-key aliases such as `entity_id`, `version` or `created_at`.
 
 ### Fixed
 

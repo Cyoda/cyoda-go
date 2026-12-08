@@ -431,7 +431,7 @@ and on `entity_versions`:
 | `transition` | the transition the version was saved with; `''` on a `DELETED` version |
 | `change_type` | `CREATED`, `UPDATED` or `DELETED` |
 | `change_user`, `change_user_kind` | who made the change, and the kind of identity |
-| `change_executor_id`, `change_executor_kind` | the compute member that ran it, when one did |
+| `change_executor_id`, `change_executor_kind` | the client that made the change (the executor), as distinct from the attributed user |
 | `transaction_id` | the transaction that committed the row (on `entities` since `000019`) |
 | `creation_date`, `last_modified` | the commit instants (`000012`; `last_modified` is `transaction_time` on a version) |
 

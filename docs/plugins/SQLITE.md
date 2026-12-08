@@ -59,7 +59,7 @@ Mirrors the PostgreSQL logical schema with SQLite optimisations:
   row. `entities`, `entity_versions`, `models`, `kv_store`, `messages`,
   `sm_audit_events` and `search_jobs` are such tables. Tables without a large
   BLOB (for example `search_job_results`) stay `WITHOUT ROWID`.
-- INTEGER timestamps (Unix nanoseconds) — 15-25% smaller, 15-30% faster
+- INTEGER timestamps (Unix microseconds) — 15-25% smaller, 15-30% faster
   point lookups than TEXT timestamps.
 
 **Entity metadata is columns.** `entities` and `entity_versions` hold each
