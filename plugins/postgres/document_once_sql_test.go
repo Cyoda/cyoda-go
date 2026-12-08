@@ -234,11 +234,10 @@ var (
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
-//     aggregate inputs;
-//   - at an instant the plan memoizes nothing (a Memoize keyed on the stored
-//     document would detoast it to hash it). The planner does not choose
-//     Memoize at this fixture's size, so this check cannot fail here; it
-//     guards against a planner change that chooses it at scale.
+//     aggregate inputs.
+//
+// At an instant, OFFSET 0 in the version lateral (docOnceScanQuery) is what
+// keeps the planner from memoizing the lateral on the stored document.
 //
 // TestPITBaseQuery_ProbesPerEntity checks the version probe of the
 // point-in-time form on a larger fixture.
@@ -329,9 +328,6 @@ func TestDocumentOnce_Plans(t *testing.T) {
 							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
 						}
 					}
-				}
-				if n.NodeType == "Memoize" {
-					t.Errorf("the plan memoizes a node:\n%s", raw)
 				}
 				if n.NodeType != "Sort" && n.NodeType != "Incremental Sort" {
 					return

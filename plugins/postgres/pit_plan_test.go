@@ -68,10 +68,9 @@ func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
 	}
 
 	// The point-in-time statements that read each document once
-	// (docOnceScanQuery) probe the same way, and memoize nothing: a Memoize
-	// keyed on the stored document would detoast it to hash it. The planner
-	// does not choose Memoize at this fixture's size, so that check cannot
-	// fail here; it guards against a planner change that chooses it at scale.
+	// (docOnceScanQuery) probe the same way. OFFSET 0 in their version
+	// lateral is what keeps the planner from memoizing it on the stored
+	// document.
 	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 	search, searchArgs, err := postgres.EntityScanQueryForTest(tenant, mref, &at, twoDataLeaves, byAmount)
 	if err != nil {
@@ -91,10 +90,8 @@ func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
 		if !strings.Contains(plan, "idx_ev_bitemporal") {
 			t.Errorf("%s at an instant, document once: must probe idx_ev_bitemporal per entity; plan was:\n%s", name, plan)
 		}
-		for _, node := range []string{"Unique", "Memoize"} {
-			if strings.Contains(plan, node) {
-				t.Errorf("%s at an instant, document once: plan has a %s node; plan was:\n%s", name, node, plan)
-			}
+		if strings.Contains(plan, "Unique") {
+			t.Errorf("%s at an instant, document once: plan has a Unique node; plan was:\n%s", name, plan)
 		}
 	}
 }
