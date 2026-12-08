@@ -438,7 +438,7 @@ func (s *entityStore) GroupedAggregate(
 		args = append(args, *opts.PointInTime)
 		qr = s.committedQuerier()
 	}
-	q := groupedAggregateFrom(selectParts, opts.PointInTime != nil, len(opts.Aggregations) == 0, groupExprs, plan.where, len(args))
+	q := groupedAggregateFrom(selectParts, opts.PointInTime != nil, len(opts.Aggregations) == 0, groupExprs, plan.where)
 	if plan.where != "" {
 		args = append(args, plan.args...)
 	}
@@ -531,6 +531,16 @@ func (s *entityStore) GroupedAggregate(
 // docColumnRE matches the document column as a whole word.
 var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
 
+// groupedBaseArgCount is the number of placeholders the statement's base
+// consumes: tenant, model name, model version, and at an instant the instant.
+// GroupedAggregate binds exactly this many arguments ahead of the filter's.
+func groupedBaseArgCount(pit bool) int {
+	if pit {
+		return 4
+	}
+	return 3
+}
+
 // groupedAggregateFrom builds GroupedAggregate's statement up to (not
 // including) GROUP BY: the select list over the current-state table, or over
 // the point-in-time base built by pitBase.
@@ -544,9 +554,10 @@ var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
 // neither a group expression nor the filter names doc) runs over the base that
 // projects none, so the plan reads no document.
 //
-// baseArgs is the number of placeholders the base consumes; the filter's own
-// placeholders are shifted past them.
-func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExprs []string, where string, baseArgs int) string {
+// The filter's own placeholders are shifted past the ones the base consumes
+// (groupedBaseArgCount).
+func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExprs []string, where string) string {
+	baseArgs := groupedBaseArgCount(pit)
 	q := "SELECT " + strings.Join(selectParts, ", ")
 	if pit {
 		base := pitBaseQueryTemplate

@@ -371,12 +371,13 @@ func VersionMetadataQueryForTest() string {
 // grouping by state with no aggregates, current or at an instant, with a
 // meta filter fragment.
 func GroupedStateCountQueryForTest(pit bool) string {
-	return groupedAggregateFrom([]string{"state AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{"state"}, "state = $1", 3) + " GROUP BY state"
+	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprState})
+	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "state = $1") + " GROUP BY " + expr
 }
 
 // GroupedDataPathQueryForTest is the same statement grouped by a data path:
 // it legitimately reads the document.
 func GroupedDataPathQueryForTest(pit bool) string {
 	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "tag"})
-	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "", 3) + " GROUP BY " + expr
+	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "") + " GROUP BY " + expr
 }
