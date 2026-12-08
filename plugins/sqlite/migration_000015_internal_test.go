@@ -434,10 +434,10 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 			t.Errorf("view %s has no state column", view)
 		}
 	}
-	// The rebuild recreates every index the two tables had, and adds the
-	// state index; nothing else.
+	// The rebuild recreates every index the two tables had, with the partial
+	// ones spelled deleted = 0, and adds the state index; nothing else.
 	wantIndexes := map[string]string{
-		"idx_entities_model":              "CREATE INDEX idx_entities_model ON entities (tenant_id, model_name, model_version) WHERE NOT deleted",
+		"idx_entities_model":              "CREATE INDEX idx_entities_model ON entities (tenant_id, model_name, model_version) WHERE deleted = 0",
 		"idx_entities_model_id":           "CREATE INDEX idx_entities_model_id ON entities (tenant_id, model_name, model_version, entity_id)",
 		"idx_entities_state":              "CREATE INDEX idx_entities_state ON entities (tenant_id, model_name, model_version, state) WHERE deleted = 0",
 		"idx_entity_versions_submit_time": "CREATE INDEX idx_entity_versions_submit_time ON entity_versions (tenant_id, entity_id, submit_time)",

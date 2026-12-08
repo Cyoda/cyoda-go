@@ -115,6 +115,43 @@ func TestCountByState_ReadsStateIndexOnly(t *testing.T) {
 	}
 }
 
+// Grouping current state by state alone, unfiltered and with a state filter,
+// reads idx_entities_state alone, as count by state does.
+func TestGroupedByState_ReadsStateIndexOnly(t *testing.T) {
+	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "idx.db"))
+	if err != nil {
+		t.Fatalf("NewStoreFactoryForTest: %v", err)
+	}
+	defer f.Close()
+	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
+	model := spi.ModelRef{EntityName: "M", ModelVersion: "1"}
+	for name, plan := range map[string]sqlPlan{
+		"unfiltered":   {},
+		"state filter": {where: "state = ?", args: []any{"S"}},
+	} {
+		q, args, db := s.groupedAggregateQuery(model, []string{"state"},
+			[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
+			spi.GroupedAggregationsOptions{MaxBuckets: 10})
+		rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("%s: explain: %v\n%s", name, err, q)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			plan = append(plan, detail)
+		}
+		_ = rows.Close()
+		if !strings.Contains(strings.Join(plan, "\n"), "USING COVERING INDEX idx_entities_state") {
+			t.Errorf("%s: grouping by state does not read idx_entities_state alone:\n%s\n%s", name, q, strings.Join(plan, "\n"))
+		}
+	}
+}
+
 // In-transaction Delete and Exists ask only whether the entity is live at
 // the transaction's snapshot: their statement reads no document.
 func TestLiveAtSnapshotQuery_ReadsNoDocument(t *testing.T) {

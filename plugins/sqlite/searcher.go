@@ -159,7 +159,7 @@ func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, ord
 	base := func(projection string) (string, []any) {
 		return `SELECT ` + projection + `
 		        FROM entities
-		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`,
+		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`,
 			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
 	}
 	keys, err := orderKeys(order, "")

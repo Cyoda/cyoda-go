@@ -160,10 +160,13 @@ DROP TABLE entity_versions;
 ALTER TABLE entities_new RENAME TO entities;
 ALTER TABLE entity_versions_new RENAME TO entity_versions;
 
--- Every index the two tables had (000001, 000006), and the state index.
+-- Every index the two tables had (000001, 000006), and the state index. The
+-- partial indexes on entities spell their WHERE deleted = 0, as every
+-- statement on live entities does: SQLite uses a partial index only for a
+-- statement whose WHERE contains the index's term as written.
 CREATE INDEX idx_entities_model
     ON entities (tenant_id, model_name, model_version)
-    WHERE NOT deleted;
+    WHERE deleted = 0;
 
 CREATE INDEX idx_entities_model_id ON entities (tenant_id, model_name, model_version, entity_id);
 

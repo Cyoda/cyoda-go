@@ -421,7 +421,7 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 func (s *entityStore) committedTxID(ctx context.Context, entityID string) (string, error) {
 	var txID string
 	err := s.db.QueryRowContext(ctx,
-		"SELECT transaction_id FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted",
+		"SELECT transaction_id FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0",
 		string(s.tenantID), entityID).Scan(&txID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -469,7 +469,7 @@ func (s *entityStore) getDirect(ctx context.Context, entityID string) (*spi.Enti
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+entityColumnList+`
 		 FROM entities
-		 WHERE tenant_id = ? AND entity_id = ? AND NOT deleted`,
+		 WHERE tenant_id = ? AND entity_id = ? AND deleted = 0`,
 		string(s.tenantID), entityID)
 	e, err := scanEntity(row)
 	if err != nil {
@@ -638,7 +638,7 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	var model spi.ModelRef
 	var state string
 	err = sqlTx.QueryRowContext(ctx,
-		"SELECT version, model_name, model_version, state, created_at FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted",
+		"SELECT version, model_name, model_version, state, created_at FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0",
 		tid, entityID).Scan(&curVersion, &model.EntityName, &model.ModelVersion, &state, &createdAt)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
@@ -755,7 +755,7 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 	// non-reentrant gate and would gate nothing extra.
 	tid := string(s.tenantID)
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT entity_id FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted",
+		"SELECT entity_id FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0",
 		tid, modelRef.EntityName, modelRef.ModelVersion)
 	if err != nil {
 		return fmt.Errorf("query entities for deleteAll: %w", err)
@@ -813,7 +813,7 @@ func (s *entityStore) Exists(ctx context.Context, entityID string) (bool, error)
 	// Non-transaction.
 	var exists bool
 	err := s.db.QueryRowContext(ctx,
-		"SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted)",
+		"SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0)",
 		string(s.tenantID), entityID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check existence: %w", err)
@@ -854,7 +854,7 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 	// Non-transaction.
 	var count int64
 	err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted",
+		"SELECT COUNT(*) FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0",
 		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count entities: %w", err)
@@ -1091,7 +1091,7 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 // against a stale plan after the production query drifted.
 const getPageDirectQuery = `SELECT ` + entityColumnList + `
 		 FROM entities
-		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted
+		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0
 		 ORDER BY entity_id
 		 LIMIT ? OFFSET ?`
 

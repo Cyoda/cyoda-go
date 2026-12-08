@@ -376,7 +376,7 @@ func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, sele
 		queryDB = s.readDB
 	} else {
 		q = "SELECT " + strings.Join(selectParts, ", ") +
-			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted"
+			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0"
 		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
 	}
 	if plan.where != "" {
