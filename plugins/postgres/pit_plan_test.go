@@ -69,7 +69,9 @@ func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
 
 	// The point-in-time statements that read each document once
 	// (docOnceScanQuery) probe the same way, and memoize nothing: a Memoize
-	// keyed on the stored document would detoast it to hash it.
+	// keyed on the stored document would detoast it to hash it. The planner
+	// does not choose Memoize at this fixture's size, so that check cannot
+	// fail here; it guards against a planner change that chooses it at scale.
 	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 	search, searchArgs, err := postgres.EntityScanQueryForTest(tenant, mref, &at, twoDataLeaves, byAmount)
 	if err != nil {

@@ -236,7 +236,9 @@ var (
 //     document; a grouped statement's sort carries only its keys and
 //     aggregate inputs;
 //   - at an instant the plan memoizes nothing (a Memoize keyed on the stored
-//     document would detoast it to hash it).
+//     document would detoast it to hash it). The planner does not choose
+//     Memoize at this fixture's size, so this check cannot fail here; it
+//     guards against a planner change that chooses it at scale.
 //
 // TestPITBaseQuery_ProbesPerEntity checks the version probe of the
 // point-in-time form on a larger fixture.
