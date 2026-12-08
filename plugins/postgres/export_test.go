@@ -196,7 +196,7 @@ const GetResultIDsQueryForTest = getResultIDsQuery
 // base SELECT, for the same reason as the queries above: a plan assertion
 // must describe the query that actually runs, not a re-typed copy that can
 // silently drift from it.
-const PITBaseQueryForTest = pitBaseQueryTemplate
+var PITBaseQueryForTest = pitBaseQueryTemplate
 
 // SearchCandidateIDsForTest returns the entity IDs the SQL WHERE fragment
 // planQuery(filter) produces BEFORE any Go-side postFilter re-check — i.e.
@@ -346,10 +346,13 @@ func NewStoreFactoryWithClockForTest(pool *pgxpool.Pool, c spi.Clock) *StoreFact
 // exported so the test reads the SQL that runs.
 const (
 	CountCurrentQueryForTest        = countCurrentQuery
-	CountPITQueryForTest            = countPITQuery
 	CountByStateCurrentQueryForTest = countByStateCurrentQuery
-	PITMetaBaseQueryForTest         = pitMetaBaseQueryTemplate
 	PITLivenessFilterForTest        = pitLivenessFilter
+)
+
+var (
+	CountPITQueryForTest    = countPITQuery
+	PITMetaBaseQueryForTest = pitMetaBaseQuery()
 )
 
 func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }

@@ -551,7 +551,7 @@ func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExp
 	if pit {
 		base := pitBaseQueryTemplate
 		if noAggregates && !docColumnRE.MatchString(strings.Join(groupExprs, " ")) && !docColumnRE.MatchString(where) {
-			base = pitMetaBaseQueryTemplate
+			base = pitMetaBaseQuery()
 		}
 		if where != "" {
 			base += " AND (" + shiftPlaceholders(where, baseArgs) + ")"

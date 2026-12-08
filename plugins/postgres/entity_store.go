@@ -1143,15 +1143,14 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 // instant. Both are metadata-only: they name no document column
 // (metadata_only_sql_test.go). $1 tenant, $2 model name, $3 model version,
 // and for the instant form $4 the instant.
-const (
-	countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
-	countPITQuery     = `SELECT count(*) FROM (` + pitMetaBaseQueryTemplate + `) pit`
-)
+const countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+
+var countPITQuery = `SELECT count(*) FROM (` + pitMetaBaseQuery() + `) pit`
 
 // countByStatePITQuery is CountByState's instant SQL, over the point-in-time
 // base, with or without a state filter ($5, text[]). Metadata-only.
 func countByStatePITQuery(filtered bool) string {
-	q := `SELECT state, COUNT(*) FROM (` + pitMetaBaseQueryTemplate + `) pit`
+	q := `SELECT state, COUNT(*) FROM (` + pitMetaBaseQuery() + `) pit`
 	if filtered {
 		q += ` WHERE state = ANY($5)`
 	}
