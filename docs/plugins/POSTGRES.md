@@ -705,7 +705,10 @@ returned an error is closed instead of going back to the pool.
   `database migration state is dirty at version 19`. The operator repairs the
   row, sets the recorded version back to 18 with the dirty flag cleared, and
   runs the migration again (`cyoda help cli migrate`). The index is a plain
-  `CREATE INDEX` for the reason given for `000013`. The down migration writes
+  `CREATE INDEX` for the reason given for `000013`. The migration analyzes both
+  tables when it is done. The rewrite leaves a dead version of every row,
+  which autovacuum reclaims; a `VACUUM` of both tables after the migration
+  makes that space reusable at once. The down migration writes
   the `_meta` block back; it does not restore the data of a deleted version.
   It refuses a database that holds a document with a top-level `_meta` data
   field: the data and schema are then unchanged, and the version is left

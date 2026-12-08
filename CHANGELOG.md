@@ -71,8 +71,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 - **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
   migration `000019` and SQLite migration `000015` move each entity's state,
-  transition, change type, attribution and transaction id out of the stored
-  document into columns, and convert existing rows in place. The entity
+  transition, change type, attribution and transaction id into columns, out
+  of the stored document (PostgreSQL) or the `meta` BLOB (SQLite), and
+  convert existing rows in place. The entity
   tables are unavailable while they convert. A row the migration cannot
   convert makes it fail: on PostgreSQL a document that is not a JSON object
   or has no `_meta` block; on SQLite a `meta` that is NULL or not valid JSON,
