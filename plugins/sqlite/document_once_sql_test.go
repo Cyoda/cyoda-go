@@ -138,6 +138,8 @@ func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
 		{"data sort key, bounded", []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}}, 11},
 		{"data sort key, unbounded", []spi.OrderSpec{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText}}, -1},
 		{"metadata sort key, unbounded", []spi.OrderSpec{{Path: "creationDate", Source: spi.SourceMeta, Kind: spi.OrderTemporal}}, -1},
+		{"entity_id then a data sort key", []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta}, {Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric}}, 11},
+		{"data field named id", []spi.OrderSpec{{Path: "id", Source: spi.SourceData}}, 11},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, args, err := s.currentRowsQuery(opts, plan, tc.order, tc.limit)
