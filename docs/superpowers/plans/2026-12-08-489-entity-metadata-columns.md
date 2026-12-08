@@ -47,6 +47,7 @@ Rules:
 - A T3 failure that is not in the touched area is checked against the release base before it is called pre-existing.
 - Task reviewers do not run suites; they may run a T0 test to settle a specific doubt.
 - Do not re-run a tier that already passed on the same code.
+- A `-run` selector that matches nothing prints `ok … [no tests to run]`. On every T0/T2 run, confirm the named test ran: add `-v` to a single-test run, or check the log for `--- PASS: <name>` / `--- FAIL: <name>`.
 
 ## Review Focus
 
