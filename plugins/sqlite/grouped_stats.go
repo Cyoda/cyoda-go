@@ -116,16 +116,10 @@ func (s *entityStore) Iterate(
 			return nil, fmt.Errorf("Iterate: %w", err)
 		}
 	} else {
-		baseQuery, baseArgs = s.searchCurrentStateBase(searchOpts)
-		if plan.where != "" {
-			baseQuery += " AND (" + plan.where + ")"
-			baseArgs = append(baseArgs, plan.args...)
-		}
-		orderBy, err := orderByClause(opts.OrderBy, "")
+		baseQuery, baseArgs, err = s.currentRowsQuery(searchOpts, plan, opts.OrderBy, -1)
 		if err != nil {
 			return nil, fmt.Errorf("Iterate: %w", err)
 		}
-		baseQuery += orderBy
 	}
 
 	// Non-tx iteration streams from the dedicated reader connection (readDB),

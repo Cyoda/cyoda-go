@@ -35,9 +35,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	}
 	bases := []base{
 		{"current", func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
-			q, args := s.searchCurrentStateBase(opts)
-			orderBy, err := orderByClause(order, "")
-			return q + " AND (" + plan.where + ")" + orderBy, append(args, plan.args...), err
+			return s.currentRowsQuery(opts, plan, order, -1)
 		}, nil},
 		{"version", func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
 			return s.snapshotRowsQuery(opts, timeToMicro(at), plan, order, -1, 0)

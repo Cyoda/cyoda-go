@@ -65,10 +65,9 @@ func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID sp
 	if err != nil {
 		return nil, err
 	}
-	baseQuery, baseArgs := s.searchCurrentStateBase(spi.SearchOptions{ModelName: modelName, ModelVersion: modelVersion})
-	if plan.where != "" {
-		baseQuery += " AND (" + plan.where + ")"
-		baseArgs = append(baseArgs, plan.args...)
+	baseQuery, baseArgs, err := s.currentRowsQuery(spi.SearchOptions{ModelName: modelName, ModelVersion: modelVersion}, plan, nil, -1)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, baseQuery, baseArgs...)
 	if err != nil {

@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -83,56 +84,133 @@ func TestSnapshotRowsQuery_OrdersKeysThenReadsData(t *testing.T) {
 			if err != nil {
 				t.Fatalf("snapshotRowsQuery: %v", err)
 			}
-			from := regexp.MustCompile(`FROM\s*\(`).FindStringIndex(q)
-			if from == nil {
-				t.Fatalf("no FROM subquery:\n%s", q)
-			}
-			projection := q[:from[0]]
-			depth, end := 0, -1
-			for i := from[1] - 1; i < len(q); i++ {
-				if q[i] == '(' {
-					depth++
-				} else if q[i] == ')' {
-					depth--
-					if depth == 0 {
-						end = i
-						break
-					}
-				}
-			}
-			if end < 0 {
-				t.Fatalf("unbalanced subquery:\n%s", q)
-			}
-			subquery, outer := q[from[1]:end], q[end+1:]
-
-			if strings.Count(q, "json(") != 1 || !strings.Contains(projection, "json(") {
-				t.Errorf("json() must appear once, in the outer projection:\n%s", q)
-			}
-			if !strings.Contains(subquery, "ORDER BY") || !strings.Contains(subquery, "LIMIT ? OFFSET ?") {
-				t.Errorf("the filter, ORDER BY and LIMIT/OFFSET must run in the subquery:\n%s", q)
-			}
-			if strings.Contains(outer, "json_extract") || strings.Contains(outer, "WHERE") {
-				t.Errorf("the outer query must neither filter nor evaluate a data expression:\n%s", q)
-			}
-
-			rows, err := f.db.Query("EXPLAIN QUERY PLAN "+q, args...)
-			if err != nil {
-				t.Fatalf("explain: %v\n%s", err, q)
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var id, parent, notUsed int
-				var detail string
-				if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
-					t.Fatalf("scan plan: %v", err)
-				}
-				if parent == 0 && strings.HasPrefix(detail, "USE TEMP B-TREE") {
-					t.Errorf("the outer query sorts (%s): its rows carry the data:\n%s", detail, q)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatalf("plan rows: %v", err)
-			}
+			assertLateRows(t, f.db, q, args)
 		})
 	}
+}
+
+// TestCurrentRowsQuery_SortedRowsReadDataLate pins the current-state full-row
+// statement. In entity_id order (the default) the model index serves the
+// order: the statement reads each row's data once, for output, and sorts
+// nothing. With any requested sort key the order is not index-served, so the
+// statement is late-materialised as snapshotRowsQuery's is: a subquery filters,
+// sorts and bounds over the metadata columns and the sort keys, and the outer
+// query reads and renders the data of the chosen rows only.
+func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
+	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "current.db"))
+	if err != nil {
+		t.Fatalf("NewStoreFactoryForTest: %v", err)
+	}
+	defer f.Close()
+	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
+	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("default order reads the data once, unsorted", func(t *testing.T) {
+		q, args, err := s.currentRowsQuery(opts, plan, nil, 11)
+		if err != nil {
+			t.Fatalf("currentRowsQuery: %v", err)
+		}
+		if strings.Count(q, "json(") != 1 || regexp.MustCompile(`FROM\s*\(`).MatchString(q) {
+			t.Errorf("want one statement over entities with json() once:\n%s", q)
+		}
+		for _, r := range queryPlan(t, f.db, q, args) {
+			if strings.HasPrefix(r.detail, "USE TEMP B-TREE") {
+				t.Errorf("default order must be index-served, got %s:\n%s", r.detail, q)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		order []spi.OrderSpec
+		limit int
+	}{
+		{"data sort key, bounded", []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}}, 11},
+		{"data sort key, unbounded", []spi.OrderSpec{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText}}, -1},
+		{"metadata sort key, unbounded", []spi.OrderSpec{{Path: "creationDate", Source: spi.SourceMeta, Kind: spi.OrderTemporal}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, args, err := s.currentRowsQuery(opts, plan, tc.order, tc.limit)
+			if err != nil {
+				t.Fatalf("currentRowsQuery: %v", err)
+			}
+			assertLateRows(t, f.db, q, args)
+		})
+	}
+}
+
+// assertLateRows asserts a full-row statement is late-materialised: json()
+// once, in the outer projection; the filter, ORDER BY and LIMIT/OFFSET in the
+// FROM subquery; no filter or data expression in the outer query; and no sort
+// at the outer level (the outer ORDER BY is served by the subquery's order).
+func assertLateRows(t *testing.T, db *sql.DB, q string, args []any) {
+	t.Helper()
+	from := regexp.MustCompile(`FROM\s*\(`).FindStringIndex(q)
+	if from == nil {
+		t.Fatalf("no FROM subquery:\n%s", q)
+	}
+	projection := q[:from[0]]
+	depth, end := 0, -1
+	for i := from[1] - 1; i < len(q); i++ {
+		if q[i] == '(' {
+			depth++
+		} else if q[i] == ')' {
+			depth--
+			if depth == 0 {
+				end = i
+				break
+			}
+		}
+	}
+	if end < 0 {
+		t.Fatalf("unbalanced subquery:\n%s", q)
+	}
+	subquery, outer := q[from[1]:end], q[end+1:]
+
+	if strings.Count(q, "json(") != 1 || !strings.Contains(projection, "json(") {
+		t.Errorf("json() must appear once, in the outer projection:\n%s", q)
+	}
+	if !strings.Contains(subquery, "ORDER BY") || !strings.Contains(subquery, "LIMIT ? OFFSET ?") {
+		t.Errorf("the filter, ORDER BY and LIMIT/OFFSET must run in the subquery:\n%s", q)
+	}
+	if strings.Contains(outer, "json_extract") || strings.Contains(outer, "WHERE") {
+		t.Errorf("the outer query must neither filter nor evaluate a data expression:\n%s", q)
+	}
+	for _, r := range queryPlan(t, db, q, args) {
+		if r.parent == 0 && strings.HasPrefix(r.detail, "USE TEMP B-TREE") {
+			t.Errorf("the outer query sorts (%s): its rows carry the data:\n%s", r.detail, q)
+		}
+	}
+}
+
+// planRow is one row of EXPLAIN QUERY PLAN: its parent and its detail.
+type planRow struct {
+	parent int
+	detail string
+}
+
+// queryPlan returns q's query plan.
+func queryPlan(t *testing.T, db *sql.DB, q string, args []any) []planRow {
+	t.Helper()
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+	if err != nil {
+		t.Fatalf("explain: %v\n%s", err, q)
+	}
+	defer rows.Close()
+	var out []planRow
+	for rows.Next() {
+		var id, notUsed int
+		var r planRow
+		if err := rows.Scan(&id, &r.parent, &notUsed, &r.detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("plan rows: %v", err)
+	}
+	return out
 }

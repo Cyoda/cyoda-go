@@ -87,19 +87,9 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 			return nil, fmt.Errorf("Search: %w", err)
 		}
 	} else {
-		baseQuery, baseArgs = s.searchCurrentStateBase(opts)
-		if plan.where != "" {
-			baseQuery += " AND (" + plan.where + ")"
-			baseArgs = append(baseArgs, plan.args...)
-		}
-		orderBy, err := orderByClause(opts.OrderBy, "")
+		baseQuery, baseArgs, err = s.currentRowsQuery(opts, plan, opts.OrderBy, limit)
 		if err != nil {
 			return nil, fmt.Errorf("Search: %w", err)
-		}
-		baseQuery += orderBy
-		if limit > 0 {
-			baseQuery += " LIMIT ?"
-			baseArgs = append(baseArgs, limit)
 		}
 	}
 
@@ -156,14 +146,39 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 	return results, nil
 }
 
-// searchCurrentStateBase returns the base SQL for current-state search.
-// Rows scan via scanEntity.
-func (s *entityStore) searchCurrentStateBase(opts spi.SearchOptions) (string, []any) {
-	query := `SELECT ` + entityColumnList + `
-	          FROM entities
-	          WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`
-	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
-	return query, args
+// currentRowsQuery returns the statement selecting full rows (scanEntity's
+// shape) of the current version of each live entity of the model that plan's
+// WHERE admits, ordered by order (orderByClause's order), at most limit of
+// them (-1: no bound). Current-state Search and Iterate run it.
+//
+// In entity_id order (no order given) idx_entities_model_id serves the order,
+// nothing is sorted and each row's data is read once, for output. Any sort key
+// needs a sort, so the statement is late-materialised (lateRowsQuery).
+func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, order []spi.OrderSpec, limit int) (string, []any, error) {
+	base := func(projection string) (string, []any) {
+		return `SELECT ` + projection + `
+		        FROM entities
+		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`,
+			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
+	}
+	if len(order) > 0 {
+		return lateRowsQuery(base, "", "rowid", "entities", plan, order, limit, 0)
+	}
+	query, args := base(entityColumnList)
+	if plan.where != "" {
+		query += " AND (" + plan.where + ")"
+		args = append(args, plan.args...)
+	}
+	orderBy, err := orderByClause(nil, "")
+	if err != nil {
+		return "", nil, err
+	}
+	query += orderBy
+	if limit >= 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return query, args, nil
 }
 
 // snapshotBase selects projection from the latest non-deleted version of
@@ -190,22 +205,40 @@ func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.S
 // snapshotMicro that plan's WHERE admits, ordered by order (orderByClause's
 // order), at most limit of them (-1: no bound) after skipping offset. Every
 // point-in-time and in-transaction full-row read runs it, so they all agree
-// with getSnapshot.
-//
-// The data is read late. A subquery k applies the filter, the ORDER BY and
-// the LIMIT/OFFSET over the metadata columns, each sort key (ok_N) and the
-// version's rowid; the outer query fetches the data of k's rows by rowid and
-// renders it as JSON text. A sort therefore orders keys, not documents, and a
-// page reads the data of its own rows only. The outer ORDER BY repeats k's
-// order over k's columns: SQLite takes it from the subquery and does not sort
-// again. The subquery always has a LIMIT (-1 when unbounded), which keeps
-// SQLite from flattening it into the outer query.
+// with getSnapshot. No index serves the order of the latest-version join, so
+// the statement is always late-materialised (lateRowsQuery).
 func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro int64, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
-	keys, err := orderKeys(order, "ev")
+	base := func(projection string) (string, []any) {
+		return s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)
+	}
+	return lateRowsQuery(base, "ev", "ev.rid", "entity_versions", plan, order, limit, offset)
+}
+
+// lateRowsQuery returns a full-row statement whose data is read late. A
+// subquery k applies plan's filter, the ORDER BY and the LIMIT/OFFSET over the
+// metadata columns, each sort key (ok_N) and the row's rowid in table; the
+// outer query fetches the data of k's rows by rowid and renders it as JSON
+// text. A sort therefore orders keys, not documents, and a page reads the data
+// of its own rows only. A row whose data a filter or sort key also reads has
+// it read twice: once in k, once for output.
+//
+// base(projection) selects projection from the candidate rows, with a WHERE
+// the filter is appended to; its columns carry the entities column names
+// (qualified by prefix when prefix is not empty), and ridExpr names the row's
+// rowid in table. The outer ORDER BY repeats k's order over k's columns:
+// SQLite takes it from the subquery and does not sort again. The subquery
+// always has a LIMIT (-1 when unbounded), which keeps SQLite from flattening
+// it into the outer query; CROSS JOIN keeps k the outer loop.
+func lateRowsQuery(base func(projection string) (string, []any), prefix, ridExpr, table string, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
+	keys, err := orderKeys(order, prefix)
 	if err != nil {
 		return "", nil, err
 	}
-	projection := qualifiedColumns("ev", entityMetaColumns) + ", ev.rid AS rid"
+	columns := entityMetaColumns
+	if prefix != "" {
+		columns = qualifiedColumns(prefix, entityMetaColumns)
+	}
+	projection := columns + ", " + ridExpr + " AS rid"
 	innerOrder := make([]string, len(keys))
 	outerOrder := make([]string, len(keys))
 	for i, k := range keys {
@@ -213,7 +246,7 @@ func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro in
 		innerOrder[i] = k.expr + k.suffix
 		outerOrder[i] = fmt.Sprintf("k.ok_%d%s", i, k.suffix)
 	}
-	query, args := s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)
+	query, args := base(projection)
 	if plan.where != "" {
 		query += " AND (" + plan.where + ")"
 		args = append(args, plan.args...)
@@ -222,7 +255,7 @@ func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro in
 	args = append(args, limit, offset)
 	query = `SELECT ` + qualifiedColumns("k", entityMetaColumns) + `, json(d.data) AS data
 	         FROM (` + query + `) k
-	         CROSS JOIN entity_versions d ON d.rowid = k.rid
+	         CROSS JOIN ` + table + ` d ON d.rowid = k.rid
 	         ORDER BY ` + strings.Join(outerOrder, ", ")
 	return query, args, nil
 }
