@@ -58,6 +58,10 @@ ALTER TABLE entity_versions
   ADD COLUMN change_executor_kind TEXT,
   ALTER COLUMN doc DROP NOT NULL;
 
+-- The old state index reads the "_meta" block; drop it before the rewrite so
+-- the UPDATE does not maintain it for every row.
+DROP INDEX IF EXISTS entities_state_idx;
+
 -- A key the block left out becomes '': version 18 omitted the attribution
 -- kind and executor when they were empty.
 --
@@ -119,7 +123,7 @@ ALTER TABLE entity_versions
   ALTER COLUMN change_executor_id   SET NOT NULL,
   ALTER COLUMN change_executor_kind SET NOT NULL;
 
--- The state index moves from the document expression to the column.
+-- The state index is on the column (the old one is dropped above).
 --
 -- Not CONCURRENTLY: golang-migrate holds one session-level advisory lock for a
 -- migrator's whole Up() run, and CONCURRENTLY's build waits for every other
@@ -129,7 +133,6 @@ ALTER TABLE entity_versions
 -- implicit transaction, in which CONCURRENTLY cannot run. The ALTER TABLEs
 -- above already hold ACCESS EXCLUSIVE on entities until the file commits,
 -- across the rewrite of every row, so the build adds no new lock period.
-DROP INDEX IF EXISTS entities_state_idx;
 CREATE INDEX entities_state_idx
     ON entities (tenant_id, model_name, model_version, state)
     WHERE NOT deleted;
