@@ -15,9 +15,14 @@
 -- WITHOUT ROWID is made for.
 --
 -- Each table is rebuilt (create the new table, copy, drop the old one,
--- rename, recreate its indexes) with its columns in the same order, the same
--- primary key, every index it had (000001, 000008) and STRICT. No table has a
--- foreign key to these tables, and none has a trigger or a view.
+-- rename, recreate its indexes) with the same columns, the same primary key,
+-- every index it had (000001, 000008) and STRICT. The BLOB columns come after
+-- every other column, the one expected to be largest last: a reader of a
+-- column stored after a large BLOB walks the BLOB's overflow pages to reach
+-- it. Only search_jobs had a column after a BLOB; its condition and
+-- search_opts move to the end. Every statement names its columns, so the
+-- order changes no statement. No table has a foreign key to these tables,
+-- and none has a trigger or a view.
 --
 -- Explicit BEGIN/COMMIT: the rebuild is several statements and must not be
 -- left half done (see migrate.go's NoTxWrap doc).
@@ -88,15 +93,15 @@ CREATE INDEX idx_sm_events_tx
 CREATE INDEX idx_sm_events_tenant_tx
     ON sm_audit_events (tenant_id, transaction_id);
 
+-- The client's condition, of any size, is the last column; the small
+-- search options come before it.
 CREATE TABLE search_jobs_v16 (
     tenant_id      TEXT    NOT NULL,
     job_id         TEXT    NOT NULL,
     status         TEXT    NOT NULL DEFAULT 'RUNNING',
     model_name     TEXT    NOT NULL,
     model_version  TEXT    NOT NULL,
-    condition      BLOB,
     point_in_time  INTEGER NOT NULL,
-    search_opts    BLOB,
     result_count   INTEGER NOT NULL DEFAULT 0,
     error          TEXT    NOT NULL DEFAULT '',
     create_time    INTEGER NOT NULL,
@@ -106,16 +111,18 @@ CREATE TABLE search_jobs_v16 (
     epoch          INTEGER NOT NULL DEFAULT 1,
     released       INTEGER NOT NULL DEFAULT 0,
     stale_claims   INTEGER NOT NULL DEFAULT 0,
+    search_opts    BLOB,
+    condition      BLOB,
     PRIMARY KEY (tenant_id, job_id)
 ) STRICT;
 
 INSERT INTO search_jobs_v16
-    (tenant_id, job_id, status, model_name, model_version, condition,
-     point_in_time, search_opts, result_count, error, create_time, finish_time,
-     calc_time_ms, heartbeat_time, epoch, released, stale_claims)
-SELECT tenant_id, job_id, status, model_name, model_version, condition,
-       point_in_time, search_opts, result_count, error, create_time, finish_time,
-       calc_time_ms, heartbeat_time, epoch, released, stale_claims
+    (tenant_id, job_id, status, model_name, model_version, point_in_time,
+     result_count, error, create_time, finish_time, calc_time_ms,
+     heartbeat_time, epoch, released, stale_claims, search_opts, condition)
+SELECT tenant_id, job_id, status, model_name, model_version, point_in_time,
+       result_count, error, create_time, finish_time, calc_time_ms,
+       heartbeat_time, epoch, released, stale_claims, search_opts, condition
 FROM search_jobs;
 
 DROP TABLE search_jobs;
