@@ -22,11 +22,31 @@
 - PostgreSQL `Data` bytes returned to callers are byte-identical to today's for the same stored document.
 - No issue numbers in code, comments, errors, help or OpenAPI (PR body and commits only).
 - Business time only from the injected clock; this change adds no time reads.
-- Verification: `make test` while iterating; CI green on the PR head is "done". Never `make test-full` / `make race` locally. Never `-count=1`. Never `go test -short ./...`.
+- Verification follows the Test-running policy below. CI green on the PR head is "done". Never `make test-full` / `make race` locally. Never `go test -short ./...`.
 
 **Settled by research (spec §5.1, §5.4 left these to the builder):**
 - No metadata field can be empty through the API: a workflow must have an initial state (`internal/domain/workflow/validate.go:559`); every save carries a transition name, `loopback` when the request names none (`cmd/cyoda/help/content/crud.md:734`); API writes always run in a transaction. So no empty-value SQL rules and no empty-value conformance case are written (API guarantees, not storage guards).
 - Meta names that reach the plugins are the SPI's six: `id`, `state`, `creationDate`, `lastUpdateTime`, `transitionForLatestSave`, `transactionId` (`lifecycleToFilter`, `internal/domain/search/orderresolve.go:32`, default order `service.go:1475`). Storage aliases in `directMetaColumns` / `metaBlobKey` stay only if Task 4/6 Step 1's grep finds a caller.
+
+## Test-running policy
+
+Full suites are slow (`make test` about 2 min with Docker; plugin modules several minutes each; `internal/e2e` about 10 min; the perf harness up to an hour per tier). Run the narrowest tier that answers the step's question; climb a tier only at the points named below.
+
+| Tier | Command | When |
+|---|---|---|
+| T0 — one test | `go test ./plugins/<p> -run '^TestName$'` (or `-run 'TestConformance/.*/<Case>'` for a spitest case) | every RED and GREEN step |
+| T1 — one plugin module | `cd plugins/<p> && go test ./... > <scratchpad>/<task>-t1.log 2>&1` | once at the end of a task that changes that plugin, before its last commit |
+| T2 — named parity scenarios, one backend | `go test -count=1 ./e2e/parity/<backend> -run '^TestParity$/^(Name1\|Name2)$'` | when a task changes behaviour a parity scenario covers; list per task below. `-count=1` only here: the parity fixture builds the server outside the test cache |
+| T3 — `make test` | `make test > <scratchpad>/<task>-t3.log 2>&1` | only three times: end of Task 4, end of Task 6, and Task 10 before the PR |
+| T4 — CI | push to the PR | full suite incl. `internal/e2e`, plugins, race; never locally |
+| `internal/e2e` | `go test -timeout 30m ./internal/e2e -run '^(TestA\|TestB)$'` | only the tests a task edits, once, in that task |
+
+Rules:
+- Logs of T1/T3 runs go to a file in the scratchpad; read the failures from the file, never `| tail`.
+- Never run two T1/T3 runs at the same time on this machine (Docker load causes start-up flakes), and never edit a worktree while a run reads it. Streams B and C serialise their T3 runs.
+- A T3 failure that is not in the touched area is checked against the release base before it is called pre-existing.
+- Task reviewers do not run suites; they may run a T0 test to settle a specific doubt.
+- Do not re-run a tier that already passed on the same code.
 
 ## Review Focus
 
@@ -66,7 +86,7 @@ Follow `MAINTAINING.md` in that repo. Mid-milestone: no tag. Local development i
   - `GetVersionByTransaction(id, txID)` → `Entity.Data` equal to the saved data.
 - [ ] **Step 2: Write `testEntityGetAsAtAfterDelete`** — register as `"GetAsAt/AfterDelete"`. Two subtests: `NonTx` (save, record `t1 = now`, delete outside a transaction, `t2 = now`) and `InTx` (save and delete each in its own transaction). Assert `GetAsAt(t1)` returns the entity and `GetAsAt(t2)` returns an error that `errors.Is(err, spi.ErrNotFound)`.
 - [ ] **Step 3: Run the SPI module's own build** — `go vet ./...` in the SPI repo. (spitest does not run inside the SPI repo.)
-- [ ] **Step 4: Run against cyoda-go with the local `go.work` use line** — in the cyoda-go worktree: `go test ./plugins/sqlite/... -run 'Conformance/Entity/GetAsAt/AfterDelete'` → FAIL (returns an entity); `go test ./plugins/postgres/... -run 'Conformance/Entity/DataFieldNamedMetaRoundTrips'` → FAIL (`_meta` missing). Memory passes both. Use the plugin's actual conformance test name (`grep -n "spitest.Run" plugins/*/`*_test.go`).
+- [ ] **Step 4: Run against cyoda-go with the local `go.work` use line (T0 only)** — `go test ./plugins/sqlite -run 'TestConformance/.*/GetAsAt/AfterDelete'` → FAIL (returns an entity); `go test ./plugins/postgres -run 'TestConformance/.*/DataFieldNamedMetaRoundTrips'` → FAIL (`_meta` missing); both cases on `./plugins/memory` → PASS. Do not run the whole conformance suite here.
 - [ ] **Step 5: Commit in the SPI repo, push the branch, open a PR into `main`** (title only plus a short body; attribution footer). Do not merge yet: it merges with the cyoda-go PR (Task 10).
 
 ---
@@ -91,7 +111,7 @@ Follow `MAINTAINING.md` in that repo. Mid-milestone: no tag. Local development i
 - [ ] **Step 3: `RunSearchLifecycleBesideDataMetaFields`** — model declaring `_meta.creationDate` (string) and `_meta.transitionForLatestSave` (string); create one entity with data values `"1999-01-01T00:00:00Z"` and `"not-a-transition"`. Assert lifecycle condition `transitionForLatestSave EQUALS "loopback"` finds it; `creationDate GREATER_THAN` (an instant just before creation) finds it; lifecycle `transitionForLatestSave EQUALS "not-a-transition"` finds nothing.
 - [ ] **Step 4: `RunGetEntityAtAfterDelete`** — create, `t1 := LatestChangeTime`, delete, `t2 := LatestChangeTime` of the delete (or `now` after it). Assert `GetEntityAt(t1)` is the entity; `GetEntityAtRaw(t2)` status `404` and error code `ENTITY_NOT_FOUND`.
 - [ ] **Step 5: Register the four in `registry.go`, update the count to 282.**
-- [ ] **Step 6: Run** `make test` — expected: the parity tier shows Step 1 and Step 2 failing on postgres only, Step 4 failing on sqlite only, Step 3 passing on all three in-tree backends. Record the failing list; any other failure is a defect in the scenario.
+- [ ] **Step 6: Run T2 for the four new scenarios** on `memory`, `sqlite` and `postgres` (`-run '^TestParity$/^(EntityDataFieldNamedMetaRoundTrips|SearchDataPathUnderMeta|SearchLifecycleBesideDataMetaFields|GetEntityAtAfterDelete)$'`). Expected: Steps 1–2 fail on postgres only, Step 4 fails on sqlite only, Step 3 passes everywhere; any other failure is a defect in the scenario. Run `go test ./e2e/parity -run '^TestParityScenario'` (T0) for the count and name uniqueness. No `make test` here.
 - [ ] **Step 7: Commit** (`test(parity): _meta data field, data paths under _meta, as-at read after delete`).
 
 ---
@@ -139,8 +159,9 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 - [ ] **Step 8: Switch writers** — save: one upsert that sets `doc` and every metadata column (`change_type` `'CREATED'` in `VALUES`, `'UPDATED'` in `DO UPDATE`; returns `version, (xmax = 0)`); delete `UPDATE entities SET version, deleted = true, change_type = 'DELETED', transition = '', state, transaction_id, change_user*, change_executor*, last_modified` with no `doc` read or write, tombstone `INSERT … doc = NULL`; both pending-replacement statements name every column. Delete the second `UPDATE entities SET doc`. Run Step 7 → PASS.
 - [ ] **Step 9: Switch readers** — every reader builds `spi.EntityMeta` from columns via `scanEntity` / the version equivalent; `GetAsAt` and the PIT base filter `change_type <> 'DELETED'`; `getVersionByTransactionQuery` uses `change_type <> 'DELETED'`; `compareTxID` reads `entities.transaction_id`; `GetVersionMetadata` reads columns; `CountByState` uses `state` without `COALESCE`; grouped stats `GroupExprState` → `state`; `fieldExpr` / `orderByFieldExpr` use `metaFieldColumn`. Keep `orderByFieldExpr`'s existing `NULLIF(…, '') COLLATE "C"` wrapping for text keys.
 - [ ] **Step 10: Rewrite the PostgreSQL tests** that plant or read `_meta` (spec §7 list) and the two `internal/e2e` files; update planner SQL expectations in `query_planner_test.go`; `cyoda_try_float8_test.go` `TestEntitiesStateIdx` asserts the new index definition; `grouped_stats_test.go:885-945` asserts the new index is used by a `state = $1` count.
-- [ ] **Step 11: Run** `go test ./plugins/postgres/...` (from `plugins/postgres`), then `make test`, then explicitly `go test ./plugins/postgres/... -run TestRunMigrateWithDSN_ConcurrentWithNodeBoot`. Expected: all PASS; Task 1's `DataFieldNamedMetaRoundTrips` and Task 2's Steps 1–2 now PASS on postgres; Task 3 PASS.
-- [ ] **Step 12: Exit check** — `grep -rn "_meta" plugins/postgres --include=*.go | grep -v _test.go` → empty. Commit (`feat(postgres): entity metadata in columns, document holds domain data only`).
+- [ ] **Step 11: Iterate with T0 and T2.** While fixing Steps 9–10, run single tests (T0) and the postgres parity scenarios most exposed to this change (T2, `./e2e/parity/postgres`): the four from Task 2, `SearchLifecycleCondition`, `SearchStringMetaVocabulary`, `SearchSortMetaState`, `SearchSortMetaCreationDate`, `SearchTemporalCreationDate`, `SearchTemporalLastUpdateTime`, `GroupedStats_CountByState`, `GroupedStats_PointInTime`, `TemporalPointInTimeRetrieval`, `TemporalGetAsAtPopulatesFullMeta`, `PITDeletedSinceInstant`, `PITCreatedAfterInstant`, `SearchPointInTime`, `HistoryTransitionPerVersion`, `HistoryReadsChangesMetadataAndTransactionLookup`, `AttributionTombstoneUniformity`, `AttributionExecutorRoundTrip`, `EntityEmptyDocumentRoundTrips`, `EntityDeleteAllPointInTime`.
+- [ ] **Step 12: Task-end verification, once each:** T1 for `plugins/postgres` (includes the full conformance suite and `TestRunMigrateWithDSN_ConcurrentWithNodeBoot`); the edited `internal/e2e` tests by name; then T3. Expected: all PASS; Task 1's `DataFieldNamedMetaRoundTrips`, Task 2's Steps 1–2 and Task 3 PASS on postgres.
+- [ ] **Step 13: Exit check** — `grep -rn "_meta" plugins/postgres --include=*.go | grep -v _test.go` → empty. Commit (`feat(postgres): entity metadata in columns, document holds domain data only`).
 
 ---
 
@@ -155,7 +176,7 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 - Produces: `func pitMetaBaseQuery(...) string` beside the existing PIT base, projecting the same columns minus `doc`.
 
 - [ ] **Step 1: Write `TestMetadataOnlyStatements_ReferenceNoDocument`** — for each statement builder (Count current + asAt, CountByState current + asAt, grouped stats by state only current + PIT, `compareTxID`, `GetVersionMetadata`, the PIT liveness filter), assert the generated SQL contains no `doc` identifier (word-boundary match). Run → FAIL for the asAt variants and PIT grouping.
-- [ ] **Step 2: Implement `pitMetaBaseQuery`** and route the metadata-only statements to it. Run → PASS. `pit_plan_test.go` and `entity_page_plan_test.go` still PASS.
+- [ ] **Step 2: Implement `pitMetaBaseQuery`** and route the metadata-only statements to it. T0: Step 1, `pit_plan_test.go`, `entity_page_plan_test.go` → PASS. T2 on postgres: `GroupedStats_PointInTime`, `ConsistencyTime_StatsHonourPointInTime`, `EntityDeleteAllPointInTime`, `PITDeletedSinceInstant`. T1 `plugins/postgres` once. No T3 (Task 10 covers it).
 - [ ] **Step 3: Commit** (`perf(postgres): metadata-only statements read no document`).
 
 ---
@@ -170,7 +191,7 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 **Interfaces:**
 - Produces (in `entity_columns.go`): `type metaColumns struct` with the same fields as PostgreSQL's; `func metaColumnsOf(m spi.EntityMeta) metaColumns`; scan helpers for the current-state and version column lists; a meta-name→column table per base (`entities` and `entity_versions`: `submit_time` for `updated_at`, `user_id` for `change_user`) or a version base that projects the `entities` names — implementer's choice; `TestMetaFieldColumns_EveryNameEveryBase` pins it.
 
-- [ ] **Step 1: Fix the as-at read on the current layout first** — Task 1's `GetAsAt/AfterDelete` and Task 2's `RunGetEntityAtAfterDelete` are RED on SQLite. In `GetAsAt` select `ev.change_type` and decide deletion from it. Run both → PASS. Commit (`fix(sqlite): an as-at read after a delete is not-found`).
+- [ ] **Step 1: Fix the as-at read on the current layout first** — Task 1's `GetAsAt/AfterDelete` and Task 2's `RunGetEntityAtAfterDelete` are RED on SQLite. In `GetAsAt` select `ev.change_type` and decide deletion from it. T0 for the conformance case, T2 on sqlite for `GetEntityAtAfterDelete` → PASS. Commit (`fix(sqlite): an as-at read after a delete is not-found`).
 - [ ] **Step 2: Alias grep** as Task 4 Step 1, for `plugins/sqlite` (`directMetaColumns`, `metaBlobKey`, `post_filter.go`).
 - [ ] **Step 3: Write `TestMigration15_ConvertsExistingRows`** (helpers `migrateTo`, `openMigrationDB`): at 14 seed a live entity; an entity saved twice; an ordinary delete (entities row keeps the last save's BLOB); a same-transaction create→delete (version-1 tombstone, `txmanager.go:486-522`); a delete → re-create. At 15 assert: every new column from the BLOB (`omitempty` keys → `''`); deleted entities rows take `change_type='DELETED'`, transaction id / user / kind / executor of their latest tombstone, `transition=''`, `state` from their BLOB; tombstones take `state` and `created_at` from the version before them, or from the `entities` row for a version-1 tombstone; `meta` column gone; both `*_readable` views exist without `meta`; state index exists.
 - [ ] **Step 4: Write `TestMigration15_RefusesNullMeta`** — a row with `meta IS NULL` → migration errors; version still 14; data unchanged. And `TestMigration15_DownRestoresLayout`.
@@ -178,7 +199,7 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 - [ ] **Step 6: Switch writers** (save, delete, commit flush, buffered tombstone): every column named; delete also sets the entities row's `change_type='DELETED'`, `transition=''`, transaction id and attribution; tombstone rows follow Global Constraints.
 - [ ] **Step 7: Switch readers and the planner** — scans read columns (`GetAsAt` keeps Step 1's rule on the column); `CountByState` / `countByStateAsAt` / overlay state projection / grouped state use `state`; `committedTxID` reads `transaction_id`; `fieldExpr` / `orderByFieldExpr` / `validateOrderSpecs` use the new table. Write `TestMetaFieldColumns_EveryNameEveryBase` (planner output for each of the six names on the current-state and the snapshot base compiles and names an existing column — run each generated statement against a migrated DB with `EXPLAIN QUERY PLAN`).
 - [ ] **Step 8: Rewrite SQLite tests** in spec §7; update planner SQL expectations.
-- [ ] **Step 9: Run** `go test ./...` in `plugins/sqlite`, then `make test`. Expected PASS, including Task 1/2 cases on sqlite.
+- [ ] **Step 9: Iterate with T0 and T2** (sqlite: the Task 4 Step 11 scenario list). **Task-end verification, once each:** T1 for `plugins/sqlite`, then T3 (not at the same time as another stream's T3). Expected PASS, including Task 1/2 cases on sqlite.
 - [ ] **Step 10: Exit check** — `grep -rn "json(meta)\|json(ev.meta)\|meta BLOB\|entityMetaDB" plugins/sqlite --include=*.go | grep -v _test.go` → empty. Commit (`feat(sqlite): entity metadata in columns, meta BLOB dropped`).
 
 ---
@@ -189,13 +210,13 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 - Modify (only after Step 3 passes): `plugins/postgres/search_base.go`, `searcher.go`, `query_planner.go`, `grouped_stats.go`, `entity_store.go` (`GetVersionByTransaction`)
 - Create: `plugins/postgres/document_once_sql_test.go`
 
-**Measurement setup:** a scratch local branch `scratch/489-perf` (never pushed) = this branch + `git cherry-pick 33a8e0ea 3dcf55d7 ec3e8273` (the harness, branch `perf/harness`). Fix the harness's `literals()` empty-string defect (`perf/measure_test.go:254-256`) on the scratch branch only. Run: `cd plugins/postgres/perf && go test -tags perf -run '^TestPerf$' -timeout 0 -v .` (README there). Tier M. Full logs to files in the scratchpad.
+**Measurement setup:** a scratch local branch `scratch/489-perf` (never pushed) = this branch + `git cherry-pick 33a8e0ea 3dcf55d7 ec3e8273` (the harness, branch `perf/harness`). Fix the harness's `literals()` empty-string defect (`perf/measure_test.go:254-256`) on the scratch branch only. Run: `cd plugins/postgres/perf && go test -tags perf -run '^TestPerf$' -timeout 0 -v .` (README there), scenario `single`, tier M only, full logs to files in the scratchpad. Generation is the expensive part: generate each layout's dataset once with `CYODA_PERF_KEEP=1` and reuse it; spike iterations use `CYODA_PERF_COLD=0 CYODA_PERF_REPS=3`; only the final before/after comparison uses the defaults (cold, 5 reps).
 
-- [ ] **Step 1 (before Task 4): Baseline** on the release base: count / stats by state, point-in-time reads, field search with two leaves and a data sort key, grouped stats with data group keys and aggregates, default-ordered paging, a selective metadata filter with `LIMIT`. Record pages and timings.
+- [ ] **Step 1: Baseline** — reuse the existing tier-M `single` run on the same base commit (51db79f9): `~/.claude/projects/-Users-paul-go-projects-cyoda-light-cyoda-go/handoff-2026-12-07/perf-baseline/20261207T011025Z-single-m/` (`results.json`, `report.md`). Run a new baseline only for a statement that run did not measure (check the catalog first); then before Task 4 changes PostgreSQL.
 - [ ] **Step 2: Spike the mechanism** on the scratch branch for one statement (field search): project the document once from a subquery PostgreSQL does not flatten, in a form that forces decompression there (candidate `doc || '{}'::jsonb`), with tenant/model/metadata predicates, index-ordered `ORDER BY entity_id` and `LIMIT` kept where they still reject rows before any document is read.
 - [ ] **Step 3: Decide** — PASS if, on tier M, pages per returned row no longer grow with the number of document references, the selective-metadata-filter and paging cases are no slower than Step 1, and `EXPLAIN` shows no sort over decompressed documents where today's plan sorted pointers. **If it does not pass, STOP: report the measurements to Paul and do not continue this task.** Tasks 8–10 proceed without it.
 - [ ] **Step 4: Write `TestDocumentReferencedOnce`** — for search (current + PIT), iterate, grouped stats, `GetVersionByTransaction`: the generated SQL references the document column exactly once below the projection that forces decompression. Run → FAIL.
-- [ ] **Step 5: Apply the mechanism** to those statement builders. Run Step 4 → PASS; `pit_plan_test.go`, `entity_page_plan_test.go` PASS; `make test` PASS.
+- [ ] **Step 5: Apply the mechanism** to those statement builders. T0: Step 4, `pit_plan_test.go`, `entity_page_plan_test.go` → PASS. T2 on postgres: the search, sort, grouped-stats and PIT scenarios of Task 4 Step 11. T1 `plugins/postgres` once. Then one final harness run (defaults) for the after numbers. No T3 (Task 10 covers it).
 - [ ] **Step 6: Commit** (`perf(postgres): each statement reads a row's document once`). Put Step 1 / Step 6 numbers in the scratchpad for the PR body.
 
 ---
@@ -226,6 +247,6 @@ One review unit; intermediate commits inside it may be red, the task's last comm
 
 - [ ] **Step 1: Cassandra issue** — file in `cyoda/cyoda-go-cassandra`: the two defects of spec §6 (prior state from user data via `ExtractMetaState`; lifecycle conditions on `creationDate` / `transitionForLatestSave` planned against data paths `_meta.*`), and that the new spitest / parity cases expose them on the next dependency update. Title only plus that body; no internal ticket ids.
 - [ ] **Step 2: SPI** — merge the Task 1 PR into cyoda-go-spi `main` (`gh api` merge per reference notes). Remove the `go.work` use line. One pin commit: `go get github.com/cyoda/cyoda-go-spi@main`, `go mod tidy`, `make repin-plugins`, tidy again; `COMPATIBILITY.md` row.
-- [ ] **Step 3: Verify** — `make test`, `go vet ./...`, and `go vet ./...` in each `plugins/*`. All PASS.
+- [ ] **Step 3: Verify, once** — after the pin commit: T3 (`make test`), `go vet ./...`, and `go vet ./...` in each `plugins/*`. All PASS. The plugin modules are not re-run here unless the pin changed them since their T1 (it changes only `go.mod`/`go.sum`; CI runs them). Then push and open the PR (Step 5); CI is the full-suite gate. Fix waves after review re-run only T0/T2 for what they touch, plus T1 of a touched plugin; CI re-runs the rest.
 - [ ] **Step 4: Gates on the exact head** — `superpowers:requesting-code-review` with a fresh-context reviewer over the whole branch; fix waves get a new reviewer; then `cyoda-go-security-audit` on the final head (tenant isolation of every rewritten statement: each keeps its `tenant_id` predicate; no interpolated meta path remains).
 - [ ] **Step 5: PR** into `release/v0.10.0` (check the base before `gh pr create`), body: summary, `Closes #489`, migration notes, Task 7/8 numbers, exit-check output, Cassandra issue link. CI green on the PR head is done.
