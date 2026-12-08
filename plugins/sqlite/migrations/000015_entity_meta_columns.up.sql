@@ -124,7 +124,7 @@ SELECT tenant_id, entity_id, model_name, model_version, version,
        change_executor_id, change_executor_kind
 FROM entity_versions;
 
--- Count and statistics by state read this index and no row.
+-- Count by state searches this index.
 CREATE INDEX idx_entities_state
     ON entities (tenant_id, model_name, model_version, state)
     WHERE NOT deleted;

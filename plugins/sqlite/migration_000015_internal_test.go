@@ -58,9 +58,9 @@ func m15JSON(t *testing.T, m m15Meta) string {
 
 // m15Seed holds the version-14 rows m15SeedAt14 writes, for the round trip.
 type m15Seed struct {
-	entityMeta  map[string]m15Meta    // entity id -> entities.meta
-	versionMeta map[[2]any]m15Meta    // (entity id, version) -> entity_versions.meta
-	entityData  map[string]string     // entity id -> entities.data
+	entityMeta  map[string]m15Meta // entity id -> entities.meta
+	versionMeta map[[2]any]m15Meta // (entity id, version) -> entity_versions.meta
+	entityData  map[string]string  // entity id -> entities.data
 	versionData map[[2]any]sql.NullString
 }
 
@@ -147,9 +147,9 @@ func m15SeedAt14(t *testing.T, db *sql.DB) m15Seed {
 // m15EntityCols is the metadata of one entities row at version 15.
 type m15EntityCols struct {
 	State, Transition, ChangeType, ChangeUser, ChangeUserKind, ChangeExecutorID, ChangeExecutorKind, TransactionID string
-	Deleted                                                                                                         bool
-	CreatedAt, UpdatedAt                                                                                            int64
-	Data                                                                                                            string
+	Deleted                                                                                                        bool
+	CreatedAt, UpdatedAt                                                                                           int64
+	Data                                                                                                           string
 }
 
 func m15ReadEntity(t *testing.T, db *sql.DB, id string) m15EntityCols {

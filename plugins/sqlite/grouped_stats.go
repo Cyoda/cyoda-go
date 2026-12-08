@@ -120,11 +120,15 @@ func (s *entityStore) Iterate(
 		baseQuery += " AND (" + plan.where + ")"
 		baseArgs = append(baseArgs, plan.args...)
 	}
+	orderPrefix := ""
 	if pointInTime {
-		baseQuery += orderByClause(opts.OrderBy, "ev")
-	} else {
-		baseQuery += orderByClause(opts.OrderBy, "")
+		orderPrefix = "ev"
 	}
+	orderBy, err := orderByClause(opts.OrderBy, orderPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("Iterate: %w", err)
+	}
+	baseQuery += orderBy
 
 	// Non-tx iteration streams from the dedicated reader connection (readDB),
 	// not the writer db: an Iterate caller may hold rows open across an
@@ -170,15 +174,7 @@ func (it *sqliteIter) Next() bool {
 			it.err = err
 			return false
 		}
-		var (
-			e    *spi.Entity
-			serr error
-		)
-		if it.pointInTime {
-			e, serr = scanVersionEntity(it.rows)
-		} else {
-			e, serr = scanEntityFromRow(it.rows)
-		}
+		e, serr := scanEntity(it.rows)
 		if serr != nil {
 			it.err = serr
 			return false
@@ -292,8 +288,8 @@ func (s *entityStore) GroupedAggregate(
 	// The live read aggregates the current-state table on the writer; an
 	// instant aggregates the latest version of each entity at or before it,
 	// committed only, on the read pool, over searchSnapshotBase. Both expose
-	// the entity_id, data and meta columns the group, aggregate and filter
-	// SQL reference unqualified.
+	// the data and metadata columns, under the same names, that the group,
+	// aggregate and filter SQL reference unqualified.
 	queryDB := s.db
 	args := []any{string(s.tenantID), model.EntityName, model.ModelVersion}
 	if opts.PointInTime != nil {
@@ -409,14 +405,7 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
-		// json_extract on meta JSONB blob. Missing/null state surfaces as
-		// SQL NULL → sql.NullString.Valid==false → response value nil,
-		// matching the streaming-tally path's coercion (no collapse to "").
-		//
-		// A NULL meta is a corrupt row (every writer stores one): the
-		// COALESCE substitutes text json() rejects, so the query fails
-		// instead of bucketing the row under a null state.
-		return "json_extract(json(COALESCE(meta, 'missing-meta')), '$.state')", "state", nil
+		return "state", "state", nil
 	case spi.GroupExprDataPath:
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err

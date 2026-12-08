@@ -387,8 +387,8 @@ func TestPlanQuery_SourceMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planQuery: %v", err)
 	}
-	// "state" is not a direct column — it lives in the meta JSONB blob.
-	wantWhere := "(json_extract(json(meta), '$.state') IS NOT NULL AND json_extract(json(meta), '$.state') = ?)"
+	// "state" is the state column.
+	wantWhere := "(state IS NOT NULL AND state = ?)"
 	if plan.where != wantWhere {
 		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
 	}
@@ -400,17 +400,17 @@ func TestPlanQuery_SourceMeta(t *testing.T) {
 func TestPlanQuery_SourceMetaGt(t *testing.T) {
 	f := spi.Filter{
 		Op:       spi.FilterGt,
-		Path:     "created_at",
+		Path:     "transactionId",
 		Source:   spi.SourceMeta,
-		Value:    int64(1000000),
-		Declared: []spi.DataType{spi.Double},
+		Value:    "tx-1",
+		Declared: []spi.DataType{spi.String},
 	}
 	plan, err := planQuery(f)
 	if err != nil {
 		t.Fatalf("planQuery: %v", err)
 	}
 	// SOUND SUPERSET: Gt is relaxed to >=.
-	wantWhere := "(created_at IS NOT NULL AND created_at >= ?)"
+	wantWhere := "(transaction_id IS NOT NULL AND transaction_id >= ?)"
 	if plan.where != wantWhere {
 		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
 	}
@@ -786,20 +786,18 @@ func TestPlanQuery_SourceMetaIsNull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planQuery: %v", err)
 	}
-	wantWhere := "json_extract(json(meta), '$.state') IS NULL"
+	wantWhere := "state IS NULL"
 	if plan.where != wantWhere {
 		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
 	}
 }
 
-// TestPlanQuery_MetaColumnMapping verifies that SourceMeta paths with direct
-// columns (e.g., entity_id) use the column name, while paths without direct
-// columns (e.g., state) use json_extract on the meta JSONB blob.
+// TestPlanQuery_MetaColumnMapping verifies that the meta name "id" plans
+// against the entity_id column.
 func TestPlanQuery_MetaColumnMapping(t *testing.T) {
-	// entity_id is a direct column — should use the column name directly.
 	f := spi.Filter{
 		Op:       spi.FilterEq,
-		Path:     "entity_id",
+		Path:     "id",
 		Source:   spi.SourceMeta,
 		Value:    "abc-123",
 		Declared: []spi.DataType{spi.String},
@@ -814,48 +812,70 @@ func TestPlanQuery_MetaColumnMapping(t *testing.T) {
 	}
 }
 
-// TestFieldExpr_MetaCanonicalMapping asserts fieldExpr resolves canonical
-// SourceMeta lifecycle-filter paths through the same metaBlobKey map
-// orderByFieldExpr uses for ORDER BY, and special-cases "id" to the
-// entity_id column (not present in metaBlobKey).
-func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
-	tests := []struct {
-		name string
-		path string
-		want string
-	}{
-		{"creationDate", "creationDate", "json_extract(json(meta), '$.creation_date')"},
-		{"lastUpdateTime", "lastUpdateTime", "json_extract(json(meta), '$.last_modified_date')"},
-		{"transitionForLatestSave", "transitionForLatestSave", "json_extract(json(meta), '$.transition_for_latest_save')"},
-		{"transactionId", "transactionId", "json_extract(json(meta), '$.transaction_id')"},
-		{"id", "id", "entity_id"},
-		// Pre-existing storage-key vocabulary keeps working via the
-		// directMetaColumns fallback / raw json_extract.
-		{"state (storage key)", "state", "json_extract(json(meta), '$.state')"},
-		{"entity_id (direct column)", "entity_id", "entity_id"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: tc.path})
-			if got != tc.want {
-				t.Errorf("fieldExpr(%q) = %q, want %q", tc.path, got, tc.want)
+// TestPlanQuery_StorageNameIsNotAMetaName: the meta vocabulary is the six
+// canonical names. A storage column name used as a meta name has no column
+// under that name, and planning on it fails rather than reading anything.
+func TestPlanQuery_StorageNameIsNotAMetaName(t *testing.T) {
+	for _, path := range []string{"entity_id", "version", "created_at", "updated_at",
+		"model_name", "model_version", "change_type", "transaction_id"} {
+		t.Run(path, func(t *testing.T) {
+			f := spi.Filter{Op: spi.FilterIsNull, Path: path, Source: spi.SourceMeta}
+			if plan, err := planQuery(f); err == nil {
+				t.Errorf("planQuery(meta %q) = %q, want an error", path, plan.where)
+			}
+			if err := validateFilterPaths(f); !errors.Is(err, ErrInvalidFilterPath) {
+				t.Errorf("validateFilterPaths(meta %q) = %v, want ErrInvalidFilterPath", path, err)
+			}
+			if err := validateOrderSpecs([]spi.OrderSpec{{Source: spi.SourceMeta, Path: path}}); !errors.Is(err, ErrInvalidFilterPath) {
+				t.Errorf("validateOrderSpecs(meta %q) = %v, want ErrInvalidFilterPath", path, err)
 			}
 		})
 	}
 }
 
+// TestFieldExpr_MetaCanonicalMapping asserts fieldExpr resolves each meta
+// name through metaFieldColumn, the table orderByFieldExpr uses for ORDER BY,
+// and refuses a name that is not in it.
+func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
+	tests := []struct {
+		path string
+		want string
+	}{
+		{"id", "entity_id"},
+		{"state", "state"},
+		{"creationDate", "created_at"},
+		{"lastUpdateTime", "updated_at"},
+		{"transitionForLatestSave", "transition"},
+		{"transactionId", "transaction_id"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: tc.path})
+			if err != nil || got != tc.want {
+				t.Errorf("fieldExpr(%q) = %q, %v; want %q", tc.path, got, err, tc.want)
+			}
+		})
+	}
+	if got, err := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: "deleted"}); err == nil {
+		t.Errorf("fieldExpr(meta \"deleted\") = %q, want an error", got)
+	}
+}
+
 // TestSqlitePlan_TemporalMetaDividesMicros asserts a CoerceTemporal meta leaf
-// routes through the canonically-mapped meta blob key, divides the stored
+// routes through its column (created_at), divides the stored
 // microseconds by 1000 (matching orderByFieldExpr's µs->ms floor), and binds
 // a Go-precomputed int64 epoch-ms operand (not the raw RFC3339 string).
 func TestSqlitePlan_TemporalMetaDividesMicros(t *testing.T) {
 	f := spi.Filter{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z"}
-	sql, args := leafToSQL(f)
-	if !strings.Contains(sql, "/ 1000") || !strings.Contains(sql, "creation_date") {
+	sql, args, err := leafToSQL(f)
+	if err != nil {
+		t.Fatalf("leafToSQL: %v", err)
+	}
+	if !strings.Contains(sql, "/ 1000") || !strings.Contains(sql, "created_at") {
 		t.Errorf("sql = %q", sql)
 	}
 	// SOUND SUPERSET: temporal Gt is relaxed to >=.
-	wantSQL := "((json_extract(json(meta), '$.creation_date') / 1000) IS NOT NULL AND (json_extract(json(meta), '$.creation_date') / 1000) >= ?)"
+	wantSQL := "((created_at / 1000) IS NOT NULL AND (created_at / 1000) >= ?)"
 	if sql != wantSQL {
 		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
 	}
@@ -868,8 +888,11 @@ func TestSqlitePlan_TemporalMetaDividesMicros(t *testing.T) {
 // preserved for temporal leaves, mirroring the non-temporal NE shape.
 func TestSqlitePlan_TemporalMetaNE(t *testing.T) {
 	f := spi.Filter{Op: spi.FilterNe, Source: spi.SourceMeta, Path: "lastUpdateTime", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z"}
-	sql, args := leafToSQL(f)
-	wantSQL := "((json_extract(json(meta), '$.last_modified_date') / 1000) IS NULL OR (json_extract(json(meta), '$.last_modified_date') / 1000) != ?)"
+	sql, args, err := leafToSQL(f)
+	if err != nil {
+		t.Fatalf("leafToSQL: %v", err)
+	}
+	wantSQL := "((updated_at / 1000) IS NULL OR (updated_at / 1000) != ?)"
 	if sql != wantSQL {
 		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
 	}
@@ -885,8 +908,11 @@ func TestSqlitePlan_TemporalMetaBetween(t *testing.T) {
 		Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal,
 		Values: []any{"2021-01-01T00:00:00Z", "2021-06-01T14:00:00+02:00"},
 	}
-	sql, args := leafToSQL(f)
-	wantSQL := "((json_extract(json(meta), '$.creation_date') / 1000) IS NOT NULL AND (json_extract(json(meta), '$.creation_date') / 1000) BETWEEN ? AND ?)"
+	sql, args, err := leafToSQL(f)
+	if err != nil {
+		t.Fatalf("leafToSQL: %v", err)
+	}
+	wantSQL := "((created_at / 1000) IS NOT NULL AND (created_at / 1000) BETWEEN ? AND ?)"
 	if sql != wantSQL {
 		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
 	}
@@ -930,8 +956,11 @@ func TestSqlitePlan_TemporalData(t *testing.T) {
 // CoerceTemporal routing, mirroring spi.evalLeafFilter's ordering.
 func TestSqlitePlan_TemporalIsNull(t *testing.T) {
 	f := spi.Filter{Op: spi.FilterIsNull, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal}
-	sql, args := leafToSQL(f)
-	wantSQL := "json_extract(json(meta), '$.creation_date') IS NULL"
+	sql, args, err := leafToSQL(f)
+	if err != nil {
+		t.Fatalf("leafToSQL: %v", err)
+	}
+	wantSQL := "created_at IS NULL"
 	if sql != wantSQL {
 		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
 	}
@@ -951,8 +980,11 @@ func TestSqlitePlan_TemporalIsNull(t *testing.T) {
 
 func TestSqlitePlan_TemporalNotNull(t *testing.T) {
 	f := spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal}
-	sql, args := leafToSQL(f)
-	wantSQL := "json_extract(json(meta), '$.creation_date') IS NOT NULL"
+	sql, args, err := leafToSQL(f)
+	if err != nil {
+		t.Fatalf("leafToSQL: %v", err)
+	}
+	wantSQL := "created_at IS NOT NULL"
 	if sql != wantSQL {
 		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
 	}
@@ -1215,15 +1247,11 @@ func TestSoundness_NeNonPushable(t *testing.T) {
 	}
 }
 
-// fuzzMetaPaths is the closed canonical SourceMeta vocabulary
-// extractFilterMetaValue (the SPI kernel) and validateFilterPaths both
-// recognize — used by sanitizeFuzzPath to fold an arbitrary fuzzer string
-// into one of these instead of an unrecognized meta path, which spi.Prepare
-// now rejects with ErrUnevaluableLeaf.
+// fuzzMetaPaths is the closed SourceMeta vocabulary (metaFieldColumn) —
+// used by sanitizeFuzzPath to fold an arbitrary fuzzer string into one of
+// these instead of an unrecognized meta path, which planning rejects.
 var fuzzMetaPaths = []string{
-	"entity_id", "state", "version", "created_at", "updated_at",
-	"model_name", "model_version", "change_type", "transaction_id",
-	"id", "creationDate", "lastUpdateTime", "transitionForLatestSave", "transactionId",
+	"id", "state", "creationDate", "lastUpdateTime", "transitionForLatestSave", "transactionId",
 }
 
 // sanitizeFuzzPath maps an arbitrary fuzzer-generated string into a path
@@ -1459,8 +1487,8 @@ func TestFieldExpr_RendersSubscript(t *testing.T) {
 		{"items[2].sku", "json_extract(data, '$.items[2].sku')"},
 	}
 	for _, tc := range cases {
-		got := fieldExpr(spi.Filter{Source: spi.SourceData, Path: tc.path})
-		if got != tc.want {
+		got, err := fieldExpr(spi.Filter{Source: spi.SourceData, Path: tc.path})
+		if err != nil || got != tc.want {
 			t.Errorf("fieldExpr(%q) = %q, want %q", tc.path, got, tc.want)
 		}
 	}

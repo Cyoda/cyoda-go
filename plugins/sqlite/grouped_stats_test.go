@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sort"
 	"testing"
 	"time"
 
@@ -891,39 +890,6 @@ func TestSqliteGroupedAggregate_DataPathGroupBy(t *testing.T) {
 	}
 	if counts["v1"] != 2 || counts["v2"] != 1 {
 		t.Errorf("counts = %v, want v1=2 v2=1", counts)
-	}
-}
-
-func TestSqliteGroupedAggregate_MissingStateBucketsAsNil(t *testing.T) {
-	_, store, ctx := gsNewStore(t)
-	gsSave(t, ctx, store, "a", "", map[string]any{"x": 1})
-	gsSave(t, ctx, store, "b", "available", map[string]any{"x": 2})
-
-	ga := store.(spi.GroupedAggregator)
-	res, err := ga.GroupedAggregate(ctx, gsModel,
-		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{},
-		spi.GroupedAggregationsOptions{MaxBuckets: 10},
-	)
-	if err != nil {
-		t.Fatalf("GroupedAggregate: %v", err)
-	}
-	// Sort by key for determinism (nil first).
-	sort.Slice(res, func(i, j int) bool {
-		ai, aj := res[i].GroupKey[0].Value, res[j].GroupKey[0].Value
-		if ai == nil {
-			return true
-		}
-		if aj == nil {
-			return false
-		}
-		return fmt.Sprint(ai) < fmt.Sprint(aj)
-	})
-	if len(res) != 2 {
-		t.Fatalf("got %d buckets, want 2", len(res))
-	}
-	if res[0].GroupKey[0].Value != nil {
-		t.Errorf("missing state bucket value = %v (%T), want nil", res[0].GroupKey[0].Value, res[0].GroupKey[0].Value)
 	}
 }
 

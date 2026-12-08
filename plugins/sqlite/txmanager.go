@@ -477,45 +477,27 @@ func (m *transactionManager) deletedBufferedEntityFor(txID, entityID string) (*s
 // equivalent single-tombstone shape for the same case, so the two backends
 // agree on the entity's version history rather than diverging on it.
 //
-// The entities row's data/meta come from the buffered entity — the content
-// it would have held had the create flushed on its own — so a later
-// point-in-time read of the (deleted) row sees the same content a
-// non-collapsed create+delete would have left. attribution is the DELETE's
-// (not the create's): this row's only recorded actor is who deleted it,
-// matching the tombstone user_id column's existing convention.
+// The entities row's data comes from the buffered entity — the content it
+// would have held had the create flushed on its own. Its metadata is the
+// delete's, as for any deleted row: the DELETED change type, no transition,
+// the transaction and the delete's attribution (not the create's), and the
+// state the buffered entity had. Both instants are the commit's.
 func insertDeletedBufferedTombstone(ctx context.Context, sqlTx *sql.Tx, tid, txID, entityID string, submitMicro int64, buffered *spi.Entity, attribution spi.WriteAttribution) error {
-	entityMeta := buffered.Meta
-	entityMeta.Version = 1
-	entityMeta.ChangeType = "DELETED"
-	// The commit instant, as the created_at and updated_at columns below:
-	// the buffered create carried provisional dates.
-	entityMeta.LastModifiedDate = microToTime(submitMicro)
-	entityMeta.CreationDate = entityMeta.LastModifiedDate
-	metaJSON, err := marshalEntityMeta(&entityMeta)
-	if err != nil {
-		return fmt.Errorf("marshal meta for deleted-buffered entity %s: %w", entityID, err)
-	}
-	_, err = sqlTx.ExecContext(ctx,
+	cols := tombstoneColumns(buffered.Meta.State, txID, attribution)
+	_, err := sqlTx.ExecContext(ctx,
 		`INSERT INTO entities
-		 (tenant_id, entity_id, model_name, model_version, version, data, meta, deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, 1, jsonb(?), jsonb(?), 1, ?, ?)`,
+		 (tenant_id, entity_id, model_name, model_version, version, data, deleted,
+		  state, transition, change_type, change_user, change_user_kind,
+		  change_executor_id, change_executor_kind, transaction_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, 1, jsonb(?), 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tid, entityID, buffered.Meta.ModelRef.EntityName, buffered.Meta.ModelRef.ModelVersion,
-		string(buffered.Data), string(metaJSON), submitMicro, submitMicro)
+		string(buffered.Data),
+		cols.State, cols.Transition, cols.ChangeType, cols.ChangeUser, cols.ChangeUserKind,
+		cols.ChangeExecutorID, cols.ChangeExecutorKind, cols.TransactionID, submitMicro, submitMicro)
 	if err != nil {
 		return fmt.Errorf("insert deleted-buffered entities row %s: %w", entityID, err)
 	}
-
-	tombstoneMeta, err := marshalTombstoneMeta(attribution.Attributed.Kind, attribution.Executor)
-	if err != nil {
-		return fmt.Errorf("marshal tombstone meta for deleted-buffered entity %s: %w", entityID, err)
-	}
-	_, err = sqlTx.ExecContext(ctx,
-		`INSERT INTO entity_versions
-		 (tenant_id, entity_id, model_name, model_version, version, data, meta, change_type, transaction_id, submit_time, user_id)
-		 VALUES (?, ?, ?, ?, 1, NULL, jsonb(?), 'DELETED', ?, ?, ?)`,
-		tid, entityID, buffered.Meta.ModelRef.EntityName, buffered.Meta.ModelRef.ModelVersion,
-		string(tombstoneMeta), txID, submitMicro, attribution.Attributed.ID)
-	if err != nil {
+	if err := insertVersionRow(ctx, sqlTx, tid, entityID, buffered.Meta.ModelRef, 1, nil, cols, submitMicro, submitMicro); err != nil {
 		return fmt.Errorf("insert deleted-buffered version %s: %w", entityID, err)
 	}
 	return nil
@@ -999,33 +981,11 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 			entity.Meta.CreationDate = microToTime(createdAtMicro)
 		}
 
-		metaJSON, err := marshalEntityMeta(&entity.Meta)
-		if err != nil {
-			return fmt.Errorf("marshal meta for %s: %w", entityID, err)
-		}
-
-		_, err = sqlTx.ExecContext(ctx,
-			`INSERT INTO entity_versions
-			 (tenant_id, entity_id, model_name, model_version, version, data, meta, change_type, transaction_id, submit_time, user_id)
-			 VALUES (?, ?, ?, ?, ?, jsonb(?), jsonb(?), ?, ?, ?, ?)`,
-			tid, entityID,
-			entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion,
-			nextVersion, string(entity.Data), string(metaJSON),
-			entity.Meta.ChangeType, tx.ID, submitMicro,
-			entity.Meta.ChangeUser)
-		if err != nil {
+		if err := insertVersionRow(ctx, sqlTx, tid, entityID, entity.Meta.ModelRef, nextVersion,
+			entity.Data, metaColumnsOf(entity.Meta), createdAtMicro, submitMicro); err != nil {
 			return fmt.Errorf("insert version %s: %w", entityID, err)
 		}
-
-		_, err = sqlTx.ExecContext(ctx,
-			`INSERT OR REPLACE INTO entities
-			 (tenant_id, entity_id, model_name, model_version, version, data, meta, deleted, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, jsonb(?), jsonb(?), 0, ?, ?)`,
-			tid, entityID,
-			entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion,
-			nextVersion, string(entity.Data), string(metaJSON),
-			createdAtMicro, submitMicro)
-		if err != nil {
+		if err := upsertEntityRow(ctx, sqlTx, tid, entity, createdAtMicro, submitMicro); err != nil {
 			return fmt.Errorf("upsert entity %s: %w", entityID, err)
 		}
 	}
@@ -1040,11 +1000,12 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 		attribution := tx.DeleteAttribution[entityID]
 
 		// Get current entity info for the delete version record.
-		var curVersion int64
-		var modelName, modelVersion string
+		var curVersion, createdAt int64
+		var model spi.ModelRef
+		var state string
 		err := sqlTx.QueryRowContext(ctx,
-			"SELECT version, model_name, model_version FROM entities WHERE tenant_id = ? AND entity_id = ?",
-			tid, entityID).Scan(&curVersion, &modelName, &modelVersion)
+			"SELECT version, model_name, model_version, state, created_at FROM entities WHERE tenant_id = ? AND entity_id = ?",
+			tid, entityID).Scan(&curVersion, &model.EntityName, &model.ModelVersion, &state, &createdAt)
 		if err != nil {
 			if err == sql.ErrNoRows {
 				// A same-transaction create-then-delete: Delete evicted the
@@ -1065,27 +1026,17 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 
 		nextVersion := curVersion + 1
 
-		_, err = sqlTx.ExecContext(ctx,
-			"UPDATE entities SET deleted = 1, updated_at = ?, version = ? WHERE tenant_id = ? AND entity_id = ?",
-			submitMicro, nextVersion, tid, entityID)
-		if err != nil {
+		// The state the entity had when this transaction deleted it: that of
+		// the write it buffered and then deleted, if any (Delete staged it),
+		// else the committed row's.
+		if buffered, ok := m.deletedBufferedEntityFor(tx.ID, entityID); ok {
+			state = buffered.Meta.State
+		}
+		cols := tombstoneColumns(state, tx.ID, attribution)
+		if err := markEntityRowDeleted(ctx, sqlTx, tid, entityID, nextVersion, cols, submitMicro); err != nil {
 			return fmt.Errorf("soft delete entity %s: %w", entityID, err)
 		}
-
-		tombstoneMeta, err := marshalTombstoneMeta(attribution.Attributed.Kind, attribution.Executor)
-		if err != nil {
-			return fmt.Errorf("marshal tombstone meta %s: %w", entityID, err)
-		}
-
-		_, err = sqlTx.ExecContext(ctx,
-			`INSERT INTO entity_versions
-			 (tenant_id, entity_id, model_name, model_version, version, data, meta, change_type, transaction_id, submit_time, user_id)
-			 VALUES (?, ?, ?, ?, ?, NULL, jsonb(?), 'DELETED', ?, ?, ?)`,
-			tid, entityID,
-			modelName, modelVersion,
-			nextVersion, string(tombstoneMeta), tx.ID, submitMicro,
-			attribution.Attributed.ID)
-		if err != nil {
+		if err := insertVersionRow(ctx, sqlTx, tid, entityID, model, nextVersion, nil, cols, createdAt, submitMicro); err != nil {
 			return fmt.Errorf("insert delete version %s: %w", entityID, err)
 		}
 		// (Claims for deleted entities were released by commitClaims, above.)

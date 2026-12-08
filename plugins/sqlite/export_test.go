@@ -77,7 +77,7 @@ func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID sp
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
-		e, err := scanEntityFromRow(rows)
+		e, err := scanEntity(rows)
 		if err != nil {
 			return nil, err
 		}

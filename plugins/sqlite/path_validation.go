@@ -71,6 +71,13 @@ func validateFilterPaths(f spi.Filter) error {
 	if f.Path == "" {
 		return nil
 	}
+	if f.Source == spi.SourceMeta {
+		// A meta path names a metadata column; there is no other kind.
+		if _, ok := metaFieldColumn[f.Path]; !ok {
+			return fmt.Errorf("%w: unknown meta field %q", ErrInvalidFilterPath, f.Path)
+		}
+		return nil
+	}
 	return validateJSONPath(f.Path)
 }
 
@@ -154,19 +161,17 @@ func rejectSubscript(path, what string) error {
 }
 
 // validateOrderSpecs checks every OrderSpec path. For SourceMeta paths,
-// the canonical name must be in the metaBlobKey allowlist (or "id");
-// unknown meta names are rejected before any SQL is built. For SourceData
-// paths, the existing validateJSONPath SQL-injection guard applies.
+// the name must be a key of metaFieldColumn (entity_columns.go); unknown
+// meta names are rejected before any SQL is built. For SourceData paths, the
+// existing validateJSONPath SQL-injection guard applies.
 func validateOrderSpecs(specs []spi.OrderSpec) error {
 	for _, s := range specs {
 		if s.Path == "" {
 			continue
 		}
 		if s.Source == spi.SourceMeta {
-			if s.Path != "id" {
-				if _, ok := metaBlobKey[s.Path]; !ok {
-					return fmt.Errorf("%w: unknown meta sort path %q", ErrInvalidFilterPath, s.Path)
-				}
+			if _, ok := metaFieldColumn[s.Path]; !ok {
+				return fmt.Errorf("%w: unknown meta sort path %q", ErrInvalidFilterPath, s.Path)
 			}
 			continue
 		}

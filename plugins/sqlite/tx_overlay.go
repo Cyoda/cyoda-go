@@ -13,9 +13,9 @@ import (
 type txOverlayProjection int
 
 const (
-	// projectFull reads the whole row: id, model, version, data, meta, submit_time.
+	// projectFull reads the whole row: the data and every metadata column.
 	projectFull txOverlayProjection = iota
-	// projectIDState reads entity_id and the meta state only — no payload
+	// projectIDState reads entity_id and the state only — no payload
 	// bytes cross the driver. Used by the in-tx counts, which pass a
 	// zero-value filter: with no payload there is nothing for a residual to
 	// evaluate against, so the projection is valid only for a filter that
@@ -141,7 +141,7 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 			if proj == projectIDState {
 				e, scanErr = scanIDState(rows, modelRef)
 			} else {
-				e, scanErr = scanVersionEntity(rows)
+				e, scanErr = scanEntity(rows)
 			}
 			if scanErr != nil {
 				return nil, false, fmt.Errorf("tx overlay: %w", scanErr)
@@ -204,9 +204,10 @@ func (o *txOverlay) Close() error {
 
 // snapshotIDStateBase is searchSnapshotBase's projection twin: the same
 // latest-version-at-snapshot join, selecting only the entity id and the
-// meta state. The alias "ev" is kept so plan.where fragments apply unchanged.
+// state columns — no data. The alias "ev" is kept so plan.where fragments
+// apply unchanged.
 func (s *entityStore) snapshotIDStateBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := `SELECT ev.entity_id AS entity_id, json_extract(json(ev.meta), '$.state') AS state
+	query := `SELECT ev.entity_id AS entity_id, ev.state AS state
 	          FROM entity_versions ev
 	          INNER JOIN (
 	              SELECT entity_id, MAX(version) AS max_ver
@@ -219,15 +220,14 @@ func (s *entityStore) snapshotIDStateBase(opts spi.SearchOptions, snapshotMicro 
 	return query, args
 }
 
-// scanIDState scans the projectIDState row shape: entity_id and the meta
-// state, with the model taken from the query the caller built.
+// scanIDState scans the projectIDState row shape: entity_id and the state,
+// with the model taken from the query the caller built.
 func scanIDState(row interface{ Scan(...any) error }, modelRef spi.ModelRef) (*spi.Entity, error) {
-	var id string
-	var state sql.NullString
+	var id, state string
 	if err := row.Scan(&id, &state); err != nil {
 		return nil, fmt.Errorf("scan id/state: %w", err)
 	}
-	return &spi.Entity{Meta: spi.EntityMeta{ID: id, State: state.String, ModelRef: modelRef}}, nil
+	return &spi.Entity{Meta: spi.EntityMeta{ID: id, State: state, ModelRef: modelRef}}, nil
 }
 
 // iterateTx opens the overlay under tx.OpMu.RLock (held only for the open —
