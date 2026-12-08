@@ -361,27 +361,13 @@ func orderByFieldExpr(spec spi.OrderSpec) (string, error) {
 	case spi.OrderBool:
 		return "(" + base + ")::boolean", nil
 	default: // OrderText (zero value)
-		if spec.Source == spi.SourceMeta && base != "entity_id" {
-			if metaColumnIsTimestamp(base) {
-				// base is a TIMESTAMPTZ column, not text: NULLIF(base, '')
-				// below does not typecheck against it (empty string has no
-				// natural cast to a timestamp), and the column is NOT NULL
-				// with no "empty means missing" convention to restore parity
-				// for. Every canonical caller sorts these two paths with
-				// Kind=OrderTemporal; a caller that left Kind at its
-				// zero-value default still gets a temporally-correct order
-				// rather than SQL that fails to typecheck.
-				return temporalEpochMillisExpr(spec.Source, base), nil
-			}
-			// A text meta column (state, transition, transaction_id) never
-			// holds NULL; an empty value is ''. Under COLLATE "C", "" sorts
-			// FIRST ascending, diverging from the in-memory comparator
-			// (metaLeaf treats empty string as MISSING → LAST). NULLIF
-			// converts "" to NULL so NULLS LAST takes effect, restoring
-			// parity. Data paths and the entity_id column never store
-			// empty-means-missing values this way, so NULLIF is not applied
-			// to them.
-			return `NULLIF(` + base + `, '') COLLATE "C"`, nil
+		if spec.Source == spi.SourceMeta && metaColumnIsTimestamp(base) {
+			// base is a TIMESTAMPTZ column, not text: COLLATE does not apply
+			// to it. Every canonical caller sorts these two paths with
+			// Kind=OrderTemporal; a caller that left Kind at its zero-value
+			// default still gets a temporally-correct order rather than SQL
+			// that fails to typecheck.
+			return temporalEpochMillisExpr(spec.Source, base), nil
 		}
 		return "(" + base + `) COLLATE "C"`, nil
 	}
