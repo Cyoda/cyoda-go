@@ -9,8 +9,10 @@
 -- change_executor_id, change_executor_kind on both tables, and transaction_id on
 -- entities (entity_versions already had it).
 --
--- A deleted version is change_type = 'DELETED', and its document is NULL: a
--- deletion has no data, and no reader returns a deleted version's data.
+-- A deleted row is change_type = 'DELETED': on entities the deleted column marks
+-- it, on entity_versions the block's "deleted" key. A deleted version's document
+-- is NULL: a deletion has no data, and no reader returns a deleted version's
+-- data.
 --
 -- The whole file runs as one transaction, so a database is either converted or
 -- unchanged.
@@ -63,7 +65,9 @@ ALTER TABLE entity_versions
 UPDATE entities SET
   state                = COALESCE(doc->'_meta'->>'state', ''),
   transition           = COALESCE(doc->'_meta'->>'transition', ''),
-  change_type          = COALESCE(doc->'_meta'->>'change_type', ''),
+  change_type          = CASE WHEN deleted
+                              THEN 'DELETED'
+                              ELSE COALESCE(doc->'_meta'->>'change_type', '') END,
   change_user          = COALESCE(doc->'_meta'->>'change_user', ''),
   change_user_kind     = COALESCE(doc->'_meta'->>'change_user_kind', ''),
   change_executor_id   = COALESCE(doc->'_meta'->>'change_executor_id', ''),

@@ -72,9 +72,9 @@ func cols(state, transition, changeType, user, userKind, execID, execKind, txID 
 // first written before attribution kinds existed; an entity with an empty
 // payload; a deleted entity whose tombstone document, as version 18 writes it,
 // still holds the data of the version before it; and a deleted entity whose
-// tombstone block says deleted:true under another change_type. "deleted" is
-// what marks a version-18 tombstone, so the conversion takes it over
-// change_type.
+// tombstone block says deleted:true under another change_type. "deleted" (the
+// entities column, or the version's _meta.deleted) is what marks a version-18
+// tombstone, so the conversion takes it over change_type on both tables.
 func m19Seed() []m19Row {
 	liveV1Meta := m19Meta("e-live", 1, "NEW", "CREATED", "alice", "", "", "", "tx-1", "create", false,
 		"change_user_kind", "change_executor_id", "change_executor_kind")
@@ -113,7 +113,7 @@ func m19Seed() []m19Row {
 			wantDoc:  ""},
 
 		{table: "entities", id: "e-odd-del", version: 1, deleted: true, doc: `{"c":3,"_meta":` + oddDelMeta + `}`,
-			wantCols: cols("NEW", "", "UPDATED", "fay", "USER", "svc3", "CLIENT", "tx-6"),
+			wantCols: cols("NEW", "", "DELETED", "fay", "USER", "svc3", "CLIENT", "tx-6"),
 			wantDoc:  `{"c":3}`},
 		{table: "entity_versions", id: "e-odd-del", version: 1, deleted: true, doc: `{"c":3,"_meta":` + oddDelMeta + `}`,
 			wantCols: cols("NEW", "", "DELETED", "fay", "USER", "svc3", "CLIENT", "tx-6"),
@@ -318,6 +318,18 @@ func TestMigration000019_RefusesDocWithoutMeta(t *testing.T) {
 				t.Errorf("migration 19 failed with %v; want its refusal naming %s", err, tc.wantCounts)
 			}
 
+			// golang-migrate marks the version dirty before it runs the file,
+			// and the refusal leaves it so: the next boot refuses until an
+			// operator repairs the row and resets the version to 18.
+			var version int64
+			var dirty bool
+			if err := pool.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
+				t.Fatalf("read schema_migrations: %v", err)
+			}
+			if version != 19 || !dirty {
+				t.Errorf("schema_migrations = (%d, dirty=%v) after the refused migration, want (19, dirty=true)", version, dirty)
+			}
+
 			// The migration ran as one transaction: nothing it did remains.
 			if exists, _ := columnDefault(t, pool, "entities", "state"); exists {
 				t.Error("entities.state exists after the refused migration; the conversion was not rolled back")
@@ -366,6 +378,17 @@ func TestMigration000019_DownRefusesUserMeta(t *testing.T) {
 		t.Errorf("down migration 19 failed with %v; want its refusal of a document with a top-level _meta field", err)
 	}
 
+	// golang-migrate marks the target version dirty before it runs the down
+	// file, and the refusal leaves it so.
+	var version int64
+	var dirty bool
+	if err := pool.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+	if version != 18 || !dirty {
+		t.Errorf("schema_migrations = (%d, dirty=%v) after the refused down migration, want (18, dirty=true)", version, dirty)
+	}
+
 	if exists, _ := columnDefault(t, pool, "entities", "state"); !exists {
 		t.Error("entities.state is gone after the refused down migration; it was not rolled back")
 	}
@@ -395,24 +418,42 @@ func TestMigration000019_DownRestoresLayout(t *testing.T) {
 			t.Errorf("%s %s v%d: doc is NULL after the down migration", r.table, r.id, r.version)
 			continue
 		}
+		// A deleted row's metadata comes back with change_type DELETED, the
+		// value the conversion gave it.
+		var seedDoc map[string]json.RawMessage
+		var seedMeta map[string]any
+		if err := json.Unmarshal([]byte(r.doc), &seedDoc); err != nil {
+			t.Fatalf("seed doc: %v", err)
+		}
+		if err := json.Unmarshal(seedDoc["_meta"], &seedMeta); err != nil {
+			t.Fatalf("seed _meta: %v", err)
+		}
+		if r.deleted {
+			seedMeta["change_type"] = "DELETED"
+		}
+		wantMeta, err := json.Marshal(seedMeta)
+		if err != nil {
+			t.Fatalf("marshal _meta: %v", err)
+		}
 		if r.wantDoc == "" {
 			// A deleted version's data is not kept by migration 19; only its
-			// metadata comes back, and its change_type is DELETED, the value
-			// the conversion gave it.
-			var gotDoc, seedDoc map[string]json.RawMessage
-			var seedMeta map[string]any
-			_ = json.Unmarshal([]byte(got), &gotDoc)
-			_ = json.Unmarshal([]byte(r.doc), &seedDoc)
-			_ = json.Unmarshal(seedDoc["_meta"], &seedMeta)
-			seedMeta["change_type"] = "DELETED"
-			wantMeta, _ := json.Marshal(seedMeta)
+			// metadata comes back.
+			var gotDoc map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(got), &gotDoc); err != nil {
+				t.Fatalf("read doc: %v", err)
+			}
 			if !jsonEqual(gotDoc["_meta"], wantMeta) {
 				t.Errorf("%s %s v%d: _meta = %s, want %s", r.table, r.id, r.version, gotDoc["_meta"], wantMeta)
 			}
 			continue
 		}
-		if !jsonEqual(json.RawMessage(got), json.RawMessage(r.doc)) {
-			t.Errorf("%s %s v%d: doc = %s, want %s", r.table, r.id, r.version, got, r.doc)
+		seedDoc["_meta"] = wantMeta
+		want, err := json.Marshal(seedDoc)
+		if err != nil {
+			t.Fatalf("marshal doc: %v", err)
+		}
+		if !jsonEqual(json.RawMessage(got), json.RawMessage(want)) {
+			t.Errorf("%s %s v%d: doc = %s, want %s", r.table, r.id, r.version, got, want)
 		}
 	}
 
