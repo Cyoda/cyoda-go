@@ -41,7 +41,7 @@ The Cassandra plugin already stores its metadata in columns and needs no schema 
 - Correctness over availability; fail closed (`.claude/rules/correctness-over-availability.md`).
 - Backend parity: memory, SQLite, PostgreSQL and Cassandra must agree on every contract this change touches.
 - TDD per `.claude/rules/tdd.md`; RED must be shown on the unfixed code for each defect.
-- PostgreSQL index rule: an index on an existing table is created `CONCURRENTLY`, alone in its migration file (`plugins/postgres/migration_index_guard_test.go`).
+- PostgreSQL index rule: `plugins/postgres/migration_index_guard_test.go` asks for `CREATE INDEX CONCURRENTLY` on an existing table, but `CONCURRENTLY` deadlocks this project's concurrent multi-node boot (golang-migrate holds one advisory lock for the whole run; reproduced by `TestRunMigrateWithDSN_ConcurrentWithNodeBoot`, recorded at `migration_index_guard_test.go:37-60` and `000013_sm_audit_tx_index.up.sql:23-32`). Every index migration since 000008 uses a plain `CREATE INDEX` with a grandfather entry; this one does the same.
 - SQLite migrations run with `NoTxWrap: true` (`plugins/sqlite/migrate.go`); a file that needs atomicity writes its own `BEGIN; … COMMIT;` (as 000009 and 000010 do). `DROP COLUMN` refuses a column that a view uses: views `entities_readable` and `entity_versions_readable` (`000001:122-132`) reference `meta` and must be recreated.
 - No production instances exist; no downgrade path to an older binary is required beyond the usual `.down.sql` files.
 - Business time comes from the injected clock (`.claude/rules/time-reads.md`); this change adds no time reads.
@@ -76,6 +76,13 @@ The Cassandra plugin already stores its metadata in columns and needs no schema 
 
 New columns are `NOT NULL` with default `''` for text, matching the Go zero values (no `COALESCE` in statements). Existing columns keep their names.
 
+**Empty values.** An empty state, transition or transaction id is stored as `''`. What each surface reports for it follows the shared kernel and memory, which today the SQL backends do not all match:
+- Filter (`IS_NULL`, `NOT_NULL`, comparisons): as `extractFilterMetaValue` / `metaGjsonResult` (`cyoda-go-spi filter_match.go`) decide for the field. The builder reads the kernel per field and writes the SQL to match.
+- Group by state: `''` is the null bucket (`plugins/memory/grouped_stats.go:628-632`); SQL uses `NULLIF(state, '')`. PostgreSQL today produces a `''` bucket; that divergence is fixed here.
+- Sort: empty sorts as today's PostgreSQL `NULLIF(..., '')` rule (`plugins/postgres/searcher.go:417-431`).
+- `CountByState`: `''` is counted under `''`, as today on all backends.
+A conformance case with an entity whose state, transition and transaction id are empty pins filter, grouping, sort and count on every backend (§7).
+
 | `spi.EntityMeta` field | PostgreSQL `entities` | PostgreSQL `entity_versions` | SQLite `entities` | SQLite `entity_versions` |
 |---|---|---|---|---|
 | ID, TenantID, ModelRef, Version | existing | existing | existing | existing |
@@ -90,7 +97,7 @@ New columns are `NOT NULL` with default `''` for text, matching the Go zero valu
 | ChangeUserKind | **`change_user_kind`** new | **`change_user_kind`** new | **`change_user_kind`** new | **`change_user_kind`** new |
 | ChangeExecutor.ID / .Kind | **`change_executor_id`**, **`change_executor_kind`** new | same, new | same, new | same, new |
 
-**Deletion on `entity_versions` is `change_type = 'DELETED'`**, not a separate boolean. The SPI defines deletion that way (`EntityVersionMeta.Deleted` "is canonical: derived from ChangeType == "DELETED"", `cyoda-go-spi types.go`), SQLite already uses it, and a second column would be a second source of truth. On `entities`, `deleted` stays (partial indexes use `WHERE NOT deleted`), and a `CHECK (deleted = (change_type = 'DELETED'))` keeps the two consistent.
+**Deletion on `entity_versions` is `change_type = 'DELETED'`**, not a separate boolean. The SPI defines deletion that way (`EntityVersionMeta.Deleted` "is canonical: derived from ChangeType == "DELETED"", `cyoda-go-spi types.go`), SQLite already uses it, and a second column would be a second source of truth. On `entities`, `deleted` stays (partial indexes use `WHERE NOT deleted`); the store's write statements set `deleted` and `change_type` together. There is no database `CHECK` between them: it would guard only against this plugin's own write statements, which the conformance cases cover, and on SQLite (`STRICT` tables) it would force a full table rebuild.
 
 **Document column:** PostgreSQL `entity_versions.doc` and SQLite `entity_versions.data` are `NULL` for a deleted version: a deletion has no data, and no reader returns it (§4). PostgreSQL drops `NOT NULL` on `entity_versions.doc`. `entities.doc` / `entities.data` stay `NOT NULL`; a delete leaves them unchanged.
 
@@ -98,8 +105,10 @@ New columns are `NOT NULL` with default `''` for text, matching the Go zero valu
 
 - **PostgreSQL save** writes the `entities` row once. The upsert sets the document and every metadata column in the same statement; `change_type` is `'CREATED'` on insert and `'UPDATED'` in the `DO UPDATE` arm, and `version` is `1` / `entities.version + 1` as today. The second `UPDATE entities SET doc` is deleted: it existed only because the document embedded the version and change type.
 - **PostgreSQL delete** no longer reads or rewrites the document. It updates the `entities` metadata columns and inserts a tombstone version with `doc = NULL`.
+- **PostgreSQL in-place replacement of a pending version** (`replacePendingVersionRow`, `replacePendingSave`, `entity_store.go:482-555`): when a transaction deletes an entity it already saved, the version row gets `doc = NULL` and the tombstone's columns; when it saves an entity it already deleted, the row gets the document and the save's columns back. Every column is written on every replacement.
+- **Tombstone columns** on every SQL backend: `change_type = 'DELETED'`, `transition = ''`, transaction id and attribution of the deleter, `state` = the entity's state when it was deleted (as PostgreSQL stores today; no reader reports it).
 - **SQLite save, delete, commit flush and same-transaction create-then-delete** (`entity_store.go:421-532, 856-874`; `txmanager.go:486-522, 964-1087`) write columns instead of the `meta` BLOB. A delete now also sets `change_type = 'DELETED'`, `transaction_id` and the attribution columns on the `entities` row, as PostgreSQL does.
-- `entity_doc.go` (`entityMeta`, the merge and strip) and SQLite's `entityMetaDB`, `marshalEntityMeta`, `marshalTombstoneMeta`, `unmarshalEntityMeta`, `parseStoredMeta` are deleted. The marshal step is the domain data as given (the existing `null` and empty-object rules stay: data that is JSON `null` is refused; `{}` round-trips as `{}`).
+- `entity_doc.go` (`entityMeta`, the merge and strip) and SQLite's `entityMetaDB`, `marshalEntityMeta`, `marshalTombstoneMeta`, `unmarshalEntityMeta`, `parseStoredMeta` are deleted. The stored document is the domain data. The existing rules stay: data must be a JSON object (JSON `null` is refused, `entity_doc.go:89-91`); empty data is stored and read back as `{}`. The bytes PostgreSQL returns for `Data` stay as they are today (today they pass through `encoding/json`: compact, keys in Go's sorted order, HTML-escaped — `entity_doc.go:128-135`); the builder may produce them more cheaply but not differently, and a test pins one document with nested objects, key order and `<>&`.
 - Commit stamping (`stampOwnCommitInstant`, `stampCommitInstant`, `cyoda_stamp`) is unchanged: it already writes columns only.
 
 ### 5.3 Read path
@@ -107,17 +116,18 @@ New columns are `NOT NULL` with default `''` for text, matching the Go zero valu
 - Every reader builds `spi.EntityMeta` from columns, including ID, tenant, model and version. `Data` is the document for a live version, `nil` for a deleted version.
 - **Metadata-only statements read no document:** `Count`, `CountByState` (no `COALESCE`, uses the state index), grouped statistics grouped only by state, the point-in-time liveness filter (`change_type <> 'DELETED'` replaces `(doc->'_meta'->>'deleted')::boolean`), `compareTxID` / `committedTxID`, `GetVersionMetadata`, and the existence checks SQLite runs through `getSnapshot` (tx `Delete`, tx `Exists`).
 - **SQLite `GetAsAt`** reads `change_type` from the column and returns not-found for a deleted version (fixes the defect in §4).
+- SQLite reports `''` for an empty `state`, `transition` or transaction id, as memory and PostgreSQL do (today it can report NULL-derived empties from an omitted BLOB key; the observable value is the same empty string).
 
 ### 5.4 Search, sort and grouping on metadata
 
 - `fieldExpr`, `orderByFieldExpr` and grouped statistics map every meta name the engine accepts to its column. The accepted names are the SPI's (`cyoda-go-spi order_class.go:101-108`, `filter_match.go:88-133`): `id`, `state`, `creationDate`, `lastUpdateTime`, `transitionForLatestSave`, `transactionId`, and the storage aliases each plugin already accepts (`directMetaColumns`, `metaBlobKey`). The builder lists which names actually reach each plugin and maps each one.
 - The fallback arm that reads an unknown meta path from the document or BLOB is removed. A meta path with no column is an error from the planner (it is unreachable after engine validation; the error is the fail-closed answer, not a fallback).
-- `metaJSONKey` / `metaBlobKey` are replaced by one name→column table per plugin, which also serves `validateOrderSpecs` as the allow-list.
+- `metaJSONKey` / `metaBlobKey` are replaced by a name→column table per plugin **and per base**: the current-state base (`entities`) and the version base (`entity_versions`, used by point-in-time and in-transaction reads) name some fields differently (SQLite `updated_at` / `submit_time`, `change_user` / `user_id`; PostgreSQL `last_modified` / `transaction_time`). The planner resolves a meta name against the base it compiles for. The same tables serve `validateOrderSpecs` as the allow-list. A planner test covers every name on every base.
 - A **data** path `_meta.x` compiles to `doc->'_meta'->>'x'` (PostgreSQL) / `json_extract(data, '$._meta.x')` (SQLite) exactly as before. With the metadata gone from the document, that now reads the user's own field, which is G3. No special case is written for it.
 
 ### 5.5 Indexes
 
-- PostgreSQL: drop `entities_state_idx`; create `(tenant_id, model_name, model_version, state) WHERE NOT deleted` `CONCURRENTLY` in its own migration file. `idx_ev_transaction` and other indexes are unchanged.
+- PostgreSQL: drop `entities_state_idx`; create `(tenant_id, model_name, model_version, state) WHERE NOT deleted` with a plain `CREATE INDEX` in the conversion migration (§3), plus a grandfather entry in `migration_index_guard_test.go` with its reason. The conversion already rewrites every row of the table, so the index build adds no new lock period. `idx_ev_transaction` and other indexes are unchanged.
 - SQLite: add the same state index on `entities`. SQLite has no expression index on `meta` to drop.
 - #749 may later reorder these with every other index.
 
@@ -126,6 +136,8 @@ New columns are `NOT NULL` with default `''` for text, matching the Go zero valu
 Requirement (G5): in a statement that needs the document, each row's document is read and decoded at most once, however many leaves, sort keys, group keys and aggregates reference it.
 
 - **PostgreSQL.** Each `doc->…` reference to a compressed or out-of-line document decompresses it again. The builder first proves a mechanism on the perf harness, then applies it to every statement in §4's list. Candidate (not yet measured): project the document once from a subquery that PostgreSQL does not flatten, in a form that forces decompression there (e.g. `doc || '{}'::jsonb`), and let every outer reference use that value. The measurement must show page counts per row independent of the number of references. If no mechanism achieves this, the builder stops and reports to Paul before going further; the rest of the change does not depend on it.
+- The mechanism must not cost more than it saves. Metadata predicates, the tenant/model predicates, the index-ordered `ORDER BY entity_id` and `LIMIT` stay where they can still reject rows and stop the scan before any document is read; only rows that reach a document predicate, a document sort key or the output have their document read. `entity_page_plan_test.go` and `pit_plan_test.go` keep passing. Sorts over documents must not carry decompressed documents where they carried pointers before.
+- The measurement covers: a selective metadata filter with `LIMIT`, default-ordered paging, a field search with two or more leaves and a data sort key, grouped statistics with data group keys and aggregates, and the point-in-time base.
 - **SQLite.** The builder measures whether repeated `json_extract(data, …)` on one row re-reads overflow pages. If it does, the same pattern applies; if SQLite already caches the column value, nothing changes and the measurement is recorded in the PR.
 - The point-in-time base on SQLite projects `json(ev.data)` as text and references it again outside; that becomes a single read of the BLOB.
 
@@ -135,14 +147,17 @@ Requirement (G5): in a statement that needs the document, each row's document is
 1. Add the new columns to `entities` and `entity_versions` (nullable first).
 2. Fill them from `doc->'_meta'`: `state`, `transition`, `change_type`, `change_user`, `change_user_kind`, `change_executor_id`, `change_executor_kind`; `entities.transaction_id`. A missing key becomes `''`. On `entity_versions`, `change_type` is `'DELETED'` where `_meta.deleted` is true.
 3. Set `doc = NULL` on deleted versions; set `doc = doc - '_meta'` everywhere else.
-4. Set `NOT NULL`, defaults and the `entities` `CHECK`. A row that violates the check fails the migration.
-5. Drop `entities_state_idx`.
+4. Set `NOT NULL` and defaults.
+5. Drop `entities_state_idx`; create the state index (§5.5).
 
-**PostgreSQL 000020:** `CREATE INDEX CONCURRENTLY` for the state index, alone in its file.
+**SQLite 000015 (one `BEGIN; … COMMIT;`):** drop the two `*_readable` views; add the columns (`NOT NULL DEFAULT ''` for text); fill them from `json_extract(json(meta), '$.…')`; drop `meta` from both tables; recreate the views without `meta`; add the state index.
+- Tombstone versions: kind and executor from the tombstone BLOB; `change_type` and `user_id` are already columns; `created_at` from the version before it (a tombstone BLOB stores `creation_date` 0). Live versions take `created_at` from their BLOB's `creation_date`.
+- Deleted `entities` rows: today a SQLite delete never updates `entities.meta`, so their BLOB holds the last save's change type and transaction. They take `change_type = 'DELETED'` and the transaction id, user, kind and executor of their latest tombstone version; `transition` is `''` (as a PostgreSQL delete clears it); `state` comes from the BLOB (a delete keeps the state).
+- A NULL `state`, `transition` or `transaction_id` (BLOB omitted the key) becomes `''`, which is what memory and PostgreSQL report.
 
-**SQLite 000015 (one `BEGIN; … COMMIT;`):** drop the two `*_readable` views; add the columns; fill them from `json_extract(json(meta), '$.…')` (tombstone versions: kind and executor from the BLOB, `change_type` is already a column; `created_at` on versions from the BLOB's `creation_date`); drop `meta` from both tables; recreate the views without `meta`; add the state index.
+Both get `.down.sql` files that restore the previous layout (metadata back into the document / BLOB), following the existing pattern. The PostgreSQL down migration first checks every `entities` and `entity_versions` document for a top-level `_meta` key and, if any has one, raises an error and changes nothing: merging the metadata back would destroy that user field. SQLite's down migration restores a separate BLOB and has no such hazard.
 
-Both get `.down.sql` files that restore the previous layout (metadata back into the document / BLOB), following the existing pattern.
+**Locking.** PostgreSQL 000019 rewrites every row of `entities` and `entity_versions` in one transaction under `ACCESS EXCLUSIVE`; SQLite 000015 holds the write lock for its whole transaction. Both tables are unavailable for the duration. This is acceptable: there are no production instances, and the conversion is a one-time step.
 
 Migration numbers are as of this branch; if #749's branch lands first, renumber.
 
@@ -161,15 +176,20 @@ No endpoint, status code or error code changes, so there is no error table. Cove
 | Scenario | Unit (plugin) | spitest (all backends) | Parity (HTTP, all backends) | internal/e2e (PG) |
 |---|---|---|---|---|
 | Data with top-level `_meta` round-trips (get, list, PIT get, history by tx) | codec tests replaced | `DataFieldNamedMetaRoundTrips` | new scenario | — |
-| Model declaring `_meta`: data condition on `$._meta.state` incl. `IS_NULL`/`NOT_NULL`, search and grouped stats | planner SQL tests | — | new scenario; `SearchMetaBlockNotMatchableAsDataPath` doc updated | — |
-| As-at read after a delete is not-found | — | `GetAsAt/AfterDelete` (RED on SQLite) | existing `PITDeletedSinceInstant` | — |
+| Model declaring `_meta`: data condition on `$._meta.state` incl. `IS_NULL`/`NOT_NULL`, sort by and group by a `$._meta.*` data path, search and grouped stats | planner SQL tests | — | new scenario; `SearchMetaBlockNotMatchableAsDataPath` doc updated | — |
+| `Data` bytes unchanged in form (key order, compaction, `<>&`) | PG codec test | — | — | — |
+| As-at read after a delete is not-found | — | `GetAsAt/AfterDelete` (RED on SQLite) | new scenario: `GET` one entity with `pointInTime` after its delete is not-found (RED on SQLite) | — |
+| Empty state, transition, transaction id: filter `IS_NULL`/`NOT_NULL`, group by state, sort, count by state | — | new case, all backends | — | — |
 | Metadata search/sort/group unchanged | planner SQL tests updated | existing cases | existing `Search*Meta*`, `GroupedStats_*` | — |
-| Metadata-only statements read no document | plan/SQL tests (PG `EXPLAIN`, SQLite `EXPLAIN QUERY PLAN` where applicable) | — | — | — |
-| Document read once per row | SQL-shape test per statement builder | — | — | — |
+| Metadata-only statements read no document | SQL-shape test: the statement does not reference `doc` / `data` (a plan cannot show decompression) | — | — | — |
+| Document read once per row | SQL-shape test per statement builder; TOAST block counts on the perf harness | — | — | — |
+| PG down migration refuses when a document has `_meta` | migration test | — | — | — |
 | Migration converts existing rows | PG: seed at 18 → migrate → read back (pattern `migration_backfill_test.go`); SQLite: seed at 14 → migrate (pattern `migration_000013_internal_test.go`) | — | — | — |
 | Single write per PG save | reviewed, not unit-tested (no test hooks in production code) | — | — | — |
 
-gRPC: not covered separately. The change is below both entry points; the behaviour is a storage property tested once at the store (`spitest`) and once end to end (parity).
+gRPC waiver: not covered separately — the change is below both entry points, a storage property tested once at the store (`spitest`) and once end to end over HTTP (parity).
+
+Cassandra runs the new parity and conformance cases on its next dependency update. A scenario that updates an entity whose data has `_meta.state` and then counts by state may fail there until its lifecycle-indexer defect is fixed (§6); the Cassandra issue says so.
 
 Tests that write raw `_meta` documents or the `meta` BLOB are rewritten to the column layout (list in the research notes: PostgreSQL `ceilings_e2e_test.go`, `entity_store_nontx_atomic_test.go`, `entity_versions_fk_test.go`, `searcher_test.go`, `entity_store_cas_atomic_test.go`, `entity_store_save_delete_lock_order_test.go`, `entity_doc_columns_test.go`, `grouped_stats_test.go`, `cyoda_try_float8_test.go`, `query_planner_test.go`; SQLite `meta_integrity_internal_test.go`, `attribution_internal_test.go`, `deleted_buffered_tombstone_internal_test.go`, `query_planner_test.go`; `internal/e2e/storage_ceilings_e2e_test.go:839,855`, `internal/e2e/scheduled_run_endings_test.go:373`). Tests whose only purpose was the BLOB/`_meta` codec are deleted with the codec.
 
@@ -183,7 +203,8 @@ Tests that write raw `_meta` documents or the `meta` BLOB are rewritten to the c
 - `docs/plugins/SQLITE.md` (schema and migration list).
 - `docs/cloud-parity/entity-patch.md:57`, `docs/PROCESSOR_EXECUTION_MODES.md:428-429` (`_meta.transaction_id` wording).
 - Code comments naming `_meta` or the BLOB in both plugins.
-- CHANGELOG `## [Unreleased]`: `### Fixed` — PostgreSQL keeps a top-level `_meta` data field; SQLite as-at read after a delete. `### Changed` — PostgreSQL migrations 000019/000020 and SQLite 000015 move entity metadata into columns and convert existing rows.
+- `COMPATIBILITY.md` for the `cyoda-go-spi` pin bump (Gate 4).
+- CHANGELOG `## [Unreleased]`: `### Fixed` — PostgreSQL keeps a top-level `_meta` data field; SQLite as-at read after a delete. `### Changed` — PostgreSQL migration 000019 and SQLite 000015 move entity metadata into columns and convert existing rows.
 
 ## 9. Left to the builder
 
