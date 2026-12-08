@@ -179,11 +179,23 @@ func (s *entityStore) searchPointInTimeBase(opts spi.SearchOptions) (string, []a
 // Uses submit_time <= ? (non-strict) matching the memory plugin's convention
 // (!v.submitTime.After(snapshotTime)) and all other snapshot queries in this
 // package (getSnapshot, the tx overlay in tx_overlay.go, DeleteAll tx). The
-// rows carry the entities column names (latestVersionBase), so the same
-// filter and sort SQL applies as on the current-state base; they scan via
-// scanEntity.
+// rows carry the entities column names (evEntityColumnList over
+// snapshotBase), so the same filter and sort SQL applies as on the
+// current-state base; they scan via scanEntity.
 func (s *entityStore) searchSnapshotBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := latestVersionBase("tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
+	return s.snapshotBase(evEntityColumnList, versionAsEntity, opts, snapshotMicro)
+}
+
+// snapshotBase selects projection from the latest non-deleted version of
+// each entity of the model as of snapshotMicro. The derived table ev carries
+// versionColumns (versionAsEntity or versionMetaAsEntity) under the entities
+// column names; the data, where present, is the stored JSONB BLOB, which
+// filter, sort, group and aggregate expressions read directly. Only a
+// projection that outputs the data renders it as text, once (json(ev.data)).
+// A caller appends " AND (...)" to the WHERE.
+func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
+	query := latestVersions(projection, versionColumns,
+		"tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
 		" WHERE ev.change_type != 'DELETED'"
 	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
 	return query, args

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -23,17 +24,21 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
 
+	model := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
+	at := time.UnixMicro(1000)
+
 	type base struct {
-		name   string
-		query  string
-		args   []any
-		prefix string
+		name        string
+		query       string
+		args        []any
+		prefix      string
+		pointInTime *time.Time
 	}
 	current, currentArgs := s.searchCurrentStateBase(opts)
-	snapshot, snapshotArgs := s.searchSnapshotBase(opts, 1000)
+	snapshot, snapshotArgs := s.searchSnapshotBase(opts, timeToMicro(at))
 	bases := []base{
-		{"current", current, currentArgs, ""},
-		{"version", snapshot, snapshotArgs, "ev"},
+		{"current", current, currentArgs, "", nil},
+		{"version", snapshot, snapshotArgs, "ev", &at},
 	}
 
 	if len(metaFieldColumn) != 6 {
@@ -50,14 +55,20 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 				if err != nil {
 					t.Fatalf("orderByClause: %v", err)
 				}
-				stmts := []string{
-					b.query + " AND (" + plan.where + ")" + order,
-					"SELECT COUNT(*) FROM (" + b.query + ") pit WHERE 1 = 1 AND (" + plan.where + ") GROUP BY state",
+				grouped, groupedArgs, _ := s.groupedAggregateQuery(model, []string{"state"},
+					[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
+					spi.GroupedAggregationsOptions{PointInTime: b.pointInTime, MaxBuckets: 10})
+				stmts := []struct {
+					q    string
+					args []any
+				}{
+					{b.query + " AND (" + plan.where + ")" + order, append(append([]any{}, b.args...), plan.args...)},
+					{grouped, groupedArgs},
 				}
-				for _, q := range stmts {
-					rows, err := f.db.Query("EXPLAIN QUERY PLAN "+q, append(append([]any{}, b.args...), plan.args...)...)
+				for _, st := range stmts {
+					rows, err := f.db.Query("EXPLAIN QUERY PLAN "+st.q, st.args...)
 					if err != nil {
-						t.Fatalf("statement does not compile: %v\n%s", err, q)
+						t.Fatalf("statement does not compile: %v\n%s", err, st.q)
 					}
 					_ = rows.Close()
 				}

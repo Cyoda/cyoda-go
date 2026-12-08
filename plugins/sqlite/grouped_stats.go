@@ -284,41 +284,7 @@ func (s *entityStore) GroupedAggregate(
 		selectParts = append(selectParts, fmt.Sprintf("%s AS agg_%d", aggSQL, i))
 	}
 
-	q := "SELECT " + strings.Join(selectParts, ", ")
-	// The live read aggregates the current-state table on the writer; an
-	// instant aggregates the latest version of each entity at or before it,
-	// committed only, on the read pool, over searchSnapshotBase. Both expose
-	// the data and metadata columns, under the same names, that the group,
-	// aggregate and filter SQL reference unqualified.
-	queryDB := s.db
-	args := []any{string(s.tenantID), model.EntityName, model.ModelVersion}
-	if opts.PointInTime != nil {
-		base, baseArgs := s.searchSnapshotBase(
-			spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}, timeToMicro(*opts.PointInTime))
-		q += " FROM (" + base + ") pit WHERE 1 = 1"
-		args = baseArgs
-		queryDB = s.readDB
-	} else {
-		q += " FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted"
-	}
-	if plan.where != "" {
-		q += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
-	}
-	if len(groupExprs) > 0 {
-		// GROUP BY uses full expressions (not aliases) for portability — D17.
-		q += " GROUP BY " + strings.Join(groupExprs, ", ")
-	}
-	// D17 cardinality detection: select one over the cap so we can detect
-	// overflow without an extra COUNT(DISTINCT) round-trip.
-	limit := opts.MaxBuckets + 1
-	if opts.MaxBuckets <= 0 {
-		limit = 0 // 0 disables LIMIT, treat as unbounded
-	}
-	if limit > 0 {
-		q += " LIMIT ?"
-		args = append(args, limit)
-	}
+	q, args, queryDB := s.groupedAggregateQuery(model, groupExprs, selectParts, plan, opts)
 
 	rows, err := queryDB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -395,6 +361,49 @@ func (s *entityStore) GroupedAggregate(
 // ErrInvalidGroupExpr signals a malformed spi.GroupExpr reaching the plugin.
 // Inputs are normally validated upstream (Task 6); this is defence-in-depth.
 var ErrInvalidGroupExpr = errors.New("invalid group expression")
+
+// groupedAggregateQuery builds the GroupedAggregate statement over
+// selectParts, grouped by groupExprs and filtered by plan, with its
+// arguments, and returns the pool it runs on.
+func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, selectParts []string, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, *sql.DB) {
+	// The live read aggregates the current-state table on the writer; an
+	// instant aggregates the latest version of each entity at or before it,
+	// committed only, on the read pool, over snapshotBase. Both expose the
+	// data (the JSONB BLOB) and metadata columns, under the same names, that
+	// the group, aggregate and filter SQL reference unqualified.
+	var q string
+	var args []any
+	queryDB := s.db
+	if opts.PointInTime != nil {
+		q, args = s.snapshotBase(strings.Join(selectParts, ", "), versionAsEntity,
+			spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}, timeToMicro(*opts.PointInTime))
+		queryDB = s.readDB
+	} else {
+		q = "SELECT " + strings.Join(selectParts, ", ") +
+			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted"
+		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
+	}
+	if plan.where != "" {
+		q += " AND (" + plan.where + ")"
+		args = append(args, plan.args...)
+	}
+	if len(groupExprs) > 0 {
+		// GROUP BY uses full expressions (not aliases) for portability — D17.
+		q += " GROUP BY " + strings.Join(groupExprs, ", ")
+	}
+	// D17 cardinality detection: select one over the cap so we can detect
+	// overflow without an extra COUNT(DISTINCT) round-trip.
+	limit := opts.MaxBuckets + 1
+	if opts.MaxBuckets <= 0 {
+		limit = 0 // 0 disables LIMIT, treat as unbounded
+	}
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+
+	return q, args, queryDB
+}
 
 // groupExprToSQL translates a spi.GroupExpr into a SQL expression and the
 // canonical path string that ends up in the response GroupKeyEntry.Path.
