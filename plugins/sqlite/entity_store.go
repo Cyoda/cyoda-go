@@ -727,6 +727,17 @@ func (s *entityStore) getSnapshot(ctx context.Context, entityID string, snapshot
 	return e, nil
 }
 
+// trailingScan scans a row whose select list is a scanner's columns followed
+// by extra columns, into the scanner's destinations and then extra.
+type trailingScan struct {
+	row   interface{ Scan(...any) error }
+	extra []any
+}
+
+func (t trailingScan) Scan(dest ...any) error {
+	return t.row.Scan(append(dest, t.extra...)...)
+}
+
 func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Time) (*spi.Entity, error) {
 	// Track in read set if in tx.
 	if tx := spi.GetTransaction(ctx); tx != nil {
@@ -741,10 +752,14 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 		tx.ReadSet[entityID] = true
 	}
 
+	// The latest version at asAt decides. A DELETED version (its change_type
+	// column) means the entity did not exist then: not found. The change
+	// type is read in the same statement as the version, so the decision and
+	// the returned entity come from one row.
 	asAtMicro := timeToMicro(asAt)
 	row := s.db.QueryRowContext(ctx,
 		`SELECT ev.entity_id, ev.model_name, ev.model_version, ev.version,
-		        json(ev.data), json(ev.meta), ev.submit_time
+		        json(ev.data), json(ev.meta), ev.submit_time, ev.change_type
 		 FROM entity_versions ev
 		 INNER JOIN (
 		     SELECT entity_id, MAX(version) AS max_ver
@@ -755,19 +770,17 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 		 WHERE ev.tenant_id = ?`,
 		string(s.tenantID), entityID, asAtMicro,
 		string(s.tenantID))
-	e, err := scanVersionEntity(row)
+	var changeType string
+	e, err := scanVersionEntity(trailingScan{row: row, extra: []any{&changeType}})
 	if err != nil {
 		if err == spi.ErrNotFound {
 			return nil, fmt.Errorf("no version of entity %s exists at %v: %w", entityID, asAt, spi.ErrNotFound)
 		}
 		return nil, err
 	}
-
-	// Check if the found version is a delete.
-	if e.Meta.ChangeType == "DELETED" {
+	if changeType == "DELETED" {
 		return nil, fmt.Errorf("entity %s was deleted at requested time: %w", entityID, spi.ErrNotFound)
 	}
-
 	return e, nil
 }
 func (s *entityStore) Delete(ctx context.Context, entityID string) error {
