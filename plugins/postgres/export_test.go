@@ -221,12 +221,7 @@ func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
-		var doc []byte
-		var creationDate, lastModified time.Time
-		if err := rows.Scan(&doc, &creationDate, &lastModified); err != nil {
-			return nil, err
-		}
-		e, err := unmarshalEntityDoc(doc, creationDate, lastModified)
+		e, err := scanEntity(rows)
 		if err != nil {
 			return nil, err
 		}

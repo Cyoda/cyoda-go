@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -780,18 +779,14 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 // there to lock whenever the check passes, because a non-empty expected ID
 // never matches an absent row.
 func (s *entityStore) compareTxID(ctx context.Context, q Querier, entityID, expectedTxID string, forUpdate bool) error {
-	query := `SELECT doc->'_meta'->>'transaction_id' FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`
+	query := `SELECT transaction_id FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`
 	if forUpdate {
 		query += ` FOR UPDATE`
 	}
-	var scanned *string
-	err := q.QueryRow(ctx, query, string(s.tenantID), entityID).Scan(&scanned)
+	currentTxID := ""
+	err := q.QueryRow(ctx, query, string(s.tenantID), entityID).Scan(&currentTxID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("failed to check transaction ID: %w", err)
-	}
-	currentTxID := ""
-	if err == nil && scanned != nil {
-		currentTxID = *scanned
 	}
 	if currentTxID != expectedTxID {
 		return fmt.Errorf("entity %s transaction ID mismatch (current=%q, expected=%q): %w",
@@ -801,20 +796,14 @@ func (s *entityStore) compareTxID(ctx context.Context, q Querier, entityID, expe
 }
 
 func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, error) {
-	var doc []byte
-	var creationDate, lastModified time.Time
-	err := s.q.QueryRow(ctx,
-		`SELECT doc, creation_date, last_modified FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`,
-		string(s.tenantID), entityID).Scan(&doc, &creationDate, &lastModified)
+	entity, err := scanEntity(s.q.QueryRow(ctx,
+		`SELECT `+entityColumnList+` FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`,
+		string(s.tenantID), entityID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("ENTITY_NOT_FOUND: entity %s not found: %w", entityID, spi.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to get entity %s: %w", entityID, err)
-	}
-	entity, err := unmarshalEntityDoc(doc, creationDate, lastModified)
-	if err != nil {
-		return nil, err
 	}
 	if s.tm != nil {
 		s.tm.recordReadIfInTx(ctx, entity.Meta.ID, entity.Meta.Version)
@@ -829,43 +818,33 @@ func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, er
 // The reported LastModifiedDate is transaction_time, not valid_time: per this
 // project's definitions lastUpdateTime is the submit instant (transaction_time)
 // — valid_time merely equals it for a normal change and is reserved for a
-// backdated write, not yet implemented. This is the same decision
-// search_base.go's PIT lateral makes (`ev.transaction_time AS last_modified`);
-// the two must agree; a caller cannot tell them apart from the reported dates.
+// backdated write, not yet implemented. GetAsAt and the point-in-time base
+// (search_base.go) both project a version through versionColumnList, which
+// makes that choice once.
 func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Time) (*spi.Entity, error) {
-	var doc []byte
-	var creationDate, transactionTime time.Time
-	err := s.committedQuerier().QueryRow(ctx,
-		`SELECT doc, creation_date, transaction_time FROM entity_versions
-		 WHERE tenant_id = $1 AND entity_id = $2
-		   AND valid_time <= $3
-		 ORDER BY valid_time DESC, transaction_time DESC, version DESC
-		 LIMIT 1`,
-		string(s.tenantID), entityID, asAt).Scan(&doc, &creationDate, &transactionTime)
+	entity, err := scanEntity(s.committedQuerier().QueryRow(ctx, getAsAtQuery, string(s.tenantID), entityID, asAt))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("ENTITY_NOT_FOUND: entity %s not found at %v: %w", entityID, asAt, spi.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to get entity %s as-at %v: %w", entityID, asAt, err)
 	}
-
-	// Check if the version is deleted.
-	var docMap map[string]json.RawMessage
-	if err := json.Unmarshal(doc, &docMap); err != nil {
-		return nil, fmt.Errorf("failed to parse entity doc: %w", err)
-	}
-	if metaRaw, ok := docMap["_meta"]; ok {
-		var meta entityMeta
-		if err := json.Unmarshal(metaRaw, &meta); err != nil {
-			return nil, fmt.Errorf("failed to parse _meta: %w", err)
-		}
-		if meta.Deleted {
-			return nil, fmt.Errorf("ENTITY_NOT_FOUND: entity %s deleted at %v: %w", entityID, asAt, spi.ErrNotFound)
-		}
-	}
-
-	return unmarshalEntityDoc(doc, creationDate, transactionTime)
+	return entity, nil
 }
+
+// getAsAtQuery is GetAsAt's SQL: the entity's version as of $3, or no row when
+// there is none or that version is a deletion. The deletion test is applied
+// after the version is chosen, as in the point-in-time base: filtering it
+// inside would return the version before the delete.
+//
+// $1 tenant, $2 entity id, $3 instant.
+const getAsAtQuery = `SELECT ` + entityColumnList + ` FROM (
+	SELECT ` + versionColumnList + ` FROM entity_versions ev
+	 WHERE ev.tenant_id = $1 AND ev.entity_id = $2
+	   AND ev.valid_time <= $3
+	 ORDER BY ev.valid_time DESC, ev.transaction_time DESC, ev.version DESC
+	 LIMIT 1) v
+	WHERE change_type <> 'DELETED'`
 
 func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	// Same reasoning as save's non-tx branch, including the ownTx guard —
@@ -1159,9 +1138,8 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 // CountByState returns counts of non-deleted entities grouped by state for the
 // given model. See SPI godoc on EntityStore.CountByState for filter semantics.
 //
-// State is stored inside the doc JSONB at $._meta.state. An indexed expression
-// (e.g. CREATE INDEX ON entities ((doc->'_meta'->>'state')) WHERE NOT deleted)
-// is a future optimization (out of scope for this issue).
+// State is the state column; the current-state count reads it through
+// entities_state_idx and reads no document.
 //
 // Deliberately not tracked in readSet: aggregate with no per-row identity. See
 // Count's note on phantom reads.
@@ -1170,10 +1148,7 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		return map[string]int64{}, nil
 	}
 
-	// Entities with no $._meta.state are bucketed under "" rather than dropped,
-	// preserving them for diagnostic visibility. This matches the in-tx Go path
-	// which reads e.Meta.State (also "" if unset).
-	const selectState = `SELECT COALESCE(doc -> '_meta' ->> 'state', '') AS state, COUNT(*) `
+	const selectState = `SELECT state, COUNT(*) `
 	var (
 		q         string
 		args      []any
@@ -1198,7 +1173,7 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 	if states != nil {
 		// pgx encodes []string as text[] for the ANY() comparison; no manual casting needed.
 		args = append(args, states)
-		q += stateJoin + fmt.Sprintf(`COALESCE(doc -> '_meta' ->> 'state', '') = ANY($%d)`, len(args))
+		q += stateJoin + fmt.Sprintf(`state = ANY($%d)`, len(args))
 	}
 	q += ` GROUP BY state`
 
@@ -1277,7 +1252,7 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 // that impossible: any edit here moves the test with it.
 //
 // $1 tenant, $2 model name, $3 model version, $4 limit, $5 offset.
-const getPageCurrentQuery = `SELECT doc, creation_date, last_modified FROM entities
+const getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
 	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
 	 ORDER BY entity_id COLLATE "C"
 	 LIMIT $4 OFFSET $5`
@@ -1347,9 +1322,9 @@ func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, li
 // index usage must plan the query that actually runs, not a copy of it.
 //
 // $1 tenant, $2 entity id, $3 transaction id.
-const getVersionByTransactionQuery = `SELECT doc, version, valid_time, transaction_time, creation_date FROM entity_versions
-	 WHERE tenant_id = $1 AND transaction_id = $3 AND entity_id = $2
-	   AND (doc->'_meta'->>'deleted')::boolean IS NOT TRUE`
+const getVersionByTransactionQuery = `SELECT ev.valid_time, ` + versionColumnList + ` FROM entity_versions ev
+	 WHERE ev.tenant_id = $1 AND ev.transaction_id = $3 AND ev.entity_id = $2
+	   AND ev.change_type <> 'DELETED'`
 
 // GetVersionByTransaction returns the version of entityID that transaction
 // txID wrote — a transaction writes at most one version of an entity — once
@@ -1362,39 +1337,48 @@ const getVersionByTransactionQuery = `SELECT doc, version, valid_time, transacti
 // GetVersionMetadata): it runs through committedQuerier, so a caller inside
 // a transaction — txID itself included — never sees txID's pending version.
 //
-// The deleted predicate is the same (doc->'_meta'->>'deleted') probe used by
-// the PIT base query's outer filter (search_base.go) and by GetAsAt's
-// post-query check below, restated in SQL rather than a second,
-// possibly-diverging convention.
-//
 // The lookup is on the transaction_id column, the one the commit phase finds
-// a transaction's rows by: every version row carries the same id there as in
-// its document — the transaction that wrote it, or the empty id of a write
-// outside a transaction — so the column answers exactly as the document
-// would, through idx_ev_transaction (tenant_id, transaction_id, entity_id,
-// version) rather than a scan of the entity's history — asserted by
-// entity_page_plan_test.go via EXPLAIN over getVersionByTransactionQuery
-// itself. A transaction writes one version of an entity, so at most one row
-// matches. Deliberately not tracked in readSet: historical reads target
-// immutable versions, matching GetAsAt.
+// a transaction's rows by, through idx_ev_transaction (tenant_id,
+// transaction_id, entity_id, version) rather than a scan of the entity's
+// history — asserted by entity_page_plan_test.go via EXPLAIN over
+// getVersionByTransactionQuery itself. A transaction writes one version of an
+// entity, so at most one row matches. Deliberately not tracked in readSet:
+// historical reads target immutable versions, matching GetAsAt.
+//
+// Timestamp is valid_time — the instant this version became effective. The
+// embedded Entity's LastModifiedDate is transaction_time, the instant the
+// transaction that wrote it committed (spi.EntityMeta.LastModifiedDate), as
+// GetAsAt and the point-in-time base report it. The two are equal for every
+// write today; valid_time is reserved for a backdated write.
 func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txID string) (*spi.EntityVersion, error) {
 	if txID == "" {
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
 
-	var doc []byte
-	var version int64
-	var validTime, transactionTime, creationDate time.Time
+	var validTime time.Time
+	var r entityRow
 	err := s.committedQuerier().QueryRow(ctx, getVersionByTransactionQuery,
-		string(s.tenantID), entityID, txID).Scan(&doc, &version, &validTime, &transactionTime, &creationDate)
+		string(s.tenantID), entityID, txID).Scan(append([]any{&validTime}, r.dest()...)...)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 		}
 		return nil, fmt.Errorf("GetVersionByTransaction: %w", err)
 	}
-
-	return unmarshalEntityVersion(doc, version, validTime, transactionTime, creationDate)
+	entity, err := r.entity()
+	if err != nil {
+		return nil, fmt.Errorf("GetVersionByTransaction: %w", err)
+	}
+	return &spi.EntityVersion{
+		Entity:         entity,
+		ChangeType:     entity.Meta.ChangeType,
+		User:           entity.Meta.ChangeUser,
+		Timestamp:      validTime,
+		Version:        entity.Meta.Version,
+		Deleted:        r.deleted,
+		AttributedKind: entity.Meta.ChangeUserKind,
+		Executor:       entity.Meta.ChangeExecutor,
+	}, nil
 }
 
 // GetVersionMetadata returns entityID's version metadata — no entity
@@ -1402,7 +1386,7 @@ func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 // DESC. opts.From/opts.Until bound the window inclusively on valid_time (the
 // same column GetAsAt/GetVersionByTransaction treat as the
 // canonical Timestamp); opts.Limit caps the row count (0 means all). The
-// query projects doc->'_meta' alone — never the full doc — per
+// query reads the metadata columns and never the document, per
 // spi.EntityStore.GetVersionMetadata's doc comment: this method surfaces
 // audit metadata only.
 //
@@ -1428,7 +1412,9 @@ func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, o
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
 
-	query := `SELECT version, valid_time, doc->'_meta' FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2`
+	query := `SELECT version, valid_time, change_type, change_user, change_user_kind,
+	                 change_executor_id, change_executor_kind, transaction_id, transition
+	            FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2`
 	args := []any{tid, entityID}
 	if opts.From != nil {
 		args = append(args, *opts.From)
@@ -1452,27 +1438,16 @@ func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, o
 
 	result := []spi.EntityVersionMeta{}
 	for rows.Next() {
-		var version int64
-		var validTime time.Time
-		var metaRaw []byte
-		if err := rows.Scan(&version, &validTime, &metaRaw); err != nil {
+		var m spi.EntityVersionMeta
+		var userKind, executorID, executorKind string
+		if err := rows.Scan(&m.Version, &m.Timestamp, &m.ChangeType, &m.User, &userKind,
+			&executorID, &executorKind, &m.TransactionID, &m.Transition); err != nil {
 			return nil, fmt.Errorf("GetVersionMetadata: scan: %w", err)
 		}
-		var meta entityMeta
-		if err := json.Unmarshal(metaRaw, &meta); err != nil {
-			return nil, fmt.Errorf("GetVersionMetadata: parse _meta: %w", err)
-		}
-		result = append(result, spi.EntityVersionMeta{
-			Version:        version,
-			ChangeType:     meta.ChangeType,
-			Timestamp:      validTime,
-			User:           meta.ChangeUser,
-			AttributedKind: spi.PrincipalKind(meta.ChangeUserKind),
-			Executor:       spi.Principal{ID: meta.ChangeExecutorID, Kind: spi.PrincipalKind(meta.ChangeExecutorKind)},
-			TransactionID:  meta.TransactionID,
-			Transition:     meta.Transition,
-			Deleted:        meta.ChangeType == "DELETED",
-		})
+		m.AttributedKind = spi.PrincipalKind(userKind)
+		m.Executor = spi.Principal{ID: executorID, Kind: spi.PrincipalKind(executorKind)}
+		m.Deleted = m.ChangeType == "DELETED"
+		result = append(result, m)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("GetVersionMetadata: row iteration: %w", err)
@@ -1480,24 +1455,13 @@ func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, o
 	return result, nil
 }
 
-// scanEntities reads all Entity rows from a result set. The projection is
-// exactly `doc, creation_date, last_modified`, in that order — the same
-// three-column shape searchBaseQuery's two branches and postgresIter.Next
-// share (search_base.go). Reordering the SELECT list here without updating
-// those breaks the scan silently: pgx.Rows.Scan has no column-name
-// cross-check, so a swapped creation_date/last_modified would compile and
-// misreport dates rather than fail.
+// scanEntities reads all Entity rows from a result set of entityColumnList.
 func scanEntities(rows pgx.Rows) ([]*spi.Entity, error) {
 	var result []*spi.Entity
 	for rows.Next() {
-		var doc []byte
-		var creationDate, lastModified time.Time
-		if err := rows.Scan(&doc, &creationDate, &lastModified); err != nil {
-			return nil, fmt.Errorf("failed to scan entity row: %w", err)
-		}
-		ent, err := unmarshalEntityDoc(doc, creationDate, lastModified)
+		ent, err := scanEntity(rows)
 		if err != nil {
-			return nil, fmt.Errorf("failed to unmarshal entity: %w", err)
+			return nil, fmt.Errorf("failed to scan entity row: %w", err)
 		}
 		result = append(result, ent)
 	}

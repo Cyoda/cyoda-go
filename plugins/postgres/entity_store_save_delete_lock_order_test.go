@@ -130,7 +130,7 @@ func TestNonTxSaveDeleteConcurrent_NoTornWrite(t *testing.T) {
 	var maxVersion int64
 	var topDeleted bool
 	if err := pool.QueryRow(ctx,
-		`SELECT version, (doc->'_meta'->>'deleted')::boolean IS TRUE
+		`SELECT version, change_type = 'DELETED'
 		 FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2
 		 ORDER BY version DESC LIMIT 1`,
 		string(tenant), id).Scan(&maxVersion, &topDeleted); err != nil {

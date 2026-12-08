@@ -112,7 +112,11 @@ func (s *entityStore) Iterate(
 		baseQuery += " AND (" + shifted + ")"
 		baseArgs = append(baseArgs, plan.args...)
 	}
-	baseQuery += orderByClause(opts.OrderBy)
+	orderBy, err := orderByClause(opts.OrderBy)
+	if err != nil {
+		return nil, fmt.Errorf("Iterate: %w", err)
+	}
+	baseQuery += orderBy
 
 	// TrackingRead is gated exactly like Search's: current-state only
 	// (PointInTime == nil — an in-tx point-in-time read is committed-only and
@@ -304,15 +308,9 @@ func (it *postgresIter) Next() bool {
 			it.err = err
 			return false
 		}
-		var doc []byte
-		var creationDate, lastModified time.Time
-		if err := it.rows.Scan(&doc, &creationDate, &lastModified); err != nil {
-			it.err = fmt.Errorf("scan iterate row: %w", err)
-			return false
-		}
-		e, err := unmarshalEntityDoc(doc, creationDate, lastModified)
+		e, err := scanEntity(it.rows)
 		if err != nil {
-			it.err = fmt.Errorf("unmarshal iterate row: %w", err)
+			it.err = fmt.Errorf("scan iterate row: %w", err)
 			return false
 		}
 		if it.preparedPostFilter != nil && !evalPostFilter(*it.preparedPostFilter, e) {
@@ -443,9 +441,8 @@ func (s *entityStore) GroupedAggregate(
 		// the base itself, at the level of its `latest` derived table — as
 		// Search does — not around it: that level exposes entity_id, version
 		// and the model columns a filter may resolve to (a meta "id" filter is
-		// the entity_id column), which the base's own three-column projection
-		// does not. The group and aggregate expressions read only doc, which
-		// the projection carries.
+		// the entity_id column). The group and aggregate expressions read doc
+		// and state, which the base's projection (entityColumnList) carries.
 		base, baseArgs := s.searchBaseQuery(model.EntityName, model.ModelVersion, opts.PointInTime)
 		args = baseArgs
 		if plan.where != "" {
@@ -562,10 +559,8 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
-		// State lives in the JSONB doc at $._meta.state. Missing state surfaces
-		// as SQL NULL → nil-pointer scan → response value nil, matching the
-		// streaming-tally path's coercion.
-		return "doc->'_meta'->>'state'", "state", nil
+		// The state column, which both bases expose.
+		return "state", "state", nil
 	case spi.GroupExprDataPath:
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
@@ -628,16 +623,8 @@ func aggregateExprToSQL(a spi.AggregateExpr) (string, error) {
 // bucketing and regex compilation happen once per query at the plan site rather
 // than once per row here.
 //
-// It is given entity.Data, not the raw JSONB document. The stored document
-// carries a "_meta" block this plugin merges in (marshalEntityDoc); passing it
-// would make storage-layer meta a matchable SourceData path here and nowhere
-// else, since memory and sqlite hold domain data and meta apart. Meta stays
-// reachable through Source: SourceMeta, which reads entity.Meta. The domain
-// bytes are unaffected: unmarshalEntityDoc decodes into json.RawMessage values
-// and re-emits them verbatim, so numbers survive byte-for-byte and strings stay
-// semantically identical. Only document-level framing differs — key order,
-// whitespace, and HTML escaping of < > & U+2028 U+2029 inside string literals —
-// none of which a path lookup or the kernel's stored.String() observes.
+// It is given entity.Data, the entity's domain data; meta is reached through
+// Source: SourceMeta, which reads entity.Meta.
 func evalPostFilter(p spi.PreparedFilter, entity *spi.Entity) bool {
 	return p.Match(entity.Data, entity.Meta)
 }

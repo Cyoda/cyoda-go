@@ -9,15 +9,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestEntityDoc_TemporalValuesAreNotInTheDocument asserts the document stops
-// carrying temporal values: the columns are the source of truth, and a
-// commit-phase stamp must not have to rewrite JSONB to keep them honest.
-//
-// Lives in package postgres_test (not entity_doc_test.go's package postgres)
-// because it needs a real, migrated database via setupEntityTest/PoolForTest —
-// those fixtures are defined in the external test package, which internal
-// test files cannot see.
-func TestEntityDoc_TemporalValuesAreNotInTheDocument(t *testing.T) {
+// TestEntityDoc_DocumentIsTheData asserts the stored document is the entity's
+// domain data and nothing else: no metadata, temporal or otherwise. Metadata
+// lives in columns, so a commit-phase stamp never rewrites a document, and a
+// metadata-only statement never reads one.
+func TestEntityDoc_DocumentIsTheData(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-shape-tenant")
 	ctx := ctxWithTenant(tenant)
@@ -30,34 +26,21 @@ func TestEntityDoc_TemporalValuesAreNotInTheDocument(t *testing.T) {
 	}
 	id := uuid.NewString()
 	if _, err := store.Save(ctx, &spi.Entity{
-		Meta: spi.EntityMeta{ID: id, ModelRef: spi.ModelRef{EntityName: "doc-shape", ModelVersion: "1"}},
+		Meta: spi.EntityMeta{ID: id, ModelRef: spi.ModelRef{EntityName: "doc-shape", ModelVersion: "1"}, State: "NEW"},
 		Data: []byte(`{"n":1}`),
 	}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 
-	var meta map[string]any
-	if err := pool.QueryRow(ctx,
-		`SELECT doc->'_meta' FROM entities WHERE tenant_id = $1 AND entity_id = $2`,
-		string(tenant), id).Scan(&meta); err != nil {
-		t.Fatalf("read _meta: %v", err)
-	}
-	// Guard against a vacuous pass: if _meta were absent or somehow decoded
-	// empty, every absence check below would trivially succeed without
-	// having proven anything. Assert real content first — a key that must
-	// always survive this removal.
-	if len(meta) == 0 {
-		t.Fatal("_meta decoded empty; the absence checks below would be vacuous")
-	}
-	if _, ok := meta["id"]; !ok {
-		t.Error("_meta missing \"id\"; the absence checks below would be vacuous if _meta is malformed rather than genuinely pruned")
-	}
-	if _, ok := meta["state"]; !ok {
-		t.Error("_meta missing \"state\"; the absence checks below would be vacuous if _meta is malformed rather than genuinely pruned")
-	}
-	for _, k := range []string{"valid_time", "transaction_time", "wall_clock_time", "creation_date", "last_modified_date"} {
-		if _, present := meta[k]; present {
-			t.Errorf("_meta still carries %q; temporal values belong in columns", k)
+	for _, table := range []string{"entities", "entity_versions"} {
+		var doc []byte
+		if err := pool.QueryRow(ctx,
+			`SELECT doc FROM `+table+` WHERE tenant_id = $1 AND entity_id = $2`,
+			string(tenant), id).Scan(&doc); err != nil {
+			t.Fatalf("read %s doc: %v", table, err)
+		}
+		if !jsonEqual(doc, []byte(`{"n":1}`)) {
+			t.Errorf("%s.doc = %s, want the data alone, {\"n\":1}", table, doc)
 		}
 	}
 
@@ -67,6 +50,10 @@ func TestEntityDoc_TemporalValuesAreNotInTheDocument(t *testing.T) {
 	}
 	if got.Meta.CreationDate.IsZero() || got.Meta.LastModifiedDate.IsZero() {
 		t.Error("reported dates must be projected from the columns, not dropped")
+	}
+	if got.Meta.State != "NEW" || got.Meta.ChangeType != "CREATED" || got.Meta.Version != 1 {
+		t.Errorf("metadata from columns = {state %q, change %q, version %d}, want {NEW, CREATED, 1}",
+			got.Meta.State, got.Meta.ChangeType, got.Meta.Version)
 	}
 }
 
@@ -142,9 +129,9 @@ func TestGetAsAt_CreationDateSurvivesUpdate(t *testing.T) {
 // not frozen at the entity's creation forever: an update and a delete must
 // each stamp it forward.
 //
-// Before this fix, none of the three statements that touch the entities row
-// (the upsert's ON CONFLICT DO UPDATE, the follow-up doc-only UPDATE, and
-// deleteOn's UPDATE) ever set last_modified, so it kept whatever the
+// Before this fix, none of the statements that touch the entities row
+// (the upsert's ON CONFLICT DO UPDATE and deleteOn's UPDATE) ever set
+// last_modified, so it kept whatever the
 // migration's DEFAULT CURRENT_TIMESTAMP gave it at the row's original
 // INSERT — permanently, no matter how many updates or the eventual delete
 // followed. Get/GetPage/Search project this column (this task), so that

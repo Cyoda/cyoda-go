@@ -746,7 +746,7 @@ func TestPostgresGroupedAggregate_MissingStateBucketsAsNil(t *testing.T) {
 		t.Fatalf("GroupedAggregate: %v", err)
 	}
 	// Sort by key for determinism. The empty-state row will be either nil or "".
-	// Save with empty state stores "" in the JSONB doc — doc->'_meta'->>'state' returns "".
+	// Save with empty state stores "" in the state column.
 	sort.Slice(res, func(i, j int) bool {
 		return fmt.Sprint(res[i].GroupKey[0].Value) < fmt.Sprint(res[j].GroupKey[0].Value)
 	})
@@ -920,8 +920,8 @@ func TestPostgresGroupedAggregate_StateIdxUsed(t *testing.T) {
 		SELECT count(*) FROM entities
 		WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3
 		  AND NOT deleted
-		  AND (doc->'_meta'->>'state') = 'allocated'`,
-		"gs-tenant", gsModel.EntityName, gsModel.ModelVersion)
+		  AND state = $4`,
+		"gs-tenant", gsModel.EntityName, gsModel.ModelVersion, "allocated")
 	if err != nil {
 		t.Fatalf("EXPLAIN: %v", err)
 	}

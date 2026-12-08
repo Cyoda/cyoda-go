@@ -10,13 +10,13 @@ import "time"
 // Shape: one index probe per entity via idx_ev_bitemporal, instead of
 // DISTINCT ON walking every revision of every entity up to the instant.
 //
-// The inner subquery projects exactly what the former `latest` derived table
-// projected. The caller's pushdown condition and ORDER BY are generated with
-// BARE column names (query_planner.go fieldExpr, searcher.go
-// orderByFieldExpr) — `doc`, `entity_id`, `version`, `deleted`. Exposing both
-// `entities` and the lateral to those expressions would make `doc` ambiguous
-// and would silently resolve `version` against the entity's CURRENT row
-// rather than its row at the instant.
+// The inner subquery projects the lateral's columns only (v.*). The caller's
+// pushdown condition and ORDER BY are generated with BARE column names
+// (query_planner.go fieldExpr, searcher.go orderByFieldExpr, through
+// metaFieldColumn) — `doc`, `entity_id`, `state`, `last_modified`. Exposing
+// both `entities` and the lateral to those expressions would make them
+// ambiguous and would silently resolve `state` or `version` against the
+// entity's CURRENT row rather than its row at the instant.
 //
 // The model predicate is repeated inside the lateral: model membership is a
 // property of the version row, and filtering only the entities row would move
@@ -29,35 +29,23 @@ import "time"
 //
 // $1 tenant, $2 entity name, $3 model version, $4 instant.
 //
-// The inner lateral aliases ev.transaction_time AS last_modified rather than
-// projecting ev.valid_time: entity_versions has no last_modified column of
-// its own (unlike entities), and this outer projection must match entities'
-// current-state shape column-for-column (doc, creation_date, last_modified)
-// so the two searchBaseQuery branches are interchangeable to every caller —
-// scanEntities, postgresIter.Next and GetPage(asAt) all read this result set
-// through that one shared shape.
+// The lateral projects the version through versionColumnList: the columns of
+// entities, under the same names and in the same order (entityColumnList), so
+// the two searchBaseQuery branches are interchangeable to every caller —
+// scanEntity, the row scanners built on it and metaFieldColumn all read this
+// result set through that one shared shape. A version's last_modified is its
+// transaction_time; versionColumnList's comment gives the reason, which
+// GetAsAt and GetVersionByTransaction share.
 //
-// transaction_time, not valid_time, is also the deliberate choice
-// GetAsAt (entity_store.go) makes for the same reason: per this project's
-// definitions lastUpdateTime IS the submit instant (transaction_time) —
-// valid_time merely equals it for a normal change and is reserved for a
-// backdated write, not yet implemented. The two sites must agree; a caller
-// reading the same version through either path cannot tell them apart from
-// the reported date. GetVersionByTransaction (via unmarshalEntityVersion)
-// agrees with both: its EntityVersion.Timestamp is valid_time — inherently
-// so, being the instant that specific revision became effective — while its
-// embedded Entity's LastModifiedDate is transaction_time, the same field
-// taking its value from the same column as here. The two columns are equal
-// for every write today (no backdating yet), so the distinction only becomes
-// observable when backdating lands; see unmarshalEntityVersion's doc comment
-// for why LastModifiedDate must not be fed from valid_time.
-const pitBaseQueryTemplate = `SELECT doc, creation_date, last_modified FROM (
-                SELECT v.doc, v.entity_id, v.version, v.model_name, v.model_version,
-                       v.creation_date, v.last_modified
+// A deletion is a version with change_type = 'DELETED'. The outer filter
+// drops an entity whose version at the instant is one, after the lateral has
+// chosen that version — filtering inside would return the version before the
+// delete.
+const pitBaseQueryTemplate = `SELECT ` + entityColumnList + ` FROM (
+                SELECT v.*
                 FROM entities e
                 CROSS JOIN LATERAL (
-                  SELECT ev.doc, ev.entity_id, ev.version, ev.model_name, ev.model_version,
-                         ev.creation_date, ev.transaction_time AS last_modified
+                  SELECT ` + versionColumnList + `
                   FROM entity_versions ev
                   WHERE ev.tenant_id = e.tenant_id AND ev.entity_id = e.entity_id
                     AND ev.model_name = $2 AND ev.model_version = $3
@@ -67,21 +55,15 @@ const pitBaseQueryTemplate = `SELECT doc, creation_date, last_modified FROM (
                 ) v
                 WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.model_version = $3
              ) latest
-             WHERE (doc->'_meta'->>'deleted')::boolean IS NOT TRUE`
+             WHERE change_type <> 'DELETED'`
 
 // searchBaseQuery builds the base SELECT over a model for current-state
 // (pit == nil) or point-in-time (pit != nil) reads. The outer projection is
-// always exactly `doc, creation_date, last_modified`, in that order — the
-// S-1 invariant the row scanners (scanEntities, entity_store.go; and
-// postgresIter.Next, searcher.go) depend on. This replaces the old
-// single-column `SELECT doc` invariant: the temporal values now live in
-// columns rather than in the document (entity_doc.go), so the scanners need
-// those columns projected alongside doc, and both branches below — and every
-// other query built from the same shape (getPageCurrentQuery) — must agree
-// on this exact column list and order. A caller reordering or dropping a
-// column here without updating the scanners compiles cleanly and silently
-// swaps or zeroes reported dates, because pgx.Rows.Scan has no column-name
-// cross-check against its destination arguments.
+// always entityColumnList, in its order — the invariant scanEntity
+// (entity_columns.go) depends on, shared by every other query built from the
+// same shape (getPageCurrentQuery, Get, GetAsAt). pgx.Rows.Scan has no
+// column-name cross-check against its destination arguments, so the list is
+// one constant rather than a copy per query.
 //
 // Positional args: $1 tenant, $2 entityName, $3 modelVersion, and for PIT
 // $4 the snapshot time. Callers append a pushdown WHERE fragment with
@@ -92,7 +74,7 @@ const pitBaseQueryTemplate = `SELECT doc, creation_date, last_modified FROM (
 // DISTINCT ON over all of entity_versions. The equivalence to the old,
 // revision-walking form rests on entities holding a row for every entity
 // that ever existed (Save/Delete never remove it) and a tombstone version
-// being filtered by the same deleted check either way — plus one property
+// being filtered by the same deletion check either way — plus one property
 // this file does not itself provide: an entity's model reference never
 // changing after it is first set. That invariant belongs to Save's
 // model-reference handling, not to this query, and IS now enforced there:
@@ -109,7 +91,7 @@ func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time
 	if pit != nil {
 		return pitBaseQueryTemplate, []any{tid, entityName, modelVersion, *pit}
 	}
-	baseQuery := `SELECT doc, creation_date, last_modified
+	baseQuery := `SELECT ` + entityColumnList + `
 		             FROM entities
 		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 	return baseQuery, []any{tid, entityName, modelVersion}
