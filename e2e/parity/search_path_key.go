@@ -240,17 +240,11 @@ func RunSearchPathTypeMismatch400(t *testing.T, fixture BackendFixture) {
 // scenario can still pin is the boundary: every surface rejects the path
 // identically.
 //
-// **The underlying leak is unreachable, not fixed.** PostgreSQL still stores
-// the domain data and the storage "_meta" block merged into one document, so
-// the residual evaluator would still resolve a "_meta" path if one ever
-// reached it — as would the groupBy / ORDER BY / aggregate arms and the
-// IS_NULL / NOT_NULL operators, which compile straight to SQL with no kernel
-// re-check. Nesting the domain data rather than merging it
-// removes the shared namespace outright. Until then the only thing standing
-// between a client and storage internals is the boundary check asserted below,
-// and a model that legitimately DECLARES a field named "_meta" would collide
-// with the storage block on PostgreSQL and reach the evaluator through a path
-// the model knows — a probe the nesting change should carry when it lands.
+// The collision is fixed at the storage layer: no backend keeps its metadata
+// in the same document as the domain data, so a "_meta" path can only ever
+// name a data field the model declares. RunSearchDataPathUnderMeta covers a
+// model that legitimately declares one. The boundary check asserted below
+// still holds for a model that does not.
 //
 // Every path here carries the "$." leader. That is not cosmetic: without it
 // the request is rejected as malformed at the boundary and the probe would
