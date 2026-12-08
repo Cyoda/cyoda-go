@@ -80,21 +80,22 @@ func entityDataOut(doc []byte) ([]byte, error) {
 	return out, nil
 }
 
-// entityColumnList is the select list every read of an entity uses, in the
-// order entityRow.dest scans it. The point-in-time base and the version reads
-// project entity_versions under these same names (versionColumnList), so one
-// scanner and one name→column table (metaFieldColumn) serve both.
+// entityMetaColumnList is an entity's metadata columns, in the order
+// entityRow.dest scans them ahead of the document (entityColumnList). The
+// point-in-time base and the version reads project entity_versions under these
+// same names (versionMetaColumnList), so one scanner and one name→column table
+// (metaFieldColumn) serve both.
 const entityMetaColumnList = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, creation_date, last_modified`
 
 // entityColumnList is entityMetaColumnList followed by the document, the order
 // scanEntity reads.
 const entityColumnList = entityMetaColumnList + `, doc`
 
-// versionColumnList projects an entity_versions row (alias ev) under the
-// names of entityColumnList, in the same order. A version's last-modified
-// instant is its transaction_time: the instant the transaction that wrote it
-// committed (spi.EntityMeta.LastModifiedDate). valid_time equals it for every
-// write today and is reserved for a backdated write.
+// versionMetaColumnList projects an entity_versions row's metadata (alias ev)
+// under the names of entityMetaColumnList, in the same order. A version's
+// last-modified instant is its transaction_time: the instant the transaction
+// that wrote it committed (spi.EntityMeta.LastModifiedDate). valid_time equals
+// it for every write today and is reserved for a backdated write.
 const versionMetaColumnList = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.creation_date, ev.transaction_time AS last_modified`
 
 // versionColumnList is versionMetaColumnList followed by the version's document.
