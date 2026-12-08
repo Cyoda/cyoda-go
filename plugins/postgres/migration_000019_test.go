@@ -71,7 +71,10 @@ func cols(state, transition, changeType, user, userKind, execID, execKind, txID 
 // m19Seed is the version-18 data set: a live entity with two versions, the
 // first written before attribution kinds existed; an entity with an empty
 // payload; a deleted entity whose tombstone document, as version 18 writes it,
-// still holds the data of the version before it.
+// still holds the data of the version before it; and a deleted entity whose
+// tombstone block says deleted:true under another change_type. "deleted" is
+// what marks a version-18 tombstone, so the conversion takes it over
+// change_type.
 func m19Seed() []m19Row {
 	liveV1Meta := m19Meta("e-live", 1, "NEW", "CREATED", "alice", "", "", "", "tx-1", "create", false,
 		"change_user_kind", "change_executor_id", "change_executor_kind")
@@ -79,6 +82,7 @@ func m19Seed() []m19Row {
 	emptyMeta := m19Meta("e-empty", 1, "NEW", "CREATED", "carol", "USER", "svc", "CLIENT", "tx-3", "create", false)
 	delV1Meta := m19Meta("e-del", 1, "NEW", "CREATED", "dave", "USER", "svc", "CLIENT", "tx-4", "create", false)
 	delV2Meta := m19Meta("e-del", 2, "NEW", "DELETED", "erin", "USER", "svc2", "CLIENT", "tx-5", "", true)
+	oddDelMeta := m19Meta("e-odd-del", 1, "NEW", "UPDATED", "fay", "USER", "svc3", "CLIENT", "tx-6", "", true)
 
 	return []m19Row{
 		{table: "entities", id: "e-live", version: 2, doc: `{"a":1,"n":{"x":[1,2]},"_meta":` + liveV2Meta + `}`,
@@ -106,6 +110,13 @@ func m19Seed() []m19Row {
 			wantDoc:  `{"b":2}`},
 		{table: "entity_versions", id: "e-del", version: 2, deleted: true, doc: `{"b":2,"_meta":` + delV2Meta + `}`,
 			wantCols: cols("NEW", "", "DELETED", "erin", "USER", "svc2", "CLIENT", "tx-5"),
+			wantDoc:  ""},
+
+		{table: "entities", id: "e-odd-del", version: 1, deleted: true, doc: `{"c":3,"_meta":` + oddDelMeta + `}`,
+			wantCols: cols("NEW", "", "UPDATED", "fay", "USER", "svc3", "CLIENT", "tx-6"),
+			wantDoc:  `{"c":3}`},
+		{table: "entity_versions", id: "e-odd-del", version: 1, deleted: true, doc: `{"c":3,"_meta":` + oddDelMeta + `}`,
+			wantCols: cols("NEW", "", "DELETED", "fay", "USER", "svc3", "CLIENT", "tx-6"),
 			wantDoc:  ""},
 	}
 }
@@ -261,40 +272,76 @@ func TestMigration000019_ConvertsExistingRows(t *testing.T) {
 	}
 }
 
+// TestMigration000019_RefusesDocWithoutMeta covers the guard's four arms: a
+// document with no "_meta" key and one whose "_meta" is not an object, in
+// entities and in entity_versions. The message counts the bad rows per table,
+// so each case proves the arm for its own table fired.
 func TestMigration000019_RefusesDocWithoutMeta(t *testing.T) {
-	pool := migrateM19DB(t, 18)
-	ctx := context.Background()
-	const doc = `{"a": 1}`
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-		 VALUES ($1, 'e-corrupt', 'm', '1', 1, false, $2::jsonb, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
-		m19Tenant, doc); err != nil {
-		t.Fatalf("seed: %v", err)
+	validDoc := `{"a":0,"_meta":` + m19Meta("e-corrupt", 1, "NEW", "CREATED", "u", "USER", "x", "CLIENT", "tx-1", "create", false) + `}`
+	cases := []struct {
+		name       string
+		entityDoc  string
+		versionDoc string // "" seeds no version row
+		wantCounts string
+	}{
+		{"entities without _meta", `{"a": 1}`, "", "1 entities row(s) and 0 entity_versions row(s)"},
+		{"entities with a non-object _meta", `{"a": 1, "_meta": "x"}`, "", "1 entities row(s) and 0 entity_versions row(s)"},
+		{"entity_versions without _meta", validDoc, `{"a": 1}`, "0 entities row(s) and 1 entity_versions row(s)"},
+		{"entity_versions with a non-object _meta", validDoc, `{"a": 1, "_meta": [1]}`, "0 entities row(s) and 1 entity_versions row(s)"},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := migrateM19DB(t, 18)
+			ctx := context.Background()
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
+				 VALUES ($1, 'e-corrupt', 'm', '1', 1, false, $2::jsonb, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+				m19Tenant, tc.entityDoc); err != nil {
+				t.Fatalf("seed entities: %v", err)
+			}
+			if tc.versionDoc != "" {
+				if _, err := pool.Exec(ctx,
+					`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, transaction_id, creation_date, doc)
+					 VALUES ($1, 'e-corrupt', 'm', '1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'tx-1', '2026-01-01T00:00:00Z', $2::jsonb)`,
+					m19Tenant, tc.versionDoc); err != nil {
+					t.Fatalf("seed entity_versions: %v", err)
+				}
+			}
 
-	err := postgres.MigrateToVersionForTest(pool, 19)
-	if err == nil {
-		t.Fatal("migration 19 converted a document with no _meta block; it must refuse")
-	}
-	// The refusal names the defect, so it is the migration's own check that
-	// fired, not some other failure.
-	if !strings.Contains(err.Error(), "without a _meta block") {
-		t.Errorf("migration 19 failed with %v; want its refusal of a document without a _meta block", err)
-	}
+			err := postgres.MigrateToVersionForTest(pool, 19)
+			if err == nil {
+				t.Fatal("migration 19 converted a document with no _meta object; it must refuse")
+			}
+			// The refusal names the defect and the table, so it is the
+			// migration's own check for this table that fired.
+			if !strings.Contains(err.Error(), "without a _meta block") || !strings.Contains(err.Error(), tc.wantCounts) {
+				t.Errorf("migration 19 failed with %v; want its refusal naming %s", err, tc.wantCounts)
+			}
 
-	// The migration ran as one transaction: nothing it did remains.
-	if exists, _ := columnDefault(t, pool, "entities", "state"); exists {
-		t.Error("entities.state exists after the refused migration; the conversion was not rolled back")
-	}
-	var got string
-	if err := pool.QueryRow(ctx, `SELECT doc::text FROM entities WHERE entity_id = 'e-corrupt'`).Scan(&got); err != nil {
-		t.Fatalf("read row: %v", err)
-	}
-	if !jsonEqual(json.RawMessage(got), json.RawMessage(doc)) {
-		t.Errorf("doc = %s after the refused migration, want %s", got, doc)
-	}
-	if def := stateIndexDef(t, pool); !strings.Contains(def, "_meta") {
-		t.Errorf("entities_state_idx = %q after the refused migration, want the version-18 expression index", def)
+			// The migration ran as one transaction: nothing it did remains.
+			if exists, _ := columnDefault(t, pool, "entities", "state"); exists {
+				t.Error("entities.state exists after the refused migration; the conversion was not rolled back")
+			}
+			if exists, _ := columnDefault(t, pool, "entity_versions", "state"); exists {
+				t.Error("entity_versions.state exists after the refused migration; the conversion was not rolled back")
+			}
+			check := func(table, want string) {
+				var got string
+				if err := pool.QueryRow(ctx, `SELECT doc::text FROM `+table+` WHERE entity_id = 'e-corrupt'`).Scan(&got); err != nil {
+					t.Fatalf("read %s row: %v", table, err)
+				}
+				if !jsonEqual(json.RawMessage(got), json.RawMessage(want)) {
+					t.Errorf("%s.doc = %s after the refused migration, want %s", table, got, want)
+				}
+			}
+			check("entities", tc.entityDoc)
+			if tc.versionDoc != "" {
+				check("entity_versions", tc.versionDoc)
+			}
+			if def := stateIndexDef(t, pool); !strings.Contains(def, "_meta") {
+				t.Errorf("entities_state_idx = %q after the refused migration, want the version-18 expression index", def)
+			}
+		})
 	}
 }
 
@@ -350,12 +397,17 @@ func TestMigration000019_DownRestoresLayout(t *testing.T) {
 		}
 		if r.wantDoc == "" {
 			// A deleted version's data is not kept by migration 19; only its
-			// metadata comes back.
+			// metadata comes back, and its change_type is DELETED, the value
+			// the conversion gave it.
 			var gotDoc, seedDoc map[string]json.RawMessage
+			var seedMeta map[string]any
 			_ = json.Unmarshal([]byte(got), &gotDoc)
 			_ = json.Unmarshal([]byte(r.doc), &seedDoc)
-			if !jsonEqual(gotDoc["_meta"], seedDoc["_meta"]) {
-				t.Errorf("%s %s v%d: _meta = %s, want %s", r.table, r.id, r.version, gotDoc["_meta"], seedDoc["_meta"])
+			_ = json.Unmarshal(seedDoc["_meta"], &seedMeta)
+			seedMeta["change_type"] = "DELETED"
+			wantMeta, _ := json.Marshal(seedMeta)
+			if !jsonEqual(gotDoc["_meta"], wantMeta) {
+				t.Errorf("%s %s v%d: _meta = %s, want %s", r.table, r.id, r.version, gotDoc["_meta"], wantMeta)
 			}
 			continue
 		}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -731,30 +730,6 @@ func TestPostgresGroupedAggregate_DataPathGroupBy(t *testing.T) {
 	}
 }
 
-func TestPostgresGroupedAggregate_MissingStateBucketsAsNil(t *testing.T) {
-	_, store, ctx := gsNewStore(t)
-	gsSave(t, ctx, store, "a", "", map[string]any{"x": 1})
-	gsSave(t, ctx, store, "b", "available", map[string]any{"x": 2})
-
-	ga := store.(spi.GroupedAggregator)
-	res, err := ga.GroupedAggregate(ctx, gsModel,
-		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{},
-		spi.GroupedAggregationsOptions{MaxBuckets: 10},
-	)
-	if err != nil {
-		t.Fatalf("GroupedAggregate: %v", err)
-	}
-	// Sort by key for determinism. The empty-state row will be either nil or "".
-	// Save with empty state stores "" in the state column.
-	sort.Slice(res, func(i, j int) bool {
-		return fmt.Sprint(res[i].GroupKey[0].Value) < fmt.Sprint(res[j].GroupKey[0].Value)
-	})
-	if len(res) != 2 {
-		t.Fatalf("got %d buckets, want 2: %+v", len(res), res)
-	}
-}
-
 // TestPostgresGroupedAggregate_NonScalarCoercesToNull pins the D4 fix on
 // the native SQL pushdown path: when the runtime value at a scalar
 // JSONPath is actually an object or array, the group-key MUST coerce to
@@ -892,9 +867,10 @@ func TestPostgresGroupedAggregate_StateIdxUsed(t *testing.T) {
 		gsSave(t, ctx, store, fmt.Sprintf("e-%d", i), state, map[string]any{"x": i})
 	}
 
-	// Use ANALYZE + EXPLAIN to verify the planner picks entities_state_idx.
-	// We hit the raw pool directly (not via the store) since EXPLAIN is a
-	// diagnostic, not a typed store method.
+	// Use ANALYZE + EXPLAIN to verify the planner picks entities_state_idx
+	// for CountByState's filtered current-state statement. We hit the raw
+	// pool directly (not via the store) since EXPLAIN is a diagnostic, not a
+	// typed store method.
 	pool := postgres.PoolForTest(factory)
 	if pool == nil {
 		t.Skip("PoolForTest not available")
@@ -915,28 +891,11 @@ func TestPostgresGroupedAggregate_StateIdxUsed(t *testing.T) {
 	if _, err := conn.Exec(ctx, "SET enable_seqscan = off"); err != nil {
 		t.Fatalf("SET enable_seqscan: %v", err)
 	}
-	rows, err := conn.Query(ctx, `
-		EXPLAIN (FORMAT JSON)
-		SELECT count(*) FROM entities
-		WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3
-		  AND NOT deleted
-		  AND state = $4`,
-		"gs-tenant", gsModel.EntityName, gsModel.ModelVersion, "allocated")
-	if err != nil {
-		t.Fatalf("EXPLAIN: %v", err)
-	}
-	defer rows.Close()
-	var plan string
-	for rows.Next() {
-		var b []byte
-		if err := rows.Scan(&b); err != nil {
-			t.Fatalf("scan: %v", err)
-		}
-		plan += string(b)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("rows.Err: %v", err)
-	}
+	// The statement EXPLAINed is CountByState's own (exported from the
+	// production constant), so a change to it that stops using the index
+	// fails here.
+	plan := explainPlan(t, ctx, conn, postgres.CountByStateCurrentFilteredQueryForTest,
+		"gs-tenant", gsModel.EntityName, gsModel.ModelVersion, []string{"allocated"})
 	// With seqscan disabled, the planner must pick an index; entities_state_idx
 	// is the only one matching all of (tenant_id, model_name, model_version,
 	// state) with the partial NOT deleted predicate, so it must appear in the

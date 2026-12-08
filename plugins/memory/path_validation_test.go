@@ -170,17 +170,9 @@ func TestFilterPathValidation_AcceptsContractShapes(t *testing.T) {
 		}
 	}
 
-	// The complete meta vocabulary the shared kernel resolves — storage keys
-	// and canonical client names alike. sqlite/postgres apply the SAME
-	// dotted-identifier grammar to meta filter paths (validateFilterPaths does
-	// not branch on Source, unlike validateOrderSpecs), so none of these may
-	// be rejected and none needs an allowlist.
-	metaPaths := []string{
-		"entity_id", "state", "version", "created_at", "updated_at",
-		"model_name", "model_version", "change_type", "transaction_id",
-		"id", "creationDate", "lastUpdateTime", "transitionForLatestSave", "transactionId",
-	}
-	for _, path := range metaPaths {
+	// The complete meta vocabulary the shared kernel resolves: the canonical
+	// meta field names. None of them may be rejected.
+	for _, path := range spi.MetaFieldNames() {
 		filter := spi.Filter{Op: spi.FilterEq, Path: path, Source: spi.SourceMeta, Value: "x", Declared: []spi.DataType{spi.String}}
 		for name, err := range runAllFilterEntryPoints(t, store, ref, ctx, filter) {
 			if err != nil {

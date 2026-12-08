@@ -180,6 +180,11 @@ const (
 	GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 )
 
+// CountByStateCurrentFilteredQueryForTest is CountByState's filtered
+// current-state statement, exported for the same reason: the index-use test
+// (grouped_stats_test.go) plans the query that runs.
+const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
+
 // GetResultIDsQueryForTest is the exact SQL GetResultIDs executes, exported
 // for the same reason as the two above: search_job_results_index_test.go's
 // EXPLAIN assertion must plan the query that ACTUALLY runs, not a simplified

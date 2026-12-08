@@ -58,17 +58,14 @@ func validateEntityData(data []byte) ([]byte, error) {
 	return data, nil
 }
 
-// entityDataOut is the Data a read returns for a stored document: nil for a
-// deleted version, which has no data; otherwise the document with its
-// top-level keys in Go's sorted order, each value as jsonb renders it,
+// entityDataOut is the Data a read returns for a stored document: the
+// document with its top-level keys in Go's sorted order, each value as jsonb renders it,
 // HTML-escaped by encoding/json. That form is what callers have always been
 // given (entity_data_bytes_test.go pins it). The empty object is returned as
 // `{}`, never as no data: a consumer decodes Data directly, and decoding a
-// zero-length slice fails.
-func entityDataOut(doc []byte, deleted bool) ([]byte, error) {
-	if deleted {
-		return nil, nil
-	}
+// zero-length slice fails. Every read excludes deletions before it scans a
+// row, so a document reaching here is never a deleted version's NULL.
+func entityDataOut(doc []byte) ([]byte, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(doc, &m); err != nil {
 		return nil, fmt.Errorf("failed to decode entity document: %w", err)
@@ -87,20 +84,19 @@ func entityDataOut(doc []byte, deleted bool) ([]byte, error) {
 // order entityRow.dest scans it. The point-in-time base and the version reads
 // project entity_versions under these same names (versionColumnList), so one
 // scanner and one name→column table (metaFieldColumn) serve both.
-const entityColumnList = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, deleted, creation_date, last_modified, doc`
+const entityColumnList = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, creation_date, last_modified, doc`
 
 // versionColumnList projects an entity_versions row (alias ev) under the
 // names of entityColumnList, in the same order. A version's last-modified
 // instant is its transaction_time: the instant the transaction that wrote it
 // committed (spi.EntityMeta.LastModifiedDate). valid_time equals it for every
 // write today and is reserved for a backdated write.
-const versionColumnList = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.change_type = 'DELETED' AS deleted, ev.creation_date, ev.transaction_time AS last_modified, ev.doc`
+const versionColumnList = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.creation_date, ev.transaction_time AS last_modified, ev.doc`
 
 // entityRow receives one row of entityColumnList.
 type entityRow struct {
 	meta                                       spi.EntityMeta
 	tenantID, userKind, executorID, executorKd string
-	deleted                                    bool
 	doc                                        []byte
 }
 
@@ -110,13 +106,13 @@ func (r *entityRow) dest() []any {
 		&r.meta.ID, &r.tenantID, &r.meta.ModelRef.EntityName, &r.meta.ModelRef.ModelVersion,
 		&r.meta.Version, &r.meta.State, &r.meta.TransitionForLatestSave, &r.meta.ChangeType,
 		&r.meta.ChangeUser, &r.userKind, &r.executorID, &r.executorKd, &r.meta.TransactionID,
-		&r.deleted, &r.meta.CreationDate, &r.meta.LastModifiedDate, &r.doc,
+		&r.meta.CreationDate, &r.meta.LastModifiedDate, &r.doc,
 	}
 }
 
 // entity builds the entity the row holds.
 func (r *entityRow) entity() (*spi.Entity, error) {
-	data, err := entityDataOut(r.doc, r.deleted)
+	data, err := entityDataOut(r.doc)
 	if err != nil {
 		return nil, fmt.Errorf("entity %s: %w", r.meta.ID, err)
 	}

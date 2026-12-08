@@ -59,7 +59,7 @@ func TestValidateEntityData_StoresTheData(t *testing.T) {
 // zero-length slice fails, which once made the entity — and every list of its
 // model — fail with a 500.
 func TestEntityDataOut_EmptyObjectIsData(t *testing.T) {
-	got, err := entityDataOut([]byte(`{}`), false)
+	got, err := entityDataOut([]byte(`{}`))
 	if err != nil {
 		t.Fatalf("entityDataOut: %v", err)
 	}
@@ -68,23 +68,11 @@ func TestEntityDataOut_EmptyObjectIsData(t *testing.T) {
 	}
 }
 
-// TestEntityDataOut_DeletedVersionHasNoData pins that a deleted version reads
-// back with no data: a deletion has none, and its stored document is NULL.
-func TestEntityDataOut_DeletedVersionHasNoData(t *testing.T) {
-	got, err := entityDataOut(nil, true)
-	if err != nil {
-		t.Fatalf("entityDataOut: %v", err)
-	}
-	if got != nil {
-		t.Errorf("entityDataOut for a deleted version = %q, want nil", got)
-	}
-}
-
 // TestEntityDataOut_RefusesNonObject pins that a stored document that is not
 // an object fails the read instead of being returned as data.
 func TestEntityDataOut_RefusesNonObject(t *testing.T) {
 	for _, doc := range []string{`null`, `[1]`, ``} {
-		if _, err := entityDataOut([]byte(doc), false); err == nil {
+		if _, err := entityDataOut([]byte(doc)); err == nil {
 			t.Errorf("entityDataOut(%q) returned no error", doc)
 		}
 	}

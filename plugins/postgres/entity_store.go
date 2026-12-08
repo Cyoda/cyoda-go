@@ -1135,6 +1135,23 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 	return count, nil
 }
 
+// countByStateCurrentQuery and countByStateCurrentFilteredQuery are
+// CountByState's current-state SQL, without and with a state filter. They are
+// constants so the plan test (grouped_stats_test.go) EXPLAINs the statement
+// that runs: the filtered form must be served by entities_state_idx.
+//
+// $1 tenant, $2 model name, $3 model version, $4 the states (text[]; pgx
+// encodes a []string as one).
+const (
+	countByStateCurrentQuery = `SELECT state, COUNT(*) FROM entities
+	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
+	 GROUP BY state`
+	countByStateCurrentFilteredQuery = `SELECT state, COUNT(*) FROM entities
+	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
+	   AND state = ANY($4)
+	 GROUP BY state`
+)
+
 // CountByState returns counts of non-deleted entities grouped by state for the
 // given model. See SPI godoc on EntityStore.CountByState for filter semantics.
 //
@@ -1148,34 +1165,32 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		return map[string]int64{}, nil
 	}
 
-	const selectState = `SELECT state, COUNT(*) `
 	var (
-		q         string
-		args      []any
-		qr        Querier
-		stateJoin string // how the state filter attaches to the query
+		q    string
+		args []any
+		qr   Querier
 	)
 	if asAt != nil {
 		// At an instant: the version as of asAt per entity, committed-only
 		// (off the ambient transaction), like every instant read.
 		var base string
 		base, args = s.searchBaseQuery(modelRef.EntityName, modelRef.ModelVersion, asAt)
-		q = selectState + `FROM (` + base + `) pit`
+		q = `SELECT state, COUNT(*) FROM (` + base + `) pit`
+		if states != nil {
+			args = append(args, states)
+			q += fmt.Sprintf(` WHERE state = ANY($%d)`, len(args))
+		}
+		q += ` GROUP BY state`
 		qr = s.committedQuerier()
-		stateJoin = ` WHERE `
 	} else {
 		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion}
-		q = selectState + `FROM entities
-	      WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+		q = countByStateCurrentQuery
+		if states != nil {
+			args = append(args, states)
+			q = countByStateCurrentFilteredQuery
+		}
 		qr = s.q
-		stateJoin = ` AND `
 	}
-	if states != nil {
-		// pgx encodes []string as text[] for the ANY() comparison; no manual casting needed.
-		args = append(args, states)
-		q += stateJoin + fmt.Sprintf(`state = ANY($%d)`, len(args))
-	}
-	q += ` GROUP BY state`
 
 	rows, err := qr.Query(ctx, q, args...)
 	if err != nil {
@@ -1375,7 +1390,6 @@ func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 		User:           entity.Meta.ChangeUser,
 		Timestamp:      validTime,
 		Version:        entity.Meta.Version,
-		Deleted:        r.deleted,
 		AttributedKind: entity.Meta.ChangeUserKind,
 		Executor:       entity.Meta.ChangeExecutor,
 	}, nil

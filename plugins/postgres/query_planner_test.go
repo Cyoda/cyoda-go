@@ -331,11 +331,12 @@ func TestPlanQuery_SourceMeta_State(t *testing.T) {
 	}
 }
 
-// TestPlanQuery_SourceMeta_NoColumnIsAnError pins that a meta name with no
-// column fails the plan. The kernel's vocabulary also holds storage spellings
-// ("entity_id", "version", "change_type", ...) that no caller sends; such a
-// name has no reading here, and the plan must not fall back to some other
-// one — the document holds the entity's data, not its metadata.
+// TestPlanQuery_SourceMeta_NoColumnIsAnError pins that a meta name outside
+// the six meta field names fails the plan. A storage column name ("entity_id",
+// "version", "change_type", ...) is not a meta field name: spi.Prepare refuses
+// it first, and the plan must not resolve it to a column or fall back to the
+// document, which holds the entity's data, not its metadata. fieldExpr refuses
+// it on its own too, so the refusal does not rest on the kernel alone.
 func TestPlanQuery_SourceMeta_NoColumnIsAnError(t *testing.T) {
 	for _, path := range []string{"entity_id", "version", "change_type", "created_at"} {
 		f := spi.Filter{
@@ -348,10 +349,13 @@ func TestPlanQuery_SourceMeta_NoColumnIsAnError(t *testing.T) {
 		plan, err := planQuery(f)
 		if err == nil {
 			t.Errorf("planQuery(meta %q) = %q, want an error", path, plan.where)
-			continue
+		} else if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			t.Errorf("planQuery(meta %q) error %v does not wrap spi.ErrUnevaluableLeaf", path, err)
 		}
-		if !errors.Is(err, spi.ErrInvalidFilterPath) {
-			t.Errorf("planQuery(meta %q) error %v does not wrap spi.ErrInvalidFilterPath", path, err)
+		if expr, err := fieldExpr(f); err == nil {
+			t.Errorf("fieldExpr(meta %q) = %q, want an error", path, expr)
+		} else if !errors.Is(err, spi.ErrInvalidFilterPath) {
+			t.Errorf("fieldExpr(meta %q) error %v does not wrap spi.ErrInvalidFilterPath", path, err)
 		}
 	}
 	// Nested under a tree operator, the leaf fails the whole plan.
@@ -905,6 +909,17 @@ func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
 	}
 	if len(tests) != len(metaFieldColumn) {
 		t.Errorf("metaFieldColumn has %d names, this table covers %d", len(metaFieldColumn), len(tests))
+	}
+	// metaFieldColumn's names are exactly the meta vocabulary: every name has
+	// a column, and no other name does.
+	names := spi.MetaFieldNames()
+	if len(names) != len(metaFieldColumn) {
+		t.Errorf("metaFieldColumn has %d names, spi.MetaFieldNames %d: %v", len(metaFieldColumn), len(names), names)
+	}
+	for _, n := range names {
+		if _, ok := metaFieldColumn[n]; !ok {
+			t.Errorf("meta field %q has no column in metaFieldColumn", n)
+		}
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
