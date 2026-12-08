@@ -699,12 +699,17 @@ returned an error is closed instead of going back to the pool.
   from each document's `_meta` block, removes the block, and rebuilds the
   state index, all in one implicit transaction under `ACCESS EXCLUSIVE`. Its
   duration scales with the number of rows and versions. A row whose document
-  is not a JSON object, or has no `_meta` object, makes the migration fail and
-  change nothing. The index
-  is a plain `CREATE INDEX` for the reason given for `000013`. The down
-  migration writes the `_meta` block back, and refuses, changing nothing, a
-  database that holds a document with a top-level `_meta` data field; it does
-  not restore the data of a deleted version.
+  is not a JSON object, or has no `_meta` object, makes the migration fail.
+  The data and schema are then unchanged, but the migration version is left
+  marked dirty at 19, and the next start or `cyoda migrate` refuses with
+  `database migration state is dirty at version 19`. The operator repairs the
+  row, sets the recorded version back to 18 with the dirty flag cleared, and
+  runs the migration again (`cyoda help cli migrate`). The index is a plain
+  `CREATE INDEX` for the reason given for `000013`. The down migration writes
+  the `_meta` block back; it does not restore the data of a deleted version.
+  It refuses a database that holds a document with a top-level `_meta` data
+  field: the data and schema are then unchanged, and the version is left
+  marked dirty at 18.
 
 ## When to use / when not to use
 

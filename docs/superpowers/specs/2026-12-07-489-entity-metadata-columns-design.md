@@ -74,14 +74,9 @@ The Cassandra plugin already stores its metadata in columns and needs no schema 
 
 ### 5.1 Columns
 
-New columns are `NOT NULL` with default `''` for text, matching the Go zero values (no `COALESCE` in statements). Existing columns keep their names.
+New columns are `NOT NULL` with no default (§5.7), matching the Go zero values (no `COALESCE` in statements). Existing columns keep their names.
 
-**Empty values.** An empty state, transition or transaction id is stored as `''`. For each of these fields the builder first establishes whether the API can produce an empty value (a workflow always assigns a state; transition and transaction id need checking). For a field the API cannot leave empty, nothing more is written: no special SQL, no test (API guarantees, not storage guards). For a field it can, what each surface reports follows the shared kernel and memory, which today the SQL backends do not all match:
-- Filter (`IS_NULL`, `NOT_NULL`, comparisons): as `extractFilterMetaValue` / `metaGjsonResult` (`cyoda-go-spi filter_match.go`) decide for the field. The builder reads the kernel per field and writes the SQL to match.
-- Group by state: `''` is the null bucket (`plugins/memory/grouped_stats.go:628-632`); SQL uses `NULLIF(state, '')`. PostgreSQL today produces a `''` bucket; that divergence is fixed here.
-- Sort: empty sorts as today's PostgreSQL `NULLIF(..., '')` rule (`plugins/postgres/searcher.go:417-431`).
-- `CountByState`: only relevant if an empty state is reachable; Cassandra never indexes an empty state (`cyoda-go-cassandra internal/store/index_engine.go:179`), so a reachable empty state would also need an SPI rule and a Cassandra fix.
-A conformance case with an entity whose reachable-empty fields are empty pins filter, grouping and sort on every backend (§7).
+**Empty values.** No metadata field (state, transition, transaction id, …) can be empty through the API. No statement handles an empty value specially, and no test covers one (API guarantees, not storage guards): filters, grouping and sorts compare the stored value as it is.
 
 | `spi.EntityMeta` field | PostgreSQL `entities` | PostgreSQL `entity_versions` | SQLite `entities` | SQLite `entity_versions` |
 |---|---|---|---|---|
@@ -156,12 +151,12 @@ Requirement (G5): a statement that evaluates the document (a data condition, sor
 
 **PostgreSQL 000019 (conversion, one transaction):**
 1. Add the new columns to `entities` and `entity_versions` (nullable first).
-2. Check first: a document with no `_meta` block is a corrupt row (today's reader refuses it, `entity_doc.go:107-110`); if any exists, raise an error and change nothing. Then fill from `doc->'_meta'`: `state`, `transition`, `change_type`, `change_user`, `change_user_kind`, `change_executor_id`, `change_executor_kind`; `entities.transaction_id`. A missing key inside the block becomes `''`. On `entity_versions`, `change_type` is `'DELETED'` where `_meta.deleted` is true.
+2. Check first: a document with no `_meta` block is a corrupt row (today's reader refuses it, `entity_doc.go:107-110`); if any exists, raise an error; the transaction leaves data and schema unchanged, and golang-migrate leaves the version marked dirty at 19. Then fill from `doc->'_meta'`: `state`, `transition`, `change_type`, `change_user`, `change_user_kind`, `change_executor_id`, `change_executor_kind`; `entities.transaction_id`. A missing key inside the block becomes `''`. `change_type` is `'DELETED'` on a deleted row: where `entities.deleted` is true, and on `entity_versions` where `_meta.deleted` is true.
 3. Set `doc = NULL` on deleted versions; set `doc = doc - '_meta'` everywhere else.
 4. Set `NOT NULL`, with **no defaults**: every writer names every column, and a write that leaves one out fails instead of storing `''` (this also makes a write from an older binary fail rather than store a deleted version that reads as live).
 5. Drop `entities_state_idx`; create the state index (§5.5).
 
-**SQLite 000015:** before its transaction, the file refuses a row with a NULL `meta` (a corrupt row, refused by today's reader); the refusal changes nothing. Then, in one `BEGIN; … COMMIT;`, it rebuilds `entities` and `entity_versions` by SQLite's table-rebuild procedure (create the new table, copy, drop the old one, rename, recreate every index), because `ADD COLUMN` can only append and `data` must be the last column (§5.6). The new tables keep `STRICT` and their primary keys; `entity_versions` is a rowid table (§5.6). The copy fills the columns from `json_extract(meta, '$.…')` by the rules below. The two `*_readable` views are recreated without `meta`, and the state index is added (§5.5).
+**SQLite 000015:** before its transaction, the file refuses a row whose `meta` is NULL or not valid JSON (a corrupt row, refused by today's reader). A corrupt row the copy cannot fill (the file's comment lists them) fails inside the transaction, which commits nothing. Either way data and schema are unchanged and the version is left marked dirty at 15. Then, in one `BEGIN; … COMMIT;`, it rebuilds `entities` and `entity_versions` by SQLite's table-rebuild procedure (create the new table, copy, drop the old one, rename, recreate every index), because `ADD COLUMN` can only append and `data` must be the last column (§5.6). The new tables keep `STRICT` and their primary keys; `entity_versions` is a rowid table (§5.6). The new metadata columns have no default, for the reason given in step 4 above; the columns that already existed keep their definitions. The copy fills the columns from `json_extract(meta, '$.…')` by the rules below. The two `*_readable` views are recreated without `meta`, and the state index is added (§5.5).
 - Tombstone versions: kind and executor from the tombstone BLOB; `change_type` and `user_id` are already columns; `state` and `created_at` from the version before it, or from the `entities` row for a version-1 tombstone (a same-transaction create-then-delete, `txmanager.go:486-522`); the tombstone BLOB has neither. Live versions take `created_at` from their BLOB's `creation_date`. The migration test seeds a version-1 tombstone.
 - Deleted `entities` rows: today a SQLite delete never updates `entities.meta`, so their BLOB holds the last save's change type and transaction. They take `change_type = 'DELETED'` and the transaction id, user, kind and executor of their latest tombstone version; `transition` is `''` (as a PostgreSQL delete clears it); `state` comes from the BLOB (a delete keeps the state).
 - A NULL `state`, `transition` or `transaction_id` (BLOB omitted the key) becomes `''`, which is what memory and PostgreSQL report.
@@ -194,7 +189,6 @@ No endpoint, status code or error code changes, so there is no error table. Cove
 | Model declaring `_meta.creationDate` and `_meta.transitionForLatestSave`: lifecycle conditions on those meta fields match the entity's metadata, not the data | — | — | new scenario (exercises Cassandra defect 2) | — |
 | `Data` bytes unchanged in form (key order, compaction, `<>&`) | PG codec test | — | — | — |
 | As-at read after a delete is not-found | — | `GetAsAt/AfterDelete` (RED on SQLite) | new scenario: `GET` one entity with `pointInTime` after its delete is not-found (RED on SQLite) | — |
-| Reachable-empty metadata fields (§5.1): filter `IS_NULL`/`NOT_NULL`, grouping, sort | — | new case, all backends | — | — |
 | Metadata search/sort/group unchanged | planner SQL tests updated | existing cases | existing `Search*Meta*`, `GroupedStats_*` | — |
 | Metadata-only statements read no document | SQL-shape test: the statement does not reference `doc` / `data` (a plan cannot show decompression) | — | — | — |
 | Document read once per row | SQL-shape test per statement builder; TOAST block counts on the perf harness | — | — | — |
@@ -220,7 +214,7 @@ Tests that write raw `_meta` documents or the `meta` BLOB are rewritten to the c
 - `docs/cloud-parity/entity-patch.md:57`, `docs/PROCESSOR_EXECUTION_MODES.md:428-429` (`_meta.transaction_id` wording).
 - Code comments naming `_meta` or the BLOB in both plugins.
 - `COMPATIBILITY.md` for the `cyoda-go-spi` pin bump (Gate 4).
-- CHANGELOG `## [Unreleased]`: `### Fixed` — PostgreSQL keeps a top-level `_meta` data field; SQLite as-at read after a delete; any empty-value surface the builder fixes under §5.1 (e.g. PostgreSQL's `''` state bucket, SQLite `IS_NULL` on an empty field), if reachable. `### Changed` — PostgreSQL migration 000019 and SQLite 000015 move entity metadata into columns and convert existing rows.
+- CHANGELOG `## [Unreleased]`: `### Fixed` — PostgreSQL keeps a top-level `_meta` data field; SQLite as-at read after a delete. `### Changed` — PostgreSQL migration 000019 and SQLite 000015 move entity metadata into columns and convert existing rows.
 
 ## 9. Left to the builder
 

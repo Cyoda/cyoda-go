@@ -58,10 +58,17 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   migration `000019` and SQLite migration `000015` move each entity's state,
   transition, change type, attribution and transaction id out of the stored
   document into columns, and convert existing rows in place. The entity
-  tables are unavailable while they convert. A PostgreSQL row whose document
-  is not a JSON object or has no `_meta` block, or a SQLite row whose `meta`
-  is NULL, makes the migration fail and change nothing. The PostgreSQL state index is now on the `state`
-  column. PostgreSQL's down migration refuses a database that holds a
+  tables are unavailable while they convert. A row the migration cannot
+  convert makes it fail: on PostgreSQL a document that is not a JSON object
+  or has no `_meta` block; on SQLite a `meta` that is NULL or not valid JSON,
+  or a corrupt row that leaves a metadata column without a value (see
+  `docs/plugins/SQLITE.md`). The data and schema are then unchanged, but the
+  migration version is left marked dirty at 19 (SQLite: 15), and the next
+  start refuses with `database migration state is dirty at version 19`
+  (`15`). The operator repairs the row, sets the recorded version back to 18
+  (SQLite: 14) with the dirty flag cleared, and starts the node again;
+  `cyoda help cli migrate` gives the procedure. The PostgreSQL state index is
+  now on the `state` column. PostgreSQL's down migration refuses a database that holds a
   top-level `_meta` data field. A deleted PostgreSQL version keeps no
   document.
 - **A search, iterate or grouped-stats statement evaluates each entity's

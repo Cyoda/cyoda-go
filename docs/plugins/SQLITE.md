@@ -115,8 +115,15 @@ as the postgres plugin. Runs automatically on startup when
   rebuilds `entities` and `entity_versions` with `data` last;
   `entity_versions` becomes a rowid table. It converts
   existing rows in place in one write transaction, and recreates the
-  indexes and the two `*_readable` views. A row whose `meta` is `NULL` makes
-  it fail and change nothing.
+  indexes and the two `*_readable` views. A corrupt row makes it fail: a
+  `meta` that is `NULL` or not valid JSON, a live version whose `meta` has
+  no integer creation date, a deleted version whose entity has neither an
+  `entities` row nor an earlier live version, or a deleted entity with no
+  deleted version. The data and schema are then unchanged, but the migration
+  version is left marked dirty at 15, and the next start refuses with
+  `database migration state is dirty at version 15`. The operator repairs
+  the row, sets the recorded version back to 14 with the dirty flag cleared,
+  and starts the node again (`cyoda help cli migrate`).
 - `000016` converts `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` from `WITHOUT ROWID` to rowid tables, with their BLOB columns
   last.

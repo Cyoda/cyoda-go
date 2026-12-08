@@ -561,7 +561,8 @@ The function is `IMMUTABLE PARALLEL SAFE` (the planner inlines and parallelizes)
 **Index guidance — postgres.**
 
 - **State grouping/filtering on the non-tx pushdown path is index-backed out of the box.** The shipped migration creates `entities_state_idx` on `(tenant_id, model_name, model_version, state) WHERE NOT deleted`. Queries grouping by or filtering on `state` use this index without operator action.
-- **In-tx and `pointInTime` paths are not covered.** Those read from `entity_versions`, not `entities`. The state index does not apply. If perf demands it, add indexes on `entity_versions`: on the `state` column, or expression indexes on data fields.
+- **In-tx reads without `pointInTime` can use the same index.** They read the live `entities` table with `NOT deleted`, as the non-tx path does (see In-transaction behavior above).
+- **The `pointInTime` path is not covered.** It takes the model's `entities` rows and picks each entity's version at the instant from `entity_versions`. A condition on `state` or on a data field applies to the version it picks, so no index on `state` or on a data field serves it.
 - **Hot data-field dimensions** (the dimensions that appear most often in `groupBy` and `condition`) are caller responsibility on the non-tx path. Example for `variantId`:
 
   ```sql
