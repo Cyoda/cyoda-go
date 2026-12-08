@@ -27,16 +27,23 @@ import (
 // LIMIT/OFFSET/GROUP-BY fast path (gated on postFilter == nil) is allowed
 // ONLY when the whole plan is exact.
 type sqlPlan struct {
-	where      string
-	args       []any
-	postFilter *spi.Filter
+	where string
+	// metaWhere and docWhere are where split at its top-level AND: the
+	// conjuncts that read no document, and the rest. They use where's
+	// placeholders and args. A statement that decompresses each row's
+	// document applies metaWhere before it and docWhere after it
+	// (docOnceScanQuery), so a row a metadata conjunct rejects is never
+	// decompressed.
+	metaWhere, docWhere string
+	args                []any
+	postFilter          *spi.Filter
 	// preparedPostFilter is postFilter compiled for per-row evaluation. It is
 	// non-nil EXACTLY when postFilter is non-nil.
 	//
 	// postFilter itself stays a *spi.Filter and stays the field the planner's
 	// own predicates read, because its NIL-NESS is what gates LIMIT pushdown
-	// (searcher.go:211), native GROUP BY (grouped_stats.go:223) and the
-	// collection-loop shape (searcher.go:226). A zero spi.PreparedFilter means
+	// (runSearch), native GROUP BY (GroupedAggregate) and the
+	// collection-loop shape (runSearch). A zero spi.PreparedFilter means
 	// match-all, not absent, so replacing the field outright — or pairing a
 	// value with a bool — would put that invariant back in play at every
 	// consumer. Row loops read this field; planner decisions read postFilter.
@@ -137,9 +144,7 @@ func planQuery(filter spi.Filter) (sqlPlan, error) {
 	pushed, residual := dissect(filter)
 	plan := sqlPlan{postFilter: residual}
 	if pushed != nil {
-		argCounter := 0
-		plan.where, plan.args, err = toSQL(*pushed, &argCounter)
-		if err != nil {
+		if err := plan.setWhere(*pushed); err != nil {
 			return sqlPlan{}, err
 		}
 	}
@@ -152,6 +157,46 @@ func planQuery(filter spi.Filter) (sqlPlan, error) {
 		plan.preparedPostFilter = &preparedFull
 	}
 	return plan, nil
+}
+
+// setWhere renders the pushed filter into where, metaWhere and docWhere. The
+// top-level conjuncts are rendered in order with one placeholder counter, as
+// toSQL renders the whole filter, so the three strings share args' numbering
+// and where is toSQL's rendering of pushed.
+func (p *sqlPlan) setWhere(pushed spi.Filter) error {
+	argCounter := 0
+	if pushed.Op != spi.FilterAnd {
+		sql, args, err := toSQL(pushed, &argCounter)
+		if err != nil {
+			return err
+		}
+		p.where, p.args = sql, args
+		if readsDocument(sql) {
+			p.docWhere = sql
+		} else {
+			p.metaWhere = sql
+		}
+		return nil
+	}
+	var all, meta, doc []string
+	for _, c := range pushed.Children {
+		sql, args, err := toSQL(c, &argCounter)
+		if err != nil {
+			return err
+		}
+		p.args = append(p.args, args...)
+		part := "(" + sql + ")"
+		all = append(all, part)
+		if readsDocument(sql) {
+			doc = append(doc, part)
+		} else {
+			meta = append(meta, part)
+		}
+	}
+	p.where = strings.Join(all, " AND ")
+	p.metaWhere = strings.Join(meta, " AND ")
+	p.docWhere = strings.Join(doc, " AND ")
+	return nil
 }
 
 // dissect splits a filter tree into a pushable portion and a residual portion.

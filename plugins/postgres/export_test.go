@@ -213,11 +213,9 @@ func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID
 	if err != nil {
 		return nil, err
 	}
-	baseQuery, baseArgs := s.searchBaseQuery(entityName, modelVersion, nil)
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
+	baseQuery, baseArgs, err := s.entityScanQuery(entityName, modelVersion, nil, plan, nil)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.q.Query(ctx, baseQuery, baseArgs...)
 	if err != nil {
@@ -371,24 +369,56 @@ func VersionMetadataQueryForTest() string {
 // grouping by state with no aggregates, current or at an instant, with a
 // meta filter fragment.
 func GroupedStateCountQueryForTest(pit bool) string {
-	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprState})
-	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "state = $1", len(groupedTestBaseArgs(pit))) + " GROUP BY " + expr
+	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, nil,
+		spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s", Declared: []spi.DataType{spi.String}})
+	if err != nil {
+		panic(err)
+	}
+	return q
 }
 
 // GroupedDataPathQueryForTest is the same statement grouped by a data path:
 // it legitimately reads the document.
 func GroupedDataPathQueryForTest(pit bool) string {
-	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "tag"})
-	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "", len(groupedTestBaseArgs(pit))) + " GROUP BY " + expr
+	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "tag"}}, nil, spi.Filter{})
+	if err != nil {
+		panic(err)
+	}
+	return q
 }
 
-// groupedTestBaseArgs are GroupedAggregate's base arguments with placeholder
-// values, from the same function production builds them with.
-func groupedTestBaseArgs(pit bool) []any {
-	var at *time.Time
-	if pit {
-		t := time.Unix(0, 0)
-		at = &t
+// EntityScanQueryForTest is the statement and arguments Search and Iterate
+// run for filter and order, current-state (at == nil) or as of *at, built by
+// the production builder.
+func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	plan, err := planFor(filter)
+	if err != nil {
+		return "", nil, err
 	}
-	return groupedBaseArgs("t", "m", "1", at)
+	s := &entityStore{tenantID: tenant}
+	return s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, order)
+}
+
+// GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
+// for the given grouping, aggregates and filter, current-state (at == nil) or
+// as of *at, built by the production builder.
+func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	plan, err := planFor(filter)
+	if err != nil {
+		return "", nil, err
+	}
+	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
+	q, args, _, err := groupedAggregateQuery(string(tenant), model, groupBy, plan, opts)
+	return q, args, err
+}
+
+// testInstant is an instant when pit is set, nil otherwise.
+func testInstant(pit bool) *time.Time {
+	if !pit {
+		return nil
+	}
+	t := time.Unix(0, 0)
+	return &t
 }

@@ -215,19 +215,10 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 		return nil, fmt.Errorf("Search: %w", err)
 	}
 
-	baseQuery, baseArgs := s.searchBaseQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime)
-
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-
-	orderBy, err := orderByClause(opts.OrderBy)
+	baseQuery, baseArgs, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
-	baseQuery += orderBy
 
 	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
 	// the proof that the matched set does not fit, which bounded-or-fail must
