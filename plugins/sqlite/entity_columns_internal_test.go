@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -99,5 +100,16 @@ func TestCountByState_ReadsStateIndexOnly(t *testing.T) {
 		if !strings.Contains(strings.Join(plan, "\n"), "USING COVERING INDEX idx_entities_state") {
 			t.Errorf("count by state with %d states does not read idx_entities_state alone:\n%s", n, strings.Join(plan, "\n"))
 		}
+	}
+}
+
+// In-transaction Delete and Exists ask only whether the entity is live at
+// the transaction's snapshot: their statement reads no document.
+func TestLiveAtSnapshotQuery_ReadsNoDocument(t *testing.T) {
+	if regexp.MustCompile(`\bdata\b`).MatchString(liveAtSnapshotQuery) {
+		t.Errorf("liveAtSnapshotQuery names a data column:\n%s", liveAtSnapshotQuery)
+	}
+	if strings.Contains(liveAtSnapshotQuery, "json") {
+		t.Errorf("liveAtSnapshotQuery calls a json function:\n%s", liveAtSnapshotQuery)
 	}
 }

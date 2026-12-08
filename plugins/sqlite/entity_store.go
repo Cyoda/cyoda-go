@@ -481,6 +481,32 @@ func (s *entityStore) getDirect(ctx context.Context, entityID string) (*spi.Enti
 	return e, nil
 }
 
+// getSnapshotQuery selects the entity's latest live version at a snapshot
+// time; it binds tenant, entity id, snapshot time, tenant.
+var getSnapshotQuery = latestVersionBase("tenant_id = ? AND entity_id = ? AND submit_time <= ?") +
+	" WHERE ev.change_type != 'DELETED'"
+
+// liveAtSnapshotQuery returns a row when the entity is live at a snapshot
+// time, and reads no document: in-transaction Delete and Exists need only
+// that answer. Same base and binds as getSnapshotQuery.
+var liveAtSnapshotQuery = latestVersionMetaBase("1", "tenant_id = ? AND entity_id = ? AND submit_time <= ?") +
+	" WHERE ev.change_type != 'DELETED'"
+
+// liveAtSnapshot reports whether the entity is live at snapshotTime.
+func (s *entityStore) liveAtSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, liveAtSnapshotQuery,
+		string(s.tenantID), entityID, timeToMicro(snapshotTime),
+		string(s.tenantID)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, classifyError(err)
+	}
+	return true, nil
+}
+
 // getSnapshot reads the entity from entity_versions at the given snapshot time.
 //
 // Snapshot-time convention: submit_time <= snapshotTime (non-strict).
@@ -489,9 +515,7 @@ func (s *entityStore) getDirect(ctx context.Context, entityID string) (*spi.Enti
 // DeleteAll tx, searchPointInTimeBase, GetAsAt, and getPageAsAt.
 func (s *entityStore) getSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (*spi.Entity, error) {
 	snapshotMicro := timeToMicro(snapshotTime)
-	row := s.db.QueryRowContext(ctx,
-		latestVersionBase("tenant_id = ? AND entity_id = ? AND submit_time <= ?")+
-			" WHERE ev.change_type != 'DELETED'",
+	row := s.db.QueryRowContext(ctx, getSnapshotQuery,
 		string(s.tenantID), entityID, snapshotMicro,
 		string(s.tenantID))
 	e, err := scanEntity(row)
@@ -557,8 +581,12 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 		if buffered, inBuffer := tx.Buffer[entityID]; !inBuffer {
 			// Check snapshot visibility. Only an absent entity is "not
 			// found"; any other read failure is reported as it is.
-			if _, err := s.getSnapshot(ctx, entityID, tx.SnapshotTime); err != nil {
+			live, err := s.liveAtSnapshot(ctx, entityID, tx.SnapshotTime)
+			if err != nil {
 				return fmt.Errorf("Delete %s: %w", entityID, err)
+			}
+			if !live {
+				return fmt.Errorf("Delete %s: entity %s: %w", entityID, entityID, spi.ErrNotFound)
 			}
 		} else {
 			// entityID is a write this transaction buffered. Delete
@@ -784,14 +812,11 @@ func (s *entityStore) Exists(ctx context.Context, entityID string) (bool, error)
 		}
 		// Fall back to snapshot. Only an absent entity does not exist; any
 		// other read failure is reported as it is.
-		_, err := s.getSnapshot(ctx, entityID, tx.SnapshotTime)
-		if errors.Is(err, spi.ErrNotFound) {
-			return false, nil
-		}
+		live, err := s.liveAtSnapshot(ctx, entityID, tx.SnapshotTime)
 		if err != nil {
 			return false, fmt.Errorf("Exists %s: %w", entityID, err)
 		}
-		return true, nil
+		return live, nil
 	}
 
 	// Non-transaction.
@@ -1069,8 +1094,9 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 	return s.getPageTx(ctx, tx, modelRef, limit, offset)
 }
 
-// getPageDirectQuery is the SQL getPageDirect executes. Declared once so the EXPLAIN QUERY PLAN coverage in entity_page_plan_test.go asserts the
-// plan of THIS query — a hand-copied transcription there would keep passing
+// getPageDirectQuery is the SQL getPageDirect executes. Declared once so the
+// EXPLAIN QUERY PLAN coverage in entity_page_plan_test.go asserts the plan of
+// THIS query — a hand-copied transcription there would keep passing
 // against a stale plan after the production query drifted.
 const getPageDirectQuery = `SELECT ` + entityColumnList + `
 		 FROM entities

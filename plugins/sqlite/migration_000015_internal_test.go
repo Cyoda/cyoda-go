@@ -63,6 +63,7 @@ type m15Seed struct {
 	versionMeta map[[2]any]m15Meta // (entity id, version) -> entity_versions.meta
 	entityData  map[string]string  // entity id -> entities.data
 	versionData map[[2]any]sql.NullString
+	deleted     map[string]bool // entities rows written with deleted = 1
 }
 
 // m15SeedAt14 writes, in the version-14 layout and the way version-14 code
@@ -79,6 +80,7 @@ func m15SeedAt14(t *testing.T, db *sql.DB) m15Seed {
 		versionMeta: map[[2]any]m15Meta{},
 		entityData:  map[string]string{},
 		versionData: map[[2]any]sql.NullString{},
+		deleted:     map[string]bool{},
 	}
 	entity := func(id string, version int64, data string, meta m15Meta, deleted int, created, updated int64) {
 		t.Helper()
@@ -90,6 +92,7 @@ func m15SeedAt14(t *testing.T, db *sql.DB) m15Seed {
 		}
 		s.entityMeta[id] = meta
 		s.entityData[id] = data
+		s.deleted[id] = deleted == 1
 	}
 	version := func(id string, v int64, data *string, meta m15Meta, changeType, txID string, submit int64, user string) {
 		t.Helper()
@@ -142,6 +145,16 @@ func m15SeedAt14(t *testing.T, db *sql.DB) m15Seed {
 	version("e-re", 2, nil, m15Tombstone("USER", "", ""), "DELETED", "", 5500, "hank")
 	version("e-re", 3, str(`{"r":3}`), re3, "UPDATED", "tx-6", 6000, "judy")
 	entity("e-re", 3, `{"r":3}`, re3, 0, 5000, 6000)
+
+	// Created, deleted, re-created in another state, deleted again: two
+	// tombstones. The entities row keeps the re-created save's BLOB.
+	dd1 := m15Live("e-dd", "A", 1, 7000, 7000, "tx-7", "CREATED", "kim", "USER", "", "", "create")
+	dd3 := m15Live("e-dd", "C", 3, 8000, 8000, "tx-8", "CREATED", "lee", "USER", "", "", "recreate")
+	version("e-dd", 1, str(`{"x":1}`), dd1, "CREATED", "tx-7", 7000, "kim")
+	version("e-dd", 2, nil, m15Tombstone("USER", "", ""), "DELETED", "tx-dd1", 7500, "yan")
+	version("e-dd", 3, str(`{"x":3}`), dd3, "CREATED", "tx-8", 8000, "lee")
+	version("e-dd", 4, nil, m15Tombstone("CLIENT", "ops2", "CLIENT"), "DELETED", "tx-dd2", 8500, "zed")
+	entity("e-dd", 4, `{"x":3}`, dd3, 1, 8000, 8500)
 	return s
 }
 
@@ -345,6 +358,8 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 		"e-del": {State: "NEW", ChangeType: "DELETED", ChangeUser: "erin", ChangeUserKind: "CLIENT", ChangeExecutorID: "ops", ChangeExecutorKind: "CLIENT", TransactionID: "tx-del", Deleted: true, CreatedAt: 3000, UpdatedAt: 3500, Data: `{"d":1}`},
 		"e-cd":  {State: "DRAFT", ChangeType: "DELETED", ChangeUser: "gina", ChangeUserKind: "USER", ChangeExecutorID: "w", ChangeExecutorKind: "CLIENT", TransactionID: "tx-4", Deleted: true, CreatedAt: 4000, UpdatedAt: 4000, Data: `{"b":2}`},
 		"e-re":  {State: "B", Transition: "recreate", ChangeType: "UPDATED", ChangeUser: "judy", ChangeUserKind: "USER", TransactionID: "tx-6", CreatedAt: 5000, UpdatedAt: 6000, Data: `{"r":3}`},
+		// Two tombstones: the delete is the latest one (version 4).
+		"e-dd": {State: "C", ChangeType: "DELETED", ChangeUser: "zed", ChangeUserKind: "CLIENT", ChangeExecutorID: "ops2", ChangeExecutorKind: "CLIENT", TransactionID: "tx-dd2", Deleted: true, CreatedAt: 8000, UpdatedAt: 8500, Data: `{"x":3}`},
 	}
 	for id, want := range wantEntities {
 		if got := m15ReadEntity(t, db, id); got != want {
@@ -368,6 +383,13 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 		// the version before it, not the re-created row's.
 		{"e-re", int64(2)}: {State: "A", ChangeType: "DELETED", UserID: "hank", ChangeUserKind: "USER", CreatedAt: 5000, SubmitTime: 5500},
 		{"e-re", int64(3)}: {State: "B", Transition: "recreate", ChangeType: "UPDATED", UserID: "judy", ChangeUserKind: "USER", TransactionID: "tx-6", CreatedAt: 5000, SubmitTime: 6000, Data: str(`{"r":3}`)},
+		{"e-dd", int64(1)}: {State: "A", Transition: "create", ChangeType: "CREATED", UserID: "kim", ChangeUserKind: "USER", TransactionID: "tx-7", CreatedAt: 7000, SubmitTime: 7000, Data: str(`{"x":1}`)},
+		// Each tombstone takes the state and creation date of the live
+		// version just before it: the first from version 1, the second from
+		// the re-created version 3.
+		{"e-dd", int64(2)}: {State: "A", ChangeType: "DELETED", UserID: "yan", ChangeUserKind: "USER", TransactionID: "tx-dd1", CreatedAt: 7000, SubmitTime: 7500},
+		{"e-dd", int64(3)}: {State: "C", Transition: "recreate", ChangeType: "CREATED", UserID: "lee", ChangeUserKind: "USER", TransactionID: "tx-8", CreatedAt: 8000, SubmitTime: 8000, Data: str(`{"x":3}`)},
+		{"e-dd", int64(4)}: {State: "C", ChangeType: "DELETED", UserID: "zed", ChangeUserKind: "CLIENT", ChangeExecutorID: "ops2", ChangeExecutorKind: "CLIENT", TransactionID: "tx-dd2", CreatedAt: 8000, SubmitTime: 8500},
 	}
 	if len(wantVersions) != len(seed.versionMeta) {
 		t.Fatalf("test covers %d versions, seed wrote %d", len(wantVersions), len(seed.versionMeta))
@@ -386,12 +408,42 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 			t.Errorf("view %s has no state column", view)
 		}
 	}
-	var idx string
-	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_entities_state'`).Scan(&idx); err != nil {
-		t.Fatalf("state index: %v", err)
+	// The rebuild recreates every index the two tables had, and adds the
+	// state index; nothing else.
+	wantIndexes := map[string]string{
+		"idx_entities_model":              "CREATE INDEX idx_entities_model ON entities (tenant_id, model_name, model_version) WHERE NOT deleted",
+		"idx_entities_model_id":           "CREATE INDEX idx_entities_model_id ON entities (tenant_id, model_name, model_version, entity_id)",
+		"idx_entities_state":              "CREATE INDEX idx_entities_state ON entities (tenant_id, model_name, model_version, state) WHERE deleted = 0",
+		"idx_entity_versions_submit_time": "CREATE INDEX idx_entity_versions_submit_time ON entity_versions (tenant_id, entity_id, submit_time)",
+		"idx_entity_versions_model":       "CREATE INDEX idx_entity_versions_model ON entity_versions (tenant_id, model_name, model_version)",
 	}
-	if !strings.Contains(idx, "(tenant_id, model_name, model_version, state)") || !strings.Contains(idx, "WHERE deleted = 0") {
-		t.Errorf("idx_entities_state = %q, want (tenant_id, model_name, model_version, state) WHERE deleted = 0", idx)
+	rows, err := db.Query(`SELECT name, sql FROM sqlite_master
+		WHERE type = 'index' AND tbl_name IN ('entities', 'entity_versions') AND sql IS NOT NULL`)
+	if err != nil {
+		t.Fatalf("indexes: %v", err)
+	}
+	gotIndexes := map[string]string{}
+	for rows.Next() {
+		var name, text string
+		if err := rows.Scan(&name, &text); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		gotIndexes[name] = strings.Join(strings.Fields(text), " ")
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close indexes: %v", err)
+	}
+	for name, want := range wantIndexes {
+		if got, ok := gotIndexes[name]; !ok {
+			t.Errorf("index %s missing at version 15", name)
+		} else if got != want {
+			t.Errorf("index %s = %q, want %q", name, got, want)
+		}
+	}
+	for name := range gotIndexes {
+		if _, ok := wantIndexes[name]; !ok {
+			t.Errorf("unexpected index %s at version 15", name)
+		}
 	}
 }
 
@@ -507,7 +559,7 @@ func TestMigration15_DownRestoresLayout(t *testing.T) {
 	// row now records its delete, which version 14 did not keep.
 	for id, want := range seed.entityMeta {
 		got := readMeta(`SELECT json(meta) FROM entities WHERE entity_id = ?`, id)
-		if want.ChangeType == "DELETED" || id == "e-del" {
+		if seed.deleted[id] {
 			if got.ChangeType != "DELETED" || got.State != want.State || got.ID != id {
 				t.Errorf("deleted entities %s meta after down = %+v", id, got)
 			}

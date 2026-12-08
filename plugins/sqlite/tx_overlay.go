@@ -203,19 +203,15 @@ func (o *txOverlay) Close() error {
 }
 
 // snapshotIDStateBase is searchSnapshotBase's projection twin: the same
-// latest-version-at-snapshot join, selecting only the entity id and the
-// state columns — no data. The alias "ev" is kept so plan.where fragments
-// apply unchanged.
+// latest-version-at-snapshot base (latestVersionMetaBase), selecting only the
+// entity id and the state — no data. Its derived table ev carries every
+// metadata column under its entity name, so a metadata plan.where fragment
+// applies unchanged; a data fragment has no column here (projectIDState
+// callers pass no filter).
 func (s *entityStore) snapshotIDStateBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := `SELECT ev.entity_id AS entity_id, ev.state AS state
-	          FROM entity_versions ev
-	          INNER JOIN (
-	              SELECT entity_id, MAX(version) AS max_ver
-	              FROM entity_versions
-	              WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?
-	              GROUP BY entity_id
-	          ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-	          WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`
+	query := latestVersionMetaBase("ev.entity_id AS entity_id, ev.state AS state",
+		"tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
+		" WHERE ev.change_type != 'DELETED'"
 	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
 	return query, args
 }

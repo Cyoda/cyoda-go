@@ -67,11 +67,13 @@ const entityColumnList = `entity_id, tenant_id, model_name, model_version, versi
 // version base.
 const evEntityColumnList = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.created_at, ev.updated_at, json(ev.data) AS data`
 
-// versionAsEntity projects an entity_versions row (alias ev) under the names
-// of entityColumnList, data as stored (JSONB). A version base selects it in
-// a derived table aliased ev, so filter, sort and scan see the same names on
-// both bases.
-const versionAsEntity = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.user_id AS change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.created_at, ev.submit_time AS updated_at, ev.data`
+// versionMetaAsEntity projects the metadata of an entity_versions row (alias
+// ev) under the names of entityColumnList; versionAsEntity adds the data as
+// stored (JSONB). A version base selects one of them in a derived table
+// aliased ev, so filter, sort and scan see the same names on both bases.
+const versionMetaAsEntity = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_version, ev.version, ev.state, ev.transition, ev.change_type, ev.user_id AS change_user, ev.change_user_kind, ev.change_executor_id, ev.change_executor_kind, ev.transaction_id, ev.created_at, ev.submit_time AS updated_at`
+
+const versionAsEntity = versionMetaAsEntity + `, ev.data`
 
 // latestVersionBase selects, as evEntityColumnList, the latest version of
 // each entity whose versions latestWhere admits (it names entity_versions'
@@ -80,9 +82,21 @@ const versionAsEntity = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model_ver
 // " WHERE ev...." and orders by ev.<entity column name>; deleted versions are
 // included, for the caller to exclude or decide on.
 func latestVersionBase(latestWhere string) string {
-	return `SELECT ` + evEntityColumnList + `
+	return latestVersions(evEntityColumnList, versionAsEntity, latestWhere)
+}
+
+// latestVersionMetaBase is latestVersionBase without the document: the
+// derived table ev carries every metadata column under its entity name, and
+// projection selects from them. A statement built on it reads no data.
+func latestVersionMetaBase(projection, latestWhere string) string {
+	return latestVersions(projection, versionMetaAsEntity, latestWhere)
+}
+
+// latestVersions is the one latest-version join the version bases share.
+func latestVersions(projection, versionColumns, latestWhere string) string {
+	return `SELECT ` + projection + `
 	        FROM (
-	            SELECT ` + versionAsEntity + `
+	            SELECT ` + versionColumns + `
 	            FROM entity_versions ev
 	            INNER JOIN (
 	                SELECT entity_id, MAX(version) AS max_ver
