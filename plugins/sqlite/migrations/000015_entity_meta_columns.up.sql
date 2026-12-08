@@ -5,6 +5,14 @@
 -- A deleted version is change_type = 'DELETED' (entity_versions has no
 -- deleted column). entities.deleted marks a deleted entity; every write sets
 -- it together with change_type.
+--
+-- Both tables are rebuilt (SQLite's documented table-rebuild procedure:
+-- create the new table, copy, drop the old one, rename, recreate its indexes
+-- and views) so that data is their LAST column. A reader of a column stored
+-- after a large data BLOB walks the BLOB's overflow pages to reach it; with
+-- data last, reading metadata never reads the document. No table has a
+-- foreign key to either table, and neither has a trigger, so the rebuild
+-- needs no foreign-key or trigger handling.
 
 -- A meta BLOB that is NULL is a corrupt row, which the readers of this
 -- version refuse. json() rejects the substituted text, so the migration fails
@@ -17,116 +25,153 @@ SELECT count(json(COALESCE(meta, 'missing-meta'))) FROM entity_versions;
 -- left half done (see migrate.go's NoTxWrap doc).
 BEGIN;
 
--- The views read meta, and a column a view reads cannot be dropped.
+-- The views read the tables being replaced.
 DROP VIEW entities_readable;
 DROP VIEW entity_versions_readable;
 
-ALTER TABLE entities ADD COLUMN state                TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN transition           TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN change_type          TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN change_user          TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN change_user_kind     TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN change_executor_id   TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN change_executor_kind TEXT NOT NULL DEFAULT '';
-ALTER TABLE entities ADD COLUMN transaction_id       TEXT NOT NULL DEFAULT '';
-
 -- change_type, transaction_id, submit_time (last modified) and user_id
--- (change user) are already columns of entity_versions.
-ALTER TABLE entity_versions ADD COLUMN created_at           INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE entity_versions ADD COLUMN state                TEXT    NOT NULL DEFAULT '';
-ALTER TABLE entity_versions ADD COLUMN transition           TEXT    NOT NULL DEFAULT '';
-ALTER TABLE entity_versions ADD COLUMN change_user_kind     TEXT    NOT NULL DEFAULT '';
-ALTER TABLE entity_versions ADD COLUMN change_executor_id   TEXT    NOT NULL DEFAULT '';
-ALTER TABLE entity_versions ADD COLUMN change_executor_kind TEXT    NOT NULL DEFAULT '';
+-- (change user) were already columns of entity_versions.
+CREATE TABLE entity_versions_new (
+    tenant_id            TEXT    NOT NULL,
+    entity_id            TEXT    NOT NULL,
+    model_name           TEXT    NOT NULL,
+    model_version        TEXT    NOT NULL,
+    version              INTEGER NOT NULL,
+    change_type          TEXT    NOT NULL,
+    state                TEXT    NOT NULL DEFAULT '',
+    transition           TEXT    NOT NULL DEFAULT '',
+    transaction_id       TEXT    NOT NULL,
+    user_id              TEXT    NOT NULL DEFAULT '',
+    change_user_kind     TEXT    NOT NULL DEFAULT '',
+    change_executor_id   TEXT    NOT NULL DEFAULT '',
+    change_executor_kind TEXT    NOT NULL DEFAULT '',
+    created_at           INTEGER NOT NULL,
+    submit_time          INTEGER NOT NULL,
+    data                 BLOB,
+    PRIMARY KEY (tenant_id, entity_id, version)
+) STRICT, WITHOUT ROWID;
 
--- A key the BLOB omitted (its text keys are omitempty) is ''.
-UPDATE entities SET
-    state                = COALESCE(json_extract(meta, '$.state'), ''),
-    transition           = COALESCE(json_extract(meta, '$.transition_for_latest_save'), ''),
-    change_type          = COALESCE(json_extract(meta, '$.change_type'), ''),
-    change_user          = COALESCE(json_extract(meta, '$.change_user'), ''),
-    change_user_kind     = COALESCE(json_extract(meta, '$.change_user_kind'), ''),
-    change_executor_id   = COALESCE(json_extract(meta, '$.change_executor_id'), ''),
-    change_executor_kind = COALESCE(json_extract(meta, '$.change_executor_kind'), ''),
-    transaction_id       = COALESCE(json_extract(meta, '$.transaction_id'), '');
+-- A key the BLOB omitted (its text keys are omitempty) is ''. A DELETED
+-- version's BLOB holds only the delete's attribution kind and executor. Its
+-- state and creation date are the entity's when it was deleted: those of the
+-- latest live version before it, or, for a version-1 tombstone (a create and
+-- a delete in one transaction), those the entities row holds.
+INSERT INTO entity_versions_new
+    (tenant_id, entity_id, model_name, model_version, version, change_type,
+     state, transition, transaction_id, user_id, change_user_kind,
+     change_executor_id, change_executor_kind, created_at, submit_time, data)
+SELECT v.tenant_id, v.entity_id, v.model_name, v.model_version, v.version, v.change_type,
+       CASE WHEN v.change_type = 'DELETED' THEN COALESCE(
+                (SELECT COALESCE(json_extract(p.meta, '$.state'), '') FROM entity_versions p
+                  WHERE p.tenant_id = v.tenant_id AND p.entity_id = v.entity_id
+                    AND p.version < v.version AND p.change_type <> 'DELETED'
+                  ORDER BY p.version DESC LIMIT 1),
+                (SELECT COALESCE(json_extract(e.meta, '$.state'), '') FROM entities e
+                  WHERE e.tenant_id = v.tenant_id AND e.entity_id = v.entity_id))
+            ELSE COALESCE(json_extract(v.meta, '$.state'), '') END,
+       COALESCE(json_extract(v.meta, '$.transition_for_latest_save'), ''),
+       v.transaction_id,
+       v.user_id,
+       COALESCE(json_extract(v.meta, '$.change_user_kind'), ''),
+       COALESCE(json_extract(v.meta, '$.change_executor_id'), ''),
+       COALESCE(json_extract(v.meta, '$.change_executor_kind'), ''),
+       CASE WHEN v.change_type = 'DELETED' THEN COALESCE(
+                (SELECT json_extract(p.meta, '$.creation_date') FROM entity_versions p
+                  WHERE p.tenant_id = v.tenant_id AND p.entity_id = v.entity_id
+                    AND p.version < v.version AND p.change_type <> 'DELETED'
+                  ORDER BY p.version DESC LIMIT 1),
+                (SELECT e.created_at FROM entities e
+                  WHERE e.tenant_id = v.tenant_id AND e.entity_id = v.entity_id))
+            ELSE json_extract(v.meta, '$.creation_date') END,
+       v.submit_time,
+       v.data
+FROM entity_versions v;
 
-UPDATE entity_versions SET
-    created_at           = json_extract(meta, '$.creation_date'),
-    state                = COALESCE(json_extract(meta, '$.state'), ''),
-    transition           = COALESCE(json_extract(meta, '$.transition_for_latest_save'), ''),
-    change_user_kind     = COALESCE(json_extract(meta, '$.change_user_kind'), ''),
-    change_executor_id   = COALESCE(json_extract(meta, '$.change_executor_id'), ''),
-    change_executor_kind = COALESCE(json_extract(meta, '$.change_executor_kind'), '')
-WHERE change_type <> 'DELETED';
-
--- A DELETED version's BLOB holds only the delete's attribution kind and
--- executor. Its state and creation date are the entity's when it was deleted:
--- those of the latest live version before it, or, for a version-1 tombstone
--- (a create and a delete in one transaction), those the entities row holds.
-UPDATE entity_versions SET
-    change_user_kind     = COALESCE(json_extract(meta, '$.change_user_kind'), ''),
-    change_executor_id   = COALESCE(json_extract(meta, '$.change_executor_id'), ''),
-    change_executor_kind = COALESCE(json_extract(meta, '$.change_executor_kind'), ''),
-    state = COALESCE(
-        (SELECT p.state FROM entity_versions p
-          WHERE p.tenant_id = entity_versions.tenant_id AND p.entity_id = entity_versions.entity_id
-            AND p.version < entity_versions.version AND p.change_type <> 'DELETED'
-          ORDER BY p.version DESC LIMIT 1),
-        (SELECT e.state FROM entities e
-          WHERE e.tenant_id = entity_versions.tenant_id AND e.entity_id = entity_versions.entity_id)),
-    created_at = COALESCE(
-        (SELECT p.created_at FROM entity_versions p
-          WHERE p.tenant_id = entity_versions.tenant_id AND p.entity_id = entity_versions.entity_id
-            AND p.version < entity_versions.version AND p.change_type <> 'DELETED'
-          ORDER BY p.version DESC LIMIT 1),
-        (SELECT e.created_at FROM entities e
-          WHERE e.tenant_id = entity_versions.tenant_id AND e.entity_id = entity_versions.entity_id))
-WHERE change_type = 'DELETED';
+CREATE TABLE entities_new (
+    tenant_id            TEXT    NOT NULL,
+    entity_id            TEXT    NOT NULL,
+    model_name           TEXT    NOT NULL,
+    model_version        TEXT    NOT NULL,
+    version              INTEGER NOT NULL,
+    deleted              INTEGER NOT NULL DEFAULT 0,
+    state                TEXT    NOT NULL DEFAULT '',
+    transition           TEXT    NOT NULL DEFAULT '',
+    change_type          TEXT    NOT NULL DEFAULT '',
+    change_user          TEXT    NOT NULL DEFAULT '',
+    change_user_kind     TEXT    NOT NULL DEFAULT '',
+    change_executor_id   TEXT    NOT NULL DEFAULT '',
+    change_executor_kind TEXT    NOT NULL DEFAULT '',
+    transaction_id       TEXT    NOT NULL DEFAULT '',
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    data                 BLOB    NOT NULL,
+    PRIMARY KEY (tenant_id, entity_id)
+) STRICT;
 
 -- A delete left the entities row's BLOB as the last save wrote it. A deleted
 -- row records its delete: the change type, no transition, and the
--- transaction and attribution of its latest tombstone. Its state stays.
-UPDATE entities SET
-    change_type = 'DELETED',
-    transition  = '',
-    transaction_id = (SELECT t.transaction_id FROM entity_versions t
-        WHERE t.tenant_id = entities.tenant_id AND t.entity_id = entities.entity_id AND t.change_type = 'DELETED'
-        ORDER BY t.version DESC LIMIT 1),
-    change_user = (SELECT t.user_id FROM entity_versions t
-        WHERE t.tenant_id = entities.tenant_id AND t.entity_id = entities.entity_id AND t.change_type = 'DELETED'
-        ORDER BY t.version DESC LIMIT 1),
-    change_user_kind = (SELECT t.change_user_kind FROM entity_versions t
-        WHERE t.tenant_id = entities.tenant_id AND t.entity_id = entities.entity_id AND t.change_type = 'DELETED'
-        ORDER BY t.version DESC LIMIT 1),
-    change_executor_id = (SELECT t.change_executor_id FROM entity_versions t
-        WHERE t.tenant_id = entities.tenant_id AND t.entity_id = entities.entity_id AND t.change_type = 'DELETED'
-        ORDER BY t.version DESC LIMIT 1),
-    change_executor_kind = (SELECT t.change_executor_kind FROM entity_versions t
-        WHERE t.tenant_id = entities.tenant_id AND t.entity_id = entities.entity_id AND t.change_type = 'DELETED'
-        ORDER BY t.version DESC LIMIT 1)
-WHERE deleted;
+-- transaction and attribution of its latest tombstone (t). Its state stays.
+INSERT INTO entities_new
+    (tenant_id, entity_id, model_name, model_version, version, deleted,
+     state, transition, change_type, change_user, change_user_kind,
+     change_executor_id, change_executor_kind, transaction_id,
+     created_at, updated_at, data)
+SELECT e.tenant_id, e.entity_id, e.model_name, e.model_version, e.version, e.deleted,
+       COALESCE(json_extract(e.meta, '$.state'), ''),
+       CASE WHEN e.deleted THEN '' ELSE COALESCE(json_extract(e.meta, '$.transition_for_latest_save'), '') END,
+       CASE WHEN e.deleted THEN 'DELETED' ELSE COALESCE(json_extract(e.meta, '$.change_type'), '') END,
+       CASE WHEN e.deleted THEN t.user_id ELSE COALESCE(json_extract(e.meta, '$.change_user'), '') END,
+       CASE WHEN e.deleted THEN t.change_user_kind ELSE COALESCE(json_extract(e.meta, '$.change_user_kind'), '') END,
+       CASE WHEN e.deleted THEN t.change_executor_id ELSE COALESCE(json_extract(e.meta, '$.change_executor_id'), '') END,
+       CASE WHEN e.deleted THEN t.change_executor_kind ELSE COALESCE(json_extract(e.meta, '$.change_executor_kind'), '') END,
+       CASE WHEN e.deleted THEN t.transaction_id ELSE COALESCE(json_extract(e.meta, '$.transaction_id'), '') END,
+       e.created_at, e.updated_at, e.data
+FROM entities e
+LEFT JOIN entity_versions_new t
+       ON e.deleted AND t.tenant_id = e.tenant_id AND t.entity_id = e.entity_id
+      AND t.version = (SELECT MAX(x.version) FROM entity_versions_new x
+                        WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id
+                          AND x.change_type = 'DELETED');
 
-ALTER TABLE entities DROP COLUMN meta;
-ALTER TABLE entity_versions DROP COLUMN meta;
+DROP TABLE entities;
+DROP TABLE entity_versions;
+ALTER TABLE entities_new RENAME TO entities;
+ALTER TABLE entity_versions_new RENAME TO entity_versions;
+
+-- Every index the two tables had (000001, 000006), and the state index.
+CREATE INDEX idx_entities_model
+    ON entities (tenant_id, model_name, model_version)
+    WHERE NOT deleted;
+
+CREATE INDEX idx_entities_model_id ON entities (tenant_id, model_name, model_version, entity_id);
+
+CREATE INDEX idx_entity_versions_submit_time
+    ON entity_versions (tenant_id, entity_id, submit_time);
+
+CREATE INDEX idx_entity_versions_model
+    ON entity_versions (tenant_id, model_name, model_version);
+
+-- Count by state reads this index alone. Its WHERE is spelled deleted = 0,
+-- the spelling the count statement uses (countByStateSQL): SQLite treats the
+-- column as known from an equality in the index's WHERE, so the index covers
+-- the statement; with NOT deleted it would read every row to check it.
+CREATE INDEX idx_entities_state
+    ON entities (tenant_id, model_name, model_version, state)
+    WHERE deleted = 0;
 
 -- Readable views for CLI inspection of JSONB columns.
 CREATE VIEW entities_readable AS
-SELECT tenant_id, entity_id, model_name, model_version, version,
-       json(data) AS data, deleted, state, transition, change_type,
-       change_user, change_user_kind, change_executor_id, change_executor_kind,
-       transaction_id, created_at, updated_at
+SELECT tenant_id, entity_id, model_name, model_version, version, deleted,
+       state, transition, change_type, change_user, change_user_kind,
+       change_executor_id, change_executor_kind, transaction_id,
+       created_at, updated_at, json(data) AS data
 FROM entities;
 
 CREATE VIEW entity_versions_readable AS
-SELECT tenant_id, entity_id, model_name, model_version, version,
-       json(data) AS data, change_type, state, transition, transaction_id,
-       created_at, submit_time, user_id, change_user_kind,
-       change_executor_id, change_executor_kind
+SELECT tenant_id, entity_id, model_name, model_version, version, change_type,
+       state, transition, transaction_id, user_id, change_user_kind,
+       change_executor_id, change_executor_kind, created_at, submit_time,
+       json(data) AS data
 FROM entity_versions;
-
--- Count by state searches this index.
-CREATE INDEX idx_entities_state
-    ON entities (tenant_id, model_name, model_version, state)
-    WHERE NOT deleted;
 
 COMMIT;

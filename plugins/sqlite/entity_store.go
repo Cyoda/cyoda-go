@@ -891,12 +891,23 @@ func inPlaceholders(n int) string {
 	return string(buf)
 }
 
-// countByStateQuery is the non-transactional CountByState statement before
-// its optional state filter and its GROUP BY; it searches idx_entities_state.
-// Declared once so the plan test asserts the plan of this statement.
-const countByStateQuery = `SELECT state, COUNT(*)
+// countByStateSQL is the non-transactional CountByState statement, with a
+// state filter of nStates bound values (none when nStates is 0). It reads
+// idx_entities_state alone: its deletion predicate is spelled as the index's
+// WHERE is. The plan test runs EXPLAIN QUERY PLAN on what this returns.
+//
+// The IN list is built from `?` markers only — no state value ever enters the
+// query text; the values are bound as parameters. Its size is bounded by
+// MaxStateFilterSize (sqliteMaxVariableNumber minus countByStateBaseParams).
+func countByStateSQL(nStates int) string {
+	q := `SELECT state, COUNT(*)
 	      FROM entities
-	      WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`
+	      WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`
+	if nStates > 0 {
+		q += ` AND state IN (` + inPlaceholders(nStates) + `)`
+	}
+	return q + ` GROUP BY state`
+}
 
 // CountByState returns counts of non-deleted entities grouped by state for the
 // given model. See SPI godoc on EntityStore.CountByState for filter semantics.
@@ -959,20 +970,10 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		return nil, fmt.Errorf("count by state: base param count drift (got %d, want %d)",
 			len(args), countByStateBaseParams)
 	}
-	q := countByStateQuery
-
-	if states != nil {
-		// Build IN (?, ?, ...) placeholder list. The string is built from
-		// `?` markers only — no state value ever enters the query text.
-		// State values are bound as SQL parameters below. Size is bounded
-		// by MaxStateFilterSize above (derived from sqliteMaxVariableNumber
-		// minus countByStateBaseParams).
-		q += ` AND state IN (` + inPlaceholders(len(states)) + `)`
-		for _, st := range states {
-			args = append(args, st)
-		}
+	q := countByStateSQL(len(states))
+	for _, st := range states {
+		args = append(args, st)
 	}
-	q += ` GROUP BY state`
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

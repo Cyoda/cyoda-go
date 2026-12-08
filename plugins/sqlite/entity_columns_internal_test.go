@@ -68,28 +68,36 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	}
 }
 
-// Count by state searches the state index.
-func TestCountByState_UsesStateIndex(t *testing.T) {
+// Count by state, unfiltered and filtered, reads idx_entities_state alone
+// (a covering index): no entities row, and so no document, is read.
+func TestCountByState_ReadsStateIndexOnly(t *testing.T) {
 	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "idx.db"))
 	if err != nil {
 		t.Fatalf("NewStoreFactoryForTest: %v", err)
 	}
 	defer f.Close()
-	rows, err := f.db.Query("EXPLAIN QUERY PLAN "+countByStateQuery+" GROUP BY state", "t", "M", "1")
-	if err != nil {
-		t.Fatalf("explain: %v", err)
-	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatalf("scan: %v", err)
+	for _, n := range []int{0, 1, 3} {
+		q := countByStateSQL(n)
+		args := []any{"t", "M", "1"}
+		for i := 0; i < n; i++ {
+			args = append(args, "S")
 		}
-		plan = append(plan, detail)
-	}
-	if !strings.Contains(strings.Join(plan, "\n"), "INDEX idx_entities_state") {
-		t.Errorf("count by state plan does not use idx_entities_state:\n%s", strings.Join(plan, "\n"))
+		rows, err := f.db.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("explain: %v", err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			plan = append(plan, detail)
+		}
+		_ = rows.Close()
+		if !strings.Contains(strings.Join(plan, "\n"), "USING COVERING INDEX idx_entities_state") {
+			t.Errorf("count by state with %d states does not read idx_entities_state alone:\n%s", n, strings.Join(plan, "\n"))
+		}
 	}
 }

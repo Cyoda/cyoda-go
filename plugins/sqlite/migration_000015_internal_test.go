@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -230,6 +231,77 @@ func m15Version(t *testing.T, db *sql.DB) (uint, bool) {
 var m15NewEntityColumns = []string{"state", "transition", "change_type", "change_user", "change_user_kind", "change_executor_id", "change_executor_kind", "transaction_id"}
 var m15NewVersionColumns = []string{"created_at", "state", "transition", "change_user_kind", "change_executor_id", "change_executor_kind"}
 
+// m15Schema renders the schema of entities and entity_versions: each
+// column in order (name, type, not-null, default, key position), the table
+// options (STRICT, WITHOUT ROWID), and the SQL of every index and view on
+// them, whitespace-normalised. Table SQL is not compared as text: a rebuild
+// renames the table, and SQLite then stores the name quoted.
+func m15Schema(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	for _, table := range []string{"entities", "entity_versions"} {
+		b.WriteString(table + ":\n")
+		for _, c := range tableInfo(t, db, table) {
+			fmt.Fprintf(&b, "  %d %s %s notnull=%d default=%v pk=%d\n", c.CID, c.Name, c.Type, c.NotNull, c.Default, c.PK)
+		}
+		var strict, wr int
+		if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = ?`, table).Scan(&strict, &wr); err != nil {
+			t.Fatalf("table_list %s: %v", table, err)
+		}
+		fmt.Fprintf(&b, "  strict=%d without_rowid=%d\n", strict, wr)
+	}
+	rows, err := db.Query(`SELECT type, name, coalesce(sql, '') FROM sqlite_master
+		WHERE (type = 'index' AND tbl_name IN ('entities', 'entity_versions'))
+		   OR (type IN ('view', 'trigger') AND (tbl_name IN ('entities', 'entity_versions')
+		       OR name IN ('entities_readable', 'entity_versions_readable')))
+		ORDER BY type, name`)
+	if err != nil {
+		t.Fatalf("sqlite_master: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var typ, name, text string
+		if err := rows.Scan(&typ, &name, &text); err != nil {
+			t.Fatalf("scan sqlite_master: %v", err)
+		}
+		fmt.Fprintf(&b, "%s %s: %s\n", typ, name, strings.Join(strings.Fields(text), " "))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("sqlite_master rows: %v", err)
+	}
+	return b.String()
+}
+
+// At version 15 the data BLOB is the last column of both tables: a reader
+// of any metadata column stops before it, and never walks a large
+// document's overflow pages to reach a column stored behind it.
+func TestMigration15_DataIsTheLastColumn(t *testing.T) {
+	db := openMigrationDB(t, "m15-order.db")
+	migrateTo(t, db, 14)
+	m15SeedAt14(t, db)
+	migrateTo(t, db, 15)
+	for _, table := range []string{"entities", "entity_versions"} {
+		cols := tableInfo(t, db, table)
+		if last := cols[len(cols)-1].Name; last != "data" {
+			t.Errorf("%s: last column is %q, want data", table, last)
+		}
+	}
+	var strict, wr int
+	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = 'entities'`).Scan(&strict, &wr); err != nil || strict != 1 || wr != 0 {
+		t.Errorf("entities: strict=%d without_rowid=%d (err %v), want STRICT with rowid", strict, wr, err)
+	}
+	if err := db.QueryRow(`SELECT strict, wr FROM pragma_table_list WHERE name = 'entity_versions'`).Scan(&strict, &wr); err != nil || strict != 1 || wr != 1 {
+		t.Errorf("entity_versions: strict=%d without_rowid=%d (err %v), want STRICT, WITHOUT ROWID", strict, wr, err)
+	}
+	// No table references either one, so the rebuild needs no foreign-key
+	// handling.
+	var refs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
+		WHERE m.type = 'table' AND fk."table" IN ('entities', 'entity_versions')`).Scan(&refs); err != nil || refs != 0 {
+		t.Errorf("foreign keys referencing entities/entity_versions = %d (err %v), want none", refs, err)
+	}
+}
+
 // Migration 15 moves every metadata field out of the meta BLOB into
 // columns, converting the rows already there, and drops the BLOB.
 func TestMigration15_ConvertsExistingRows(t *testing.T) {
@@ -318,8 +390,8 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_entities_state'`).Scan(&idx); err != nil {
 		t.Fatalf("state index: %v", err)
 	}
-	if !strings.Contains(idx, "(tenant_id, model_name, model_version, state)") || !strings.Contains(idx, "WHERE NOT deleted") {
-		t.Errorf("idx_entities_state = %q, want (tenant_id, model_name, model_version, state) WHERE NOT deleted", idx)
+	if !strings.Contains(idx, "(tenant_id, model_name, model_version, state)") || !strings.Contains(idx, "WHERE deleted = 0") {
+		t.Errorf("idx_entities_state = %q, want (tenant_id, model_name, model_version, state) WHERE deleted = 0", idx)
 	}
 }
 
@@ -386,6 +458,15 @@ func TestMigration15_DownRestoresLayout(t *testing.T) {
 	seed := m15SeedAt14(t, db)
 	migrateTo(t, db, 15)
 	migrateTo(t, db, 14)
+
+	// The whole version-14 schema of both tables comes back: columns in
+	// order with their types, constraints and defaults, the table options,
+	// every index and both views.
+	fresh := openMigrationDB(t, "m15-fresh14.db")
+	migrateTo(t, fresh, 14)
+	if got, want := m15Schema(t, db), m15Schema(t, fresh); got != want {
+		t.Errorf("schema after down differs from a fresh version 14:\n got\n%s\n want\n%s", got, want)
+	}
 
 	for _, name := range m15NewEntityColumns {
 		if m15HasColumn(t, db, "entities", name) {
