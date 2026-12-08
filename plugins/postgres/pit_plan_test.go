@@ -66,6 +66,35 @@ func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
 	if strings.Contains(plan, "Unique") {
 		t.Errorf("plan still deduplicates revisions (DISTINCT ON shape); plan was:\n%s", plan)
 	}
+
+	// The point-in-time statements that read each document once
+	// (docOnceScanQuery) probe the same way, and memoize nothing: a Memoize
+	// keyed on the stored document would detoast it to hash it.
+	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	search, searchArgs, err := postgres.EntityScanQueryForTest(tenant, mref, &at, twoDataLeaves, byAmount)
+	if err != nil {
+		t.Fatalf("entity scan query: %v", err)
+	}
+	grouped, groupedArgs, err := postgres.GroupedAggregateQueryForTest(tenant, mref, &at,
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
+		[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
+	if err != nil {
+		t.Fatalf("grouped query: %v", err)
+	}
+	for name, q := range map[string]struct {
+		sql  string
+		args []any
+	}{"Search": {search, searchArgs}, "GroupedStats": {grouped, groupedArgs}} {
+		plan := explainPlan(t, ctx, conn, q.sql, q.args...)
+		if !strings.Contains(plan, "idx_ev_bitemporal") {
+			t.Errorf("%s at an instant, document once: must probe idx_ev_bitemporal per entity; plan was:\n%s", name, plan)
+		}
+		for _, node := range []string{"Unique", "Memoize"} {
+			if strings.Contains(plan, node) {
+				t.Errorf("%s at an instant, document once: plan has a %s node; plan was:\n%s", name, node, plan)
+			}
+		}
+	}
 }
 
 // TestEntitiesModelEntityIDIndex_HasNoPartialPredicate is the schema-property

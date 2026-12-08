@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"testing"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -74,4 +75,35 @@ func TestEntityData_BytesUnchanged(t *testing.T) {
 		t.Fatalf("Search: %v (len %d)", err, len(found))
 	}
 	check("Search", found[0].Data)
+
+	// A statement that evaluates the document returns the stored column, not
+	// the value it evaluated: the same bytes, current and at an instant.
+	dataLeaf := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "bb", Value: "<>&", Declared: []spi.DataType{spi.String}}
+	dataSort := []spi.OrderSpec{{Path: "a", Source: spi.SourceData, Kind: spi.OrderNumeric}}
+	for name, pit := range map[string]*time.Time{"current": nil, "asAt": &asAt} {
+		found, err := store.Search(ctx, dataLeaf, spi.SearchOptions{
+			ModelName: orderModel.EntityName, ModelVersion: orderModel.ModelVersion, Limit: 10, PointInTime: pit,
+		})
+		if err != nil || len(found) != 1 {
+			t.Fatalf("Search data leaf %s: %v (len %d)", name, err, len(found))
+		}
+		check("Search data leaf "+name, found[0].Data)
+
+		it, err := store.Iterate(ctx, orderModel, spi.Filter{}, spi.IterateOptions{OrderBy: dataSort, PointInTime: pit})
+		if err != nil {
+			t.Fatalf("Iterate data sort %s: %v", name, err)
+		}
+		var n int
+		for it.Next() {
+			n++
+			check("Iterate data sort "+name, it.Entity().Data)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Iterate data sort %s: %v", name, err)
+		}
+		it.Close()
+		if n != 1 {
+			t.Fatalf("Iterate data sort %s: %d entities, want 1", name, n)
+		}
+	}
 }

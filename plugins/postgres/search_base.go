@@ -174,6 +174,11 @@ var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
 // compressed or out-of-line value again for every expression that names the
 // column, so a statement whose filter, sort keys, group keys and aggregates
 // name the document N times would otherwise read it N times per row.
+//
+// Precondition: the stored value is an object. jsonb_concat of a scalar or an
+// array with '{}' would wrap it in an array instead of returning it. Every
+// entity document is an object: validateEntityData (entity_columns.go) refuses
+// anything else before a write.
 func decompressedDoc(stored string) string { return "jsonb_concat(" + stored + ", '{}'::jsonb)" }
 
 // docOnceScanQuery is the model's rows, current or at the instant ($4),
@@ -193,6 +198,9 @@ func decompressedDoc(stored string) string { return "jsonb_concat(" + stored + "
 // pulls it up nor memoizes the lateral on the stored document. plan.docWhere
 // applies at the `latest` level. Pulled up, the decompression would run on
 // every entity's version, including those a metadata conjunct rejects.
+// metaWhere's unqualified columns resolve to the version row y, never to the
+// entity's current row e, because every metaFieldColumn column is a column of
+// versionMetaColumnList (TestMetaFieldColumns_AreVersionColumns).
 func docOnceScanQuery(cols string, pit bool, plan sqlPlan, baseArgs int) string {
 	if !pit {
 		q := `SELECT ` + cols + `

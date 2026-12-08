@@ -114,3 +114,25 @@ func TestEntityRow_BuildsMetaFromColumns(t *testing.T) {
 		t.Errorf("empty attribution columns read back as %q / %+v, want zero values", e.Meta.ChangeUserKind, e.Meta.ChangeExecutor)
 	}
 }
+
+// TestMetaFieldColumns_AreVersionColumns: at an instant, docOnceScanQuery
+// applies the metadata conjuncts inside the version lateral, where an
+// unqualified column resolves to the version row only if the version row has
+// it. A metaFieldColumn column missing from versionMetaColumnList would
+// resolve to the entity's current row instead: a filter on today's value in
+// an as-at read.
+func TestMetaFieldColumns_AreVersionColumns(t *testing.T) {
+	versionCols := map[string]bool{}
+	for _, c := range strings.Split(versionMetaColumnList, ",") {
+		c = strings.TrimSpace(c)
+		if i := strings.LastIndex(c, " AS "); i >= 0 {
+			c = c[i+len(" AS "):]
+		}
+		versionCols[strings.TrimPrefix(c, "ev.")] = true
+	}
+	for field, col := range metaFieldColumn {
+		if !versionCols[col] {
+			t.Errorf("meta field %q: column %q is not a column of versionMetaColumnList (%v)", field, col, versionCols)
+		}
+	}
+}

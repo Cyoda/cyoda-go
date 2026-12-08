@@ -149,33 +149,98 @@ func TestDocumentReferencedOnce(t *testing.T) {
 	}
 }
 
-// planNode is the part of an EXPLAIN (VERBOSE, FORMAT JSON) node the sort
-// check reads.
+// planNode is the part of an EXPLAIN (VERBOSE, FORMAT JSON) node the plan
+// checks read.
 type planNode struct {
-	NodeType string     `json:"Node Type"`
-	Output   []string   `json:"Output"`
-	Plans    []planNode `json:"Plans"`
+	NodeType     string     `json:"Node Type"`
+	IndexName    string     `json:"Index Name"`
+	FunctionCall string     `json:"Function Call"`
+	Output       []string   `json:"Output"`
+	Filter       string     `json:"Filter"`
+	JoinFilter   string     `json:"Join Filter"`
+	SortKey      []string   `json:"Sort Key"`
+	GroupKey     []string   `json:"Group Key"`
+	Plans        []planNode `json:"Plans"`
 }
 
-// sortOutputs collects the output of every sort in the plan.
-func sortOutputs(n planNode, out *[][]string) {
-	if n.NodeType == "Sort" || n.NodeType == "Incremental Sort" {
-		*out = append(*out, n.Output)
+// exprs are the node's expressions: function call, filters, keys and output.
+func (n planNode) exprs() []string {
+	out := append([]string{n.FunctionCall, n.Filter, n.JoinFilter}, n.SortKey...)
+	out = append(out, n.GroupKey...)
+	return append(out, n.Output...)
+}
+
+// conditions are the node's filters and sort and group keys.
+func (n planNode) conditions() []string {
+	out := append([]string{n.Filter, n.JoinFilter}, n.SortKey...)
+	return append(out, n.GroupKey...)
+}
+
+func (n planNode) mentions(s string) bool {
+	for _, e := range n.exprs() {
+		if strings.Contains(e, s) {
+			return true
+		}
 	}
+	return false
+}
+
+func walkPlan(n planNode, visit func(planNode)) {
+	visit(n)
 	for _, c := range n.Plans {
-		sortOutputs(c, out)
+		walkPlan(c, visit)
 	}
 }
 
-// decompressedDocOutput is an output column that is the decompressed document
-// itself: d.doc (current-state) or v.doc (at an instant).
-var decompressedDocOutput = regexp.MustCompile(`^\(?(d|v)\.doc\)?$`)
+// decompressions counts the jsonb_concat calls the plan evaluates. EXPLAIN
+// VERBOSE prints a reference to a child's computed column as the child's
+// expression, so a node that names jsonb_concat while one of its children
+// outputs it is reading that child's result, not evaluating it again; every
+// call named by any other node is an evaluation.
+func decompressions(root planNode) int {
+	count := 0
+	walkPlan(root, func(n planNode) {
+		if !n.mentions("jsonb_concat(") {
+			return
+		}
+		for _, c := range n.Plans {
+			for _, o := range c.Output {
+				if strings.Contains(o, "jsonb_concat(") {
+					return
+				}
+			}
+		}
+		for _, e := range n.exprs() {
+			count += strings.Count(e, "jsonb_concat(")
+		}
+	})
+	return count
+}
 
-// TestDocumentOnce_SortsCarryTheStoredDocument checks the plans: a sort above
-// the decompression carries the stored document (a pointer to the out-of-line
-// value) and the computed keys, never the decompressed document. A grouped
-// statement's sort carries only its keys and aggregate inputs.
-func TestDocumentOnce_SortsCarryTheStoredDocument(t *testing.T) {
+var (
+	// decompressedDocOutput is an output column that is the decompressed
+	// document itself: d.doc (current-state) or v.doc (at an instant).
+	decompressedDocOutput = regexp.MustCompile(`^\(?(d|v)\.doc\)?$`)
+	// storedPathRead is a path read on a stored document column: any
+	// <alias>.doc or <alias>.stored_doc other than the decompressed d.doc and
+	// v.doc.
+	storedPathRead = regexp.MustCompile(`\b(\w+)\.(stored_doc|doc)\)*\s*->`)
+)
+
+// TestDocumentOnce_Plans checks the plans of the statements that evaluate the
+// document, on seeded data:
+//   - the document is decompressed in exactly one plan node;
+//   - no filter, sort key or group key reads a path from the stored column;
+//   - a sort above the decompression carries the stored document (a pointer
+//     to the out-of-line value) and the computed keys, never the decompressed
+//     document; a grouped statement's sort carries only its keys and
+//     aggregate inputs;
+//   - at an instant the plan memoizes nothing (a Memoize keyed on the stored
+//     document would detoast it to hash it).
+//
+// TestPITBaseQuery_ProbesPerEntity checks the version probe of the
+// point-in-time form on a larger fixture.
+func TestDocumentOnce_Plans(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-once-plan")
 	mref := spi.ModelRef{EntityName: "doc-once", ModelVersion: "1"}
@@ -213,8 +278,8 @@ func TestDocumentOnce_SortsCarryTheStoredDocument(t *testing.T) {
 		args     []any
 		document bool // the statement returns the document
 	}
-	scan := func(pit *time.Time) stmt {
-		q, args, err := postgres.EntityScanQueryForTest(tenant, mref, pit, twoDataLeaves, byAmount)
+	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
+		q, args, err := postgres.EntityScanQueryForTest(tenant, mref, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -229,9 +294,15 @@ func TestDocumentOnce_SortsCarryTheStoredDocument(t *testing.T) {
 		}
 		return stmt{q, args, false}
 	}
+	priorityLeaf := dataLeaf(spi.FilterGte, "priority", json.Number("2"), spi.Integer)
 	for name, s := range map[string]stmt{
-		"Search/current": scan(nil), "Search/asAt": scan(&at),
-		"GroupedStats/current": grouped(nil), "GroupedStats/asAt": grouped(&at),
+		"Search/current":        scan(twoDataLeaves, byAmount, nil),
+		"Search/asAt":           scan(twoDataLeaves, byAmount, &at),
+		"Search/meta+data/asAt": scan(stateAndAmount, byLastUpdate, &at),
+		"Iterate/current":       scan(priorityLeaf, nil, nil),
+		"Iterate/asAt":          scan(spi.Filter{}, byAmount, &at),
+		"GroupedStats/current":  grouped(nil),
+		"GroupedStats/asAt":     grouped(&at),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var raw []byte
@@ -244,25 +315,38 @@ func TestDocumentOnce_SortsCarryTheStoredDocument(t *testing.T) {
 			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
 				t.Fatalf("decode plan: %v", err)
 			}
-			var sorts [][]string
-			sortOutputs(plans[0].Plan, &sorts)
-			if len(sorts) == 0 {
-				t.Fatalf("no sort in the plan, nothing to check:\n%s", raw)
+			root := plans[0].Plan
+
+			if n := decompressions(root); n != 1 {
+				t.Errorf("the plan evaluates jsonb_concat %d times, want once:\n%s", n, raw)
 			}
-			for _, out := range sorts {
+			walkPlan(root, func(n planNode) {
+				for _, c := range n.conditions() {
+					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {
+						if !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
+							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
+						}
+					}
+				}
+				if n.NodeType == "Memoize" {
+					t.Errorf("the plan memoizes a node:\n%s", raw)
+				}
+				if n.NodeType != "Sort" && n.NodeType != "Incremental Sort" {
+					return
+				}
 				carriesStored := false
-				for _, col := range out {
+				for _, col := range n.Output {
 					if decompressedDocOutput.MatchString(col) {
-						t.Errorf("a sort carries the decompressed document %q; output %v", col, out)
+						t.Errorf("a sort carries the decompressed document %q; output %v", col, n.Output)
 					}
 					if storedDocOutput.MatchString(col) && !decompressedDocOutput.MatchString(col) {
 						carriesStored = true
 					}
 				}
 				if s.document && !carriesStored {
-					t.Errorf("the sort below a statement that returns the document does not carry the stored document; output %v", out)
+					t.Errorf("a sort below a statement that returns the document does not carry the stored document; output %v", n.Output)
 				}
-			}
+			})
 		})
 	}
 }

@@ -20,7 +20,7 @@ The Cassandra plugin already stores its metadata in columns and needs no schema 
 - G2. An entity whose data has a top-level `_meta` field round-trips unchanged on every backend.
 - G3. A data-source condition on `$._meta...` (a model that declares a `_meta` field) matches the entity's own data on every backend, including `IS_NULL` / `NOT_NULL`, in search and grouped statistics.
 - G4. A statement that needs only metadata reads no document: count, count by state, grouped statistics by state only, the point-in-time liveness check, the transaction-id check, version history metadata.
-- G5. A statement that needs the document reads it at most once per row (PostgreSQL; SQLite where measurement shows repeated reads cost pages, §5.6).
+- G5. A statement that evaluates the document decompresses it once per row, however many expressions reference it, and returns the stored column; a statement that needs the document only for output reads it once (PostgreSQL; SQLite where measurement shows repeated reads cost pages, §5.6).
 - G6. The migration converts existing rows in place on both backends. A migration test proves it.
 - G7. Metadata search, sort and grouping (`SourceMeta`) return the same results as before.
 
@@ -133,11 +133,17 @@ A conformance case with an entity whose reachable-empty fields are empty pins fi
 
 ### 5.6 Reading the document once per row
 
-Requirement (G5): in a statement that needs the document, each row's document is read and decoded at most once, however many leaves, sort keys, group keys and aggregates reference it.
+Requirement (G5): a statement that evaluates the document (a data condition, sort key, group key or aggregate) decompresses and decodes each row's document at most once, however many expressions reference it.
 
-- **PostgreSQL.** Each `doc->…` reference to a compressed or out-of-line document decompresses it again. The builder first proves a mechanism on the perf harness, then applies it to every statement in §4's list. Candidate (not yet measured): project the document once from a subquery that PostgreSQL does not flatten, in a form that forces decompression there (e.g. `doc || '{}'::jsonb`), and let every outer reference use that value. The measurement must show page counts per row independent of the number of references. If no mechanism achieves this, the builder stops and reports to Paul before going further; the rest of the change does not depend on it.
-- The mechanism must not cost more than it saves. Metadata predicates, the tenant/model predicates, the index-ordered `ORDER BY entity_id` and `LIMIT` stay where they can still reject rows and stop the scan before any document is read; only rows that reach a document predicate, a document sort key or the output have their document read. `entity_page_plan_test.go` and `pit_plan_test.go` keep passing. Sorts over documents must not carry decompressed documents where they carried pointers before.
-- The measurement covers: a selective metadata filter with `LIMIT`, default-ordered paging, a field search with two or more leaves and a data sort key, grouped statistics with data group keys and aggregates, and the point-in-time base.
+- **PostgreSQL.** Each expression that names a compressed or out-of-line `doc` decompresses it again. A statement that evaluates the document therefore evaluates one decompressed copy per row, and every data expression reads that copy:
+  - The copy is `jsonb_concat(doc, '{}'::jsonb)`. It detoasts its argument and returns it unchanged, because an entity document is always an object.
+  - Current state: a function lateral `CROSS JOIN LATERAL jsonb_concat(e.stored_doc, '{}'::jsonb) AS d(doc)` over the entities scan. It is parallel-safe.
+  - At an instant: the copy is made inside the version lateral, after the liveness filter and the metadata conjuncts, behind `OFFSET 0`. The planner therefore neither pulls it up nor memoizes the lateral on the stored document. The data conjuncts apply above it. To place them, the statement builder splits the pushed filter at its top-level AND into metadata conjuncts and data conjuncts.
+  - Grouped statistics compute the group keys and aggregate arguments from the copy in an inner query, and group that query's scalar columns.
+  - The statement returns the stored column, not the copy, so a sort carries the stored value (a pointer for an out-of-line document) and the computed keys, never a decompressed document. A row that is both evaluated and returned has its document read once more at output.
+  - A statement that needs the document only for output names the stored column once and reads it once.
+- Metadata predicates, the tenant/model predicates, the index-ordered `ORDER BY entity_id` and `LIMIT` stay where they can still reject rows and stop the scan before any document is read. Only rows that reach a data predicate, a data sort key or the output have their document read.
+- `document_once_sql_test.go` pins the statement shapes and plans. `pit_plan_test.go` pins one version probe per entity on `idx_ev_bitemporal` for the point-in-time forms. `entity_page_plan_test.go` pins the paging plans. The perf harness covers a selective metadata filter with `LIMIT`, default-ordered paging, field searches with two to four leaves and a data sort key, grouped statistics with data group keys and aggregates, and the point-in-time base.
 - **SQLite.** The builder measures whether repeated `json_extract(data, …)` on one row re-reads overflow pages. If it does, the same pattern applies; if SQLite already caches the column value, nothing changes and the measurement is recorded in the PR.
 - The point-in-time base on SQLite projects `json(ev.data)` as text and references it again outside; that becomes a single read of the BLOB.
 
@@ -215,5 +221,5 @@ Tests that write raw `_meta` documents or the `meta` BLOB are rewritten to the c
 
 - Exact SQL of each migration and statement, within §5.
 - The name→column tables per plugin (after listing which meta names reach each plugin).
-- The document-once mechanism, after measurement (§5.6).
+- On SQLite, whether the document-once pattern applies, after measurement (§5.6).
 - Order of commits, as long as each commit has its failing test first.
