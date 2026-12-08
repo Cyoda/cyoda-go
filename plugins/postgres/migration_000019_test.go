@@ -72,9 +72,11 @@ func cols(state, transition, changeType, user, userKind, execID, execKind, txID 
 // first written before attribution kinds existed; an entity with an empty
 // payload; a deleted entity whose tombstone document, as version 18 writes it,
 // still holds the data of the version before it; and a deleted entity whose
-// tombstone block says deleted:true under another change_type. "deleted" (the
-// entities column, or the version's _meta.deleted) is what marks a version-18
-// tombstone, so the conversion takes it over change_type on both tables.
+// tombstone block says deleted:true under another change_type and, as a
+// v0.9.x delete wrote it, keeps the previous version's transition. "deleted"
+// (the entities column, or the version's _meta.deleted) is what marks a
+// version-18 tombstone, so the conversion takes it over change_type on both
+// tables, and a tombstone records no transition.
 func m19Seed() []m19Row {
 	liveV1Meta := m19Meta("e-live", 1, "NEW", "CREATED", "alice", "", "", "", "tx-1", "create", false,
 		"change_user_kind", "change_executor_id", "change_executor_kind")
@@ -82,7 +84,7 @@ func m19Seed() []m19Row {
 	emptyMeta := m19Meta("e-empty", 1, "NEW", "CREATED", "carol", "USER", "svc", "CLIENT", "tx-3", "create", false)
 	delV1Meta := m19Meta("e-del", 1, "NEW", "CREATED", "dave", "USER", "svc", "CLIENT", "tx-4", "create", false)
 	delV2Meta := m19Meta("e-del", 2, "NEW", "DELETED", "erin", "USER", "svc2", "CLIENT", "tx-5", "", true)
-	oddDelMeta := m19Meta("e-odd-del", 1, "NEW", "UPDATED", "fay", "USER", "svc3", "CLIENT", "tx-6", "", true)
+	oddDelMeta := m19Meta("e-odd-del", 1, "NEW", "UPDATED", "fay", "USER", "svc3", "CLIENT", "tx-6", "open", true)
 
 	return []m19Row{
 		{table: "entities", id: "e-live", version: 2, doc: `{"a":1,"n":{"x":[1,2]},"_meta":` + liveV2Meta + `}`,
@@ -418,8 +420,8 @@ func TestMigration000019_DownRestoresLayout(t *testing.T) {
 			t.Errorf("%s %s v%d: doc is NULL after the down migration", r.table, r.id, r.version)
 			continue
 		}
-		// A deleted row's metadata comes back with change_type DELETED, the
-		// value the conversion gave it.
+		// A deleted row's metadata comes back with change_type DELETED and no
+		// transition, the values the conversion gave it.
 		var seedDoc map[string]json.RawMessage
 		var seedMeta map[string]any
 		if err := json.Unmarshal([]byte(r.doc), &seedDoc); err != nil {
@@ -430,6 +432,7 @@ func TestMigration000019_DownRestoresLayout(t *testing.T) {
 		}
 		if r.deleted {
 			seedMeta["change_type"] = "DELETED"
+			seedMeta["transition"] = ""
 		}
 		wantMeta, err := json.Marshal(seedMeta)
 		if err != nil {

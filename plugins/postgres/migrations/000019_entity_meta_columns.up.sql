@@ -63,7 +63,9 @@ ALTER TABLE entity_versions
 DROP INDEX IF EXISTS entities_state_idx;
 
 -- A key the block left out becomes '': version 18 omitted the attribution
--- kind and executor when they were empty.
+-- kind and executor when they were empty. A deleted row records no
+-- transition, as a delete writes it now; a v0.9.x delete kept the previous
+-- version's.
 --
 -- Every reference to doc reads the document again, a large one from its TOAST
 -- table. Each row's document is read twice, however many columns its block
@@ -75,7 +77,9 @@ UPDATE entities SET
   (state, transition, change_type, change_user, change_user_kind,
    change_executor_id, change_executor_kind, transaction_id, doc) =
   (SELECT COALESCE(c.m->>'state', ''),
-          COALESCE(c.m->>'transition', ''),
+          CASE WHEN deleted
+               THEN ''
+               ELSE COALESCE(c.m->>'transition', '') END,
           CASE WHEN deleted
                THEN 'DELETED'
                ELSE COALESCE(c.m->>'change_type', '') END,
@@ -91,7 +95,9 @@ UPDATE entity_versions SET
   (state, transition, change_type, change_user, change_user_kind,
    change_executor_id, change_executor_kind, doc) =
   (SELECT COALESCE(c.m->>'state', ''),
-          COALESCE(c.m->>'transition', ''),
+          CASE WHEN COALESCE((c.m->>'deleted')::boolean, false)
+               THEN ''
+               ELSE COALESCE(c.m->>'transition', '') END,
           CASE WHEN COALESCE((c.m->>'deleted')::boolean, false)
                THEN 'DELETED'
                ELSE COALESCE(c.m->>'change_type', '') END,
