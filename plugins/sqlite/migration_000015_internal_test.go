@@ -366,6 +366,11 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 			if c.NotNull != 1 {
 				t.Errorf("%s.%s is nullable, want NOT NULL", table, name)
 			}
+			// No default: every writer names every column, so a write that
+			// leaves one out fails instead of storing a stand-in value.
+			if c.Default.Valid {
+				t.Errorf("%s.%s has default %q, want none", table, name, c.Default.String)
+			}
 		}
 	}
 
@@ -468,7 +473,8 @@ func TestMigration15_ConvertsExistingRows(t *testing.T) {
 }
 
 // A stored meta BLOB that is NULL is a corrupt row (version-14 readers
-// refuse it). Migration 15 refuses to convert it and changes nothing.
+// refuse it). Migration 15 refuses to convert it: the data and schema stay
+// as they were, and the version is left dirty at 15.
 func TestMigration15_RefusesNullMeta(t *testing.T) {
 	for _, table := range []string{"entities", "entity_versions"} {
 		t.Run(table, func(t *testing.T) {

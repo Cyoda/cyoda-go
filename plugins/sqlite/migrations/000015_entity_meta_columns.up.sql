@@ -22,10 +22,22 @@
 -- No table has a foreign key to either table, and neither has a trigger, so
 -- the rebuild needs no foreign-key or trigger handling.
 
--- A meta BLOB that is NULL is a corrupt row, which the readers of this
--- version refuse. json() rejects the substituted text, so the migration fails
--- here. The check runs before the transaction below opens: a failure inside
--- it would leave the migration's connection in an open transaction.
+-- The migration fails, and both tables stay as version 14 left them, when a
+-- row cannot be converted:
+--   - A meta BLOB that is NULL or not valid JSON. Such a row is corrupt, and
+--     the readers of version 14 refuse it. The two checks below reject it
+--     (json() rejects the text substituted for NULL) before the transaction
+--     opens, so nothing has run.
+--   - A row the copy cannot fill: a value a NOT NULL or STRICT column of the
+--     new tables refuses. These rows are corrupt too: a live version whose
+--     meta has no integer creation_date; a DELETED version whose entity has
+--     neither an entities row nor an earlier live version, so it has no state
+--     or creation date; a deleted entity with no DELETED version, so there is
+--     no delete to record. The copy fails inside the transaction, which stays
+--     open, with nothing committed, on the migration's connection; SQLite
+--     discards it when that connection closes, which the store does when a
+--     migration fails.
+-- Either way golang-migrate has already recorded version 15 as dirty.
 SELECT count(json(COALESCE(meta, 'missing-meta'))) FROM entities;
 SELECT count(json(COALESCE(meta, 'missing-meta'))) FROM entity_versions;
 
@@ -38,7 +50,9 @@ DROP VIEW entities_readable;
 DROP VIEW entity_versions_readable;
 
 -- change_type, transaction_id, submit_time (last modified) and user_id
--- (change user) were already columns of entity_versions.
+-- (change user) were already columns of entity_versions, and keep their
+-- definitions. The new metadata columns have no default: every writer names
+-- every column, so a write that leaves one out fails instead of storing ''.
 CREATE TABLE entity_versions_new (
     tenant_id            TEXT    NOT NULL,
     entity_id            TEXT    NOT NULL,
@@ -46,13 +60,13 @@ CREATE TABLE entity_versions_new (
     model_version        TEXT    NOT NULL,
     version              INTEGER NOT NULL,
     change_type          TEXT    NOT NULL,
-    state                TEXT    NOT NULL DEFAULT '',
-    transition           TEXT    NOT NULL DEFAULT '',
+    state                TEXT    NOT NULL,
+    transition           TEXT    NOT NULL,
     transaction_id       TEXT    NOT NULL,
     user_id              TEXT    NOT NULL DEFAULT '',
-    change_user_kind     TEXT    NOT NULL DEFAULT '',
-    change_executor_id   TEXT    NOT NULL DEFAULT '',
-    change_executor_kind TEXT    NOT NULL DEFAULT '',
+    change_user_kind     TEXT    NOT NULL,
+    change_executor_id   TEXT    NOT NULL,
+    change_executor_kind TEXT    NOT NULL,
     created_at           INTEGER NOT NULL,
     submit_time          INTEGER NOT NULL,
     data                 BLOB,
@@ -102,14 +116,14 @@ CREATE TABLE entities_new (
     model_version        TEXT    NOT NULL,
     version              INTEGER NOT NULL,
     deleted              INTEGER NOT NULL DEFAULT 0,
-    state                TEXT    NOT NULL DEFAULT '',
-    transition           TEXT    NOT NULL DEFAULT '',
-    change_type          TEXT    NOT NULL DEFAULT '',
-    change_user          TEXT    NOT NULL DEFAULT '',
-    change_user_kind     TEXT    NOT NULL DEFAULT '',
-    change_executor_id   TEXT    NOT NULL DEFAULT '',
-    change_executor_kind TEXT    NOT NULL DEFAULT '',
-    transaction_id       TEXT    NOT NULL DEFAULT '',
+    state                TEXT    NOT NULL,
+    transition           TEXT    NOT NULL,
+    change_type          TEXT    NOT NULL,
+    change_user          TEXT    NOT NULL,
+    change_user_kind     TEXT    NOT NULL,
+    change_executor_id   TEXT    NOT NULL,
+    change_executor_kind TEXT    NOT NULL,
+    transaction_id       TEXT    NOT NULL,
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL,
     data                 BLOB    NOT NULL,
