@@ -341,3 +341,39 @@ var PairKeyForTest = pairKey
 func NewStoreFactoryWithClockForTest(pool *pgxpool.Pool, c spi.Clock) *StoreFactory {
 	return newStoreFactory(pool, defaultStoreConfig(), c)
 }
+
+// Metadata-only statements: the builders metadata_only_sql_test.go inspects,
+// exported so the test reads the SQL that runs.
+const (
+	CountCurrentQueryForTest        = countCurrentQuery
+	CountPITQueryForTest            = countPITQuery
+	CountByStateCurrentQueryForTest = countByStateCurrentQuery
+	PITMetaBaseQueryForTest         = pitMetaBaseQueryTemplate
+	PITLivenessFilterForTest        = pitLivenessFilter
+)
+
+func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }
+
+func CompareTxIDQueryForTest(forUpdate bool) string { return compareTxIDQuery(forUpdate) }
+
+// VersionMetadataQueryForTest is GetVersionMetadata's statement with every
+// option set.
+func VersionMetadataQueryForTest() string {
+	from, until := time.Unix(0, 0), time.Unix(1, 0)
+	q, _ := versionMetadataQuery("t", "e", spi.VersionMetadataOptions{From: &from, Until: &until, Limit: 1})
+	return q
+}
+
+// GroupedStateCountQueryForTest is GroupedAggregate's statement for a
+// grouping by state with no aggregates, current or at an instant, with a
+// meta filter fragment.
+func GroupedStateCountQueryForTest(pit bool) string {
+	return groupedAggregateFrom([]string{"state AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{"state"}, "state = $1", 3) + " GROUP BY state"
+}
+
+// GroupedDataPathQueryForTest is the same statement grouped by a data path:
+// it legitimately reads the document.
+func GroupedDataPathQueryForTest(pit bool) string {
+	expr, _, _ := groupExprToSQL(spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "tag"})
+	return groupedAggregateFrom([]string{expr + " AS gk_0", "COUNT(*) AS gs_count"}, pit, true, []string{expr}, "", 3) + " GROUP BY " + expr
+}

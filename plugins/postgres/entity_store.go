@@ -755,6 +755,15 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 	return version, nil
 }
 
+// compareTxIDQuery is compareTxID's statement; it reads the transaction_id column only.
+func compareTxIDQuery(forUpdate bool) string {
+	query := `SELECT transaction_id FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`
+	if forUpdate {
+		query += ` FOR UPDATE`
+	}
+	return query
+}
+
 // compareTxID reports whether the stored entity still carries expectedTxID,
 // returning spi.ErrConflict when it does not. expectedTxID is compared
 // literally: the entity's current transaction ID is the row's, or "" when
@@ -779,12 +788,8 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 // there to lock whenever the check passes, because a non-empty expected ID
 // never matches an absent row.
 func (s *entityStore) compareTxID(ctx context.Context, q Querier, entityID, expectedTxID string, forUpdate bool) error {
-	query := `SELECT transaction_id FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`
-	if forUpdate {
-		query += ` FOR UPDATE`
-	}
 	currentTxID := ""
-	err := q.QueryRow(ctx, query, string(s.tenantID), entityID).Scan(&currentTxID)
+	err := q.QueryRow(ctx, compareTxIDQuery(forUpdate), string(s.tenantID), entityID).Scan(&currentTxID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("failed to check transaction ID: %w", err)
 	}
@@ -1118,21 +1123,39 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 	if asAt != nil {
 		// Committed-only, like every instant read: off the ambient transaction.
 		var count int64
-		base, args := s.searchBaseQuery(modelRef.EntityName, modelRef.ModelVersion, asAt)
-		err := s.committedQuerier().QueryRow(ctx, `SELECT count(*) FROM (`+base+`) pit`, args...).Scan(&count)
+		args := []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, *asAt}
+		err := s.committedQuerier().QueryRow(ctx, countPITQuery, args...).Scan(&count)
 		if err != nil {
 			return 0, fmt.Errorf("failed to count entities as at: %w", err)
 		}
 		return count, nil
 	}
 	var count int64
-	err := s.q.QueryRow(ctx,
-		`SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`,
+	err := s.q.QueryRow(ctx, countCurrentQuery,
 		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count entities: %w", err)
 	}
 	return count, nil
+}
+
+// countCurrentQuery and countPITQuery are Count's SQL, current and at an
+// instant. Both are metadata-only: they name no document column
+// (metadata_only_sql_test.go). $1 tenant, $2 model name, $3 model version,
+// and for the instant form $4 the instant.
+const (
+	countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+	countPITQuery     = `SELECT count(*) FROM (` + pitMetaBaseQueryTemplate + `) pit`
+)
+
+// countByStatePITQuery is CountByState's instant SQL, over the point-in-time
+// base, with or without a state filter ($5, text[]). Metadata-only.
+func countByStatePITQuery(filtered bool) string {
+	q := `SELECT state, COUNT(*) FROM (` + pitMetaBaseQueryTemplate + `) pit`
+	if filtered {
+		q += ` WHERE state = ANY($5)`
+	}
+	return q + ` GROUP BY state`
 }
 
 // countByStateCurrentQuery and countByStateCurrentFilteredQuery are
@@ -1173,14 +1196,11 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 	if asAt != nil {
 		// At an instant: the version as of asAt per entity, committed-only
 		// (off the ambient transaction), like every instant read.
-		var base string
-		base, args = s.searchBaseQuery(modelRef.EntityName, modelRef.ModelVersion, asAt)
-		q = `SELECT state, COUNT(*) FROM (` + base + `) pit`
+		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, *asAt}
 		if states != nil {
 			args = append(args, states)
-			q += fmt.Sprintf(` WHERE state = ANY($%d)`, len(args))
 		}
-		q += ` GROUP BY state`
+		q = countByStatePITQuery(states != nil)
 		qr = s.committedQuerier()
 	} else {
 		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion}
@@ -1395,6 +1415,29 @@ func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 	}, nil
 }
 
+// versionMetadataQuery is GetVersionMetadata's version-listing statement; it
+// reads metadata columns only.
+func versionMetadataQuery(tid, entityID string, opts spi.VersionMetadataOptions) (string, []any) {
+	query := `SELECT version, valid_time, change_type, change_user, change_user_kind,
+	                 change_executor_id, change_executor_kind, transaction_id, transition
+	            FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2`
+	args := []any{tid, entityID}
+	if opts.From != nil {
+		args = append(args, *opts.From)
+		query += fmt.Sprintf(" AND valid_time >= $%d", len(args))
+	}
+	if opts.Until != nil {
+		args = append(args, *opts.Until)
+		query += fmt.Sprintf(" AND valid_time <= $%d", len(args))
+	}
+	query += " ORDER BY version DESC"
+	if opts.Limit > 0 {
+		args = append(args, opts.Limit)
+		query += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	return query, args
+}
+
 // GetVersionMetadata returns entityID's version metadata — no entity
 // payload, just the audit trail — newest first, ties broken by Version
 // DESC. opts.From/opts.Until bound the window inclusively on valid_time (the
@@ -1426,23 +1469,7 @@ func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, o
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
 
-	query := `SELECT version, valid_time, change_type, change_user, change_user_kind,
-	                 change_executor_id, change_executor_kind, transaction_id, transition
-	            FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2`
-	args := []any{tid, entityID}
-	if opts.From != nil {
-		args = append(args, *opts.From)
-		query += fmt.Sprintf(" AND valid_time >= $%d", len(args))
-	}
-	if opts.Until != nil {
-		args = append(args, *opts.Until)
-		query += fmt.Sprintf(" AND valid_time <= $%d", len(args))
-	}
-	query += " ORDER BY version DESC"
-	if opts.Limit > 0 {
-		args = append(args, opts.Limit)
-		query += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
+	query, args := versionMetadataQuery(tid, entityID, opts)
 
 	rows, err := s.committedQuerier().Query(ctx, query, args...)
 	if err != nil {

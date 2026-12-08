@@ -41,6 +41,10 @@ import "time"
 // drops an entity whose version at the instant is one, after the lateral has
 // chosen that version — filtering inside would return the version before the
 // delete.
+// pitLivenessFilter drops an entity whose version at the instant is a deletion.
+// It names no document column.
+const pitLivenessFilter = `WHERE change_type <> 'DELETED'`
+
 const pitBaseQueryTemplate = `SELECT ` + entityColumnList + ` FROM (
                 SELECT v.*
                 FROM entities e
@@ -55,7 +59,28 @@ const pitBaseQueryTemplate = `SELECT ` + entityColumnList + ` FROM (
                 ) v
                 WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.model_version = $3
              ) latest
-             WHERE change_type <> 'DELETED'`
+             ` + pitLivenessFilter
+
+// pitMetaBaseQueryTemplate is pitBaseQueryTemplate without the document: the
+// same rows, the same bind arguments, the columns of entityMetaColumnList. A
+// statement that reads metadata only (Count, CountByState, a grouping by
+// state) is built over it, so the plan never reads a document. The document is
+// not dropped by the outer SELECT alone: the lateral projects none either.
+const pitMetaBaseQueryTemplate = `SELECT ` + entityMetaColumnList + ` FROM (
+                SELECT v.*
+                FROM entities e
+                CROSS JOIN LATERAL (
+                  SELECT ` + versionMetaColumnList + `
+                  FROM entity_versions ev
+                  WHERE ev.tenant_id = e.tenant_id AND ev.entity_id = e.entity_id
+                    AND ev.model_name = $2 AND ev.model_version = $3
+                    AND ev.valid_time <= $4
+                  ORDER BY ev.valid_time DESC, ev.transaction_time DESC, ev.version DESC
+                  LIMIT 1
+                ) v
+                WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.model_version = $3
+             ) latest
+             ` + pitLivenessFilter
 
 // searchBaseQuery builds the base SELECT over a model for current-state
 // (pit == nil) or point-in-time (pit != nil) reads. The outer projection is

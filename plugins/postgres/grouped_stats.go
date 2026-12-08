@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -431,33 +432,15 @@ func (s *entityStore) GroupedAggregate(
 		selectParts = append(selectParts, fmt.Sprintf("%s AS agg_%d", aggSQL, i))
 	}
 
-	q := "SELECT " + strings.Join(selectParts, ", ")
-	var args []any
+	args := []any{string(s.tenantID), model.EntityName, model.ModelVersion}
 	var qr Querier = s.q
 	if opts.PointInTime != nil {
-		// At an instant: group over the version each entity had as of the
-		// instant (the lateral base every point-in-time read shares), run
-		// committed-only off any ambient transaction. The filter attaches to
-		// the base itself, at the level of its `latest` derived table — as
-		// Search does — not around it: that level exposes entity_id, version
-		// and the model columns a filter may resolve to (a meta "id" filter is
-		// the entity_id column). The group and aggregate expressions read doc
-		// and state, which the base's projection (entityColumnList) carries.
-		base, baseArgs := s.searchBaseQuery(model.EntityName, model.ModelVersion, opts.PointInTime)
-		args = baseArgs
-		if plan.where != "" {
-			base += " AND (" + shiftPlaceholders(plan.where, len(args)) + ")"
-			args = append(args, plan.args...)
-		}
-		q += " FROM (" + base + ") pit"
+		args = append(args, *opts.PointInTime)
 		qr = s.committedQuerier()
-	} else {
-		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted"
-		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
-		if plan.where != "" {
-			q += " AND (" + shiftPlaceholders(plan.where, len(args)) + ")"
-			args = append(args, plan.args...)
-		}
+	}
+	q := groupedAggregateFrom(selectParts, opts.PointInTime != nil, len(opts.Aggregations) == 0, groupExprs, plan.where, len(args))
+	if plan.where != "" {
+		args = append(args, plan.args...)
 	}
 	if len(groupExprs) > 0 {
 		// GROUP BY uses full expressions (not aliases) for portability — D17.
@@ -543,6 +526,43 @@ func (s *entityStore) GroupedAggregate(
 	}
 
 	return out, nil
+}
+
+// docColumnRE matches the document column as a whole word.
+var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
+
+// groupedAggregateFrom builds GroupedAggregate's statement up to (not
+// including) GROUP BY: the select list over the current-state table, or over
+// the point-in-time base built by pitBase.
+//
+// At an instant: group over the version each entity had as of the instant (the
+// lateral base every point-in-time read shares), committed-only. The filter
+// attaches to the base itself, at the level of its `latest` derived table — as
+// Search does — not around it: that level exposes entity_id, version and the
+// model columns a filter may resolve to (a meta "id" filter is the entity_id
+// column). A statement that reads no document anywhere (no aggregates, and
+// neither a group expression nor the filter names doc) runs over the base that
+// projects none, so the plan reads no document.
+//
+// baseArgs is the number of placeholders the base consumes; the filter's own
+// placeholders are shifted past them.
+func groupedAggregateFrom(selectParts []string, pit, noAggregates bool, groupExprs []string, where string, baseArgs int) string {
+	q := "SELECT " + strings.Join(selectParts, ", ")
+	if pit {
+		base := pitBaseQueryTemplate
+		if noAggregates && !docColumnRE.MatchString(strings.Join(groupExprs, " ")) && !docColumnRE.MatchString(where) {
+			base = pitMetaBaseQueryTemplate
+		}
+		if where != "" {
+			base += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
+		}
+		return q + " FROM (" + base + ") pit"
+	}
+	q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted"
+	if where != "" {
+		q += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
+	}
+	return q
 }
 
 // ErrInvalidGroupExpr signals a malformed spi.GroupExpr reaching the plugin.
