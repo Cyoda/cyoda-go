@@ -110,7 +110,8 @@ as the postgres plugin. Runs automatically on startup when
 `CYODA_SQLITE_AUTO_MIGRATE=true` (the default).
 
 - `000015` moves entity metadata from the `meta` BLOB into columns and
-  rebuilds `entities` and `entity_versions` with `data` last. It converts
+  rebuilds `entities` and `entity_versions` with `data` last;
+  `entity_versions` becomes a rowid table. It converts
   existing rows in place, locks both tables while it runs, and recreates the
   indexes and the two `*_readable` views. A row whose `meta` is `NULL` makes
   it fail and change nothing.
