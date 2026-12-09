@@ -182,9 +182,9 @@ signature is the product of its fields' token sets, joined as `computeOneClaim` 
 - `doc.go:120-123`: a pushed leaf is EXACT or SUPERSET; a backend skips the re-check only
   for an exact plan; a pushed predicate never under-selects.
 - `spi.UniqueKey`: D8's consequence for search.
-- `condition_filter.go:77-80` describes comparison leaves with empty `Declared` as
-  annihilating to false in a function that no longer exists; `Prepare` rejects them
-  (V9). Correct the comment.
+- `condition_filter.go:77-80`, `:544-546`, `:578-579` and `search_store.go:110-112`
+  describe comparison leaves with empty `Declared` as annihilating to false in
+  `evalLeafFilter`, which no longer exists; `Prepare` rejects them (V9). Correct all four.
 
 ### 4.6 Conformance (spitest)
 
@@ -271,13 +271,23 @@ literals; stored `{"p":167296.634425856245799}` missed by `EQUALS` with a Go-con
 operand). Two different spellings of one value can also convert differently. So the bounds
 are not the operand's float but a margin around it:
 
-- `lo`/`hi` are the operand's float64 moved outward by K steps (`math.Nextafter`). K comes
-  from an error bound derived by reading the conversion routine of the SQLite version the
-  driver embeds (`sqlite3AtoF`: how many digits it keeps, how it scales by powers of ten),
-  stated in the plugin with the source reference, plus one step of margin. A property test
-  converts the stored side through SQLite itself, over the §8.1 corpus and several
-  spellings of each value, and fails if any distance reaches K — so a driver upgrade that
-  changes the routine is caught;
+- `lo`/`hi` are the operand's float64 moved outward by K = 2 steps (`math.Nextafter`).
+  Derivation, from the routine the driver embeds (SQLite 3.54.1 `sqlite3AtoF`, translated
+  at `ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032`): it keeps 19 or 20
+  significant digits and drops the rest toward zero (relative error below 5.5e-19); the
+  conversion of the kept digits matched Go's correctly rounded `ParseFloat` on 399,790
+  near-halfway literals; 199,922 literals of 20–40 digits were never more than one step
+  off. So one step of error, plus one of margin. The plugin states this with the source
+  reference. A property test converts the stored side through SQLite itself, over the
+  §8.1 corpus and several spellings of each value, and fails if any distance reaches K —
+  a driver upgrade that changes the routine is caught;
+- the derivation holds only for a written exponent below 100,000 in magnitude: beyond it
+  the routine caps the exponent at 10,000, so `0.<100000 zeros>25e100001` (the value 2.5,
+  storable, accepted by ingest) reads as `0`. Such a literal is over 99,000 characters
+  whenever its value is within float range, so the numeric condition adds
+  `OR length(data -> '$.p') > 1000`: a long literal is always a candidate and the re-check
+  decides. (A short literal with a huge exponent is ±Inf on both sides, which the clamp
+  below handles.);
 - `>`/`>=` keep only `lo`, `<`/`<=` only `hi`, EQUALS and BETWEEN both;
 - an operand beyond float64 range clamps to ±Inf (decided from the `Decimal`'s exponent,
   never by rendering it as text), and is never NULL;
@@ -307,9 +317,13 @@ test that every connection carries the function; otherwise D9 stands.
   `(x) COLLATE "C" ^@ $n`, which an index on `((doc->>'p') COLLATE "C")` serves as a range
   (V13) — but only in a custom plan: in a generic plan of a cached prepared statement the
   range is not derived from the parameter (probed). The planner adds the range itself,
-  `x >= $prefix AND x < $successor` under `COLLATE "C"` with the byte-order successor of the
-  prefix computed in Go, which `^@` implies, so exactness is unchanged (a prefix with no
-  successor gets no upper bound). SQLite `ENDS_WITH` renders as
+  `x >= $prefix AND x < $successor` under `COLLATE "C"`, which `^@` implies, so exactness is
+  unchanged. The successor is computed per code point, not per byte (incrementing a byte
+  can yield invalid UTF-8 — `¿`, `п` end in `0xBF` — which PostgreSQL refuses as a
+  parameter): increment the last rune, skipping D800–DFFF; a trailing U+10FFFF is dropped
+  and the increment carries to the rune before it; a prefix made only of U+10FFFF gets no
+  upper bound. UTF-8 byte order is code-point order, so `p ≤ s < succ(p)` holds exactly
+  when `s` starts with `p`. Tests include the prefixes `п`, `¿`, U+007F and U+10FFFF. SQLite `ENDS_WITH` renders as
   `(length(?) = 0 OR substr(col, -length(?)) = ?)`.
 - BETWEEN on a String field: lexicographic bounds, `COLLATE "C"` on PostgreSQL.
 
@@ -325,14 +339,22 @@ become eligible under §5.1, since the kind gate separates families.
 
 - `id`, `state`, `transitionForLatestSave`, `transactionId`: text columns, declared
   `[String]` (`condition_filter.go:425-451`), NOT NULL; the kernel's bridge treats `""` as
-  present (`filter_match.go:33-46`). EXACT, `COLLATE "C"` on PostgreSQL (V10).
+  present (`filter_match.go:33-46`). EXACT (V10). On PostgreSQL, EQUALS carries the
+  collation of the column's shipped index, so the index stays usable (`entity_id`'s index is
+  `COLLATE "C"`, `000011_entities_model_index_all.up.sql:39`; `entities_state_idx` uses the
+  default, `000019…up.sql:142`, and `state COLLATE "C" = …` was probed to lose it); equality
+  under any deterministic collation is byte equality, so exactness does not depend on it.
+  Ordering ops and BETWEEN carry `COLLATE "C"`.
 - `creationDate`/`lastUpdateTime`: rendered from the expansion — the temporal
-  sub-condition (floored epoch milliseconds and op) for a comparison, the temporal range
+  sub-condition (floored epoch milliseconds `m` and op) for a comparison, the temporal range
   (`tempRanges`, exclusive or inclusive per op) for BETWEEN — never from
   `ParseTemporalMillis(f.Value)` or `f.Values[i]`; this fixes the coarse-operand defect
-  (§1) for both shapes. Column side: PostgreSQL
-  `floor(extract(epoch from col) * 1000)` matches the kernel (V11); SQLite must floor, not
-  truncate, microseconds to milliseconds. With both, the leaf is EXACT with the strict op.
+  (§1) for both shapes. The column is compared raw, without flooring it, as the half-open
+  millisecond interval the kernel's floor implies: `< m` is `c < start(m)`, `<= m` is
+  `c < start(m+1)`, `>= m` is `c >= start(m)`, `> m` is `c >= start(m+1)`, `= m` is
+  `start(m) <= c < start(m+1)`, where `start(m)` is the first instant of millisecond `m`
+  (a timestamptz on PostgreSQL, `1000·m` microseconds on SQLite). This is exact, can use an
+  index, and removes the question of how negative values round.
 
 ## 6. Unique-key lookup
 
@@ -436,13 +458,18 @@ fragments hard-code and a regex later classifies:
 - current state: index-matchable expressions over the stored column, the rest over the
   decompressed value, both in the entities-level WHERE;
 - point in time: unchanged — `docWhere` applies at the outer `latest` level
-  (`search_base.go:225-227`, `pitLatest` 78-86), where only the decompressed value is in
-  scope; no entities index serves a point-in-time read anyway. Async search always runs at
-  a point in time (`internal/domain/search/service.go:1195-1205`), so this shape is common;
-- grouped aggregate: as current state.
+  (`search_base.go:225-227`, `pitLatest` 78-86), over the decompressed value; the alias `e`
+  is not in scope there, and no entities index serves a point-in-time read anyway. Async
+  search always runs at a point in time (`internal/domain/search/service.go:1195-1205`), so
+  this shape is common;
+- grouped aggregate: current state as above; at a point in time
+  (`grouped_stats.go:504-509`, the `pit` branches of `groupedMetaQuery` and
+  `groupedDocOnceQuery`) as point in time.
 
-`readsDocument` (`\bdoc\b`, `search_base.go:165-168`) does not match `stored_doc`; with the
-root a parameter, the meta/doc split is known at rendering and that regex is retired.
+`readsDocument` (`\bdoc\b`, `search_base.go:165-168`) does not match `stored_doc`. With the
+root a parameter, the meta/doc split is known at rendering and the regex is retired from all
+its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
+(`query_planner.go:174,190`), and the grouped query choice (`grouped_stats.go:506`).
 
 ### 7.3 SQLite
 
@@ -471,7 +498,8 @@ Stored values and operands as raw JSON numbers, not Go literals: `0`, `-0`, `5`,
 BETWEEN bounds only), 15- and 16-significant-digit decimals, 20- to 39-digit decimals and
 integers placed near binary64 halfway points in several spellings (`167296.634425856245799`,
 `1.67296634425856245799e5`, `167296634425856245799e-15`), `0.1`, every numeric type's
-admission bounds and bounds ±1 in the last digit (both BIG_DECIMAL bounds), `10e6144` as a
+admission bounds and bounds ±1 in the last digit (both BIG_DECIMAL bounds),
+`0.<100000 zeros>25e100001` (2.5, which SQLite reads as 0), `10e6144` as a
 stored unique key searched by `1e6145`, `"42"` beside `42`, booleans,
 non-ASCII and 4-byte UTF-8 strings, empty string, absent field, JSON null; temporal meta
 operands `"2024-01-01"`, `"2023"`, and instants before 1970 with sub-millisecond parts.
@@ -510,7 +538,13 @@ it says nothing about glibc or ICU defaults, which is why every string compariso
   (§6.2).
 - **The fast path is safe**: only an exact plan takes it; any SUPERSET or residual leaf
   installs the full filter as the residual, as `planQuery` does today
-  (`postgres/query_planner.go:154`).
+  (`postgres/query_planner.go:154`). `NOT` is never pushed (`dissect`), so no SUPERSET leaf
+  is ever inverted into a subset.
+- **Aggregate values**: a conditioned grouped aggregate that becomes exact moves from the
+  Go tally to native `GROUP BY`. Bucket membership is identical; aggregate values follow the
+  native path's existing semantics, which unconditioned and presence-only aggregates already
+  take today — no new kind of divergence. The builder confirms the existing parity
+  tolerance covers SUM/AVG/MIN/MAX under a condition.
 - **Not verified**: whether schema collapse (e.g. `[LONG, DOUBLE]` to DOUBLE) can leave a
   stored value its declared type does not admit. Admission is rendered regardless, so the
   answer does not change the SQL.
