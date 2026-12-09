@@ -25,7 +25,9 @@ Four things stand in the way today:
      `sqlite/query_planner.go:519-536`). `amount < 1e400` returns nothing; a stored value
      above float8 range is invisible on PostgreSQL; on SQLite a large whole number can be
      dropped by a fractional operand, and an INTEGER/REAL comparison is not float-rounded
-     (`[LONG]` stored `9007199254740993.0`, `EQUALS 9007199254740993` is missed);
+     (`[LONG]` stored `9007199254740993.0`, `EQUALS 9007199254740993` is missed), and
+     SQLite's own reading of a 20-or-more-digit literal can differ from Go's by one binary64
+     step, so a Go-converted operand misses it (§5.3);
    - temporal metadata: a coarse operand such as `creationDate < "2024-01-01"` — accepted by
      validation (`internal/domain/search/condition_type_validate.go:390-396`) — is bound as
      `spi.ParseTemporalMillis(operand)` with its `ok` discarded, i.e. `0`
@@ -137,17 +139,25 @@ every BETWEEN bound (`expandBetween`, `eval_leaf.go:323-331`). PostgreSQL refuse
 `1e131072`, `1e-16384` or `1e2000000000` to `numeric` (probed: "value overflows numeric
 format"), so binding them raw would turn a valid search into a 500.
 
-Add an SPI helper that decides one numeric sub-condition or bound against given limits
-(digits before and after the point) and returns one of: *always true for an admitted
-present number*, *always false*, or a value within the limits with the same op. The rule,
-for a stored value `x` within the limits:
+Add an SPI helper that decides one numeric sub-condition or BETWEEN bound against given
+limits (digits before and after the point) and returns one of: *always true for an admitted
+present number*, *always false*, or a value within the limits with an op. The rule, for a
+stored value `x` within the limits, applied to the operand's value after stripping trailing
+zeros (BETWEEN bounds arrive unstripped, `eval_leaf.go:324-330`):
 
+- zero is zero, whatever its written exponent (`0e2000000000`), and renders as `0`;
 - operand above the top: `<`, `<=` → true; `>`, `>=`, `=` → false (below the bottom:
-  mirror);
-- operand with more fractional digits than the limit: `=` → false; `>`/`<=` round the
-  operand down to the limit's scale, `<`/`>=` round it up — no stored value lies between
-  the operand and the rounded value, so the comparison is unchanged;
-- the result renders in exponent form, so no value is expanded into a long digit string.
+  mirror); for a BETWEEN bound, the bound side follows the same rule;
+- operand with more fractional digits than the limit: `=` → false; for `>` and `<=` the
+  operand is replaced by its floor at the limit's scale (toward −∞), for `<` and `>=` by its
+  ceiling (toward +∞) — no value with at most that many fractional digits lies strictly
+  between the operand and the replacement, so the comparison is unchanged for every stored
+  value; truncation toward zero would be wrong for negatives (`-5e-16384` with `>` would
+  become `> 0` and drop `0`);
+- a ceiling or floor that carries past the top is decided by the first rule;
+- the result renders as the stripped coefficient with an exponent, so no value is expanded
+  into a long digit string and no written scale exceeds the limit (PostgreSQL applies its
+  scale limit to the literal as written: `1e-16383` is accepted, `1.0e-16383` overflows).
 
 PostgreSQL passes `numeric`'s limits. The argument rests on the storable range (§3): no
 stored value lies beyond those limits.
@@ -157,11 +167,14 @@ stored value lies beyond those limits.
 A helper beside `ComputeClaims` (`unique_signature.go`) returns, for an EQUALS leaf's
 expansion, the value tokens a stored value equal under the kernel can carry: `s{len}:{v}`
 (length in bytes, as `tokenize`) for a String or Character condition, `b:true|b:false` for
-Boolean, `n:{big.Rat}` for each numeric EQUALS sub-condition. It works from the stripped
-operand and returns no token for an operand whose coefficient exceeds 64 digits or whose
-exponent exceeds ±6144 — `canonNum` refuses such values at write, so no stored key equals
-it, and building a `big.Rat` from `1e2000000000` would exhaust memory. It returns "not
-usable" when the expansion has a temporal, UUID or TimeUUID condition. A composite key's
+Boolean, `n:{big.Rat}` for each numeric EQUALS sub-condition. It returns "not usable" —
+the search then takes the ordinary path — when the expansion has a temporal, UUID or TimeUUID
+condition, or when a numeric operand is outside the range in which it can safely build a
+`big.Rat` (stripped coefficient over 64 digits, or stripped exponent beyond a bound the
+builder sets with margin over `canonNum`'s). It never answers "no match" from the bounds:
+`canonNum` checks the exponent as written, so `10e6144` is stored and claimed while
+`1e6145`, the same value, is past ±6144 once stripped. A missing token must never become a
+missed holder. A composite key's
 signature is the product of its fields' token sets, joined as `computeOneClaim` joins them.
 
 ### 4.5 Contract text and comments
@@ -215,16 +228,20 @@ rejects it ("parses into no declared type", V9).
 - Operand and bounds: the expansion's `Decimal`, decided by §4.3 against `numeric`'s
   limits, bound as `numeric` text in exponent form. The sub-condition's own op; no `>`→`>=`
   widening.
-- Admission per type from §4.2, as IMMUTABLE SQL functions:
-  - integer types: `v = trunc(v)` and the inclusive bounds;
-  - BIG_DECIMAL: `abs(v) <= INT128/10^18`;
-  - DOUBLE: `abs(v) <= 9.99999999999999e292`, `scale(trim_scale(v)) <= 292`, and
+- Admission per type from §4.2, as IMMUTABLE SQL functions, every bound rendered from the
+  SPI's own constants and never as `abs(v) <= max` (the BIG_DECIMAL bounds are asymmetric:
+  −2^127/10^18 and (2^127−1)/10^18, `numeric_bucket.go:128-129`):
+  - integer types: `v = trunc(v)` and `v BETWEEN floor AND ceiling`;
+  - BIG_DECIMAL: `v BETWEEN bd128Min AND bd128Max`;
+  - DOUBLE: `v BETWEEN -max AND max` with max `9.99999999999999e292`,
+    `scale(trim_scale(v)) <= 292`, and
     significant digits ≤ 15, where significant digits are
     `length(rtrim(ltrim(replace(trim_scale(abs(v))::text, '.', ''), '0'), '0'))`
     (1 for zero);
   - UNBOUND_INTEGER: `v = trunc(v)`; UNBOUND_DECIMAL: true.
-  The reviewer's probe found 0 mismatches against `AdmitsNumeric` over 20,054 values × 7
-  types; the plugin's differential test (§8.4) keeps that check.
+  A review probe found 0 mismatches against `AdmitsNumeric` over 20,054 values × 7 types,
+  but its set lacked the BIG_DECIMAL minimum, which `abs(v)` wrongly refused; the plugin's
+  admission test (§8.4) includes every type's bounds and bounds ±1 ulp of the last digit.
 - BETWEEN: the expansion's bounds through §4.3, exclusive or inclusive per op, admission
   over the declared numeric types (`evalBetween`, `eval_leaf.go:586-596`).
 
@@ -241,16 +258,33 @@ SQLite compares an INTEGER and a REAL exactly, not after rounding the integer
 `9007199254740993.0` reads back as `…992.0`. No comparison over `json_extract` values is
 therefore exact for every storable value (V5, V6).
 
-Every numeric leaf on SQLite renders in the REAL domain on both sides:
+Every numeric leaf on SQLite renders in the REAL domain on both sides, as a widened range:
 
     json_type(data, '$.p') IN ('integer','real')
-      AND CAST(json_extract(data, '$.p') AS REAL) <op'> ?
+      AND CAST(json_extract(data, '$.p') AS REAL) BETWEEN ?lo AND ?hi   -- or one side only
 
-with the operand converted to float64 (operands beyond float64 clamp to ±Inf, never NULL),
-`>`/`<` relaxed to `>=`/`<=`, EQUALS kept as `=` (equal decimals round to equal floats;
-rounding never reverses order), BETWEEN bounds widened the same way. This cannot
-under-select. SQLite's text-to-float conversion matched Go's `ParseFloat` on 400,000 random
-literals in the reviewer's probe. Admission is left to the re-check.
+SQLite's text-to-float conversion is not correctly rounded: it reads at most 19 significant
+digits, so for literals of 20 or more digits (BIG_INTEGER, UNBOUND_INTEGER, BIG_DECIMAL,
+UNBOUND_DECIMAL values, including large ids) it can land one binary64 step away from Go's
+`ParseFloat` of the same literal (review probe: 46,593 of 60,000 20-digit near-halfway
+literals; stored `{"p":167296.634425856245799}` missed by `EQUALS` with a Go-converted
+operand). Two different spellings of one value can also convert differently. So the bounds
+are not the operand's float but a margin around it:
+
+- `lo`/`hi` are the operand's float64 moved outward by K steps (`math.Nextafter`). K comes
+  from an error bound derived by reading the conversion routine of the SQLite version the
+  driver embeds (`sqlite3AtoF`: how many digits it keeps, how it scales by powers of ten),
+  stated in the plugin with the source reference, plus one step of margin. A property test
+  converts the stored side through SQLite itself, over the §8.1 corpus and several
+  spellings of each value, and fails if any distance reaches K — so a driver upgrade that
+  changes the routine is caught;
+- `>`/`>=` keep only `lo`, `<`/`<=` only `hi`, EQUALS and BETWEEN both;
+- an operand beyond float64 range clamps to ±Inf (decided from the `Decimal`'s exponent,
+  never by rendering it as text), and is never NULL;
+- `-0` and `0` are equal floats; subnormals compare by value.
+
+Rounding is monotonic, so a stored value the kernel matches converts into the widened
+range. This cannot under-select. Admission is left to the re-check.
 
 Measured option: SQLite can call Go. A deterministic SQL function registered on every
 connection the plugin opens could compare the stored literal (`data -> '$.p'` returns it
@@ -271,7 +305,12 @@ test that every connection carries the function; otherwise D9 stands.
   never stringifies a non-string (`eval_leaf.go:412-420`), and byte and character substring
   tests agree on valid UTF-8 (V8). PostgreSQL `STARTS_WITH` renders as
   `(x) COLLATE "C" ^@ $n`, which an index on `((doc->>'p') COLLATE "C")` serves as a range
-  (V13). SQLite `ENDS_WITH` renders as `(length(?) = 0 OR substr(col, -length(?)) = ?)`.
+  (V13) — but only in a custom plan: in a generic plan of a cached prepared statement the
+  range is not derived from the parameter (probed). The planner adds the range itself,
+  `x >= $prefix AND x < $successor` under `COLLATE "C"` with the byte-order successor of the
+  prefix computed in Go, which `^@` implies, so exactness is unchanged (a prefix with no
+  successor gets no upper bound). SQLite `ENDS_WITH` renders as
+  `(length(?) = 0 OR substr(col, -length(?)) = ?)`.
 - BETWEEN on a String field: lexicographic bounds, `COLLATE "C"` on PostgreSQL.
 
 ### 5.5 What stays SUPERSET everywhere
@@ -287,9 +326,11 @@ become eligible under §5.1, since the kind gate separates families.
 - `id`, `state`, `transitionForLatestSave`, `transactionId`: text columns, declared
   `[String]` (`condition_filter.go:425-451`), NOT NULL; the kernel's bridge treats `""` as
   present (`filter_match.go:33-46`). EXACT, `COLLATE "C"` on PostgreSQL (V10).
-- `creationDate`/`lastUpdateTime`: rendered from the expansion's temporal sub-condition
-  (its floored epoch milliseconds and its op), never from `ParseTemporalMillis(f.Value)`;
-  this fixes the coarse-operand defect (§1). Column side: PostgreSQL
+- `creationDate`/`lastUpdateTime`: rendered from the expansion — the temporal
+  sub-condition (floored epoch milliseconds and op) for a comparison, the temporal range
+  (`tempRanges`, exclusive or inclusive per op) for BETWEEN — never from
+  `ParseTemporalMillis(f.Value)` or `f.Values[i]`; this fixes the coarse-operand defect
+  (§1) for both shapes. Column side: PostgreSQL
   `floor(extract(epoch from col) * 1000)` matches the kernel (V11); SQLite must floor, not
   truncate, microseconds to milliseconds. With both, the leaf is EXACT with the strict op.
 
@@ -353,8 +394,9 @@ moves to another entity, the new holder only; on PostgreSQL inside a transaction
 transaction's own uncommitted holder and not an entity it moved off the value or deleted; on
 SQLite and memory inside a transaction where a later commit moved the value, the
 snapshot's holder; numeric key `42` found by `42.0` and `4.2e1`; a `[INTEGER, STRING]` key
-finds `42` and `"42"`; an operand of 65+ digits or `1e2000000000` (no lookup error, no
-match); composite key fully covered; partially covered (no lookup, same result).
+finds `42` and `"42"`; stored `10e6144` found by `1e6145` (lookup not usable, ordinary path);
+an operand of 65+ digits or `1e2000000000` (no error, kernel's answer); composite key fully
+covered; partially covered (no lookup, same result).
 
 ## 7. Operator indexes
 
@@ -388,9 +430,19 @@ once more per row it tests. Measure (§9) and choose between:
 Criterion: the harness's scan statements do not regress beyond noise against the #489
 numbers, and an operator index is used whenever PostgreSQL's planner would choose it.
 
-`readsDocument` (`postgres/search_base.go:165-168`) matches `\bdoc\b`, which does not match
-`e.stored_doc`; a conjunct reading only the stored column would be classed as metadata and
-placed where `e` is not in scope. The classification must recognise both names.
+The document root is a parameter of rendering, chosen per statement shape, not a name the
+fragments hard-code and a regex later classifies:
+
+- current state: index-matchable expressions over the stored column, the rest over the
+  decompressed value, both in the entities-level WHERE;
+- point in time: unchanged — `docWhere` applies at the outer `latest` level
+  (`search_base.go:225-227`, `pitLatest` 78-86), where only the decompressed value is in
+  scope; no entities index serves a point-in-time read anyway. Async search always runs at
+  a point in time (`internal/domain/search/service.go:1195-1205`), so this shape is common;
+- grouped aggregate: as current state.
+
+`readsDocument` (`\bdoc\b`, `search_base.go:165-168`) does not match `stored_doc`; with the
+root a parameter, the meta/doc split is known at rendering and that regex is retired.
 
 ### 7.3 SQLite
 
@@ -403,7 +455,9 @@ REAL)` for numeric fields.
 
 Plan tests in each plugin create the documented indexes and assert they are used for EQUALS,
 a range, STARTS_WITH and a sort where §7.1 says they serve it — a later rewrite cannot
-silently stop index use.
+silently stop index use. They run the statement through the plugin's real execution mode
+(pgx's cached prepared statements), and also under `plan_cache_mode = force_generic_plan`,
+since PostgreSQL may switch a cached statement to its generic plan.
 
 ## 8. Validation of the logic
 
@@ -413,8 +467,12 @@ Stored values and operands as raw JSON numbers, not Go literals: `0`, `-0`, `5`,
 `5.000000000000000000`, `4.2e1`, `2^53 ± 1`, `2^54 + 3`, `9007199254740993.0`,
 `1000000000000010000`, int32 and int64 min/max and ±1 beyond, `9223372036854775808`, `1e308`,
 `1.7976931348623157e308`, `1e309`, `1e400`, `-1e400`, `1e-320`, `1e-400`, `-1e-400`,
-`1e±20000`, `1e±2000000000` (operands only), 15- and 16-significant-digit decimals, `0.1`,
-values at DOUBLE's and BIG_DECIMAL's admission bounds, `"42"` beside `42`, booleans,
+`1e±20000`, `1e±2000000000`, `-5e-16384`, `-1e-20000`, `0e2000000000` (operands and
+BETWEEN bounds only), 15- and 16-significant-digit decimals, 20- to 39-digit decimals and
+integers placed near binary64 halfway points in several spellings (`167296.634425856245799`,
+`1.67296634425856245799e5`, `167296634425856245799e-15`), `0.1`, every numeric type's
+admission bounds and bounds ±1 in the last digit (both BIG_DECIMAL bounds), `10e6144` as a
+stored unique key searched by `1e6145`, `"42"` beside `42`, booleans,
 non-ASCII and 4-byte UTF-8 strings, empty string, absent field, JSON null; temporal meta
 operands `"2024-01-01"`, `"2023"`, and instants before 1970 with sub-millisecond parts.
 Fields declared with each single type and with `[INTEGER, STRING]` and `[LONG, DOUBLE]`.
@@ -474,7 +532,8 @@ metadata columns, drop its `state_coalesce_index` overlay, fix its two known def
 (handoff `HANDOFF.md` §4), and re-take the baseline (tiers M and L, single tenant). Then on
 the same harness:
 
-- `search_ref` with the claim lookup;
+- `search_ref` with the claim lookup (direct search only: async search runs at a point in
+  time and never uses it);
 - `search_customer_order_by_amount` with and without the documented operator indexes;
 - `iterate_priority_gte_4` and a conditioned grouped aggregate, residual vs exact;
 - every scan statement of the #489 table, for the §7.2 choice;
@@ -494,7 +553,9 @@ becoming a 500.
 | `amount < 1e400` returns all | ✓ | ✓ | ✓ | ✓ | — |
 | stored `1e400` found by `> 100` | ✓ | ✓ | ✓ | ✓ | — |
 | operand `1e2000000000` / `1e-20000`: kernel's answer, no error | ✓ | ✓ | ✓ | ✓ | — |
-| SQLite `n > 18014398509481986.5`, `[LONG]` `9007199254740993.0` | ✓ | ✓ | — | ✓ | — |
+| SQLite `n > 18014398509481986.5`, `[LONG]` `9007199254740993.0`, 20+-digit near-halfway literals | ✓ | ✓ | — | ✓ | — |
+| BIG_DECIMAL minimum found by EQUALS and `< 1e400` (PG exact path) | ✓ | ✓ | — | ✓ | — |
+| BETWEEN with bound `0e2000000000`; `> -5e-16384` keeps `0` | ✓ | ✓ | ✓ | ✓ | — |
 | `creationDate < "2024-01-01"` | ✓ | ✓ | ✓ | ✓ | — |
 | SQLite `ENDS_WITH ""`; pre-1970 `creationDate` | ✓ | ✓ | — | ✓ | — |
 | exact plan: no re-check, LIMIT probe, bounded-or-fail unchanged | ✓ | ✓ | ✓ | ✓ | — |
