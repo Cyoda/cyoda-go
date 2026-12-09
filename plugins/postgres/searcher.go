@@ -215,15 +215,10 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 		return nil, fmt.Errorf("Search: %w", err)
 	}
 
-	baseQuery, baseArgs := s.searchBaseQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime)
-
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
+	baseQuery, baseArgs, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
 	}
-
-	baseQuery += orderByClause(opts.OrderBy)
 
 	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
 	// the proof that the matched set does not fit, which bounded-or-fail must
@@ -270,30 +265,6 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	return results, nil
 }
 
-// metaJSONKey maps canonical meta sort-path names (as used in spi.OrderSpec)
-// to the corresponding key in the _meta JSONB block stored on disk. The "id"
-// path is special-cased to the entity_id column — it is not in this map.
-// Note: postgres stores the transition as "transition" (not
-// "transition_for_latest_save" as sqlite does — postgres diverges here).
-//
-// This map is ALSO the canonical-path membership check validateOrderSpecs
-// (path_validation.go) uses to decide which meta sort paths are accepted at
-// all — every key here is legal, everything else is rejected. That is why
-// "creationDate"/"lastUpdateTime" stay in this map even though SQL
-// generation (fieldExpr, orderByFieldExpr) never reaches their VALUES here
-// any more: directTemporalMetaColumns (query_planner.go) intercepts both
-// paths first, because they now resolve to a native TIMESTAMPTZ column
-// rather than the JSONB text key named on the right below. Removing these
-// two entries would silently break sort/filter validation for both paths,
-// not just retire dead SQL.
-var metaJSONKey = map[string]string{
-	"state":                   "state",
-	"creationDate":            "creation_date",
-	"lastUpdateTime":          "last_modified_date",
-	"transitionForLatestSave": "transition",
-	"transactionId":           "transaction_id",
-}
-
 // orderByClause builds the SQL ORDER BY from order. Shared by Search
 // (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
 // are the same []spi.OrderSpec type.
@@ -315,16 +286,19 @@ var metaJSONKey = map[string]string{
 //
 // entity_id and other bare column names resolve against the entities table
 // (current-state) or the `latest` derived table (point-in-time), both of
-// which expose entity_id in their outer SELECT.
-func orderByClause(order []spi.OrderSpec) string {
+// which expose entityColumnList in their outer SELECT.
+func orderByClause(order []spi.OrderSpec) (string, error) {
 	if len(order) == 0 {
 		// COLLATE "C": byte-order semantics, consistent with @id sort key and
 		// sqlite/memory paths; guards against nondeterministic ICU DB collation.
-		return ` ORDER BY entity_id COLLATE "C"`
+		return ` ORDER BY entity_id COLLATE "C"`, nil
 	}
 	clauses := make([]string, 0, len(order)+1)
 	for _, spec := range order {
-		expr := orderByFieldExpr(spec)
+		expr, err := orderByFieldExpr(spec)
+		if err != nil {
+			return "", err
+		}
 		if spec.Desc {
 			expr += " DESC"
 		}
@@ -336,51 +310,39 @@ func orderByClause(order []spi.OrderSpec) string {
 	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
 		clauses = append(clauses, `entity_id COLLATE "C"`)
 	}
-	return " ORDER BY " + strings.Join(clauses, ", ")
+	return " ORDER BY " + strings.Join(clauses, ", "), nil
 }
 
 // orderByFieldExpr returns the SQL ordering expression for an OrderSpec.
 //
-// SourceMeta "id" → entity_id column (direct, no JSONB extraction).
-// SourceMeta other → JSONB extraction on doc->'_meta' with the canonical key
-// from metaJSONKey (guaranteed valid by validateOrderSpecs).
+// SourceMeta → the field's column (metaFieldColumn); a meta name with no
+// column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
+// boundary, so the error is a planning failure, never a fallback.
 // SourceData → JSONB extraction on doc.
 //
 // Kind wraps the base expression:
 //   - OrderNumeric  → cyoda_try_float8(base): NULL-safe coercion (not a raw
 //     ::double precision cast which would error on non-numeric text); the
 //     helper is already used elsewhere in this plugin.
-//   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005): converts
-//     RFC3339 text to epoch-milliseconds (canonical resolution for
-//     cross-backend parity), NULL-safe on offset-less/malformed stored text
-//     rather than raising — the same IMMUTABLE function used by temporal
-//     filter pushdown in query_planner.go, so ORDER BY and WHERE agree on a
-//     single epoch-ms SQL form.
+//   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005) for
+//     RFC3339 text, or a plain epoch extraction for a TIMESTAMPTZ meta
+//     column: epoch-milliseconds either way (canonical resolution for
+//     cross-backend parity) — the same form temporal filter pushdown in
+//     query_planner.go uses, so ORDER BY and WHERE agree.
 //   - OrderBool     → (base)::boolean
 //   - OrderText     → (base) COLLATE "C" (byte-order comparison)
 //
-// Safety invariant: spec.Path is interpolated into a JSON-key literal and
-// MUST have been validated by validateOrderSpecs at the Search() boundary.
-func orderByFieldExpr(spec spi.OrderSpec) string {
+// Safety invariant: a data spec.Path is interpolated into a JSON-key literal
+// and MUST have been validated by validateOrderSpecs at the Search() boundary.
+func orderByFieldExpr(spec spi.OrderSpec) (string, error) {
 	var base string
-	switch {
-	case spec.Source == spi.SourceMeta && spec.Path == "id":
-		base = "entity_id"
-	case spec.Source == spi.SourceMeta:
-		if col, ok := directTemporalMetaColumns[spec.Path]; ok {
-			// See directTemporalMetaColumns' doc comment (query_planner.go):
-			// creationDate/lastUpdateTime are TIMESTAMPTZ columns now, not
-			// JSONB text.
-			base = col
-		} else if key, ok := metaJSONKey[spec.Path]; ok {
-			base = jsonbExtractText("doc->'_meta'", key)
-		} else {
-			// Unreachable: validateOrderSpecs rejects any meta path outside the
-			// canonical set before Search() builds SQL. Panic surfaces a bypass
-			// (e.g. a future refactor) instead of silently interpolating input.
-			panic(fmt.Sprintf("orderByFieldExpr: unmapped meta sort path %q", spec.Path))
+	if spec.Source == spi.SourceMeta {
+		col, err := metaColumnFor(spec.Path)
+		if err != nil {
+			return "", err
 		}
-	default:
+		base = col
+	} else {
 		base = jsonbExtractText("doc", spec.Path)
 	}
 	switch spec.Kind {
@@ -388,39 +350,25 @@ func orderByFieldExpr(spec spi.OrderSpec) string {
 		// cyoda_try_float8 returns NULL on non-numeric text (→ NULLS LAST),
 		// matching sqlite's lenient CAST; a raw ::double precision cast would
 		// error the whole query on non-numeric stored values.
-		return "cyoda_try_float8(" + base + ")"
+		return "cyoda_try_float8(" + base + ")", nil
 	case spi.OrderTemporal:
 		// temporalEpochMillisExpr floors the instant to epoch-milliseconds
 		// (the canonical cross-backend resolution) so all backends agree,
 		// whether base is JSONB RFC3339 text (cyoda_epoch_millis) or a native
 		// TIMESTAMPTZ column (a plain epoch extraction — see that function's
 		// doc comment, query_planner.go).
-		return temporalEpochMillisExpr(spec.Source, spec.Path, base)
+		return temporalEpochMillisExpr(spec.Source, base), nil
 	case spi.OrderBool:
-		return "(" + base + ")::boolean"
+		return "(" + base + ")::boolean", nil
 	default: // OrderText (zero value)
-		// For non-id meta text fields, postgres stores state/transition/transaction_id
-		// without omitempty, so an empty value lands as "" (a present, non-null empty
-		// string) rather than an absent key. Under COLLATE "C", "" sorts FIRST
-		// ascending, diverging from sqlite (absent key → NULL → NULLS LAST) and the
-		// in-memory comparator (metaLeaf treats empty string as MISSING → LAST).
-		// NULLIF converts "" to NULL so NULLS LAST takes effect, restoring parity.
-		// Data paths and the entity_id column never store empty-means-missing values
-		// this way, so NULLIF is not applied to them.
-		if spec.Source == spi.SourceMeta && spec.Path != "id" {
-			if _, ok := directTemporalMetaColumns[spec.Path]; ok {
-				// base is a TIMESTAMPTZ column, not text: NULLIF(base, '')
-				// below does not typecheck against it (empty string has no
-				// natural cast to a timestamp), and the column is NOT NULL
-				// with no "empty means missing" convention to restore parity
-				// for. Every canonical caller sorts these two paths with
-				// Kind=OrderTemporal; a caller that left Kind at its
-				// zero-value default still gets a temporally-correct order
-				// rather than SQL that fails to typecheck.
-				return temporalEpochMillisExpr(spec.Source, spec.Path, base)
-			}
-			return `NULLIF(` + base + `, '') COLLATE "C"`
+		if spec.Source == spi.SourceMeta && metaColumnIsTimestamp(base) {
+			// base is a TIMESTAMPTZ column, not text: COLLATE does not apply
+			// to it. Every canonical caller sorts these two paths with
+			// Kind=OrderTemporal; a caller that left Kind at its zero-value
+			// default still gets a temporally-correct order rather than SQL
+			// that fails to typecheck.
+			return temporalEpochMillisExpr(spec.Source, base), nil
 		}
-		return "(" + base + `) COLLATE "C"`
+		return "(" + base + `) COLLATE "C"`, nil
 	}
 }

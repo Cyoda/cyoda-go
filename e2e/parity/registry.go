@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 278 scenarios in this package: the entries of its literal
+// allTests holds 282 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -199,6 +199,10 @@ var allTests = []NamedTest{
 	{"SearchTrailingWildcardPathResolves", RunSearchTrailingWildcardPathResolves},
 	{"GroupedStatsPathRequiresJSONPathLeader", RunGroupedStatsPathRequiresJSONPathLeader},
 	{"SearchMetaBlockNotMatchableAsDataPath", RunSearchMetaBlockNotMatchableAsDataPath},
+	{"EntityDataFieldNamedMetaRoundTrips", RunEntityDataFieldNamedMetaRoundTrips},
+	{"SearchDataPathUnderMeta", RunSearchDataPathUnderMeta},
+	{"SearchLifecycleBesideDataMetaFields", RunSearchLifecycleBesideDataMetaFields},
+	{"GetEntityAtAfterDelete", RunGetEntityAtAfterDelete},
 	{"SearchStringMetaVocabulary", RunSearchStringMetaVocabulary},
 	{"SearchBetweenArity400", RunSearchBetweenArity400},
 	// Group-identity contract: an explicit empty AND matches everything, an

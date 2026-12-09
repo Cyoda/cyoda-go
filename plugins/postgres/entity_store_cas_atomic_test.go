@@ -154,7 +154,7 @@ func TestNonTxCompareAndSave_SetsTenantGUCForRLS(t *testing.T) {
 	// Assert through the owner pool: the new version really landed.
 	var got string
 	if err := owner.QueryRow(ctx,
-		`SELECT doc->'_meta'->>'transaction_id' FROM entities
+		`SELECT transaction_id FROM entities
 		 WHERE tenant_id = $1 AND entity_id = $2`,
 		string(tenant), "e-cas-rls").Scan(&got); err != nil {
 		t.Fatalf("read back entity: %v", err)
@@ -350,7 +350,7 @@ func TestNonTxCompareAndSave_OwnTxGuardPreventsSelfDeadlock(t *testing.T) {
 	var storedTxID string
 	var storedVersion int64
 	if err := pool.QueryRow(ctx,
-		`SELECT doc->'_meta'->>'transaction_id', version FROM entities WHERE tenant_id = $1 AND entity_id = $2`,
+		`SELECT transaction_id, version FROM entities WHERE tenant_id = $1 AND entity_id = $2`,
 		string(tenant), id).Scan(&storedTxID, &storedVersion); err != nil {
 		t.Fatalf("read back entity: %v", err)
 	}

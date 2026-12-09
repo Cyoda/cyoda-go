@@ -131,7 +131,10 @@ func planQuery(filter spi.Filter) (sqlPlan, error) {
 	pushed, residual := dissect(filter)
 	plan := sqlPlan{postFilter: residual}
 	if pushed != nil {
-		plan.where, plan.args = toSQL(*pushed)
+		plan.where, plan.args, err = toSQL(*pushed)
+		if err != nil {
+			return sqlPlan{}, err
+		}
 	}
 	// If the plan is not provably exact (there is a residual, or any pushed leaf
 	// is only a SOUND SUPERSET), the narrowing SQL may over-select, so the kernel
@@ -452,7 +455,10 @@ func operandText(v any) string {
 // joining zero fragments renders "" standalone and a malformed "()" nested;
 // dissect guarantees none reach here (empty groups are identity shapes the
 // kernel owns).
-func toSQL(f spi.Filter) (string, []any) {
+//
+// The error is a meta field with no column (metaColumnFor): it fails the plan
+// rather than falling back to some other reading of the field.
+func toSQL(f spi.Filter) (string, []any, error) {
 	switch f.Op {
 	case spi.FilterAnd:
 		return joinChildren(f.Children, " AND ")
@@ -464,63 +470,39 @@ func toSQL(f spi.Filter) (string, []any) {
 }
 
 // joinChildren produces a parenthesized, joined SQL fragment for each child.
-func joinChildren(children []spi.Filter, sep string) (string, []any) {
+func joinChildren(children []spi.Filter, sep string) (string, []any, error) {
 	parts := make([]string, 0, len(children))
 	var allArgs []any
 	for _, c := range children {
-		sql, args := toSQL(c)
+		sql, args, err := toSQL(c)
+		if err != nil {
+			return "", nil, err
+		}
 		parts = append(parts, "("+sql+")")
 		allArgs = append(allArgs, args...)
 	}
-	return strings.Join(parts, sep), allArgs
+	return strings.Join(parts, sep), allArgs, nil
 }
 
-// directMetaColumns lists SourceMeta paths that map to direct columns in
-// the entities table. Paths not in this set live inside the meta JSONB blob
-// and require json_extract(json(meta), '$.path').
-var directMetaColumns = map[string]bool{
-	"entity_id":     true,
-	"tenant_id":     true,
-	"model_name":    true,
-	"model_version": true,
-	"version":       true,
-	"deleted":       true,
-	"created_at":    true,
-	"updated_at":    true,
-}
-
-// fieldExpr returns the SQL expression for accessing a field.
-// SourceMeta "id" resolves to the entity_id column (direct, no json_extract).
-// SourceMeta fields matching a canonical lifecycle-filter name (as used by
-// temporal/lifecycle filters, e.g. "creationDate") are mapped
-// through metaBlobKey to their meta-blob storage key — mirroring
-// orderByFieldExpr's resolution so filter and ORDER BY agree on where a
-// canonical path lives.
-// SourceMeta fields with direct columns (storage-key vocabulary, e.g.
-// "entity_id") use the column name directly.
-// Remaining SourceMeta fields (storage-key vocabulary not backed by a direct
-// column, e.g. "state") use json_extract on the meta JSONB column.
-// SourceData fields use json_extract on the data BLOB column.
+// fieldExpr returns the SQL expression for a filter field's value.
+//
+// A SourceMeta path names a metadata field, which is a column
+// (metaFieldColumn, shared with orderByFieldExpr in searcher.go). A meta name
+// with no column is an error: it has no other reading, and the data column
+// holds the entity's data, not its metadata.
+//
+// A SourceData path uses json_extract on the data BLOB column.
 //
 // Safety invariant: f.Path is interpolated into a JSON-path literal and
 // therefore MUST have been validated by validateFilterPaths at the
 // Search() boundary (see path_validation.go). Adding a new caller that
 // bypasses Search() re-introduces SQL injection — call validateJSONPath
 // or validateFilterPaths before invoking this function.
-func fieldExpr(f spi.Filter) string {
+func fieldExpr(f spi.Filter) (string, error) {
 	if f.Source == spi.SourceMeta {
-		if f.Path == "id" {
-			return "entity_id"
-		}
-		if key, ok := metaBlobKey[f.Path]; ok {
-			return jsonExtract("meta", key)
-		}
-		if directMetaColumns[f.Path] {
-			return f.Path
-		}
-		return fmt.Sprintf("json_extract(json(meta), '$.%s')", f.Path)
+		return metaColumnFor(f.Path)
 	}
-	return fmt.Sprintf("json_extract(data, '$.%s')", f.Path)
+	return fmt.Sprintf("json_extract(data, '$.%s')", f.Path), nil
 }
 
 // bindArg normalizes an operand for binding as a `?` placeholder. The SPI's
@@ -563,9 +545,13 @@ func bindArg(v any) any {
 //   - ne: wrap with IS NULL OR so missing fields match (Go treats missing != value as true)
 //   - String ops (contains, starts_with, ends_with): use instr/substr, not LIKE
 //   - like: uses LIKE with ESCAPE '\' and value preprocessing
-func leafToSQL(f spi.Filter) (string, []any) {
+func leafToSQL(f spi.Filter) (string, []any, error) {
+	col, err := fieldExpr(f)
+	if err != nil {
+		return "", nil, err
+	}
 	// Presence checks (IS_NULL/NOT_NULL) are coercion-independent: a raw
-	// null-check on fieldExpr(f) is correct regardless of f.Coercion, so
+	// null-check on the field expression is correct regardless of f.Coercion, so
 	// they are handled here BEFORE the CoerceTemporal routing below —
 	// mirroring spi.evalLeafFilter's ordering. Routing these into
 	// temporalLeafToSQL would divide a NULL by 1000 (still NULL, harmless)
@@ -574,40 +560,40 @@ func leafToSQL(f spi.Filter) (string, []any) {
 	// predicate (sqlite: emitted "1=1"; postgres: emitted "col = 0").
 	switch f.Op {
 	case spi.FilterIsNull:
-		return fmt.Sprintf("%s IS NULL", fieldExpr(f)), nil
+		return fmt.Sprintf("%s IS NULL", col), nil, nil
 	case spi.FilterNotNull:
-		return fmt.Sprintf("%s IS NOT NULL", fieldExpr(f)), nil
+		return fmt.Sprintf("%s IS NOT NULL", col), nil, nil
 	}
 	if f.Coercion == spi.CoerceTemporal {
-		return temporalLeafToSQL(f)
+		sql, args := temporalLeafToSQL(f, col)
+		return sql, args, nil
 	}
-	col := fieldExpr(f)
 	switch f.Op {
 	case spi.FilterEq:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s = ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NOT NULL AND %s = ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterNe:
-		return fmt.Sprintf("(%s IS NULL OR %s != ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NULL OR %s != ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterGt:
 		// SOUND SUPERSET: strict ">" would UNDER-select — a stored value a
 		// sub-ULP beyond the operand collides to the same REAL, so ">" wrongly
 		// excludes a kernel match. Relax to ">=" (float rounding is monotonic);
 		// the kernel re-check removes the boundary false-positives.
-		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterLt:
 		// SOUND SUPERSET: strict "<" relaxed to "<=" for the same reason.
-		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterGte:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterLte:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}
+		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
 	case spi.FilterContains:
-		return fmt.Sprintf("instr(%s, ?) > 0", col), []any{f.Value}
+		return fmt.Sprintf("instr(%s, ?) > 0", col), []any{f.Value}, nil
 	case spi.FilterStartsWith:
-		return fmt.Sprintf("substr(%s, 1, length(?)) = ?", col), []any{f.Value, f.Value}
+		return fmt.Sprintf("substr(%s, 1, length(?)) = ?", col), []any{f.Value, f.Value}, nil
 	case spi.FilterEndsWith:
-		return fmt.Sprintf("substr(%s, -length(?)) = ?", col), []any{f.Value, f.Value}
+		return fmt.Sprintf("substr(%s, -length(?)) = ?", col), []any{f.Value, f.Value}, nil
 	case spi.FilterLike:
-		return fmt.Sprintf("%s LIKE ? ESCAPE '\\'", col), []any{escapeLike(fmt.Sprint(f.Value))}
+		return fmt.Sprintf("%s LIKE ? ESCAPE '\\'", col), []any{escapeLike(fmt.Sprint(f.Value))}, nil
 	case spi.FilterBetween, spi.FilterBetweenInclusive:
 		// SOUND SUPERSET: SQL BETWEEN is inclusive [lo,hi]. For the inclusive
 		// kernel between that is exact-on-value; for the exclusive kernel between
@@ -619,7 +605,7 @@ func leafToSQL(f spi.Filter) (string, []any) {
 		// spi.Prepare on the WHOLE filter first, which refuses a range leaf
 		// whose Values is not such a pair (spi.ValidateOperand).
 		return fmt.Sprintf("(%s IS NOT NULL AND %s BETWEEN ? AND ?)", col, col),
-			[]any{comparisonBind(f, f.Values[0]), comparisonBind(f, f.Values[1])}
+			[]any{comparisonBind(f, f.Values[0]), comparisonBind(f, f.Values[1])}, nil
 	}
 	// Unreachable: leafToSQL only ever receives a genuine leaf (dissect never
 	// pushes a branch op into it). FilterNot is the first branch op whose
@@ -627,14 +613,15 @@ func leafToSQL(f spi.Filter) (string, []any) {
 	// match-all default instead of failing loudly — AND/OR never risked it,
 	// since a group either stayed fully residual or was flattened per-child
 	// before reaching this function.
-	return "1=1", nil
+	return "1=1", nil, nil
 }
 
 // temporalLeafToSQL translates a CoerceTemporal leaf (spi.Filter.Coercion ==
 // spi.CoerceTemporal) into SQL. Presence checks (IsNull/NotNull) never reach
-// this function — leafToSQL handles them first, coercion-independent. The
-// meta/data blob stores timestamps as microsecond integers, so the field
-// expression is divided by 1000 (µs->ms floor) — mirroring
+// this function — leafToSQL handles them first, coercion-independent. Only
+// meta leaves reach it (isLeafPushable routes data temporal comparisons to
+// the residual), and the meta instant columns (created_at, updated_at) store
+// microsecond integers, so the field expression is divided by 1000 (µs->ms floor) — mirroring
 // orderByFieldExpr's OrderTemporal handling exactly, so filter and ORDER BY
 // compare the same representation.
 //
@@ -648,14 +635,14 @@ func leafToSQL(f spi.Filter) (string, []any) {
 // matches a positive comparison); NE uses IS NULL OR != so a NULL/unparseable
 // stored value vacuously satisfies "not equal" (matching CompareTemporal's
 // vacuous-true-for-NE rule).
-func temporalLeafToSQL(f spi.Filter) (string, []any) {
+func temporalLeafToSQL(f spi.Filter, field string) (string, []any) {
 	// SQLite integer division truncates toward zero; postgres' floor()
 	// (used by cyoda_epoch_millis in the postgres plugin) truncates toward
 	// -inf. The two floors coincide for non-negative operands, which holds
 	// here because the engine only ever stores post-1970 (non-negative µs)
 	// timestamps — so the cross-backend µs->ms floor is consistent in
 	// practice despite the differing primitive semantics.
-	col := "(" + fieldExpr(f) + " / 1000)"
+	col := "(" + field + " / 1000)"
 	switch f.Op {
 	case spi.FilterBetween, spi.FilterBetweenInclusive:
 		// f.Values holds exactly two scalar bounds, as in leafToSQL's arm.

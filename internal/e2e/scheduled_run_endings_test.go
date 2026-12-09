@@ -370,7 +370,7 @@ func TestSchedRun_FireTimeCancel(t *testing.T) {
 		id := createOpen(t, h, model, workflowSampleModel)
 		// Legacy data: the API never writes an entity without a transaction id.
 		tag, err := s.pool.Exec(context.Background(),
-			`UPDATE entities SET doc = doc #- '{_meta,transaction_id}' WHERE tenant_id = $1 AND entity_id = $2`,
+			`UPDATE entities SET transaction_id = '' WHERE tenant_id = $1 AND entity_id = $2`,
 			harnessTenant, id)
 		if err != nil || tag.RowsAffected() != 1 {
 			t.Fatalf("strip the transaction id: %d rows (err %v); want exactly 1", tag.RowsAffected(), err)

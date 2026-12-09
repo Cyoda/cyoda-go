@@ -144,6 +144,22 @@ func TestMigrations_IndexesOnExistingTablesAreConcurrent(t *testing.T) {
 		// scheduled_tasks wait for that span; no other table is locked. The
 		// table holds one row per armed timer.
 		"000014_scheduled_run_ownership.up.sql": true,
+		// entities_state_idx, rebuilt on the new state column in the file that
+		// moves entity metadata out of the document into columns. Many
+		// statements under one implicit transaction (the corrupt-row check,
+		// the ADD COLUMNs, the UPDATEs that rewrite every row of entities and
+		// entity_versions, the SET NOT NULLs), so CONCURRENTLY cannot run here
+		// (clause (b)); a separate file would not help, because
+		// golang-migrate's advisory lock spans the whole Up() run — the cycle
+		// proven for 000008, and TestRunMigrateWithDSN_ConcurrentWithNodeBoot
+		// runs this file too.
+		//
+		// Lock profile, derived for this file: the ALTER TABLEs take ACCESS
+		// EXCLUSIVE on entities and entity_versions and hold it until the file
+		// commits, across the rewrite of every row. Readers and writers of
+		// both tables wait for that span whatever the index build does, so
+		// the plain build inside it adds no lock period of its own.
+		"000019_entity_meta_columns.up.sql": true,
 	}
 
 	for _, v := range checkIndexRules(upMigrations(t), grandfathered) {

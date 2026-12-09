@@ -310,7 +310,7 @@ func TestPlanQuery_Between_Numeric(t *testing.T) {
 }
 
 func TestPlanQuery_SourceMeta_State(t *testing.T) {
-	// "state" lives inside doc->'_meta' (not a direct column on entities).
+	// "state" is the state column.
 	f := spi.Filter{
 		Op:       spi.FilterEq,
 		Path:     "state",
@@ -322,7 +322,7 @@ func TestPlanQuery_SourceMeta_State(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planQuery: %v", err)
 	}
-	wantWhere := "(doc->'_meta'->>'state' IS NOT NULL AND doc->'_meta'->>'state' = $1)"
+	wantWhere := "(state IS NOT NULL AND state = $1)"
 	if plan.where != wantWhere {
 		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
 	}
@@ -331,22 +331,40 @@ func TestPlanQuery_SourceMeta_State(t *testing.T) {
 	}
 }
 
-func TestPlanQuery_SourceMeta_DirectColumn(t *testing.T) {
-	// entity_id is a direct column on the entities table.
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "entity_id",
-		Source:   spi.SourceMeta,
-		Value:    "abc-123",
-		Declared: []spi.DataType{spi.String},
+// TestPlanQuery_SourceMeta_NoColumnIsAnError pins that a meta name outside
+// the six meta field names fails the plan. A storage column name ("entity_id",
+// "version", "change_type", ...) is not a meta field name: spi.Prepare refuses
+// it first, and the plan must not resolve it to a column or fall back to the
+// document, which holds the entity's data, not its metadata. fieldExpr refuses
+// it on its own too, so the refusal does not rest on the kernel alone.
+func TestPlanQuery_SourceMeta_NoColumnIsAnError(t *testing.T) {
+	for _, path := range []string{"entity_id", "version", "change_type", "created_at"} {
+		f := spi.Filter{
+			Op:       spi.FilterEq,
+			Path:     path,
+			Source:   spi.SourceMeta,
+			Value:    "abc-123",
+			Declared: []spi.DataType{spi.String},
+		}
+		plan, err := planQuery(f)
+		if err == nil {
+			t.Errorf("planQuery(meta %q) = %q, want an error", path, plan.where)
+		} else if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			t.Errorf("planQuery(meta %q) error %v does not wrap spi.ErrUnevaluableLeaf", path, err)
+		}
+		if expr, err := fieldExpr(f); err == nil {
+			t.Errorf("fieldExpr(meta %q) = %q, want an error", path, expr)
+		} else if !errors.Is(err, spi.ErrInvalidFilterPath) {
+			t.Errorf("fieldExpr(meta %q) error %v does not wrap spi.ErrInvalidFilterPath", path, err)
+		}
 	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(entity_id IS NOT NULL AND entity_id = $1)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
+	// Nested under a tree operator, the leaf fails the whole plan.
+	nested := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
+		{Op: spi.FilterIsNull, Path: "state", Source: spi.SourceMeta},
+		{Op: spi.FilterIsNull, Path: "version", Source: spi.SourceMeta},
+	}}
+	if _, err := planQuery(nested); err == nil {
+		t.Error("planQuery accepted a meta name with no column under an and-branch")
 	}
 }
 
@@ -829,7 +847,7 @@ func TestPlanQuery_SourceMeta_StateIsNull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planQuery: %v", err)
 	}
-	wantWhere := "doc->'_meta'->>'state' IS NULL"
+	wantWhere := "state IS NULL"
 	if plan.where != wantWhere {
 		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
 	}
@@ -872,12 +890,10 @@ func TestPlanQuery_IsPushableParityWithSqlite(t *testing.T) {
 	}
 }
 
-// TestFieldExpr_MetaCanonicalMapping asserts fieldExpr resolves canonical
-// SourceMeta lifecycle-filter paths through the same metaJSONKey map
-// orderByFieldExpr uses for ORDER BY, and special-cases "id" to the
-// entity_id column (not present in metaJSONKey). creationDate/lastUpdateTime
-// resolve through directTemporalMetaColumns instead — they are native
-// TIMESTAMPTZ columns, not JSONB text.
+// TestFieldExpr_MetaCanonicalMapping asserts fieldExpr resolves every meta
+// name the engine sends to its column, through metaFieldColumn, which
+// orderByFieldExpr shares. Both bases expose these names (search_base.go), so
+// one mapping serves current-state and point-in-time reads.
 func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
 	tests := []struct {
 		name string
@@ -886,13 +902,31 @@ func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
 	}{
 		{"creationDate", "creationDate", "creation_date"},
 		{"lastUpdateTime", "lastUpdateTime", "last_modified"},
-		{"transitionForLatestSave", "transitionForLatestSave", "doc->'_meta'->>'transition'"},
-		{"transactionId", "transactionId", "doc->'_meta'->>'transaction_id'"},
+		{"transitionForLatestSave", "transitionForLatestSave", "transition"},
+		{"transactionId", "transactionId", "transaction_id"},
 		{"id", "id", "entity_id"},
+		{"state", "state", "state"},
+	}
+	if len(tests) != len(metaFieldColumn) {
+		t.Errorf("metaFieldColumn has %d names, this table covers %d", len(metaFieldColumn), len(tests))
+	}
+	// metaFieldColumn's names are exactly the meta vocabulary: every name has
+	// a column, and no other name does.
+	names := spi.MetaFieldNames()
+	if len(names) != len(metaFieldColumn) {
+		t.Errorf("metaFieldColumn has %d names, spi.MetaFieldNames %d: %v", len(metaFieldColumn), len(names), names)
+	}
+	for _, n := range names {
+		if _, ok := metaFieldColumn[n]; !ok {
+			t.Errorf("meta field %q has no column in metaFieldColumn", n)
+		}
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: tc.path})
+			got, err := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: tc.path})
+			if err != nil {
+				t.Fatalf("fieldExpr(%q): %v", tc.path, err)
+			}
 			if got != tc.want {
 				t.Errorf("fieldExpr(%q) = %q, want %q", tc.path, got, tc.want)
 			}
@@ -902,7 +936,7 @@ func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
 
 // TestPlan_TemporalMetaEmitsEpochMillis asserts a CoerceTemporal meta leaf
 // on creationDate routes through the direct-column epoch expression (native
-// TIMESTAMPTZ, not JSONB text — see directTemporalMetaColumns), and binds a
+// TIMESTAMPTZ, not JSONB text — see metaColumnIsTimestamp), and binds a
 // Go-precomputed int64 epoch-ms operand (not the raw RFC3339 string).
 func TestPlan_TemporalMetaEmitsEpochMillis(t *testing.T) {
 	f := spi.Filter{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}}
@@ -997,7 +1031,7 @@ func TestPlan_TemporalData(t *testing.T) {
 
 // TestPlan_TemporalIsNull asserts that a CoerceTemporal meta leaf with
 // FilterIsNull/FilterNotNull emits a plain null-check on the raw field
-// expression (the creation_date column — see directTemporalMetaColumns) —
+// expression (the creation_date column — see metaFieldColumn) —
 // NOT the cyoda_epoch_millis(...)/epoch-extraction wrapped form and NOT the
 // "col = $1" / "= 0" nonsense that sqlOpForTemporal's unconditional
 // "default: return \"=\"" previously produced for an op it doesn't

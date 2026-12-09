@@ -180,6 +180,11 @@ const (
 	GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 )
 
+// CountByStateCurrentFilteredQueryForTest is CountByState's filtered
+// current-state statement, exported for the same reason: the index-use test
+// (grouped_stats_test.go) plans the query that runs.
+const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
+
 // GetResultIDsQueryForTest is the exact SQL GetResultIDs executes, exported
 // for the same reason as the two above: search_job_results_index_test.go's
 // EXPLAIN assertion must plan the query that ACTUALLY runs, not a simplified
@@ -191,7 +196,7 @@ const GetResultIDsQueryForTest = getResultIDsQuery
 // base SELECT, for the same reason as the queries above: a plan assertion
 // must describe the query that actually runs, not a re-typed copy that can
 // silently drift from it.
-const PITBaseQueryForTest = pitBaseQueryTemplate
+var PITBaseQueryForTest = pitBaseQueryTemplate
 
 // SearchCandidateIDsForTest returns the entity IDs the SQL WHERE fragment
 // planQuery(filter) produces BEFORE any Go-side postFilter re-check — i.e.
@@ -208,11 +213,9 @@ func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID
 	if err != nil {
 		return nil, err
 	}
-	baseQuery, baseArgs := s.searchBaseQuery(entityName, modelVersion, nil)
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
+	baseQuery, baseArgs, err := s.entityScanQuery(entityName, modelVersion, nil, plan, nil)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.q.Query(ctx, baseQuery, baseArgs...)
 	if err != nil {
@@ -221,12 +224,7 @@ func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
-		var doc []byte
-		var creationDate, lastModified time.Time
-		if err := rows.Scan(&doc, &creationDate, &lastModified); err != nil {
-			return nil, err
-		}
-		e, err := unmarshalEntityDoc(doc, creationDate, lastModified)
+		e, err := scanEntity(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -340,4 +338,87 @@ var PairKeyForTest = pairKey
 // caller configured. Call InitTransactionManager on it before use. Test-only.
 func NewStoreFactoryWithClockForTest(pool *pgxpool.Pool, c spi.Clock) *StoreFactory {
 	return newStoreFactory(pool, defaultStoreConfig(), c)
+}
+
+// Metadata-only statements: the builders metadata_only_sql_test.go inspects,
+// exported so the test reads the SQL that runs.
+const (
+	CountCurrentQueryForTest        = countCurrentQuery
+	CountByStateCurrentQueryForTest = countByStateCurrentQuery
+	PITLivenessFilterForTest        = pitLivenessFilter
+)
+
+var (
+	CountPITQueryForTest    = countPITQuery
+	PITMetaBaseQueryForTest = pitMetaBaseQuery()
+)
+
+func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }
+
+func CompareTxIDQueryForTest(forUpdate bool) string { return compareTxIDQuery(forUpdate) }
+
+// VersionMetadataQueryForTest is GetVersionMetadata's statement with every
+// option set.
+func VersionMetadataQueryForTest() string {
+	from, until := time.Unix(0, 0), time.Unix(1, 0)
+	q, _ := versionMetadataQuery("t", "e", spi.VersionMetadataOptions{From: &from, Until: &until, Limit: 1})
+	return q
+}
+
+// GroupedStateCountQueryForTest is GroupedAggregate's statement for a
+// grouping by state with no aggregates, current or at an instant, with a
+// meta filter fragment.
+func GroupedStateCountQueryForTest(pit bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, nil,
+		spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s", Declared: []spi.DataType{spi.String}})
+	if err != nil {
+		panic(err)
+	}
+	return q
+}
+
+// GroupedDataPathQueryForTest is the same statement grouped by a data path:
+// it legitimately reads the document.
+func GroupedDataPathQueryForTest(pit bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "tag"}}, nil, spi.Filter{})
+	if err != nil {
+		panic(err)
+	}
+	return q
+}
+
+// EntityScanQueryForTest is the statement and arguments Search and Iterate
+// run for filter and order, current-state (at == nil) or as of *at, built by
+// the production builder.
+func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	plan, err := planFor(filter)
+	if err != nil {
+		return "", nil, err
+	}
+	s := &entityStore{tenantID: tenant}
+	return s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, order)
+}
+
+// GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
+// for the given grouping, aggregates and filter, current-state (at == nil) or
+// as of *at, built by the production builder.
+func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	plan, err := planFor(filter)
+	if err != nil {
+		return "", nil, err
+	}
+	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
+	q, args, _, err := groupedAggregateQuery(string(tenant), model, groupBy, plan, opts)
+	return q, args, err
+}
+
+// testInstant is an instant when pit is set, nil otherwise.
+func testInstant(pit bool) *time.Time {
+	if !pit {
+		return nil
+	}
+	t := time.Unix(0, 0)
+	return &t
 }

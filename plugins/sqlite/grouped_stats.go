@@ -50,7 +50,7 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // the same evaluateFilter() used by Search.
 //
 // PointInTime (when non-nil) walks entity_versions at the requested snapshot
-// time, matching the convention used by searchPointInTimeBase.
+// time (snapshotRowsQuery), matching getSnapshot and GetAsAt.
 //
 // In-tx semantics (D11 RYW): when a transaction is active and PointInTime
 // is NOT set, the iterator streams the same overlay
@@ -66,8 +66,9 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 //
 // OrderBy: empty means order is unspecified (a deterministic entity_id
 // order is still emitted — a conformant choice within "unspecified"); a
-// non-empty OrderBy is honoured via orderByClause (shared with Search) on
-// the non-tx/PIT SQL paths. A non-empty OrderBy with an ambient transaction
+// non-empty OrderBy is honoured on the non-tx and point-in-time paths by the
+// statements Search runs (currentRowsQuery, snapshotRowsQuery), which order
+// by orderKeys. A non-empty OrderBy with an ambient transaction
 // is unsupported per the EntityStore.Iterate doc — rejected up front, before either
 // tx branch below runs.
 func (s *entityStore) Iterate(
@@ -111,19 +112,15 @@ func (s *entityStore) Iterate(
 	var baseArgs []any
 	pointInTime := opts.PointInTime != nil
 	if pointInTime {
-		baseQuery, baseArgs = s.searchPointInTimeBase(searchOpts)
+		baseQuery, baseArgs, err = s.snapshotRowsQuery(searchOpts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, -1, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Iterate: %w", err)
+		}
 	} else {
-		baseQuery, baseArgs = s.searchCurrentStateBase(searchOpts)
-	}
-
-	if plan.where != "" {
-		baseQuery += " AND (" + plan.where + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-	if pointInTime {
-		baseQuery += orderByClause(opts.OrderBy, "ev")
-	} else {
-		baseQuery += orderByClause(opts.OrderBy, "")
+		baseQuery, baseArgs, err = s.currentRowsQuery(searchOpts, plan, opts.OrderBy, -1)
+		if err != nil {
+			return nil, fmt.Errorf("Iterate: %w", err)
+		}
 	}
 
 	// Non-tx iteration streams from the dedicated reader connection (readDB),
@@ -170,15 +167,7 @@ func (it *sqliteIter) Next() bool {
 			it.err = err
 			return false
 		}
-		var (
-			e    *spi.Entity
-			serr error
-		)
-		if it.pointInTime {
-			e, serr = scanVersionEntity(it.rows)
-		} else {
-			e, serr = scanEntityFromRow(it.rows)
-		}
+		e, serr := scanEntity(it.rows)
 		if serr != nil {
 			it.err = serr
 			return false
@@ -243,6 +232,14 @@ func (s *entityStore) GroupedAggregate(
 	if err := validateGroupAndAggregatePaths(groupBy, opts.Aggregations); err != nil {
 		return nil, err
 	}
+	// Planning runs spi.Prepare, which refuses a filter it cannot evaluate (an
+	// unknown meta path, an operand fitting no declared type, ...). It too
+	// comes before the stdev decline, for the same reason as path validation.
+	// Zero-value Filter means "match all" (same convention as Iterate).
+	plan, err := planFor(filter)
+	if err != nil {
+		return nil, fmt.Errorf("GroupedAggregate: %w", err)
+	}
 
 	// D9: sqlite has no native STDDEV and the single-pass formula is
 	// numerically unsafe. Decline so service layer uses Welford in-memory.
@@ -250,11 +247,6 @@ func (s *entityStore) GroupedAggregate(
 		if a.Op == spi.AggStdev {
 			return nil, spi.ErrAggregationNotPushdownable
 		}
-	}
-	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter)
-	if err != nil {
-		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
 	if plan.postFilter != nil {
 		// A SQL GROUP BY can't safely apply a residual filter after the
@@ -288,41 +280,7 @@ func (s *entityStore) GroupedAggregate(
 		selectParts = append(selectParts, fmt.Sprintf("%s AS agg_%d", aggSQL, i))
 	}
 
-	q := "SELECT " + strings.Join(selectParts, ", ")
-	// The live read aggregates the current-state table on the writer; an
-	// instant aggregates the latest version of each entity at or before it,
-	// committed only, on the read pool, over searchSnapshotBase. Both expose
-	// the entity_id, data and meta columns the group, aggregate and filter
-	// SQL reference unqualified.
-	queryDB := s.db
-	args := []any{string(s.tenantID), model.EntityName, model.ModelVersion}
-	if opts.PointInTime != nil {
-		base, baseArgs := s.searchSnapshotBase(
-			spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}, timeToMicro(*opts.PointInTime))
-		q += " FROM (" + base + ") pit WHERE 1 = 1"
-		args = baseArgs
-		queryDB = s.readDB
-	} else {
-		q += " FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted"
-	}
-	if plan.where != "" {
-		q += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
-	}
-	if len(groupExprs) > 0 {
-		// GROUP BY uses full expressions (not aliases) for portability — D17.
-		q += " GROUP BY " + strings.Join(groupExprs, ", ")
-	}
-	// D17 cardinality detection: select one over the cap so we can detect
-	// overflow without an extra COUNT(DISTINCT) round-trip.
-	limit := opts.MaxBuckets + 1
-	if opts.MaxBuckets <= 0 {
-		limit = 0 // 0 disables LIMIT, treat as unbounded
-	}
-	if limit > 0 {
-		q += " LIMIT ?"
-		args = append(args, limit)
-	}
+	q, args, queryDB := s.groupedAggregateQuery(model, groupExprs, selectParts, plan, opts)
 
 	rows, err := queryDB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -400,6 +358,49 @@ func (s *entityStore) GroupedAggregate(
 // Inputs are normally validated upstream (Task 6); this is defence-in-depth.
 var ErrInvalidGroupExpr = errors.New("invalid group expression")
 
+// groupedAggregateQuery builds the GroupedAggregate statement over
+// selectParts, grouped by groupExprs and filtered by plan, with its
+// arguments, and returns the pool it runs on.
+func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, selectParts []string, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, *sql.DB) {
+	// The live read aggregates the current-state table on the writer; an
+	// instant aggregates the latest version of each entity at or before it,
+	// committed only, on the read pool, over snapshotBase. Both expose the
+	// data (the JSONB BLOB) and metadata columns, under the same names, that
+	// the group, aggregate and filter SQL reference unqualified.
+	var q string
+	var args []any
+	queryDB := s.db
+	if opts.PointInTime != nil {
+		q, args = s.snapshotBase(strings.Join(selectParts, ", "), versionAsEntity,
+			spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}, timeToMicro(*opts.PointInTime))
+		queryDB = s.readDB
+	} else {
+		q = "SELECT " + strings.Join(selectParts, ", ") +
+			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0"
+		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
+	}
+	if plan.where != "" {
+		q += " AND (" + plan.where + ")"
+		args = append(args, plan.args...)
+	}
+	if len(groupExprs) > 0 {
+		// GROUP BY uses full expressions (not aliases) for portability — D17.
+		q += " GROUP BY " + strings.Join(groupExprs, ", ")
+	}
+	// D17 cardinality detection: select one over the cap so we can detect
+	// overflow without an extra COUNT(DISTINCT) round-trip.
+	limit := opts.MaxBuckets + 1
+	if opts.MaxBuckets <= 0 {
+		limit = 0 // 0 disables LIMIT, treat as unbounded
+	}
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+
+	return q, args, queryDB
+}
+
 // groupExprToSQL translates a spi.GroupExpr into a SQL expression and the
 // canonical path string that ends up in the response GroupKeyEntry.Path.
 //
@@ -409,14 +410,7 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
-		// json_extract on meta JSONB blob. Missing/null state surfaces as
-		// SQL NULL → sql.NullString.Valid==false → response value nil,
-		// matching the streaming-tally path's coercion (no collapse to "").
-		//
-		// A NULL meta is a corrupt row (every writer stores one): the
-		// COALESCE substitutes text json() rejects, so the query fails
-		// instead of bucketing the row under a null state.
-		return "json_extract(json(COALESCE(meta, 'missing-meta')), '$.state')", "state", nil
+		return "state", "state", nil
 	case spi.GroupExprDataPath:
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err

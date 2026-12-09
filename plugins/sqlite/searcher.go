@@ -70,33 +70,27 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 		return nil, fmt.Errorf("Search: %w", err)
 	}
 
-	var baseQuery string
-	var baseArgs []any
-
-	if opts.PointInTime != nil {
-		baseQuery, baseArgs = s.searchPointInTimeBase(opts)
-	} else {
-		baseQuery, baseArgs = s.searchCurrentStateBase(opts)
-	}
-
-	if plan.where != "" {
-		baseQuery += " AND (" + plan.where + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-
-	if opts.PointInTime != nil {
-		baseQuery += orderByClause(opts.OrderBy, "ev")
-	} else {
-		baseQuery += orderByClause(opts.OrderBy, "")
-	}
-
 	// When there is no residual, push the bound into SQL. Ask for limit+1: the
 	// extra row is the proof that the matched set does not fit, which is what
 	// bounded-or-fail must report instead of truncating to limit. opts.Limit is
 	// guaranteed >= 1 here — Search rejects Limit <= 0 before this is reached.
+	limit := -1
 	if plan.postFilter == nil {
-		baseQuery += " LIMIT ?"
-		baseArgs = append(baseArgs, opts.Limit+1)
+		limit = opts.Limit + 1
+	}
+
+	var baseQuery string
+	var baseArgs []any
+	if opts.PointInTime != nil {
+		baseQuery, baseArgs, err = s.snapshotRowsQuery(opts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, limit, 0)
+		if err != nil {
+			return nil, fmt.Errorf("Search: %w", err)
+		}
+	} else {
+		baseQuery, baseArgs, err = s.currentRowsQuery(opts, plan, opts.OrderBy, limit)
+		if err != nil {
+			return nil, fmt.Errorf("Search: %w", err)
+		}
 	}
 
 	rows, err := s.db.QueryContext(ctx, baseQuery, baseArgs...)
@@ -120,13 +114,7 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 		}
 		scanned++
 
-		var e *spi.Entity
-		var scanErr error
-		if opts.PointInTime != nil {
-			e, scanErr = scanVersionEntity(rows)
-		} else {
-			e, scanErr = scanEntityFromRow(rows)
-		}
+		e, scanErr := scanEntity(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -158,43 +146,125 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 	return results, nil
 }
 
-// searchCurrentStateBase returns the base SQL for current-state search.
-func (s *entityStore) searchCurrentStateBase(opts spi.SearchOptions) (string, []any) {
-	query := `SELECT entity_id, model_name, model_version, version,
-	                 json(data), json(meta), created_at, updated_at
-	          FROM entities
-	          WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`
-	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
-	return query, args
+// currentRowsQuery returns the statement selecting full rows (scanEntity's
+// shape) of the current version of each live entity of the model that plan's
+// WHERE admits, ordered by order (orderKeys's order), at most limit of
+// them (-1: no bound). Current-state Search and Iterate run it.
+//
+// When the order is entity_id alone, in either direction (no order given, or
+// an explicit id order), idx_entities_model_id serves it: the statement sorts
+// nothing and reads each row's data once, for output. Any other order needs a
+// sort, so the statement is late-materialised (lateRowsQuery).
+func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, order []spi.OrderSpec, limit int) (string, []any, error) {
+	base := func(projection string) (string, []any) {
+		return `SELECT ` + projection + `
+		        FROM entities
+		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`,
+			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
+	}
+	keys, err := orderKeys(order, "")
+	if err != nil {
+		return "", nil, err
+	}
+	if !entityIDOrder(keys) {
+		return lateRowsQuery(base, "", "rowid", "entities", plan, order, limit, 0)
+	}
+	query, args := base(entityColumnList)
+	if plan.where != "" {
+		query += " AND (" + plan.where + ")"
+		args = append(args, plan.args...)
+	}
+	query += orderByClause(keys)
+	if limit >= 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return query, args, nil
 }
 
-// searchPointInTimeBase returns the base SQL for point-in-time search.
-func (s *entityStore) searchPointInTimeBase(opts spi.SearchOptions) (string, []any) {
-	return s.searchSnapshotBase(opts, timeToMicro(*opts.PointInTime))
+// entityIDOrder reports whether keys (orderKeys's keys, built with no table
+// prefix) order by entity_id alone, in either direction, in its stored
+// (binary) collation: the order an index ending in entity_id serves.
+func entityIDOrder(keys []orderKey) bool {
+	return len(keys) == 1 && (keys[0].expr == "entity_id" || keys[0].expr == "entity_id COLLATE BINARY")
 }
 
-// searchSnapshotBase returns the base SQL selecting the latest non-deleted
-// version of each entity for the model as of snapshotMicro. Shared by the
-// point-in-time path (snapshotMicro = opts.PointInTime) and the in-tx overlay
-// (snapshotMicro = tx.SnapshotTime) so both agree with getSnapshot.
+// snapshotBase selects projection from the latest non-deleted version of
+// each entity of the model as of snapshotMicro. The derived table ev carries
+// versionColumns (versionAsEntity or versionMetaAsEntity) under the entities
+// column names; the data, where present, is the stored JSONB BLOB, which
+// filter, sort, group and aggregate expressions read directly. A caller
+// appends " AND (...)" to the WHERE.
 //
 // Uses submit_time <= ? (non-strict) matching the memory plugin's convention
 // (!v.submitTime.After(snapshotTime)) and all other snapshot queries in this
-// package (getSnapshot, the tx overlay in tx_overlay.go, DeleteAll tx). Rows
-// scan via scanVersionEntity.
-func (s *entityStore) searchSnapshotBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := `SELECT ev.entity_id AS entity_id, ev.model_name, ev.model_version, ev.version,
-	                 json(ev.data) AS data, json(ev.meta) AS meta, ev.submit_time
-	          FROM entity_versions ev
-	          INNER JOIN (
-	              SELECT entity_id, MAX(version) AS max_ver
-	              FROM entity_versions
-	              WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?
-	              GROUP BY entity_id
-	          ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-	          WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`
+// package (getSnapshot, GetAsAt, the tx overlay in tx_overlay.go, DeleteAll
+// tx).
+func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
+	query := latestVersions(projection, versionColumns,
+		"tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
+		" WHERE ev.change_type != 'DELETED'"
 	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
 	return query, args
+}
+
+// snapshotRowsQuery returns the statement selecting full rows (scanEntity's
+// shape) of the latest non-deleted version of each entity of the model as of
+// snapshotMicro that plan's WHERE admits, ordered by order (orderKeys's
+// order), at most limit of them (-1: no bound) after skipping offset. Every
+// point-in-time and in-transaction full-row read runs it, so they all agree
+// with getSnapshot. No index serves any order of the latest-version join, not
+// even entity_id order (the join is driven by the submit-time index and
+// sorts), so the statement is always late-materialised (lateRowsQuery).
+func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro int64, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
+	base := func(projection string) (string, []any) {
+		return s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)
+	}
+	return lateRowsQuery(base, "ev", "ev.rid", "entity_versions", plan, order, limit, offset)
+}
+
+// lateRowsQuery returns a full-row statement whose data is read late. A
+// subquery k applies plan's filter, the ORDER BY and the LIMIT/OFFSET over the
+// metadata columns, each sort key (ok_N) and the row's rowid in table; the
+// outer query fetches the data of k's rows by rowid and renders it as JSON
+// text. A sort therefore orders keys, not documents, and a page reads the data
+// of its own rows only. A row whose data a filter or sort key also reads has
+// it read twice: once in k, once for output.
+//
+// base(projection) selects projection from the candidate rows, with a WHERE
+// the filter is appended to; its columns carry the entities column names
+// (qualified by prefix when prefix is not empty), and ridExpr names the row's
+// rowid in table. The outer ORDER BY repeats k's order over k's columns:
+// SQLite takes it from the subquery and does not sort again. The subquery
+// always has a LIMIT (-1 when unbounded), which keeps SQLite from flattening
+// it into the outer query; CROSS JOIN keeps k the outer loop.
+func lateRowsQuery(base func(projection string) (string, []any), prefix, ridExpr, table string, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
+	keys, err := orderKeys(order, prefix)
+	if err != nil {
+		return "", nil, err
+	}
+	columns := entityMetaColumns
+	if prefix != "" {
+		columns = qualifiedColumns(prefix, entityMetaColumns)
+	}
+	projection := columns + ", " + ridExpr + " AS rid"
+	outerKeys := make([]orderKey, len(keys))
+	for i, k := range keys {
+		projection += fmt.Sprintf(", %s AS ok_%d", k.expr, i)
+		outerKeys[i] = orderKey{expr: fmt.Sprintf("k.ok_%d", i), suffix: k.suffix}
+	}
+	query, args := base(projection)
+	if plan.where != "" {
+		query += " AND (" + plan.where + ")"
+		args = append(args, plan.args...)
+	}
+	query += orderByClause(keys) + " LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+	query = `SELECT ` + qualifiedColumns("k", entityMetaColumns) + `, json(d.data) AS data
+	         FROM (` + query + `) k
+	         CROSS JOIN ` + table + ` d ON d.rowid = k.rid` +
+		orderByClause(outerKeys)
+	return query, args, nil
 }
 
 // sortEntitiesByOrder sorts entities in place by the canonical spi.LessByOrder
@@ -249,12 +319,10 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 	pf, _ := spi.Prepare(filter)
 
 	// Committed candidate SQL: snapshot at tx.SnapshotTime, ORDER BY, no LIMIT.
-	baseQuery, baseArgs := s.searchSnapshotBase(opts, timeToMicro(tx.SnapshotTime))
-	if plan.where != "" {
-		baseQuery += " AND (" + plan.where + ")"
-		baseArgs = append(baseArgs, plan.args...)
+	baseQuery, baseArgs, err := s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, opts.OrderBy, -1, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
 	}
-	baseQuery += orderByClause(opts.OrderBy, "ev")
 
 	var results []*spi.Entity
 	err = func() error {
@@ -287,7 +355,7 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 					}
 				}
 				scanned++
-				e, scanErr := scanVersionEntity(rows)
+				e, scanErr := scanEntity(rows)
 				if scanErr != nil {
 					return nil, false, scanErr
 				}
@@ -376,72 +444,74 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 	return results, nil
 }
 
-// metaBlobKey maps canonical meta sort-path names (as used in spi.OrderSpec)
-// to the corresponding key in the meta JSON blob stored on-disk. The "id"
-// case is special: it resolves to the entity_id column, not the blob.
-var metaBlobKey = map[string]string{
-	"state":                   "state",
-	"creationDate":            "creation_date",
-	"lastUpdateTime":          "last_modified_date",
-	"transitionForLatestSave": "transition_for_latest_save",
-	"transactionId":           "transaction_id",
+// orderByClause returns " ORDER BY " and keys, each followed by its suffix.
+func orderByClause(keys []orderKey) string {
+	clauses := make([]string, len(keys))
+	for i, k := range keys {
+		clauses[i] = k.expr + k.suffix
+	}
+	return " ORDER BY " + strings.Join(clauses, ", ")
 }
 
-// jsonExtract wraps col in json() before extracting key, handling text-affinity
-// blobs that may not be stored in JSON canonical form.
-func jsonExtract(col, key string) string {
-	return fmt.Sprintf("json_extract(json(%s), '$.%s')", col, key)
-}
+// orderKey is one ORDER BY key: its expression and what follows it
+// (direction and NULLS LAST).
+type orderKey struct{ expr, suffix string }
 
-// orderByClause builds a SQL ORDER BY clause from order. Shared by Search
-// (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
-// are the same []spi.OrderSpec type.
+// orderKeys returns the ORDER BY keys of a full-row read in order (the
+// OrderBy of Search and of Iterate, the same []spi.OrderSpec type), for
+// currentRowsQuery and lateRowsQuery.
 //
-//   - When order is empty, defaults to "ORDER BY entity_id". For Search this
-//     is the documented canonical default; for Iterate an empty OrderBy means
+//   - When order is empty, the one key is entity_id. For Search this is the
+//     documented canonical default; for Iterate an empty OrderBy means
 //     "unspecified" per the Iterate doc, and a deterministic order is a
 //     conformant (if stronger-than-required) choice within "unspecified".
-//   - Each clause gets NULLS LAST so absent/null values sort after real values
-//     regardless of ASC/DESC.
-//   - A entity_id tiebreaker is appended unless the last OrderSpec already
+//   - Each requested key gets NULLS LAST so absent/null values sort after real
+//     values regardless of ASC/DESC.
+//   - An entity_id tiebreaker is appended unless the last OrderSpec already
 //     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
-//   - tablePrefix is prepended to column references (e.g., "ev" for PIT queries).
-func orderByClause(order []spi.OrderSpec, tablePrefix string) string {
+//   - tablePrefix qualifies column references (e.g., "ev" for the
+//     point-in-time base).
+func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	idCol := "entity_id"
 	if tablePrefix != "" {
 		idCol = tablePrefix + ".entity_id"
 	}
 	if len(order) == 0 {
-		return " ORDER BY " + idCol
+		return []orderKey{{expr: idCol}}, nil
 	}
-	clauses := make([]string, 0, len(order)+1)
+	keys := make([]orderKey, 0, len(order)+1)
 	for _, spec := range order {
-		expr := orderByFieldExpr(spec, tablePrefix)
-		if spec.Desc {
-			expr += " DESC"
+		expr, err := orderByFieldExpr(spec, tablePrefix)
+		if err != nil {
+			return nil, err
 		}
-		clauses = append(clauses, expr+" NULLS LAST")
+		suffix := " NULLS LAST"
+		if spec.Desc {
+			suffix = " DESC NULLS LAST"
+		}
+		keys = append(keys, orderKey{expr: expr, suffix: suffix})
 	}
 	// Append entity_id tiebreaker unless the last spec already IS entity_id.
 	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
-		clauses = append(clauses, idCol)
+		keys = append(keys, orderKey{expr: idCol})
 	}
-	return " ORDER BY " + strings.Join(clauses, ", ")
+	return keys, nil
 }
 
 // orderByFieldExpr returns the SQL expression for an OrderSpec field.
 //
-// SourceMeta "id" → entity_id column (direct, no json_extract).
-// SourceMeta other → json_extract on meta blob with canonical key from metaBlobKey.
-// SourceData → json_extract on data blob.
+// SourceMeta → the field's column (metaFieldColumn); a meta name with no
+// column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
+// boundary, so the error is a planning failure, never a fallback.
+// SourceData → json_extract on the data BLOB.
 // Kind wraps the expression: Numeric → CAST AS REAL, Temporal → /1000 (µs→ms
 // floor), Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
 //
-// Safety invariant: spec.Path is interpolated into a JSON-path literal and
-// MUST have been validated by validateOrderSpecs at the Search() boundary
+// Safety invariant: a data spec.Path is interpolated into a JSON-path literal
+// and MUST have been validated by validateOrderSpecs at the Search() boundary
 // (see path_validation.go). Adding a new caller that bypasses Search() re-
 // introduces SQL injection.
-func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) string {
+func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 	qualify := func(col string) string {
 		if tablePrefix != "" {
 			return tablePrefix + "." + col
@@ -449,31 +519,25 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) string {
 		return col
 	}
 	var base string
-	switch {
-	case spec.Source == spi.SourceMeta && spec.Path == "id":
-		base = qualify("entity_id")
-	case spec.Source == spi.SourceMeta:
-		key, ok := metaBlobKey[spec.Path]
-		if !ok {
-			// Unreachable: validateOrderSpecs rejects any meta path outside the
-			// canonical set before Search() builds SQL. Panic surfaces a bypass
-			// (e.g. a future refactor) instead of silently interpolating input.
-			panic(fmt.Sprintf("orderByFieldExpr: unmapped meta sort path %q", spec.Path))
+	if spec.Source == spi.SourceMeta {
+		col, err := metaColumnFor(spec.Path)
+		if err != nil {
+			return "", err
 		}
-		base = jsonExtract(qualify("meta"), key)
-	default:
+		base = qualify(col)
+	} else {
 		base = fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
 	}
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		return "CAST(" + base + " AS REAL)"
+		return "CAST(" + base + " AS REAL)", nil
 	case spi.OrderTemporal:
-		// Meta blob stores timestamps as microseconds; floor to ms via integer
+		// Instants are stored as microseconds; floor to ms via integer
 		// division for cross-backend parity (Cassandra HLC precision floor).
-		return "(" + base + ") / 1000"
+		return "(" + base + ") / 1000", nil
 	case spi.OrderBool:
-		return base // json_extract yields 0/1 natively
+		return base, nil // json_extract yields 0/1 natively
 	default: // OrderText (zero value)
-		return base + " COLLATE BINARY"
+		return base + " COLLATE BINARY", nil
 	}
 }

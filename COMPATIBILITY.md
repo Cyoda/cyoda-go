@@ -76,9 +76,11 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261125162956-3630052d025d`**, a pseudo-version of `cyoda-go-spi`
+`v0.9.2-0.20261208201830-a34a66a1b65d`**, a pseudo-version of `cyoda-go-spi`
 `main` for the `v0.10.0` milestone (it adds `EntityVersionMeta.Transition`,
-and contains the `v0.9.1` release).
+the conformance cases for a `_meta` field in entity data and an as-at read
+after a delete, and narrows the filter kernel's meta-path vocabulary to
+`MetaFieldNames()`; it contains the `v0.9.1` release).
 This module ships breaking changes without a major
 version: a breaking release is a minor, and its `### Breaking` changelog
 section says what broke (see [Independent version axes](#independent-version-axes)).

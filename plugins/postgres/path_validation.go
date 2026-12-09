@@ -161,9 +161,8 @@ func rejectSubscript(path, what string) error {
 // validateOrderSpecs checks every OrderSpec before any path is interpolated
 // into SQL. Two checks are applied, in order:
 //
-//  1. SourceMeta paths: only "id" (special) and the keys of metaJSONKey are
-//     accepted; anything else is rejected with ErrInvalidFilterPath. This is
-//     an additive check that runs BEFORE the injection guard below.
+//  1. SourceMeta paths: only the keys of metaFieldColumn (entity_columns.go)
+//     are accepted; anything else is rejected with ErrInvalidFilterPath.
 //
 //  2. SourceData paths: validated against the dotted-identifier grammar by
 //     validateJSONPath (injection guard). Empty paths are skipped.
@@ -176,12 +175,8 @@ func validateOrderSpecs(specs []spi.OrderSpec) error {
 			continue
 		}
 		if sp.Source == spi.SourceMeta {
-			// "id" is special-cased to the entity_id column; all other meta
-			// paths must be in the canonical set.
-			if sp.Path != "id" {
-				if _, ok := metaJSONKey[sp.Path]; !ok {
-					return fmt.Errorf("%w: unknown meta sort path %q", ErrInvalidFilterPath, sp.Path)
-				}
+			if _, ok := metaFieldColumn[sp.Path]; !ok {
+				return fmt.Errorf("%w: unknown meta sort path %q", ErrInvalidFilterPath, sp.Path)
 			}
 			continue
 		}

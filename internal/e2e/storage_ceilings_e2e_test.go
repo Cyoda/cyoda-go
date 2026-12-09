@@ -834,10 +834,13 @@ func seedEntityVersions(t *testing.T, model string, n int) {
 	// match-all async scans this fixture backs stay unaffected, since they
 	// filter on nothing at all.
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc)
+		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc,
+		                      state, transition, change_type, change_user, change_user_kind,
+		                      change_executor_id, change_executor_kind, transaction_id)
 		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version, deleted, creation_date, last_modified,
-		       jsonb_set(jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g)),
-		                 '{name}', '"search-ceiling-fill"')
+		       jsonb_set(doc, '{name}', '"search-ceiling-fill"'),
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entities, generate_series(1, $1) AS g
 		WHERE model_name = $2`, n, model); err != nil {
 		t.Fatalf("seed %d entities for %s: %v", n, model, err)
@@ -849,11 +852,14 @@ func seedEntityVersions(t *testing.T, model string, n int) {
 	// writes the same marshaled doc to both rows.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version,
-		                             valid_time, transaction_time, wall_clock_time, creation_date, doc)
+		                             valid_time, transaction_time, wall_clock_time, creation_date, doc,
+		                             state, transition, change_type, change_user, change_user_kind,
+		                             change_executor_id, change_executor_kind, transaction_id)
 		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version,
 		       valid_time, transaction_time, wall_clock_time, creation_date,
-		       jsonb_set(jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g)),
-		                 '{name}', '"search-ceiling-fill"')
+		       jsonb_set(doc, '{name}', '"search-ceiling-fill"'),
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entity_versions, generate_series(1, $1) AS g
 		WHERE model_name = $2`, n, model); err != nil {
 		t.Fatalf("seed %d entity versions for %s: %v", n, model, err)

@@ -52,8 +52,8 @@ import (
 // therefore never exercises the pushed-WHERE soundness property probed here.
 // spi.SourceMeta "creationDate" IS pushed (search.lifecycleToFilter stamps it
 // on every LifecycleCondition against a temporal meta field) and its storage
-// convention is fixed: the meta JSON blob's creation_date key is a microsecond
-// epoch integer (entity_store.go marshalEntityMeta), matching temporalLeafToSQL's
+// convention is fixed: the created_at column is a microsecond epoch integer
+// (entity_columns.go upsertEntityRow), matching temporalLeafToSQL's
 // `col / 1000` assumption — the reachable, pushable temporal shape.
 //
 // A genuine soundness bug turned up while building this property test (see

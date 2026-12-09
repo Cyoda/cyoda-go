@@ -102,6 +102,28 @@ func TestPGSearcher_RejectsUnevaluableFilter(t *testing.T) {
 	}
 }
 
+// TestPGSearcher_RejectsUnknownMetaPath: a meta filter path outside the
+// canonical meta vocabulary (a storage column name, here) is refused by
+// spi.Prepare with ErrUnevaluableLeaf — the same class on every backend.
+func TestPGSearcher_RejectsUnknownMetaPath(t *testing.T) {
+	for _, path := range []string{"version", "entity_id"} {
+		t.Run(path, func(t *testing.T) {
+			store, ctx := setupSearcher(t)
+			_, err := searcherOf(t, store).Search(ctx,
+				spi.Filter{
+					Op: spi.FilterEq, Source: spi.SourceMeta, Path: path,
+					Value: "1", Declared: []spi.DataType{spi.String},
+				}, baseOpts())
+			if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
+			}
+			if errors.Is(err, spi.ErrInvalidFilterPath) {
+				t.Errorf("err = %v, want the unevaluable-leaf class, not ErrInvalidFilterPath", err)
+			}
+		})
+	}
+}
+
 func TestPGSearcher_GtNumeric(t *testing.T) {
 	store, ctx := setupSearcher(t)
 	got, err := searcherOf(t, store).Search(ctx,
@@ -265,9 +287,9 @@ func TestPGSearcher_OrderByMetaDirectColumn(t *testing.T) {
 }
 
 func TestPGSearcher_OrderByMetaJSONPath(t *testing.T) {
-	// "state" maps to _meta.state key; ordering uses COLLATE "C" (OrderText).
+	// "state" maps to the state column; ordering uses COLLATE "C" (OrderText).
 	// All five seed rows have state="NEW", so ordering is uniform; this test
-	// confirms the meta-JSONPath ORDER BY expression is valid SQL without error.
+	// confirms the meta ORDER BY expression is valid SQL without error.
 	store, ctx := setupSearcher(t)
 	opts := baseOpts()
 	opts.OrderBy = []spi.OrderSpec{{Path: "state", Source: spi.SourceMeta, Kind: spi.OrderText}}
@@ -368,9 +390,8 @@ func TestPGSearcher_OrderByCreationDateMeta(t *testing.T) {
 	}
 	// Patch the creation_date COLUMN directly so each entity has a distinct,
 	// ordered timestamp (instants ≥ 1 ms apart). "z" is oldest, "a" is
-	// newest — the inverse of entity_id lexicographic order. The column,
-	// not doc->'_meta'->>'creation_date', is the source of truth
-	// (entity_doc.go no longer serializes the date into the document).
+	// newest — the inverse of entity_id lexicographic order. The column is
+	// the source of truth.
 	pool := factory.Pool()
 	for _, pair := range []struct{ id, ts string }{
 		{"z", "2020-01-01T00:00:00.000Z"},
@@ -441,67 +462,6 @@ func TestPGSearcher_OrderByStateMeta(t *testing.T) {
 	}
 	// "C" locale alphabetical: "ACTIVE" < "NEW" < "PENDING".
 	assertIDOrder(t, results, []string{"active-ent", "new-ent", "pending-ent"})
-}
-
-// TestPGSearcher_OrderByMetaEmptyTransitionLast verifies that a meta text field
-// whose stored value is "" (empty string) sorts LAST, matching the sqlite and
-// in-memory comparator behaviour (both treat empty/absent as MISSING → LAST).
-//
-// The divergence: postgres serialises state/transition/transaction_id without
-// omitempty, so a zero-value field lands as `"transition":""` in the _meta
-// JSONB blob — a PRESENT, non-null empty string.  Without NULLIF the "C"
-// collation places "" before any non-empty string, so the empty entity would
-// appear FIRST ascending — wrong.  NULLIF("", ”) → NULL → NULLS LAST restores
-// cross-backend parity.
-//
-// Why this test would FAIL against the pre-fix code:
-// Before the NULLIF wrap, ORDER BY on transition sorts "" < "nonblank" under
-// COLLATE "C", placing e-empty first.  The assertion expects e-empty last, so
-// the test FAILs, proving genuine RED capability.
-func TestPGSearcher_OrderByMetaEmptyTransitionLast(t *testing.T) {
-	const tenant = "orderby-empty-trans-tenant"
-	factory := setupEntityTest(t)
-	ctx := ctxWithTenant(spi.TenantID(tenant))
-	store, err := factory.EntityStore(ctx)
-	if err != nil {
-		t.Fatalf("EntityStore: %v", err)
-	}
-	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
-	lockModels(t, factory, ctx, ref)
-	// Both entities start with transition="" (zero value, stored without omitempty).
-	// We then patch e-has to a non-empty value so the two entities differ.
-	for _, id := range []string{"e-has", "e-empty"} {
-		if _, err := store.Save(ctx, &spi.Entity{
-			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
-			Data: []byte(`{"tag":"y"}`),
-		}); err != nil {
-			t.Fatalf("Save %s: %v", id, err)
-		}
-	}
-	// Patch e-has to have a non-empty transition so it differs from e-empty.
-	pool := factory.Pool()
-	if _, err := pool.Exec(ctx,
-		`UPDATE entities SET doc = jsonb_set(doc, '{_meta,transition}', to_jsonb($1::text))
-		 WHERE tenant_id = $2 AND entity_id = $3`,
-		"nonblank", tenant, "e-has"); err != nil {
-		t.Fatalf("patch transition e-has: %v", err)
-	}
-
-	sr := store
-	results, err := sr.Search(ctx,
-		spi.Filter{Op: spi.FilterEq, Path: "tag", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-		spi.SearchOptions{
-			ModelName:    "item",
-			ModelVersion: "1",
-			Limit:        searcherBaseLimit,
-			OrderBy:      []spi.OrderSpec{{Path: "transitionForLatestSave", Source: spi.SourceMeta, Kind: spi.OrderText}},
-		})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	// Non-empty "nonblank" sorts before empty (NULL-treated) "".
-	// Empty entity must be LAST; without NULLIF it would be FIRST (wrong).
-	assertIDOrder(t, results, []string{"e-has", "e-empty"})
 }
 
 // TestPGSearcher_OrderByNullsLast verifies that missing fields sort after all
@@ -607,10 +567,8 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	}
 	// Patch entity_versions: set valid_time before the PIT snapshot and set
 	// distinct creation_date COLUMN values so temporal ordering is
-	// deterministic. The column, not doc->'_meta'->>'creation_date', is the
-	// source of truth (entity_doc.go no longer serializes the date into the
-	// document); the PIT base query's lateral projects ev.creation_date
-	// directly (search_base.go).
+	// deterministic. The column is the source of truth; the PIT base query's
+	// lateral projects ev.creation_date directly (search_base.go).
 	pool := factory.Pool()
 	for _, pair := range []struct{ id, ts, createdAt string }{
 		{"pit-1", baseTS, "2020-01-01T00:00:00Z"},

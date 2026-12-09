@@ -238,7 +238,7 @@ const (
 	// milliseconds. How many hundreds is a property of the machine, which is why
 	// the scenario needing a ceiling below the scan measures instead of assuming —
 	// see searchCeilingInteractiveFor.
-	searchCeilingSeedRows = 50000
+	searchCeilingSeedRows = 100000
 
 	// searchCeilingGenerous is the "not this one" side of each pairing below:
 	// large enough that the ceiling under test is unambiguously the one that
@@ -374,9 +374,12 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 	// 000012) requires a version row's entities row to already exist, the
 	// same order every real Save keeps.
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc)
-		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version, deleted, creation_date, last_modified,
-		       jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g))
+		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc,
+		                      state, transition, change_type, change_user, change_user_kind,
+		                      change_executor_id, change_executor_kind, transaction_id)
+		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version, deleted, creation_date, last_modified, doc,
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entities, generate_series(1, $1) AS g
 		WHERE tenant_id = $2 AND entity_id = 'seed'`,
 		searchCeilingSeedRows, searchCeilingTenant); err != nil {
@@ -385,10 +388,13 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version,
-		                             valid_time, transaction_time, wall_clock_time, creation_date, doc)
+		                             valid_time, transaction_time, wall_clock_time, creation_date, doc,
+		                             state, transition, change_type, change_user, change_user_kind,
+		                             change_executor_id, change_executor_kind, transaction_id)
 		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version,
-		       valid_time, transaction_time, wall_clock_time, creation_date,
-		       jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g))
+		       valid_time, transaction_time, wall_clock_time, creation_date, doc,
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entity_versions, generate_series(1, $1) AS g
 		WHERE tenant_id = $2 AND entity_id = 'seed'`,
 		searchCeilingSeedRows, searchCeilingTenant); err != nil {

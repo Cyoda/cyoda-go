@@ -284,18 +284,8 @@ func TestSqliteEvaluateFilter_DelegatesToKernel(t *testing.T) {
 			meta: meta,
 		},
 		{
-			name: "Meta-entity_id-eq",
-			f:    spi.Filter{Op: spi.FilterEq, Path: "entity_id", Source: spi.SourceMeta, Value: "ent-1", Declared: []spi.DataType{spi.String}},
-			meta: meta,
-		},
-		{
-			name: "Meta-change_type-eq",
-			f:    spi.Filter{Op: spi.FilterEq, Path: "change_type", Source: spi.SourceMeta, Value: "UPDATED", Declared: []spi.DataType{spi.String}},
-			meta: meta,
-		},
-		{
-			name: "Meta-version-gt",
-			f:    spi.Filter{Op: spi.FilterGt, Path: "version", Source: spi.SourceMeta, Value: int64(5), Declared: []spi.DataType{spi.Long}},
+			name: "Meta-id-eq",
+			f:    spi.Filter{Op: spi.FilterEq, Path: "id", Source: spi.SourceMeta, Value: "ent-1", Declared: []spi.DataType{spi.String}},
 			meta: meta,
 		},
 
