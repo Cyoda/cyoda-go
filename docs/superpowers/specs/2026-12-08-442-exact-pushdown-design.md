@@ -555,12 +555,70 @@ it says nothing about glibc or ICU defaults, which is why every string compariso
 ### 8.4 Differential tests
 
 - Per plugin, the soundness property test (`postgres/soundness_property_test.go:184`,
-  `sqlite/soundness_property_test.go:312`) gains the §8.1 corpus and asserts, per leaf and
-  per plan: SQL ⊇ kernel always; SQL = kernel for every plan classified exact.
-- A fuzz test generates leaves (op, declared set, operand) over the corpus and checks both.
+  `sqlite/soundness_property_test.go:312`) runs the shared corpus (§8.5) and asserts, per
+  leaf and per plan: SQL ⊇ kernel always; SQL = kernel for every plan classified exact; the
+  full search = kernel.
+- A fuzz test generates leaves (op, declared set, operand) over the corpus and checks the
+  same three properties.
 - An admission test compares §5.2's SQL functions with `AdmitsNumeric` over a fuzzed set.
-- RED is proven per backend shape before each GREEN: the §1.2 cases fail on the current
-  planners.
+
+### 8.5 Bug regressions and test consolidation
+
+The defects of §1 item 2 are bugs in shipped behaviour. The existing tests could not see
+them: the soundness corpora hold numbers from −50 to 300 only, declare them `Double` only
+(`code` apart), take no coarse temporal operand, and check `ENDS_WITH` with one non-empty
+suffix.
+
+**Every defect has a named regression test**, at two levels, each shown failing on the
+current planners for the defect's own reason before the fix:
+
+| defect | backend |
+|---|---|
+| operand above float8 range (`< 1e400`) binds as NULL | PostgreSQL, SQLite |
+| stored value above float8 range invisible | PostgreSQL |
+| large whole number dropped by a fractional operand | SQLite |
+| INTEGER/REAL comparison not float-rounded (`9007199254740993.0` under `[LONG]`) | SQLite |
+| 20-or-more-digit literal read one step away from Go | SQLite |
+| long literal with a huge written exponent read as `0` | SQLite |
+| coarse temporal meta operand bound as `0`, comparison and BETWEEN | PostgreSQL, SQLite |
+| `ENDS_WITH ""` matches nothing | SQLite |
+| `creationDate`/`lastUpdateTime` before 1970 truncated, not floored | SQLite |
+
+- unit: a planner test asserts the SQL and bound arguments of that leaf;
+- differential: a corpus case asserts the candidate set and the search result against the
+  kernel on the real database. A pushed predicate hides a missing row from the re-check, so
+  the candidate set is asserted on its own, before the re-check.
+
+If a row of the table turns out not to fail on one of the named backends, the table is
+corrected; no test is kept for a defect that did not exist.
+
+**One corpus.** The corpus, the leaf builders, the kernel oracle and the three assertions of
+§8.4 exist once, exported from the SPI's `spitest`, parameterised by the backend's store and
+an optional function that returns the candidate ids before the re-check. Both plugins and
+Cassandra call it. The two plugin copies (corpus, builders, oracle) are deleted.
+
+**Clean-up of the planner tests**, in both plugins:
+
+- `FuzzQueryPlanner` (SQLite only) asserts no soundness: its consistency check and
+  `verifyResidualOps` have empty bodies. The differential fuzz test of §8.4 replaces it and
+  runs on both backends.
+- The `_KNOWNBUG` tests pin bugs that are fixed. Their cases become corpus cases; the tests
+  go.
+- One test per operator and operand kind (`…_JSONNumberOperand`, `…_ComparisonOps_*`,
+  `…_Between_*`, the temporal meta family) becomes one table per plugin: leaf → SQL,
+  arguments, EXACT or SUPERSET. Plan-shape tests (AND/OR/NOT splitting, empty groups,
+  residual presence, match-all) become a second table. 35 test names exist in both
+  plugins' `query_planner_test.go`; each table covers one subject in one place per plugin.
+- Where a test asserts that SQL is *correct*, the assertion moves to the corpus; the unit
+  tables assert only what SQL a plugin renders and how it classifies it.
+- `Task N` markers and comments that tell the history of a past bug are removed from the
+  test files touched.
+
+**Nothing is lost in the move.** Each removed test is mapped to the table row or corpus case
+that replaces it, in the commit that removes it. After the consolidation, each defect of the
+table above is put back into the planner, one at a time, and the suite must fail each time;
+so must it for a widened op classified EXACT, a dropped kind gate, and a `NOT` pushed over a
+SUPERSET leaf.
 
 ## 9. Measurement
 
@@ -628,4 +686,5 @@ envelope or error class changes, so no new gRPC test (waiver).
 
 The view's Go shape (§4.1); SQL helper names; admission as one function per type or one with
 a type argument; the §7.2 placement and the §5.3 option, by measurement; the split into PRs
-(the harness rebase is independent and goes first).
+(the harness rebase is independent and goes first; the bug fixes of §1 item 2 and their tests
+come before the exact plans, the key lookup and the index work that build on them).
