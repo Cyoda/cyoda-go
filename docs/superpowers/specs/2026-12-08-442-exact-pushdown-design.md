@@ -41,7 +41,9 @@ Four things stand in the way today:
      `sqlite/query_planner.go:412-417`, where a text bind never equals a stored number).
      Over HTTP, with `i` = 42 and 100: `i EQUALS "42"` returns nothing on SQLite;
      `i EQUALS "42.0"` and `i GREATER_THAN "42"` return nothing on either; memory answers
-     all three;
+     all three. On a number field this predicate is refused (D10). On a field that holds both
+     numbers and strings it stays valid, and PostgreSQL drops rows there too (`EQUALS "42.0"`
+     misses a stored `42`);
    - UUID-typed fields, where the kernel compares parsed UUIDs and the SQL compares text, so
      another spelling of the same UUID is dropped. Model inference never declares that type
      today, so no search over the API reaches it; the planner must still not under-select.
@@ -65,7 +67,8 @@ Taken with Paul:
 - **D1 — PostgreSQL indexes are the operator's.** cyoda-go creates no automatic index on
   data fields. It makes sure the indexes an operator adds are used, and `cyoda help` says
   which expression to index for each field type.
-- **D2 — no new rejections.** An operand beyond a type's range keeps the meaning the kernel
+- **D10 — a quoted operand on a number field is refused** (Paul). See §5.7.
+- **D2 — no rejection for size.** An operand beyond a type's range keeps the meaning the kernel
   gives it (Cloud's semantics, `cyoda-go-spi/numeric_bucket.go:135-199`): beyond the range,
   `<` becomes "the field is present" and `>` matches nothing; EQUALS against an operand too
   precise for `DOUBLE` matches nothing; on integer types `n > 12.5` is `n >= 13`.
@@ -377,6 +380,28 @@ become eligible under §5.1, since the kind gate separates families.
   (a timestamptz on PostgreSQL, `1000·m` microseconds on SQLite). This is exact and can use an
   index.
 
+### 5.7 A quoted operand on a number or boolean field
+
+A comparison or range operand given as a JSON string does not fit a numeric type or
+`BOOLEAN`. When the field declares no other type the operand fits, the condition is refused
+with the existing `400 CONDITION_TYPE_MISMATCH`: `EQUALS "42"` on an `INTEGER` field,
+`EQUALS "true"` on a `BOOLEAN` field, a BETWEEN with one quoted bound on a number field. The
+client sends `42`, `true`.
+
+- One place: `validateSimpleConditionType`
+  (`internal/domain/search/condition_type_validate.go:110`), which every surface runs —
+  direct and async search, grouped statistics, conditional delete, HTTP and gRPC, and a
+  workflow criterion when it is evaluated (there the save fails with `WORKFLOW_FAILED`).
+  An `array` clause is checked through the clauses it stands for.
+- A field that also declares a type the string fits (`[INTEGER, STRING]`) accepts it as
+  before and matches as before: the stored number 42 and the stored string `"42"`. The
+  kernel does not change, so the planner still renders both families.
+- A number operand on a text field is unchanged.
+- This replaces the rule "a JSON number operand and a numeric-looking string operand are
+  treated identically" (`docs/cloud-parity/operator-semantics.md` §1). Cloud parses the
+  operand's text (`PolymorphicTypeConversions.kt`, `parseToPolymorphicConditions`) and must
+  follow.
+
 ## 6. Unique-key lookup
 
 ### 6.1 When it applies
@@ -602,7 +627,7 @@ current planners for the defect's own reason before the fix:
 | long literal with a huge written exponent read as `0` | SQLite |
 | coarse temporal meta operand bound as `0`, comparison and BETWEEN | PostgreSQL, SQLite |
 | `ENDS_WITH ""` matches nothing | SQLite |
-| quoted number compared as text (`EQUALS "42.0"`, `GREATER_THAN "42"`) | PostgreSQL, SQLite |
+| quoted number compared as text on a `[INTEGER, STRING]` field (`EQUALS "42.0"`) | PostgreSQL |
 | another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
 
 - unit: a planner test asserts the SQL and bound arguments of that leaf;
@@ -660,9 +685,10 @@ the same harness:
 
 ## 10. Errors and coverage
 
-No new error codes, no API shape change, no status change. Behaviour changes are bug fixes
-(§1.2: rows previously lost are returned) and performance. The codes these paths raise
-(`INVALID_CONDITION`, `INVALID_FIELD_PATH`, `CONDITION_TYPE_MISMATCH`, `SEARCH_RESULT_LIMIT`,
+No new error codes and no API shape change. One condition that was accepted is now refused
+(§5.7, existing code `CONDITION_TYPE_MISMATCH`). The other behaviour changes are bug fixes
+(§1.2: rows previously lost are returned) and performance. The other codes these paths raise
+(`INVALID_CONDITION`, `INVALID_FIELD_PATH`, `SEARCH_RESULT_LIMIT`,
 `GROUP_CARDINALITY_EXCEEDED`) keep their conditions; §4.3 keeps operands beyond `numeric` from
 becoming a 500.
 
@@ -676,7 +702,8 @@ becoming a 500.
 | BETWEEN with bound `0e2000000000`; `> -5e-16384` keeps `0` | ✓ | ✓ | ✓ | ✓ | — |
 | `creationDate < "2024-01-01"` | ✓ | ✓ | ✓ | ✓ | — |
 | SQLite `ENDS_WITH ""` | ✓ | ✓ | — | ✓ | — |
-| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` | ✓ | ✓ | ✓ | ✓ | — |
+| quoted number or boolean on a field of that type: `400 CONDITION_TYPE_MISMATCH` on direct, async, grouped statistics, conditional delete; `WORKFLOW_FAILED` for a criterion | ✓ (validator) | — | ✓ | ✓ | ✓ |
+| quoted number on `[INTEGER, STRING]`: matches number and string | ✓ | ✓ | — | ✓ | — |
 | UUID spellings under `[UUID]` (API cannot reach it) | ✓ | ✓ | — | — | — |
 | exact plan: no re-check, LIMIT probe, bounded-or-fail unchanged | ✓ | ✓ | ✓ | ✓ | — |
 | conditioned grouped aggregate runs native GROUP BY, same buckets | ✓ | ✓ | ✓ | ✓ | — |
@@ -684,8 +711,9 @@ becoming a 500.
 | unique-key lookup §6.5 | ✓ | ✓ | ✓ | ✓ | — |
 | operator index used per §7.1 | — | plan test | — | — | — |
 
-gRPC: search and grouped stats reach the same `SearchService` and store calls as HTTP; no
-envelope or error class changes, so no new gRPC test (waiver).
+gRPC: the refusal of §5.7 gets one test on the search door. For the rest, search and grouped
+stats reach the same `SearchService` and store calls as HTTP and no envelope changes, so no
+new gRPC test (waiver).
 
 ## 11. Documentation and follow-ups
 
@@ -700,6 +728,8 @@ envelope or error class changes, so no new gRPC test (waiver).
   a search by the key can miss the entity, until that entity is next saved.
 - `docs/cloud-parity/operator-semantics.md` §7: numeric leaves are no longer described as
   superset-by-design on PostgreSQL.
+- §5.7: `cyoda help predicates`, `search`, `errors` and `errors.CONDITION_TYPE_MISMATCH`, `docs/cloud-parity/operator-semantics.md`
+  §1, `CHANGELOG` under Breaking, and a Cloud ticket.
 - SPI comments and contract (§4.5).
 - Cassandra issue: unique-key lookup; adopt `spi.Prepare` and the new conformance cases;
   two unverified observations — its scan limit `CYODA_CASSANDRA_SEARCH_SCAN_LIMIT`
