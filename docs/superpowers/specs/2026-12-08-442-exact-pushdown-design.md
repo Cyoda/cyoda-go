@@ -566,11 +566,12 @@ it says nothing about glibc or ICU defaults, which is why every string compariso
   installs the full filter as the residual, as `planQuery` does today
   (`postgres/query_planner.go:154`). `NOT` is never pushed (`dissect`), so no SUPERSET leaf
   is ever inverted into a subset.
-- **Aggregate values**: a conditioned grouped aggregate that becomes exact moves from the
-  Go tally to native `GROUP BY`. Bucket membership is identical; aggregate values follow the
-  native path's existing semantics, which unconditioned and presence-only aggregates already
-  take today — no new kind of divergence. The builder confirms the existing parity
-  tolerance covers SUM/AVG/MIN/MAX under a condition.
+- **Aggregate values**: a conditioned grouped aggregate with an exact plan runs in the native
+  `GROUP BY`, so native and Go tally must agree. The tally is the definition: a bucket key is
+  the JSON text of a scalar (`true`, the number as stored, a string's content) and null for
+  anything else, so `5` and `"5"` share a bucket; only JSON numbers within float64 are
+  aggregated. Both SQL backends render exactly that. Sums and averages may differ in the last
+  digit; the parity tolerance covers it.
 - **Not verified**: whether schema collapse (e.g. `[LONG, DOUBLE]` to DOUBLE) can leave a
   stored value its declared type does not admit. Admission is rendered regardless, so the
   answer does not change the SQL.
@@ -609,6 +610,9 @@ current planners for the defect's own reason before the fix:
 | quoted boolean compared as text (`EQUALS "true"`) | SQLite |
 | unquoted boolean operand of a string op (`CONTAINS true`) bound as a boolean | SQLite |
 | unquoted number with an ordering op on a text field (`> 0`) compared as a number | PostgreSQL |
+| date operand on a `[ZONED_DATE_TIME, STRING]` field; string op on a date field | PostgreSQL |
+| numeric operand of about 100,000 digits bound as infinity | SQLite |
+| native grouped statistics: booleans keyed `1`/`0`, `5` and `"5"` in two buckets, text aggregated as 0 (SQLite); numeric-looking text aggregated (PostgreSQL) | PostgreSQL, SQLite |
 | another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
 
 - unit: a planner test asserts the SQL and bound arguments of that leaf;

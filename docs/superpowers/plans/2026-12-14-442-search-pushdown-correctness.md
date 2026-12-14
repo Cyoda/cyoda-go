@@ -355,13 +355,17 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 | `SearchEndsWithEmpty` | `ENDS_WITH ""` |
 | `SearchLimitOnNumericCondition` — limit = matches: 200; matches − 1: `400 SEARCH_RESULT_LIMIT` | exact plan |
 | `GroupedStats_NumericCondition` — group by state with `amount >= 10`, count, sum, avg, min, max, one stored `1e400`; same buckets and aggregates, with the tolerance the existing grouped scenarios use | grouped aggregate |
+| `SearchDateOperandOnMixedField` — a `[ZONED_DATE_TIME, STRING]` field compared with a date | date operand on a mixed field |
+| `SearchVeryLongNumber` — `> 1.<99999 zeros>1` | long operand |
+| `GroupedStats_MixedValues` — no condition, and `state = …` (exact on every backend); group by a field holding `true`, `false`, `5`, `"5"`, null, an object and a missing value; count, sum, avg, min, max over a field holding numbers, `"7"`, `"abc"`, `true` and `1e400`: labels are the JSON text, `5` and `"5"` share a bucket, only finite JSON numbers are aggregated | grouped aggregate |
 
 **`internal/e2e` (PostgreSQL):** `TestSearch_NumberBeyondFloat64`, `TestSearch_OperandBeyondStorableNumber`, `TestSearch_CoarseDateOnMeta`, `TestSearch_NumericCondition_BoundedOrFail`, `TestGroupedStats_NumericCondition`, and `TestQuotedNumber_SameOnEverySurface` (direct search, async search, grouped statistics, conditional delete, workflow criterion: `GREATER_THAN "42"` selects what `GREATER_THAN 42` selects). gRPC: waived — the same service call, no envelope change (spec §10).
 
 - [ ] **Step 1: Write them.** These land after the fix, so prove each can fail: run the parity scenarios on a checkout of the release base (`git worktree` at 0ef63554 with the new scenario file copied in): SQLite fails every scenario except `SearchQuotedNumberOnMixedField`, `SearchLimitOnNumericCondition` and `GroupedStats_NumericCondition`; PostgreSQL fails `SearchNumberBeyondFloat64`, `SearchQuotedNumber`, `SearchQuotedNumberOnMixedField`, `SearchUnquotedOperandOnTextField`, `SearchCoarseDateOnMeta`. A scenario that passes there on both and guards nothing new is dropped (the limit and grouped ones stay: they guard Task 5's new fast path). Remove that worktree.
-- [ ] **Step 2: T2** on memory, sqlite, postgres with the ten names — PASS, each confirmed run. Then the six e2e tests — PASS.
+- [ ] **Step 2: T2** on memory, sqlite, postgres with every name above — PASS, each confirmed run. Then the six e2e tests — PASS.
 - [ ] **Step 3: If `GroupedStats_NumericCondition` differs between backends**, the native path and the Go tally disagree on a value; fix the backend that departs from the unconditioned aggregate's documented behaviour (`cmd/cyoda/help/content/crud.md:542`), and say so in the report.
-- [ ] **Step 4: Commit** `test: boundary searches on every backend and surface`.
+- [ ] **Step 4: Comments that name deleted planner functions** — `e2e/parity/registry.go:459`, `e2e/parity/search_type_directed.go:47`, `internal/domain/entity/grouped_stats_service.go:139`, `internal/domain/search/jsonpath_grammar.go:52`: state the rule without a function name. Check: `grep -rnE 'isLeafPushable|isFullyPushable|planQuery|allPushedExact' --include='*.go' --include='*.md' internal e2e cmd plugins docs/*.md` prints nothing.
+- [ ] **Step 5: Commit** `test: boundary searches on every backend and surface`.
 
 ---
 
@@ -395,7 +399,7 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 ### Task 8: Documentation, gates, PR
 
 **Files:**
-- Modify: `docs/cloud-parity/operator-semantics.md` §7 (numbers and meta instants are exact on PostgreSQL, numbers a superset on SQLite; nothing about past behaviour), `cmd/cyoda/help/content/search.md:50` (last sentence: results are identical on every backend), `cmd/cyoda/help/content/crud.md:561-580` (SQLite: index `CAST(json_extract(data, '$.p') AS REAL)` for a number field), `CHANGELOG.md` (Fixed: the user-visible searches of Task 6), `COMPATIBILITY.md` (final SPI pin)
+- Modify: `docs/cloud-parity/operator-semantics.md` §7 (numbers and meta instants are exact on PostgreSQL, numbers a superset on SQLite; nothing about past behaviour), `cmd/cyoda/help/content/search.md:50` (last sentence: results are identical on every backend), `cmd/cyoda/help/content/crud.md` ("Aggregation operators": only JSON numbers are aggregated, also by `min` and `max`; "Numeric coercion on postgres": remove or reduce to what a client sees; `:556` without `planQuery`; `:561-580` SQLite: index `CAST(json_extract(data, '$.p') AS REAL)` for a number field), `CHANGELOG.md` (Fixed: the user-visible searches of Task 6), `COMPATIBILITY.md` (final SPI pin)
 - Check and correct if they describe the old planner: `docs/ARCHITECTURE.md`, `docs/plugins.md`, `docs/CONSISTENCY.md` — `grep -niE 'superset|post-?filter|residual|try_float8|pushdown'`
 
 - [ ] **Step 1: Edit the documents.** Read every changed sentence as a client would: rules and what to do, no storage internals beyond the index expression.
