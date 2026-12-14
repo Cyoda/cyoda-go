@@ -404,37 +404,27 @@ func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, sele
 // groupExprToSQL translates a spi.GroupExpr into a SQL expression and the
 // canonical path string that ends up in the response GroupKeyEntry.Path.
 //
+// The key is the one the service's Go tally builds, which answers the same
+// request when GroupedAggregate declines it: a string is its content, a number
+// its JSON text as stored and a boolean "true" or "false", all of them text.
+// Null, an object, an array, an absent field and an empty state are NULL.
+//
 // Safety invariant: g.Path (for GroupExprDataPath) MUST have been validated
 // via validateJSONPath; the validator's grammar permits only characters that
 // cannot break out of a single-quoted JSON path literal.
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
-		return "state", "state", nil
+		return "NULLIF(state, '')", "state", nil
 	case spi.GroupExprDataPath:
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
 		}
-		// D4: a runtime object/array at a scalar JSONPath MUST coerce to
-		// null so it merges with explicit-null/missing buckets, matching
-		// the streaming-tally path (gjson.JSON → nil in
-		// buildGroupKeyFromEntity). Without this guard, sqlite's
-		// json_extract returns the JSON text '{"k":"v"}' / '[1,2,3]'
-		// verbatim and produces distinct buckets per object content.
-		//
-		// The same wrapped expression goes into both the SELECT (with
-		// `AS gk_N`) and the GROUP BY clause — caller relies on that
-		// identity, see groupExprs reuse in GroupedAggregate.
-		//
-		// Use the two-arg form `json_type(data, '$.path')` rather than
-		// `json_type(json_extract(...))` — json_type on a scalar string
-		// raises "malformed JSON" because the extracted scalar is no
-		// longer JSON-formatted, but the path form returns the type of
-		// the value at the path directly.
-		extract := fmt.Sprintf("json_extract(data, '$.%s')", g.Path)
-		typeCheck := fmt.Sprintf("json_type(data, '$.%s')", g.Path)
-		expr := fmt.Sprintf("CASE WHEN %s IN ('object','array') THEN NULL ELSE %s END", typeCheck, extract)
-		return expr, g.Path, nil
+		// json_type reads the type from the document (the two-argument form):
+		// on an extracted text the one-argument form raises "malformed JSON".
+		// The caller repeats the expression in SELECT and GROUP BY.
+		return fmt.Sprintf("CASE WHEN json_type(data, '$.%[1]s') = 'text' THEN json_extract(data, '$.%[1]s') "+
+			"WHEN json_type(data, '$.%[1]s') IN ('integer','real','true','false') THEN data -> '$.%[1]s' END", g.Path), g.Path, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown kind %d", ErrInvalidGroupExpr, g.Kind)
 	}
@@ -444,8 +434,10 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 
 // aggregateExprToSQL translates AggSum/AggAvg/AggMin/AggMax into the matching
-// SQL aggregate over json_extract(data, '$.<field>') cast to REAL. Returns an
-// error for AggStdev (caller filters it out earlier) or unknown ops.
+// SQL aggregate over the stored JSON numbers as REAL. As in the service's Go
+// tally, any other value and a number beyond binary64 range are left out, and
+// the aggregate of no value is NULL. Returns an error for AggStdev (caller
+// filters it out earlier) or unknown ops.
 //
 // Safety invariant: a.Field MUST have been validated upstream — see
 // validateJSONPath grammar.
@@ -453,7 +445,10 @@ func aggregateExprToSQL(a spi.AggregateExpr) (string, error) {
 	if err := validateJSONPath(a.Field); err != nil {
 		return "", err
 	}
-	col := fmt.Sprintf("CAST(json_extract(data, '$.%s') AS REAL)", a.Field)
+	// 9e999 reads as infinity. A test with abs() would fail on -2^63.
+	col := fmt.Sprintf("CASE WHEN json_type(data, '$.%[1]s') IN ('integer','real') "+
+		"AND CAST(json_extract(data, '$.%[1]s') AS REAL) > -9e999 AND CAST(json_extract(data, '$.%[1]s') AS REAL) < 9e999 "+
+		"THEN CAST(json_extract(data, '$.%[1]s') AS REAL) END", a.Field)
 	switch a.Op {
 	case spi.AggSum:
 		return "SUM(" + col + ")", nil

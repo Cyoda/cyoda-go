@@ -701,6 +701,94 @@ func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
 	}
 }
 
+// The native GROUP BY answers as the Go tally the service falls back to, which
+// defines the result. A value's key is its text, so the number 5 and the text
+// "5" share a bucket and 5.0 has its own; null, an object, an array, a missing
+// field and the empty state have the key null. Only a JSON number within
+// binary64 counts towards an aggregate, and a bucket without one has null.
+//
+// GroupedAggregate has no other path: where it does not aggregate in SQL it
+// returns ErrAggregationNotPushdownable, which fails the test.
+func TestSqliteGroupedAggregate_AnswersAsTheTally(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	for i, e := range []struct{ state, v string }{
+		{"open", `true`}, {"open", `false`}, {"open", `5`}, {"open", `"5"`}, {"open", `5.0`}, {"open", `2`},
+		{"open", `null`}, {"open", `{"x":1}`}, {"open", `[1]`}, {"open", ""}, {"open", `"abc"`}, {"open", `"7"`},
+		{"open", `1e400`}, {"open", `-1e400`},
+		{"", `true`}, {"", `"7"`},
+		{"low", `-9223372036854775808`},
+	} {
+		doc := map[string]any{"kind": "k"}
+		if e.v != "" {
+			doc["v"] = json.RawMessage(e.v)
+		}
+		gsSave(t, ctx, store, fmt.Sprintf("e%02d", i), e.state, doc)
+	}
+
+	type bucket struct {
+		count              int64
+		sum, avg, min, max any
+	}
+	none := func(count int64) bucket { return bucket{count: count} }
+	one := func(count int64, x float64) bucket { return bucket{count, x, x, x, x} }
+	const minLong = float64(-9223372036854775808)
+	groupings := []struct {
+		name string
+		by   spi.GroupExpr
+		want map[any]bucket
+	}{
+		{"by value", spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "v"}, map[any]bucket{
+			nil: none(4), "true": none(2), "false": none(1), "5": one(2, 5), "5.0": one(1, 5), "2": one(1, 2),
+			"abc": none(1), "7": none(2), "1e400": none(1), "-1e400": none(1), "-9223372036854775808": one(1, minLong),
+		}},
+		{"by state", spi.GroupExpr{Kind: spi.GroupExprState}, map[any]bucket{
+			"open": {14, 12.0, 4.0, 2.0, 5.0}, nil: none(2), "low": one(1, minLong),
+		}},
+	}
+	at := time.Now().Add(time.Minute)
+	exact := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "kind", Value: "k", Declared: []spi.DataType{spi.String}}
+	for _, g := range groupings {
+		for _, read := range []struct {
+			name   string
+			filter spi.Filter
+			pit    *time.Time
+		}{
+			{"no condition", spi.Filter{}, nil},
+			{"exact condition", exact, nil},
+			{"no condition, at an instant", spi.Filter{}, &at},
+			{"exact condition, at an instant", exact, &at},
+		} {
+			t.Run(g.name+"/"+read.name, func(t *testing.T) {
+				res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{g.by}, read.filter,
+					spi.GroupedAggregationsOptions{MaxBuckets: 100, PointInTime: read.pit, Aggregations: []spi.AggregateExpr{
+						{Op: spi.AggSum, Field: "v", Alias: "sum"}, {Op: spi.AggAvg, Field: "v", Alias: "avg"},
+						{Op: spi.AggMin, Field: "v", Alias: "min"}, {Op: spi.AggMax, Field: "v", Alias: "max"},
+					}})
+				if err != nil {
+					t.Fatalf("GroupedAggregate: %v", err)
+				}
+				got := map[any]bucket{}
+				for _, b := range res {
+					key := b.GroupKey[0].Value
+					if _, twice := got[key]; twice {
+						t.Errorf("two buckets have the key %v", key)
+					}
+					got[key] = bucket{b.Count, b.Aggregations["sum"], b.Aggregations["avg"], b.Aggregations["min"], b.Aggregations["max"]}
+				}
+				for key, want := range g.want {
+					if got[key] != want {
+						t.Errorf("bucket %#v = %v, want %v", key, got[key], want)
+					}
+					delete(got, key)
+				}
+				for key, b := range got {
+					t.Errorf("unexpected bucket %#v = %v", key, b)
+				}
+			})
+		}
+	}
+}
+
 // A presence test alone is an exact plan, so the aggregate runs as a native
 // GROUP BY.
 func TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T) {
