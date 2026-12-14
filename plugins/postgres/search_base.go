@@ -21,7 +21,7 @@ const pitLivenessFilter = `WHERE change_type <> 'DELETED'`
 //
 // The inner subquery projects the lateral's columns only (v.*). The caller's
 // pushdown condition and ORDER BY are generated with BARE column names
-// (query_planner.go fieldExpr, searcher.go orderByFieldExpr, through
+// (query_planner.go metaLeafSQL, searcher.go orderByFieldExpr, through
 // metaFieldColumn) — `doc`, `entity_id`, `state`, `last_modified`. Exposing
 // both `entities` and the lateral to those expressions would make them
 // ambiguous and would silently resolve `state` or `version` against the

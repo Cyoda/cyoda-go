@@ -14,8 +14,8 @@ import (
 var _ spi.EntityStore = (*entityStore)(nil)
 
 // Search implements spi.EntityStore.Search for the PostgreSQL entity store. Pushable
-// predicates go into the SQL WHERE via planQuery; the residual (regex /
-// case-insensitive ops) is evaluated in Go by postgresIter/evalPostFilter.
+// predicates go into the SQL WHERE (planFor); when the WHERE does not decide the
+// filter on its own, the rows it selects are matched again in Go (postgresIter).
 //
 // Bounding: Search is bounded-or-fail. opts.Limit >= 1 is REQUIRED: it is a
 // cap on the matched set, not a page size. A matched set larger than Limit is
@@ -223,7 +223,7 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
 	// the proof that the matched set does not fit, which bounded-or-fail must
 	// report instead of truncating to limit.
-	if plan.postFilter == nil {
+	if plan.residual == nil {
 		baseQuery += fmt.Sprintf(" LIMIT $%d", len(baseArgs)+1)
 		baseArgs = append(baseArgs, opts.Limit+1)
 	}
@@ -232,13 +232,13 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	if err != nil {
 		return nil, fmt.Errorf("search query: %w", err)
 	}
-	it := &postgresIter{ctx: ctx, rows: rows, preparedPostFilter: plan.preparedPostFilter}
+	it := &postgresIter{ctx: ctx, rows: rows, residual: plan.residual}
 	defer it.Close()
 
 	var results []*spi.Entity
 
 	// No residual: SQL already applied the limit+1 probe; collect everything.
-	if plan.postFilter == nil {
+	if plan.residual == nil {
 		for it.Next() {
 			results = append(results, it.Entity())
 		}
@@ -322,13 +322,11 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 //
 // Kind wraps the base expression:
 //   - OrderNumeric  → cyoda_try_float8(base): NULL-safe coercion (not a raw
-//     ::double precision cast which would error on non-numeric text); the
-//     helper is already used elsewhere in this plugin.
+//     ::double precision cast which would error on non-numeric text).
 //   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005) for
 //     RFC3339 text, or a plain epoch extraction for a TIMESTAMPTZ meta
 //     column: epoch-milliseconds either way (canonical resolution for
-//     cross-backend parity) — the same form temporal filter pushdown in
-//     query_planner.go uses, so ORDER BY and WHERE agree.
+//     cross-backend parity), at which a temporal condition compares too.
 //   - OrderBool     → (base)::boolean
 //   - OrderText     → (base) COLLATE "C" (byte-order comparison)
 //

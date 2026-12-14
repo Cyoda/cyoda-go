@@ -115,7 +115,7 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		sql := scan(stateAndAmount, byLastUpdate, &at)
 		fence := strings.Index(sql, "OFFSET 0")
 		metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
-		dataAt := strings.Index(sql, "doc->>'amount'")
+		dataAt := strings.Index(sql, "doc->'amount'")
 		if fence < 0 || metaAt == nil || dataAt < 0 {
 			t.Fatalf("statement shape not recognised (fence %d, meta %v, data %d):\n%s", fence, metaAt, dataAt, sql)
 		}
