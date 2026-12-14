@@ -76,11 +76,14 @@ Settled in this design (the author's calls, open to Paul's review):
   (`cyoda-go-spi/order_compare.go:75`) and every backend sorts the same way; that is a
   cross-backend contract this work does not touch. A numeric sort is therefore served by an
   index on the existing sort expression (§7.1), not by the exact-decimal filter expression.
-- **D8 — the unique-key caller rule now also guards search completeness.** `spi.UniqueKey`
-  requires that unique-key definitions change only while no transaction that will write the
-  model's entities is open. A caller that breaks it could already miss a uniqueness check;
-  with §6 it can also make a key search miss an entity. Per the standing ruling that API
-  rules are documented, not guarded in storage, the rule's doc says so and nothing is added.
+- **D8 — unique-key search relies on the existing rule for changing keys; the system does
+  not protect against breaking it** (Paul). `cyoda help models` already says: change a
+  model's state or unique keys only while no transaction that will write its entities is
+  open. If a model is unlocked and its unique keys are changed while such a transaction is
+  in flight, the entity it commits can lack its claim. Until that entity is next saved, its
+  key value is not protected against duplicates (already so today) and an EQUALS search on
+  the key does not return it (new with §6). No guard is added; operators are told plainly
+  (§11).
 - **D9 — SQLite numbers stay SUPERSET** unless §5.3's measured option proves out. SQLite
   reads a JSON number as int64 or float64, and no comparison over those is exact for every
   storable value (§5.3).
@@ -607,6 +610,11 @@ envelope or error class changes, so no new gRPC test (waiver).
   identical on every backend (instead of "the kernel is authoritative for every match
   decision"); `cyoda help models`: an EQUALS search covering a whole unique key is served by
   the key.
+- `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations) states clearly,
+  for operators: stop all writes to a model before unlocking it or changing its unique keys;
+  the system does not protect against doing this while a transaction is saving entities of
+  the model; and what follows if it happens (D8): a duplicate key value can be accepted, and
+  a search by the key can miss the entity, until that entity is next saved.
 - `docs/cloud-parity/operator-semantics.md` §7: numeric leaves are no longer described as
   superset-by-design on PostgreSQL.
 - SPI comments and contract (§4.5).
