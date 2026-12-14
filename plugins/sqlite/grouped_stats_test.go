@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -634,21 +635,11 @@ func TestSqliteGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	}
 }
 
-// TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter pins the
-// SQL-pushdown soundness contract (query_planner.go leafExact) at the
-// grouped-stats boundary: Gt IS pushable (it translates to SQL) but is only
-// ever a SOUND SUPERSET — leafToSQL relaxes strict ">" to ">=" because a
-// stored value a sub-ULP beyond the operand can collide to the same REAL, so
-// leafExact(Gt) is false and planQuery installs the FULL filter as postFilter
-// even though the leaf itself pushed cleanly. A native SQL GROUP BY cannot
-// safely apply that residual after aggregating (it would corrupt per-bucket
-// counts), so GroupedAggregate MUST decline with ErrAggregationNotPushdownable
-// — exactly like the already-pinned fully non-pushable regex case
-// (TestSqliteGroupedAggregate_DeclinesOnResidualFilter) — even though Gt DOES
-// translate to SQL, unlike regex which never does. Contrast with
-// TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter below (an
-// EXACT leaf, which DOES use the native fast path) and with
-// TestSqliteGroupedAggregate_PushesCountByState above (no condition at all).
+// A comparison of numbers is pushed, but its SQL selects too many rows and the
+// plan keeps a residual. A native GROUP BY cannot apply the residual after it
+// has aggregated, so GroupedAggregate declines as it does for a filter that is
+// not pushed at all. TestSqliteGroupedAggregate_PushesExactFilters is the
+// other side of the rule.
 func TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
@@ -662,15 +653,56 @@ func TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter(t *testi
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-		t.Fatalf("got %v, want ErrAggregationNotPushdownable (Gt is pushable but SOUND-SUPERSET, not EXACT)", err)
+		t.Fatalf("got %v, want ErrAggregationNotPushdownable (the plan of a numeric comparison has a residual)", err)
 	}
 }
 
-// TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter contrasts
-// the test above: IsNull IS leafExact (the only exact ops are IsNull/NotNull
-// — see leafExact), so a plan carrying only an IsNull leaf is fully EXACT and
-// the native SQL GROUP BY fast path IS used (no decline, no residual
-// re-check needed).
+// An exact plan with comparisons aggregates natively, over current state and at
+// an instant: text in the data, a boolean, and metadata. The number 5 and the
+// text "5" are different values to it.
+func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	gsSave(t, ctx, store, "a", "available", map[string]any{"tag": "5", "on": true})
+	gsSave(t, ctx, store, "b", "available", map[string]any{"tag": "5", "on": false})
+	gsSave(t, ctx, store, "c", "allocated", map[string]any{"tag": "5", "on": true})
+	gsSave(t, ctx, store, "d", "available", map[string]any{"tag": 5, "on": true})
+	gsSave(t, ctx, store, "e", "available", map[string]any{"tag": "50", "on": "true"})
+
+	text := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "tag", Value: "5", Declared: []spi.DataType{spi.String}}
+	on := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "on", Value: true, Declared: []spi.DataType{spi.Boolean}}
+	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "available", Declared: []spi.DataType{spi.String}}
+	before := spi.Filter{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "creationDate", Value: "2999", Coercion: spi.CoerceTemporal, Declared: []spi.DataType{spi.ZonedDateTime}}
+	at := time.Now().Add(time.Minute)
+	for _, tc := range []struct {
+		name   string
+		filter spi.Filter
+		want   map[string]int64
+	}{
+		{"text", text, map[string]int64{"available": 2, "allocated": 1}},
+		{"boolean", on, map[string]int64{"available": 2, "allocated": 1}},
+		{"text, boolean, state and date", spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{text, on, state, before}}, map[string]int64{"available": 1}},
+	} {
+		for _, pit := range []*time.Time{nil, &at} {
+			res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel,
+				[]spi.GroupExpr{{Kind: spi.GroupExprState}}, tc.filter,
+				spi.GroupedAggregationsOptions{MaxBuckets: 10, PointInTime: pit})
+			if err != nil {
+				t.Fatalf("%s, at an instant: %v: %v", tc.name, pit != nil, err)
+			}
+			got := map[string]int64{}
+			for _, b := range res {
+				k, _ := b.GroupKey[0].Value.(string)
+				got[k] = b.Count
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s, at an instant: %v: counts = %v, want %v", tc.name, pit != nil, got, tc.want)
+			}
+		}
+	}
+}
+
+// A presence test alone is an exact plan, so the aggregate runs as a native
+// GROUP BY.
 func TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
@@ -696,19 +728,10 @@ func TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T
 	}
 }
 
-// TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary
-// proves the decline above is not merely a signal but a CORRECTNESS
-// requirement. price==100 sits exactly on the Gt operand: the kernel's
-// strict ">" excludes it, but the relaxed SQL ">= 100" pushdown over-selects
-// it as a pre-recheck candidate. GroupedAggregate declines (proven above);
-// this test exercises the SAME primitive the streaming-tally fallback
-// consumes — Iterate, which applies the identical postFilter kernel
-// re-check — and hand-tallies by state, pinning that the boundary rows are
-// correctly excluded from the final count. This is the count a memory
-// backend would also produce for the identical corpus+filter: memory's
-// Iterate has no SQL layer at all, it evaluates spi.Prepare(filter).Match
-// directly per entity (plugins/memory/grouped_stats.go) — so "correct here"
-// and "identical to memory" are the same claim.
+// The decline above is needed for a correct count. price = 100 is on the
+// operand of >: the kernel refuses it, while the pushed range, which has a
+// margin around the operand, selects it. Iterate, which the caller tallies
+// from after a decline, re-checks every candidate and leaves those rows out.
 func TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "boundary-1", "available", map[string]any{"price": 100.0})
@@ -731,9 +754,8 @@ func TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary(
 	if err := iter.Err(); err != nil {
 		t.Fatalf("iter err: %v", err)
 	}
-	// Only "above" (price=150) satisfies the STRICT kernel Gt. Both price==100
-	// boundary rows must be excluded by the postFilter re-check despite the
-	// relaxed SQL WHERE (">= 100") returning them as pre-recheck candidates.
+	// Only price = 150 is above the operand; the pushed range also selects the
+	// two rows with price = 100, which the re-check leaves out.
 	if counts["available"] != 1 {
 		t.Errorf("available count = %d, want 1 (only price=150; the two price=100 boundary rows must be excluded by the kernel re-check)", counts["available"])
 	}
@@ -1062,8 +1084,8 @@ func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t 
 	goodGroup := []spi.GroupExpr{{Kind: spi.GroupExprState}}
 	stdev := []spi.AggregateExpr{{Op: spi.AggStdev, Field: "price", Alias: "s"}}
 	badAgg := []spi.AggregateExpr{{Op: spi.AggSum, Field: "pri ce", Alias: "s"}}
-	// Gt is pushable but only a SOUND SUPERSET, so planQuery installs a
-	// residual postFilter — the other decline that skipped validation.
+	// The plan of a numeric comparison has a residual, which is the other
+	// reason to decline.
 	residual := spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}}
 
 	cases := []struct {

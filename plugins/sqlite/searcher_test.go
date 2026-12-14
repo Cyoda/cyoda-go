@@ -581,7 +581,7 @@ func TestSearcher_TenantIsolation(t *testing.T) {
 	}
 }
 
-// ---- ORDER BY tests (Task 10: Kind-aware ORDER BY) -------------------------
+// ---- ORDER BY tests (Kind-aware ORDER BY) -------------------------
 
 // assertIDOrder checks that got matches want by entity ID position.
 func assertIDOrder(t *testing.T, got []*spi.Entity, want []string) {

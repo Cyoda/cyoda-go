@@ -15,7 +15,7 @@ import (
 // (POST /api/entity/stats/{name}/{version}/query).
 //
 // Design (spec §6.2):
-//   - Iterate reuses the existing planFor()/planQuery() WHERE-pushdown machinery and
+//   - Iterate reuses the existing planFor() WHERE-pushdown machinery and
 //     evaluateFilter() residual evaluator from searcher.go, exactly mirroring
 //     Search's pre-filter + post-filter pattern. The only structural
 //     difference is that results are streamed through an Iterator wrapper
@@ -133,10 +133,10 @@ func (s *entityStore) Iterate(
 		return nil, fmt.Errorf("iterate query: %w", err)
 	}
 	return &sqliteIter{
-		ctx:                ctx,
-		rows:               rows,
-		preparedPostFilter: plan.preparedPostFilter,
-		pointInTime:        pointInTime,
+		ctx:         ctx,
+		rows:        rows,
+		residual:    plan.residual,
+		pointInTime: pointInTime,
 	}, nil
 }
 
@@ -144,10 +144,10 @@ func (s *entityStore) Iterate(
 // before yielding each row. Err() is sticky; Close() is idempotent;
 // ctx cancellation is observed.
 type sqliteIter struct {
-	ctx                context.Context
-	rows               *sql.Rows
-	preparedPostFilter *spi.PreparedFilter
-	pointInTime        bool
+	ctx         context.Context
+	rows        *sql.Rows
+	residual    *spi.PreparedFilter
+	pointInTime bool
 
 	cur    *spi.Entity
 	err    error
@@ -172,7 +172,7 @@ func (it *sqliteIter) Next() bool {
 			it.err = serr
 			return false
 		}
-		if it.preparedPostFilter != nil && !evaluateFilter(*it.preparedPostFilter, e) {
+		if it.residual != nil && !evaluateFilter(*it.residual, e) {
 			continue
 		}
 		it.cur = e
@@ -248,7 +248,7 @@ func (s *entityStore) GroupedAggregate(
 			return nil, spi.ErrAggregationNotPushdownable
 		}
 	}
-	if plan.postFilter != nil {
+	if plan.residual != nil {
 		// A SQL GROUP BY can't safely apply a residual filter after the
 		// fact — it would corrupt per-bucket counts/aggregates. Defer to
 		// streaming tally.
@@ -355,7 +355,7 @@ func (s *entityStore) GroupedAggregate(
 }
 
 // ErrInvalidGroupExpr signals a malformed spi.GroupExpr reaching the plugin.
-// Inputs are normally validated upstream (Task 6); this is defence-in-depth.
+// Inputs are normally validated upstream; this is defence-in-depth.
 var ErrInvalidGroupExpr = errors.New("invalid group expression")
 
 // groupedAggregateQuery builds the GroupedAggregate statement over

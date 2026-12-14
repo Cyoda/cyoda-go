@@ -1,1578 +1,490 @@
 package sqlite
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"math/big"
+	"math/rand/v2"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go-spi/spitest"
 )
 
-func TestPlanQuery_EqSourceData(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "city",
-		Source:   spi.SourceData,
-		Value:    "Berlin",
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.city') IS NOT NULL AND json_extract(data, '$.city') = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 1 || plan.args[0] != "Berlin" {
-		t.Errorf("args = %v, want [Berlin]", plan.args)
-	}
-	// SOUND SUPERSET: Eq is not EXACT (only IsNull/NotNull are), so the kernel
-	// must re-check — the FULL filter is installed as postFilter.
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be the full filter for a SOUND-SUPERSET Eq leaf")
-	}
-	if plan.postFilter.Op != spi.FilterEq {
-		t.Errorf("postFilter.Op = %s, want eq (full filter)", plan.postFilter.Op)
-	}
+func compareOn(path string, op spi.FilterOp, operand any, declared ...spi.DataType) spi.Filter {
+	return spi.Filter{Op: op, Source: spi.SourceData, Path: path, Value: operand, Declared: declared}
 }
 
-func TestPlanQuery_NeSourceData(t *testing.T) {
-	// Ne is NON-pushable (SQL "!=" under-selects under storage-class collision).
-	// It becomes residual-only: no WHERE fragment, kernel-evaluated.
-	f := spi.Filter{
-		Op:       spi.FilterNe,
-		Path:     "status",
-		Source:   spi.SourceData,
-		Value:    "CLOSED",
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("where should be empty for non-pushable Ne, got %s", plan.where)
-	}
-	if len(plan.args) != 0 {
-		t.Errorf("args = %v, want [] (Ne is not pushed)", plan.args)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterNe {
-		t.Fatalf("postFilter should be the Ne residual, got %+v", plan.postFilter)
-	}
+func rangeOn(path string, op spi.FilterOp, lo, hi any, declared ...spi.DataType) spi.Filter {
+	return spi.Filter{Op: op, Source: spi.SourceData, Path: path, Values: []any{lo, hi}, Declared: declared}
 }
 
-func TestPlanQuery_ComparisonOps(t *testing.T) {
-	// Ordering leaves are SOUND SUPERSETS: Gt/Lt are RELAXED to >=/<= (strict
-	// operators under-select under float collision); Gte/Lte already use >=/<=.
-	// All of them force a full-filter kernel re-check (postFilter != nil).
-	tests := []struct {
-		name  string
-		op    spi.FilterOp
-		sqlOp string
-	}{
-		{"gt", spi.FilterGt, ">="},
-		{"lt", spi.FilterLt, "<="},
-		{"gte", spi.FilterGte, ">="},
-		{"lte", spi.FilterLte, "<="},
+// metaOn is a leaf on a metadata field, declared as [spi.ConditionToFilter]
+// declares it.
+func metaOn(field string, op spi.FilterOp, operand any) spi.Filter {
+	f := spi.Filter{Op: op, Source: spi.SourceMeta, Path: field, Value: operand, Declared: []spi.DataType{spi.String}}
+	if pair, ok := operand.([]any); ok {
+		f.Value, f.Values = nil, pair
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := spi.Filter{
-				Op:       tt.op,
-				Path:     "age",
-				Source:   spi.SourceData,
-				Value:    float64(25),
-				Declared: []spi.DataType{spi.Double},
-			}
-			plan, err := planQuery(f)
-			if err != nil {
-				t.Fatalf("planQuery: %v", err)
-			}
-			want := "(json_extract(data, '$.age') IS NOT NULL AND json_extract(data, '$.age') " + tt.sqlOp + " ?)"
-			if plan.where != want {
-				t.Errorf("where:\n  got  %s\n  want %s", plan.where, want)
-			}
-			if len(plan.args) != 1 || plan.args[0] != float64(25) {
-				t.Errorf("args = %v, want [25]", plan.args)
-			}
-			// The narrowing WHERE is still emitted (SOUND-SUPERSET leaves ARE in
-			// the WHERE), but the plan is not exact → kernel re-checks the full filter.
-			if plan.postFilter == nil || plan.postFilter.Op != tt.op {
-				t.Errorf("postFilter should be the full filter (op %s), got %+v", tt.op, plan.postFilter)
-			}
-		})
+	if spi.IsTemporalMetaField(field) {
+		f.Coercion, f.Declared = spi.CoerceTemporal, []spi.DataType{spi.ZonedDateTime}
 	}
+	return f
 }
 
-func TestPlanQuery_Contains(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterContains,
-		Path:   "name",
-		Source: spi.SourceData,
-		Value:  "Ali",
+// stepsFrom is the binary64 value n steps above x, or below it for a negative n.
+func stepsFrom(x float64, n int) float64 {
+	for ; n > 0; n-- {
+		x = math.Nextafter(x, math.Inf(1))
 	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
+	for ; n < 0; n++ {
+		x = math.Nextafter(x, math.Inf(-1))
 	}
-	wantWhere := "instr(json_extract(data, '$.name'), ?) > 0"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 1 || plan.args[0] != "Ali" {
-		t.Errorf("args = %v, want [Ali]", plan.args)
-	}
+	return x
 }
 
-func TestPlanQuery_StartsWith(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterStartsWith,
-		Path:   "name",
-		Source: spi.SourceData,
-		Value:  "Al",
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "substr(json_extract(data, '$.name'), 1, length(?)) = ?"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 2 || plan.args[0] != "Al" || plan.args[1] != "Al" {
-		t.Errorf("args = %v, want [Al Al]", plan.args)
-	}
-}
+// TestLeafSQL states, per leaf, how it is classified and what is pushed for
+// it. Whether that SQL selects the right rows is TestPushdownSoundness's
+// question. In want, {T}, {J} and {raw} are the JSON type, the value and the
+// JSON text of the addressed field.
+func TestLeafSQL(t *testing.T) {
+	const (
+		atLeast = "{T} IN ('integer','real') AND (CAST({J} AS REAL) >= ? OR length({raw}) > 1000)"
+		atMost  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) <= ? OR length({raw}) > 1000)"
+		within  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) BETWEEN ? AND ? OR length({raw}) > 1000)"
+	)
+	num := func(s string) json.Number { return json.Number(s) }
+	inf := math.Inf(1)
+	// 2024-01-01T00:00:00Z and 2025-01-01T00:00:00Z in microseconds; one
+	// millisecond is 1000 of them.
+	const y2024, y2025 = int64(1704067200000000), int64(1735689600000000)
 
-func TestPlanQuery_EndsWith(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterEndsWith,
-		Path:   "email",
-		Source: spi.SourceData,
-		Value:  ".com",
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "substr(json_extract(data, '$.email'), -length(?)) = ?"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 2 || plan.args[0] != ".com" || plan.args[1] != ".com" {
-		t.Errorf("args = %v, want [.com .com]", plan.args)
-	}
-}
-
-func TestPlanQuery_Like(t *testing.T) {
-	// Like is NOT pushable (see isPushable's doc comment): SQL LIKE's
-	// wildcards don't line up with Cloud's LIKE grammar, so pushing it
-	// under-selects real wildcard patterns. It is residual-only — no WHERE
-	// fragment, kernel-evaluated.
-	f := spi.Filter{
-		Op:     spi.FilterLike,
-		Path:   "desc",
-		Source: spi.SourceData,
-		Value:  "foo%bar_baz\\qux",
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("where should be empty for non-pushable Like, got %s", plan.where)
-	}
-	if len(plan.args) != 0 {
-		t.Errorf("args = %v, want [] (Like is not pushed)", plan.args)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterLike {
-		t.Fatalf("postFilter should be the Like residual, got %+v", plan.postFilter)
-	}
-}
-
-func TestPlanQuery_IsNull(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterIsNull,
-		Path:   "address",
-		Source: spi.SourceData,
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "json_extract(data, '$.address') IS NULL"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 0 {
-		t.Errorf("args = %v, want []", plan.args)
-	}
-}
-
-func TestPlanQuery_NotNull(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterNotNull,
-		Path:   "phone",
-		Source: spi.SourceData,
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "json_extract(data, '$.phone') IS NOT NULL"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 0 {
-		t.Errorf("args = %v, want []", plan.args)
-	}
-}
-
-func TestPlanQuery_Between(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterBetween,
-		Path:     "score",
-		Source:   spi.SourceData,
-		Values:   []any{float64(10), float64(20)},
-		Declared: []spi.DataType{spi.Double},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.score') IS NOT NULL AND json_extract(data, '$.score') BETWEEN ? AND ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 2 || plan.args[0] != float64(10) || plan.args[1] != float64(20) {
-		t.Errorf("args = %v, want [10 20]", plan.args)
-	}
-}
-
-// --- json.Number operand handling (Task 6c) ---
-//
-// The SPI's predicate parser now decodes numeric search operands as
-// json.Number (a string-kind type) instead of float64, to preserve
-// precision losslessly. database/sql binds a json.Number raw as TEXT
-// (it implements no driver.Valuer), which flips SQLite's storage-class
-// comparison from numeric to lexicographic — diverging from the
-// memory/SPI kernel. A json.Number operand must be converted to a
-// numeric Go value (int64 when integral, else float64) before binding
-// so REAL/INTEGER affinity — and therefore numeric ordering — holds.
-// The SQL text itself is unaffected (sqlite's WHERE clause shape does
-// not depend on operand type); only the bound arg's Go type matters.
-
-func TestPlanQuery_Eq_JSONNumberOperand_BindsInt64(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "age",
-		Source:   spi.SourceData,
-		Value:    json.Number("25"),
-		Declared: []spi.DataType{spi.Double},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.age') IS NOT NULL AND json_extract(data, '$.age') = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 1 || plan.args[0] != int64(25) {
-		t.Errorf("args = %v (%T), want [int64(25)] — an integral json.Number must bind as int64, not the raw string", plan.args, plan.args[0])
-	}
-}
-
-func TestPlanQuery_Eq_JSONNumberOperand_BindsFloat64(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "score",
-		Source:   spi.SourceData,
-		Value:    json.Number("3.14"),
-		Declared: []spi.DataType{spi.Double},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if len(plan.args) != 1 || plan.args[0] != float64(3.14) {
-		t.Errorf("args = %v (%T), want [float64(3.14)] — a fractional json.Number must bind as float64, not the raw string", plan.args, plan.args[0])
-	}
-}
-
-func TestPlanQuery_Ne_JSONNumberOperand(t *testing.T) {
-	// Ne is non-pushable regardless of operand kind — it is never translated to
-	// SQL, so no arg is bound; the leaf is kernel-evaluated as residual.
-	f := spi.Filter{
-		Op:       spi.FilterNe,
-		Path:     "age",
-		Source:   spi.SourceData,
-		Value:    json.Number("25"),
-		Declared: []spi.DataType{spi.Double},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" || len(plan.args) != 0 {
-		t.Errorf("Ne must not be pushed: where=%q args=%v", plan.where, plan.args)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterNe {
-		t.Fatalf("postFilter should be the Ne residual, got %+v", plan.postFilter)
-	}
-}
-
-func TestPlanQuery_Ordering_JSONNumberOperand(t *testing.T) {
-	tests := []struct {
-		name string
-		op   spi.FilterOp
-	}{
-		{"gt", spi.FilterGt},
-		{"lt", spi.FilterLt},
-		{"gte", spi.FilterGte},
-		{"lte", spi.FilterLte},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := spi.Filter{
-				Op:       tt.op,
-				Path:     "age",
-				Source:   spi.SourceData,
-				Value:    json.Number("25"),
-				Declared: []spi.DataType{spi.Double},
-			}
-			plan, err := planQuery(f)
-			if err != nil {
-				t.Fatalf("planQuery: %v", err)
-			}
-			if len(plan.args) != 1 || plan.args[0] != int64(25) {
-				t.Errorf("args = %v (%T), want [int64(25)]", plan.args, plan.args[0])
-			}
-		})
-	}
-}
-
-func TestPlanQuery_Between_JSONNumberOperand(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterBetween,
-		Path:     "score",
-		Source:   spi.SourceData,
-		Values:   []any{json.Number("10"), json.Number("20.5")},
-		Declared: []spi.DataType{spi.Double},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.score') IS NOT NULL AND json_extract(data, '$.score') BETWEEN ? AND ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 2 || plan.args[0] != int64(10) || plan.args[1] != float64(20.5) {
-		t.Errorf("args = %v (%T, %T), want [int64(10) float64(20.5)]", plan.args, plan.args[0], plan.args[1])
-	}
-}
-
-func TestPlanQuery_SourceMeta(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "state",
-		Source:   spi.SourceMeta,
-		Value:    "ACTIVE",
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// "state" is the state column.
-	wantWhere := "(state IS NOT NULL AND state = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 1 || plan.args[0] != "ACTIVE" {
-		t.Errorf("args = %v, want [ACTIVE]", plan.args)
-	}
-}
-
-func TestPlanQuery_SourceMetaGt(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterGt,
-		Path:     "transactionId",
-		Source:   spi.SourceMeta,
-		Value:    "tx-1",
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// SOUND SUPERSET: Gt is relaxed to >=.
-	wantWhere := "(transaction_id IS NOT NULL AND transaction_id >= ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-}
-
-func TestPlanQuery_NonPushable_Regex(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterMatchesRegex,
-		Path:   "code",
-		Source: spi.SourceData,
-		Value:  "^[A-Z]+$",
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("where should be empty for non-pushable, got %s", plan.where)
-	}
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil for regex")
-	}
-	if plan.postFilter.Op != spi.FilterMatchesRegex {
-		t.Errorf("postFilter.Op = %s, want matches_regex", plan.postFilter.Op)
-	}
-}
-
-func TestPlanQuery_NonPushable_CaseInsensitive(t *testing.T) {
-	tests := []spi.FilterOp{
-		spi.FilterIEq,
-		spi.FilterINe,
-		spi.FilterIContains,
-		spi.FilterINotContains,
-		spi.FilterIStartsWith,
-		spi.FilterINotStartsWith,
-		spi.FilterIEndsWith,
-		spi.FilterINotEndsWith,
-	}
-	for _, op := range tests {
-		t.Run(string(op), func(t *testing.T) {
-			f := spi.Filter{Op: op, Path: "name", Source: spi.SourceData, Value: "alice"}
-			plan, err := planQuery(f)
-			if err != nil {
-				t.Fatalf("planQuery: %v", err)
-			}
-			if plan.where != "" {
-				t.Errorf("where should be empty, got %s", plan.where)
-			}
-			if plan.postFilter == nil {
-				t.Fatal("postFilter should be non-nil")
-			}
-		})
-	}
-}
-
-func TestPlanQuery_GreedyAND_MixedPushable(t *testing.T) {
-	// AND with two pushable and one non-pushable child.
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Path: "code", Source: spi.SourceData, Value: "^X"},
-			{Op: spi.FilterGt, Path: "age", Source: spi.SourceData, Value: float64(18), Declared: []spi.DataType{spi.Double}},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-
-	// Pushed: eq(city) AND gt(age). joinChildren wraps each child in ().
-	// gt is relaxed to >= (SOUND SUPERSET).
-	wantWhere := "((json_extract(data, '$.city') IS NOT NULL AND json_extract(data, '$.city') = ?)) AND " +
-		"((json_extract(data, '$.age') IS NOT NULL AND json_extract(data, '$.age') >= ?))"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 2 {
-		t.Errorf("args count = %d, want 2", len(plan.args))
-	}
-
-	// Not exact (has a residual) → the FULL filter is re-checked by the kernel.
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil")
-	}
-	if plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter.Op = %s, want and (full filter re-check)", plan.postFilter.Op)
-	}
-}
-
-func TestPlanQuery_GreedyAND_AllPushable(t *testing.T) {
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterGt, Path: "age", Source: spi.SourceData, Value: float64(18), Declared: []spi.DataType{spi.Double}},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// All children pushable but NONE is EXACT (Eq/Gt are sound supersets), so
-	// the full filter is re-checked by the kernel.
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter should be the full AND filter, got %+v", plan.postFilter)
-	}
-	if plan.where == "" {
-		t.Error("where should not be empty")
-	}
-}
-
-func TestPlanQuery_GreedyAND_AllNonPushable(t *testing.T) {
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterMatchesRegex, Path: "a", Source: spi.SourceData, Value: ".*"},
-			{Op: spi.FilterIEq, Path: "b", Source: spi.SourceData, Value: "x"},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("where should be empty, got %s", plan.where)
-	}
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil")
-	}
-	if plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter.Op = %s, want and", plan.postFilter.Op)
-	}
-	if len(plan.postFilter.Children) != 2 {
-		t.Errorf("postFilter.Children count = %d, want 2", len(plan.postFilter.Children))
-	}
-}
-
-func TestPlanQuery_ConservativeOR_AllPushable(t *testing.T) {
-	f := spi.Filter{
-		Op: spi.FilterOr,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Munich", Declared: []spi.DataType{spi.String}},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// All OR children pushable but not EXACT → full filter re-checked.
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterOr {
-		t.Errorf("postFilter should be the full OR filter, got %+v", plan.postFilter)
-	}
-
-	wantWhere := "((json_extract(data, '$.city') IS NOT NULL AND json_extract(data, '$.city') = ?)) OR " +
-		"((json_extract(data, '$.city') IS NOT NULL AND json_extract(data, '$.city') = ?))"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-}
-
-func TestPlanQuery_ConservativeOR_AnyNonPushable(t *testing.T) {
-	f := spi.Filter{
-		Op: spi.FilterOr,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Path: "code", Source: spi.SourceData, Value: "^X"},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// Entire OR should become residual.
-	if plan.where != "" {
-		t.Errorf("where should be empty, got %s", plan.where)
-	}
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil")
-	}
-	if plan.postFilter.Op != spi.FilterOr {
-		t.Errorf("postFilter.Op = %s, want or", plan.postFilter.Op)
-	}
-}
-
-func TestPlanQuery_NestedANDWithOR(t *testing.T) {
-	// AND(eq(city), OR(eq(a), eq(b)))
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{
-				Op: spi.FilterOr,
-				Children: []spi.Filter{
-					{Op: spi.FilterEq, Path: "a", Source: spi.SourceData, Value: "x", Declared: []spi.DataType{spi.String}},
-					{Op: spi.FilterEq, Path: "b", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-				},
-			},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// Both eq(city) and the OR are fully pushable but not EXACT → full re-check.
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter should be the full AND filter, got %+v", plan.postFilter)
-	}
-	if plan.where == "" {
-		t.Error("where should not be empty")
-	}
-}
-
-func TestPlanQuery_NestedANDWithPartialOR(t *testing.T) {
-	// AND(eq(city), OR(eq(a), regex(b)))
-	// The OR is not fully pushable, so it becomes residual. eq(city) is pushed.
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{
-				Op: spi.FilterOr,
-				Children: []spi.Filter{
-					{Op: spi.FilterEq, Path: "a", Source: spi.SourceData, Value: "x", Declared: []spi.DataType{spi.String}},
-					{Op: spi.FilterMatchesRegex, Path: "b", Source: spi.SourceData, Value: "^y"},
-				},
-			},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-
-	wantWhere := "(json_extract(data, '$.city') IS NOT NULL AND json_extract(data, '$.city') = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-
-	// Residual present (the partial OR) → full filter re-checked by the kernel.
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil")
-	}
-	if plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter.Op = %s, want and (full filter re-check)", plan.postFilter.Op)
-	}
-}
-
-func TestPlanQuery_EmptyFilter(t *testing.T) {
-	// An empty filter (zero-value) should produce no WHERE and no residual.
-	f := spi.Filter{}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("where should be empty for empty filter, got %s", plan.where)
-	}
-	// Empty filter is non-pushable (unknown op), so it becomes residual.
-	if plan.postFilter == nil {
-		t.Fatal("postFilter should be non-nil for unknown op")
-	}
-}
-
-func TestPlanQuery_SingleChildAND(t *testing.T) {
-	// AND with a single pushable child.
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{Op: spi.FilterEq, Path: "name", Source: spi.SourceData, Value: "Alice", Declared: []spi.DataType{spi.String}},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.name') IS NOT NULL AND json_extract(data, '$.name') = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	// Single pushable Eq child, not EXACT → the FULL filter (the AND wrapper) is re-checked.
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter should be the full AND filter, got %+v", plan.postFilter)
-	}
-}
-
-// A malformed (non-2-element) BETWEEN value fails planQuery outright:
-// spi.Prepare refuses a range leaf whose Values is not two scalar bounds
-// (spi.ValidateOperand) with ErrUnevaluableLeaf, and planQuery propagates it
-// before any SQL is built. This is what lets leafToSQL index f.Values[0] and
-// [1] without a guard — the request is rejected, never silently answered as
-// an empty page.
-func TestPlanQuery_BetweenInsufficientValues(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterBetween,
-		Path:   "val",
-		Source: spi.SourceData,
-		Values: []any{float64(10)}, // only 1 value
-	}
-	_, err := planQuery(f)
-	if err == nil {
-		t.Fatal("planQuery must fail on a malformed BETWEEN arity, not silently plan an exclude predicate")
-	}
-	if !errors.Is(err, spi.ErrUnevaluableLeaf) {
-		t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
-	}
-}
-
-func TestEscapeLike(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"hello", "hello"},
-		{"foo%bar", "foo\\%bar"},
-		{"a_b", "a\\_b"},
-		{"a\\b", "a\\\\b"},
-		{"%_\\", "\\%\\_\\\\"},
-		{"", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			got := escapeLike(tt.input)
-			if got != tt.want {
-				t.Errorf("escapeLike(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestPlanQuery_DeeplyNested(t *testing.T) {
-	// AND(OR(eq, eq), AND(gt, lt))
-	f := spi.Filter{
-		Op: spi.FilterAnd,
-		Children: []spi.Filter{
-			{
-				Op: spi.FilterOr,
-				Children: []spi.Filter{
-					{Op: spi.FilterEq, Path: "a", Source: spi.SourceData, Value: "x", Declared: []spi.DataType{spi.String}},
-					{Op: spi.FilterEq, Path: "b", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-				},
-			},
-			{
-				Op: spi.FilterAnd,
-				Children: []spi.Filter{
-					{Op: spi.FilterGt, Path: "c", Source: spi.SourceData, Value: float64(1), Declared: []spi.DataType{spi.Double}},
-					{Op: spi.FilterLt, Path: "d", Source: spi.SourceData, Value: float64(100), Declared: []spi.DataType{spi.Double}},
-				},
-			},
-		},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	// Fully pushable tree, but none of its leaves is EXACT → full re-check.
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterAnd {
-		t.Errorf("postFilter should be the full AND filter, got %+v", plan.postFilter)
-	}
-	if plan.where == "" {
-		t.Error("where should not be empty")
-	}
-}
-
-func TestPlanQuery_SourceMetaIsNull(t *testing.T) {
-	f := spi.Filter{
-		Op:     spi.FilterIsNull,
-		Path:   "state",
-		Source: spi.SourceMeta,
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "state IS NULL"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-}
-
-// TestPlanQuery_MetaColumnMapping verifies that the meta name "id" plans
-// against the entity_id column.
-func TestPlanQuery_MetaColumnMapping(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "id",
-		Source:   spi.SourceMeta,
-		Value:    "abc-123",
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(entity_id IS NOT NULL AND entity_id = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-}
-
-// TestPlanQuery_StorageNameIsNotAMetaName: the meta vocabulary is the six
-// canonical names. A storage column name used as a meta name has no column
-// under that name: planning a filter on it fails in spi.Prepare
-// (ErrUnevaluableLeaf, as on every backend) rather than reading anything,
-// and a sort on it is an invalid path.
-func TestPlanQuery_StorageNameIsNotAMetaName(t *testing.T) {
-	for _, path := range []string{"entity_id", "version", "created_at", "updated_at",
-		"model_name", "model_version", "change_type", "transaction_id"} {
-		t.Run(path, func(t *testing.T) {
-			f := spi.Filter{Op: spi.FilterIsNull, Path: path, Source: spi.SourceMeta}
-			if plan, err := planQuery(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
-				t.Errorf("planQuery(meta %q) = %q, %v; want ErrUnevaluableLeaf", path, plan.where, err)
-			}
-			if err := validateOrderSpecs([]spi.OrderSpec{{Source: spi.SourceMeta, Path: path}}); !errors.Is(err, ErrInvalidFilterPath) {
-				t.Errorf("validateOrderSpecs(meta %q) = %v, want ErrInvalidFilterPath", path, err)
-			}
-		})
-	}
-}
-
-// TestFieldExpr_MetaCanonicalMapping asserts fieldExpr resolves each meta
-// name through metaFieldColumn, the table orderByFieldExpr uses for ORDER BY,
-// and refuses a name that is not in it.
-func TestFieldExpr_MetaCanonicalMapping(t *testing.T) {
-	tests := []struct {
-		path string
-		want string
-	}{
-		{"id", "entity_id"},
-		{"state", "state"},
-		{"creationDate", "created_at"},
-		{"lastUpdateTime", "updated_at"},
-		{"transitionForLatestSave", "transition"},
-		{"transactionId", "transaction_id"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.path, func(t *testing.T) {
-			got, err := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: tc.path})
-			if err != nil || got != tc.want {
-				t.Errorf("fieldExpr(%q) = %q, %v; want %q", tc.path, got, err, tc.want)
-			}
-		})
-	}
-	if got, err := fieldExpr(spi.Filter{Source: spi.SourceMeta, Path: "deleted"}); err == nil {
-		t.Errorf("fieldExpr(meta \"deleted\") = %q, want an error", got)
-	}
-}
-
-// TestSqlitePlan_TemporalMetaDividesMicros asserts a CoerceTemporal meta leaf
-// routes through its column (created_at), divides the stored
-// microseconds by 1000 (matching orderByFieldExpr's µs->ms floor), and binds
-// a Go-precomputed int64 epoch-ms operand (not the raw RFC3339 string).
-func TestSqlitePlan_TemporalMetaDividesMicros(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z"}
-	sql, args, err := leafToSQL(f)
-	if err != nil {
-		t.Fatalf("leafToSQL: %v", err)
-	}
-	if !strings.Contains(sql, "/ 1000") || !strings.Contains(sql, "created_at") {
-		t.Errorf("sql = %q", sql)
-	}
-	// SOUND SUPERSET: temporal Gt is relaxed to >=.
-	wantSQL := "((created_at / 1000) IS NOT NULL AND (created_at / 1000) >= ?)"
-	if sql != wantSQL {
-		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
-	}
-	if len(args) != 1 || args[0] != int64(1609459200000) {
-		t.Errorf("args = %v, want [1609459200000]", args)
-	}
-}
-
-// TestSqlitePlan_TemporalMetaNE asserts the NE 3VL form (IS NULL OR !=) is
-// preserved for temporal leaves, mirroring the non-temporal NE shape.
-func TestSqlitePlan_TemporalMetaNE(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterNe, Source: spi.SourceMeta, Path: "lastUpdateTime", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z"}
-	sql, args, err := leafToSQL(f)
-	if err != nil {
-		t.Fatalf("leafToSQL: %v", err)
-	}
-	wantSQL := "((updated_at / 1000) IS NULL OR (updated_at / 1000) != ?)"
-	if sql != wantSQL {
-		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
-	}
-	if len(args) != 1 || args[0] != int64(1609459200000) {
-		t.Errorf("args = %v, want [1609459200000]", args)
-	}
-}
-
-// TestSqlitePlan_TemporalMetaBetween asserts BETWEEN binds two
-// Go-precomputed int64 epoch-ms operands from f.Values.
-func TestSqlitePlan_TemporalMetaBetween(t *testing.T) {
-	f := spi.Filter{
-		Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal,
-		Values: []any{"2021-01-01T00:00:00Z", "2021-06-01T14:00:00+02:00"},
-	}
-	sql, args, err := leafToSQL(f)
-	if err != nil {
-		t.Fatalf("leafToSQL: %v", err)
-	}
-	wantSQL := "((created_at / 1000) IS NOT NULL AND (created_at / 1000) BETWEEN ? AND ?)"
-	if sql != wantSQL {
-		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
-	}
-	if len(args) != 2 || args[0] != int64(1609459200000) || args[1] != int64(1622548800000) {
-		t.Errorf("args = %v, want [1609459200000 1622548800000]", args)
-	}
-}
-
-// TestSqlitePlan_TemporalData asserts that a SourceData temporal COMPARISON
-// leaf is NOT pushed — it is routed to the residual so the kernel
-// (spi.Prepare/PreparedFilter.Match), which performs temporal-subtype
-// resolution, is authoritative. The flat epoch-ms push ("/1000") assumes a µs-integer stored
-// value and cannot reproduce the kernel's imprecise-floor op mutation (e.g.
-// `>= 2024-09-09` on a Year field becomes `> 2024`) as a sound superset over a
-// bare ISO-string data value. Meta temporal leaves (µs-integer instants) remain
-// pushable. Mirrors postgres's TestPlan_TemporalData; a deliberate leaf-level
-// divergence from the op-level isPushable set (identical results guaranteed by
-// the kernel re-check, not identical WHERE clauses).
-func TestSqlitePlan_TemporalData(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterLte, Source: spi.SourceData, Path: "occurredAt", Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("data temporal comparison must not be pushed; got where=%q", plan.where)
-	}
-	if plan.postFilter == nil {
-		t.Errorf("data temporal comparison must be routed to the residual (kernel-authoritative); postFilter is nil")
-	}
-	if isLeafPushable(f) {
-		t.Errorf("isLeafPushable must be false for a SourceData CoerceTemporal comparison leaf")
-	}
-}
-
-// TestSqlitePlan_TemporalIsNull asserts that a CoerceTemporal meta leaf with
-// FilterIsNull/FilterNotNull emits a plain null-check on the raw field
-// expression — NOT the temporal "/1000" epoch-ms form and NOT the "1=1"
-// no-op that sqlOpForTemporal's empty-string default previously produced.
-// Presence checks are coercion-independent: they must be handled before the
-// CoerceTemporal routing, mirroring spi.evalLeafFilter's ordering.
-func TestSqlitePlan_TemporalIsNull(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterIsNull, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal}
-	sql, args, err := leafToSQL(f)
-	if err != nil {
-		t.Fatalf("leafToSQL: %v", err)
-	}
-	wantSQL := "created_at IS NULL"
-	if sql != wantSQL {
-		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
-	}
-	if len(args) != 0 {
-		t.Errorf("args = %v, want []", args)
-	}
-	if strings.Contains(sql, "/ 1000") {
-		t.Errorf("sql must not divide by 1000 for a presence check: %s", sql)
-	}
-	if sql == "1=1" {
-		t.Errorf("sql must not be the no-op 1=1 fallback: predicate was silently dropped")
-	}
-	if !isPushable(spi.FilterIsNull) {
-		t.Errorf("FilterIsNull must remain pushable — the fix must push the CORRECT SQL, not fall back to residual")
-	}
-}
-
-func TestSqlitePlan_TemporalNotNull(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: "creationDate", Coercion: spi.CoerceTemporal}
-	sql, args, err := leafToSQL(f)
-	if err != nil {
-		t.Fatalf("leafToSQL: %v", err)
-	}
-	wantSQL := "created_at IS NOT NULL"
-	if sql != wantSQL {
-		t.Errorf("sql:\n  got  %s\n  want %s", sql, wantSQL)
-	}
-	if len(args) != 0 {
-		t.Errorf("args = %v, want []", args)
-	}
-	if strings.Contains(sql, "/ 1000") {
-		t.Errorf("sql must not divide by 1000 for a presence check: %s", sql)
-	}
-	if !isPushable(spi.FilterNotNull) {
-		t.Errorf("FilterNotNull must remain pushable — the fix must push the CORRECT SQL, not fall back to residual")
-	}
-}
-
-// --- Type-directed operand bind + polymorphic residual ---
-//
-// SQLite's json_extract PRESERVES the stored JSON scalar's native storage
-// class (an int stays INTEGER), and SQLite never equates different storage
-// classes (30 = '30' is false). So a comparison operand must be bound
-// according to the leaf's DECLARED type family, not the operand's own JSON
-// kind, or the pushed SQL under-selects. Polymorphic-declared comparison
-// leaves cannot be bound to a single storage class that supersets every
-// branch, so they are residual-only on sqlite.
-
-// TestPlanQuery_MonomorphicStringField_NumberOperand_TextBind pins the
-// monomorphic non-numeric case: a STRING-declared field with a json.Number
-// operand must TEXT-bind (so it compares against the text-stored scalar),
-// NOT numeric-bind (which would miss the text-stored value).
-func TestPlanQuery_MonomorphicStringField_NumberOperand_TextBind(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "code",
-		Source:   spi.SourceData,
-		Value:    json.Number("30"),
-		Declared: []spi.DataType{spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.code') IS NOT NULL AND json_extract(data, '$.code') = ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if len(plan.args) != 1 || plan.args[0] != "30" {
-		t.Errorf("args = %v (%T), want [\"30\"] — a json.Number operand on a STRING field must bind as TEXT, not int64", plan.args, plan.args[0])
-	}
-}
-
-// TestPlanQuery_MonomorphicNumericField_NumberOperand_NumericBind confirms the
-// monomorphic-numeric path is unchanged (json.Number -> int64), so the
-// large-int / precision behaviour does not regress.
-func TestPlanQuery_MonomorphicNumericField_NumberOperand_NumericBind(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "age",
-		Source:   spi.SourceData,
-		Value:    json.Number("30"),
-		Declared: []spi.DataType{spi.Integer},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if len(plan.args) != 1 || plan.args[0] != int64(30) {
-		t.Errorf("args = %v (%T), want [int64(30)] — a numeric field keeps the numeric bind", plan.args, plan.args[0])
-	}
-}
-
-// TestPlanQuery_PolymorphicComparison_Residual pins that a comparison leaf
-// with polymorphic declared types is NON-pushable on sqlite (residual-only):
-// no single-storage-class SQL bind can superset both branches.
-func TestPlanQuery_PolymorphicComparison_Residual(t *testing.T) {
-	for _, op := range []spi.FilterOp{
-		spi.FilterEq, spi.FilterGt, spi.FilterLt, spi.FilterGte,
-		spi.FilterLte, spi.FilterBetween, spi.FilterBetweenInclusive,
-	} {
-		t.Run(string(op), func(t *testing.T) {
-			f := spi.Filter{
-				Op:       op,
-				Path:     "code",
-				Source:   spi.SourceData,
-				Value:    "30",
-				Values:   []any{"10", "30"},
-				Declared: []spi.DataType{spi.Integer, spi.String},
-			}
-			plan, err := planQuery(f)
-			if err != nil {
-				t.Fatalf("planQuery: %v", err)
-			}
-			if plan.where != "" {
-				t.Errorf("where should be empty for a polymorphic comparison leaf, got %s", plan.where)
-			}
-			if len(plan.args) != 0 {
-				t.Errorf("args = %v, want [] (polymorphic comparison is residual-only)", plan.args)
-			}
-			if plan.postFilter == nil || plan.postFilter.Op != op {
-				t.Fatalf("postFilter should be the residual leaf (op %s), got %+v", op, plan.postFilter)
-			}
-		})
-	}
-}
-
-// TestPlanQuery_PolymorphicPresenceCheck_StillPushable confirms the
-// polymorphic-residual rule does NOT touch presence checks (type-family
-// independent): IS_NULL/NOT_NULL stay pushable even with polymorphic Declared.
-func TestPlanQuery_PolymorphicPresenceCheck_StillPushable(t *testing.T) {
-	f := spi.Filter{
-		Op:       spi.FilterIsNull,
-		Path:     "code",
-		Source:   spi.SourceData,
-		Declared: []spi.DataType{spi.Integer, spi.String},
-	}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where == "" {
-		t.Error("IS_NULL must still push even on a polymorphic field")
-	}
-	if plan.postFilter != nil {
-		t.Errorf("IS_NULL is EXACT — postFilter should stay nil, got %+v", plan.postFilter)
-	}
-}
-
-// --- SQL-pushdown soundness contract (Task 11) ---
-
-// TestSoundness_ExactFastPath asserts that a plan whose pushed leaves are ALL
-// EXACT (IsNull/NotNull only) keeps postFilter == nil — the SQL LIMIT/OFFSET
-// fast path stays enabled because the SQL matches the kernel bit-for-bit.
-func TestSoundness_ExactFastPath(t *testing.T) {
 	cases := []struct {
-		name string
-		f    spi.Filter
+		name   string
+		filter spi.Filter
+		class  spi.LeafClass
+		want   string // "" for a leaf that is not pushed
+		args   []any
 	}{
-		{"is_null", spi.Filter{Op: spi.FilterIsNull, Path: "a", Source: spi.SourceData}},
-		{"not_null", spi.Filter{Op: spi.FilterNotNull, Path: "a", Source: spi.SourceData}},
-		{"and of presence checks", spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
-			{Op: spi.FilterIsNull, Path: "a", Source: spi.SourceData},
-			{Op: spi.FilterNotNull, Path: "b", Source: spi.SourceData},
-		}}},
-		{"or of presence checks", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{
-			{Op: spi.FilterIsNull, Path: "a", Source: spi.SourceData},
-			{Op: spi.FilterNotNull, Path: "b", Source: spi.SourceData},
-		}}},
+		{"IS_NULL", compareOn("f", spi.FilterIsNull, nil), spi.LeafExact, "{J} IS NULL", nil},
+		{"NOT_NULL", compareOn("f", spi.FilterNotNull, nil), spi.LeafExact, "{J} IS NOT NULL", nil},
+		{"IS_NULL on two declared types", compareOn("f", spi.FilterIsNull, nil, spi.Integer, spi.String), spi.LeafExact, "{J} IS NULL", nil},
+		{"NOT_NULL on a date", compareOn("f", spi.FilterNotNull, nil, spi.LocalDate), spi.LeafExact, "{J} IS NOT NULL", nil},
+
+		{"number >", compareOn("f", spi.FilterGt, num("25"), spi.Double), spi.LeafSuperset, atLeast, []any{stepsFrom(25, -2)}},
+		{"number >=", compareOn("f", spi.FilterGte, num("25"), spi.Double), spi.LeafSuperset, atLeast, []any{stepsFrom(25, -2)}},
+		{"number <", compareOn("f", spi.FilterLt, num("25"), spi.Double), spi.LeafSuperset, atMost, []any{stepsFrom(25, 2)}},
+		{"number <=", compareOn("f", spi.FilterLte, num("25"), spi.Double), spi.LeafSuperset, atMost, []any{stepsFrom(25, 2)}},
+		{"number =", compareOn("f", spi.FilterEq, num("3.14"), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(3.14, -2), stepsFrom(3.14, 2)}},
+		{"number = with a Go float operand", compareOn("f", spi.FilterEq, float64(25), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(25, -2), stepsFrom(25, 2)}},
+		{"quoted number on a number field", compareOn("f", spi.FilterEq, "42.0", spi.Integer), spi.LeafSuperset, within, []any{stepsFrom(42, -2), stepsFrom(42, 2)}},
+		{"number BETWEEN", rangeOn("f", spi.FilterBetween, num("10"), num("20.5"), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(10, -2), stepsFrom(20.5, 2)}},
+		{"number BETWEEN_INCLUSIVE", rangeOn("f", spi.FilterBetweenInclusive, num("10"), "20.5", spi.Double), spi.LeafSuperset, within, []any{stepsFrom(10, -2), stepsFrom(20.5, 2)}},
+		{"fraction on a whole-number field is folded", compareOn("f", spi.FilterGt, num("12.5"), spi.Integer), spi.LeafSuperset, atLeast, []any{stepsFrom(12, -2)}},
+		{"operand above the type's range is a presence test", compareOn("f", spi.FilterLt, num("1e400"), spi.Integer), spi.LeafSuperset, "{T} IN ('integer','real')", nil},
+		{"operand no DOUBLE can equal", compareOn("f", spi.FilterEq, num("0.12345678901234567"), spi.Double), spi.LeafExact, "0", nil},
+		{"operand above binary64, =", compareOn("f", spi.FilterEq, num("1e400"), spi.UnboundDecimal), spi.LeafSuperset, within, []any{stepsFrom(inf, -2), inf}},
+		{"operand above binary64, <", compareOn("f", spi.FilterLt, num("1e2000000000"), spi.UnboundDecimal), spi.LeafSuperset, atMost, []any{inf}},
+		{"operand below binary64, >", compareOn("f", spi.FilterGt, num("-1e400"), spi.UnboundDecimal), spi.LeafSuperset, atLeast, []any{-inf}},
+		{"operand too small for binary64", compareOn("f", spi.FilterEq, num("1e-400"), spi.UnboundDecimal), spi.LeafSuperset, within, []any{stepsFrom(0, -2), stepsFrom(0, 2)}},
+
+		{"text =", compareOn("f", spi.FilterEq, "Berlin", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"Berlin"}},
+		{"text >", compareOn("f", spi.FilterGt, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} > ?", []any{"b"}},
+		{"text >=", compareOn("f", spi.FilterGte, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} >= ?", []any{"b"}},
+		{"text <", compareOn("f", spi.FilterLt, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} < ?", []any{"b"}},
+		{"text <=", compareOn("f", spi.FilterLte, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} <= ?", []any{"b"}},
+		{"text BETWEEN", rangeOn("f", spi.FilterBetween, "a", "c", spi.String), spi.LeafExact, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"a", "c"}},
+		{"text BETWEEN_INCLUSIVE", rangeOn("f", spi.FilterBetweenInclusive, "a", "c", spi.String), spi.LeafExact, "{T} = 'text' AND {J} >= ? AND {J} <= ?", []any{"a", "c"}},
+		{"number on a text field is its text", compareOn("f", spi.FilterEq, num("30"), spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"30"}},
+		{"character =", compareOn("f", spi.FilterEq, "п", spi.Character), spi.LeafExact, "{T} = 'text' AND {J} = ? AND length({J}) = 1", []any{"п"}},
+		{"character <", compareOn("f", spi.FilterLt, "п", spi.Character), spi.LeafExact, "{T} = 'text' AND {J} < ? AND length({J}) = 1", []any{"п"}},
+		{"plain text on a date-or-text field", compareOn("f", spi.FilterLt, "abc", spi.ZonedDateTime, spi.String), spi.LeafExact, "{T} = 'text' AND {J} < ?", []any{"abc"}},
+
+		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
+		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{T} = 'false'", nil},
+		{"quoted boolean", compareOn("f", spi.FilterEq, "true", spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
+		{"a boolean has no order", compareOn("f", spi.FilterGt, true, spi.Boolean), spi.LeafExact, "0", nil},
+
+		{"CONTAINS", compareOn("f", spi.FilterContains, "a%b", spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"a%b"}},
+		{"STARTS_WITH", compareOn("f", spi.FilterStartsWith, "Al", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"Al", "Al"}},
+		{"ENDS_WITH", compareOn("f", spi.FilterEndsWith, ".com", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, -length(?)) = ?", []any{".com", ".com"}},
+		{"CONTAINS a boolean is its text", compareOn("f", spi.FilterContains, true, spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"true"}},
+		{"CONTAINS a number is its text", compareOn("f", spi.FilterContains, num("4.20"), spi.Integer), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"4.20"}},
+		{"STARTS_WITH on a date", compareOn("f", spi.FilterStartsWith, "2024-", spi.LocalDate), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"2024-", "2024-"}},
+		{"CONTAINS nothing", compareOn("f", spi.FilterContains, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
+		{"STARTS_WITH nothing", compareOn("f", spi.FilterStartsWith, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
+		{"ENDS_WITH nothing", compareOn("f", spi.FilterEndsWith, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
+
+		{"number and text", compareOn("f", spi.FilterEq, "42", spi.Integer, spi.String), spi.LeafSuperset,
+			"(" + within + ") OR ({T} = 'text' AND {J} = ?)", []any{stepsFrom(42, -2), stepsFrom(42, 2), "42"}},
+		{"BETWEEN on number and text", rangeOn("f", spi.FilterBetween, "10", "30", spi.Integer, spi.String), spi.LeafSuperset,
+			"(" + within + ") OR ({T} = 'text' AND {J} > ? AND {J} < ?)", []any{stepsFrom(10, -2), stepsFrom(30, 2), "10", "30"}},
+
+		{"nested path", compareOn("a.b", spi.FilterEq, "x", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"x"}},
+		{"digit key", compareOn("obj.0", spi.FilterNotNull, nil), spi.LeafExact, "{J} IS NOT NULL", nil},
+		{"positional path", compareOn("tags[0]", spi.FilterEq, "x", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"x"}},
+		{"positional path, number", compareOn("items[2].n", spi.FilterGt, num("1"), spi.Long), spi.LeafSuperset, atLeast, []any{stepsFrom(1, -2)}},
+
+		{"UUID", compareOn("f", spi.FilterEq, "550e8400-e29b-41d4-a716-446655440000", spi.UUIDType), spi.LeafResidual, "", nil},
+		{"time-based UUID", compareOn("f", spi.FilterEq, "c232ab00-9414-11ec-b3c8-9f6bdeced846", spi.TimeUUIDType), spi.LeafResidual, "", nil},
+		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafResidual, "", nil},
+		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01", spi.ZonedDateTime, spi.String), spi.LeafResidual, "", nil},
+		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafResidual, "", nil},
+
+		{"id", metaOn("id", spi.FilterEq, "x"), spi.LeafExact, "entity_id = ?", []any{"x"}},
+		{"state", metaOn("state", spi.FilterEq, "ACTIVE"), spi.LeafExact, "state = ?", []any{"ACTIVE"}},
+		{"transitionForLatestSave", metaOn("transitionForLatestSave", spi.FilterLte, "x"), spi.LeafExact, "transition <= ?", []any{"x"}},
+		{"transactionId", metaOn("transactionId", spi.FilterGt, "tx-1"), spi.LeafExact, "transaction_id > ?", []any{"tx-1"}},
+		{"state IS_NULL", metaOn("state", spi.FilterIsNull, nil), spi.LeafExact, "state IS NULL", nil},
+		{"state BETWEEN", metaOn("state", spi.FilterBetween, []any{"a", "c"}), spi.LeafExact, "state > ? AND state < ?", []any{"a", "c"}},
+		{"state CONTAINS", metaOn("state", spi.FilterContains, "vail"), spi.LeafExact, "instr(state, ?) > 0", []any{"vail"}},
+		{"state STARTS_WITH", metaOn("state", spi.FilterStartsWith, "av"), spi.LeafExact, "substr(state, 1, length(?)) = ?", []any{"av", "av"}},
+		{"state ENDS_WITH", metaOn("state", spi.FilterEndsWith, "le"), spi.LeafExact, "substr(state, -length(?)) = ?", []any{"le", "le"}},
+		{"state ENDS_WITH nothing", metaOn("state", spi.FilterEndsWith, ""), spi.LeafExact, "1", nil},
+
+		{"creationDate IS_NULL", metaOn("creationDate", spi.FilterIsNull, nil), spi.LeafExact, "created_at IS NULL", nil},
+		{"creationDate NOT_NULL", metaOn("creationDate", spi.FilterNotNull, nil), spi.LeafExact, "created_at IS NOT NULL", nil},
+		{"creationDate =", metaOn("creationDate", spi.FilterEq, "2024-01-01T00:00:00Z"), spi.LeafExact, "created_at >= ? AND created_at < ?", []any{y2024, y2024 + 1000}},
+		{"creationDate >", metaOn("creationDate", spi.FilterGt, "2024-01-01T01:00:00+01:00"), spi.LeafExact, "created_at >= ?", []any{y2024 + 1000}},
+		{"creationDate >=", metaOn("creationDate", spi.FilterGte, "2024-01-01T00:00:00.0009Z"), spi.LeafExact, "created_at >= ?", []any{y2024}},
+		{"creationDate < a day", metaOn("creationDate", spi.FilterLt, "2024-01-01"), spi.LeafExact, "created_at < ?", []any{y2024}},
+		{"lastUpdateTime <=", metaOn("lastUpdateTime", spi.FilterLte, "2024-01-01T00:00:00Z"), spi.LeafExact, "updated_at < ?", []any{y2024 + 1000}},
+		{"creationDate BETWEEN years", metaOn("creationDate", spi.FilterBetween, []any{"2024", "2025"}), spi.LeafExact,
+			"created_at >= ? AND created_at < ?", []any{y2024 + 1000, y2025}},
+		{"lastUpdateTime BETWEEN_INCLUSIVE", metaOn("lastUpdateTime", spi.FilterBetweenInclusive, []any{"2024", "2025"}), spi.LeafExact,
+			"updated_at >= ? AND updated_at < ?", []any{y2024, y2025 + 1000}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planQuery(tc.f)
+			var view spi.LeafView
+			class := spi.LeafClass(-1)
+			if _, err := spi.PlanPushdown(tc.filter, func(l spi.LeafView) spi.LeafClass {
+				view, class = l, classifyLeaf(l)
+				return class
+			}); err != nil {
+				t.Fatalf("PlanPushdown: %v", err)
+			}
+			if class != tc.class {
+				t.Errorf("class = %d, want %d", class, tc.class)
+			}
+			if tc.want == "" {
+				return
+			}
+			got, args, err := leafSQL(view)
 			if err != nil {
-				t.Fatalf("planQuery: %v", err)
+				t.Fatalf("leafSQL: %v", err)
 			}
-			if plan.postFilter != nil {
-				t.Errorf("postFilter should be nil (fast path) for an all-EXACT plan, got %+v", plan.postFilter)
+			want := strings.NewReplacer(
+				"{T}", "json_type(data, '$."+tc.filter.Path+"')",
+				"{J}", "json_extract(data, '$."+tc.filter.Path+"')",
+				"{raw}", "data -> '$."+tc.filter.Path+"'",
+			).Replace(tc.want)
+			if got != want {
+				t.Errorf("SQL:\n  got  %s\n  want %s", got, want)
 			}
-			if plan.where == "" {
-				t.Error("where should narrow even on the fast path")
+			if len(args)+len(tc.args) > 0 && !reflect.DeepEqual(args, tc.args) {
+				t.Errorf("args = %#v, want %#v", args, tc.args)
 			}
 		})
 	}
 }
 
-// TestSoundness_AllExactPlanStillChecksEvaluability guards the exact CRITICAL
-// gap a fast-path-only Prepare call would leave open: only IsNull/NotNull
-// are leafExact, so an AND of two such leaves plans fully pushable and
-// EXACT — postFilter stays nil, and dissect() never installs a residual.
-// Gating spi.Prepare on "postFilter != nil" would let this shape skip
-// evaluability entirely, and IS NULL on a JSON key spi.Prepare cannot
-// resolve (an unrecognized SourceMeta path, here) is TRUE for every row —
-// not the empty page or rejection every other backend gives, but silently
-// selecting everything. planQuery must reject this outright, independent of
-// whether the plan shape ever produces a residual to prepare.
-func TestSoundness_AllExactPlanStillChecksEvaluability(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
-		{Op: spi.FilterIsNull, Path: "name", Source: spi.SourceData},
-		{Op: spi.FilterIsNull, Path: "bogus", Source: spi.SourceMeta},
-	}}
-	_, err := planQuery(f)
-	if err == nil {
-		t.Fatal("planQuery must fail on an unevaluable leaf even when every pushed leaf is EXACT and postFilter would stay nil")
+// TestPlanFor_Groups: the pushed tree renders with every child in parentheses
+// and the arguments in the order of their placeholders, and the plan has a
+// residual exactly when the split leaves one. The split itself is tested in
+// the SPI.
+func TestPlanFor_Groups(t *testing.T) {
+	group := func(op spi.FilterOp, children ...spi.Filter) spi.Filter {
+		return spi.Filter{Op: op, Children: children}
 	}
-	if !errors.Is(err, spi.ErrUnevaluableLeaf) {
-		t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
-	}
-}
+	state := metaOn("state", spi.FilterEq, "S")
+	id := metaOn("id", spi.FilterEq, "x")
+	creation := metaOn("creationDate", spi.FilterBetweenInclusive, []any{"1970-01-01", "1970-01-01"})
+	number := compareOn("n", spi.FilterLt, json.Number("1e400"), spi.Integer)
+	regex := compareOn("name", spi.FilterMatchesRegex, ".*")
 
-// TestSoundness_MixedPresenceAndValue asserts that adding a single non-EXACT
-// leaf (Eq) to a presence check disables the fast path: the whole plan is
-// re-checked against the FULL filter.
-func TestSoundness_MixedPresenceAndValue(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
-		{Op: spi.FilterNotNull, Path: "a", Source: spi.SourceData},
-		{Op: spi.FilterEq, Path: "b", Source: spi.SourceData, Value: "x", Declared: []spi.DataType{spi.String}},
-	}}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterAnd {
-		t.Fatalf("a non-EXACT leaf must force a full-filter re-check, got %+v", plan.postFilter)
-	}
-	if plan.where == "" {
-		t.Error("the EXACT + SOUND-SUPERSET leaves must still narrow the WHERE")
-	}
-}
-
-// TestSoundness_BetweenInclusivePushable asserts BETWEEN_INCLUSIVE is pushable
-// as a SOUND SUPERSET (inclusive SQL BETWEEN) and forces a full-filter re-check.
-func TestSoundness_BetweenInclusivePushable(t *testing.T) {
-	if !isPushable(spi.FilterBetweenInclusive) {
-		t.Fatal("FilterBetweenInclusive must be pushable")
-	}
-	f := spi.Filter{Op: spi.FilterBetweenInclusive, Path: "score", Source: spi.SourceData, Values: []any{float64(10), float64(20)}, Declared: []spi.DataType{spi.Double}}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.score') IS NOT NULL AND json_extract(data, '$.score') BETWEEN ? AND ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s", plan.where, wantWhere)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterBetweenInclusive {
-		t.Errorf("postFilter should be the full BetweenInclusive filter, got %+v", plan.postFilter)
-	}
-}
-
-// TestSoundness_ExclusiveBetweenIsInclusiveSuperset asserts the exclusive kernel
-// FilterBetween pushes an inclusive SQL BETWEEN (a sound superset) and re-checks.
-func TestSoundness_ExclusiveBetweenIsInclusiveSuperset(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterBetween, Path: "score", Source: spi.SourceData, Values: []any{float64(10), float64(20)}, Declared: []spi.DataType{spi.Double}}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	wantWhere := "(json_extract(data, '$.score') IS NOT NULL AND json_extract(data, '$.score') BETWEEN ? AND ?)"
-	if plan.where != wantWhere {
-		t.Errorf("where:\n  got  %s\n  want %s (inclusive SQL BETWEEN is a superset of the exclusive kernel)", plan.where, wantWhere)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterBetween {
-		t.Errorf("postFilter should be the full Between filter so the kernel enforces the open bounds, got %+v", plan.postFilter)
-	}
-}
-
-// TestSoundness_NeNonPushable asserts Ne (temporal or plain) is residual-only.
-func TestSoundness_NeNonPushable(t *testing.T) {
-	if isPushable(spi.FilterNe) {
-		t.Fatal("FilterNe must NOT be pushable")
-	}
-	// A temporal Ne must also be residual-only (isPushable is coercion-blind).
-	f := spi.Filter{Op: spi.FilterNe, Path: "creationDate", Source: spi.SourceMeta, Coercion: spi.CoerceTemporal, Value: "2021-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}}
-	plan, err := planQuery(f)
-	if err != nil {
-		t.Fatalf("planQuery: %v", err)
-	}
-	if plan.where != "" {
-		t.Errorf("temporal Ne must not be pushed, got where %q", plan.where)
-	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterNe {
-		t.Fatalf("postFilter should be the Ne residual, got %+v", plan.postFilter)
-	}
-}
-
-// fuzzMetaPaths is the closed SourceMeta vocabulary (metaFieldColumn) —
-// used by sanitizeFuzzPath to fold an arbitrary fuzzer string into one of
-// these instead of an unrecognized meta path, which planning rejects.
-var fuzzMetaPaths = []string{
-	"id", "state", "creationDate", "lastUpdateTime", "transitionForLatestSave", "transactionId",
-}
-
-// sanitizeFuzzPath maps an arbitrary fuzzer-generated string into a path
-// spi.Prepare can evaluate, so FuzzQueryPlanner's structural assertions run
-// on the large majority of generated inputs instead of bailing via
-// ErrUnevaluableLeaf on a path that is essentially always malformed
-// (SourceData: an arbitrary string almost never satisfies the bare
-// dotted-identifier grammar) or unrecognized (SourceMeta: outside the
-// closed canonical vocabulary above). This trades bracket/wildcard-subscript
-// exploration (raw fuzzing essentially never produces valid bracket syntax
-// anyway) for exploring the AND/OR/dissection/pushdown structure the fuzz
-// target actually targets.
-func sanitizeFuzzPath(raw string, source spi.FieldSource) string {
-	if source == spi.SourceMeta {
-		sum := 0
-		for _, b := range []byte(raw) {
-			sum += int(b)
-		}
-		return fuzzMetaPaths[sum%len(fuzzMetaPaths)]
-	}
-	// SourceData: fold to the bare dotted-identifier grammar (letters,
-	// digits, underscore, hyphen, dot); anything else becomes 'x'. Leading
-	// and consecutive dots are collapsed away, and a trailing dot is
-	// trimmed, so ".."/leading "."/trailing "." (all outside the grammar)
-	// never survive the fold.
-	var b strings.Builder
-	prevDot := true // treat the start as "just after a dot" to drop a leading dot
-	for _, r := range raw {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
-			b.WriteRune(r)
-			prevDot = false
-		case r == '.':
-			if !prevDot {
-				b.WriteRune('.')
-				prevDot = true
-			}
-		default:
-			b.WriteByte('x')
-			prevDot = false
-		}
-	}
-	out := strings.TrimSuffix(b.String(), ".")
-	if out == "" {
-		out = "f"
-	}
-	return out
-}
-
-// FuzzQueryPlanner generates random spi.Filter trees and verifies that
-// planQuery never panics, and that the pushable/residual split is consistent:
-//   - If postFilter is nil, the original filter was fully pushable
-//   - If postFilter is non-nil, it contains only non-pushable ops
-func FuzzQueryPlanner(f *testing.F) {
-	// Seed corpus with representative filter patterns.
-	f.Add(byte(0), byte(0), "city", "Berlin", byte(0))  // eq, data
-	f.Add(byte(1), byte(1), "state", "ACTIVE", byte(0)) // ne, meta
-	f.Add(byte(2), byte(0), "age", "25", byte(1))       // gt, data, with AND wrapper
-	f.Add(byte(12), byte(0), "code", "^[A-Z]", byte(0)) // regex, data
-	f.Add(byte(8), byte(0), "name", "ali", byte(2))     // ieq, data, with OR wrapper
-	f.Add(byte(5), byte(0), "score", "10", byte(1))     // lte, data, AND wrapper
-	f.Add(byte(10), byte(0), "val", "5", byte(3))       // between, data, nested AND(OR(...))
-
-	f.Fuzz(func(t *testing.T, opIdx byte, sourceIdx byte, path string, value string, treeShape byte) {
-		// Map opIdx to a FilterOp. We cover all defined ops.
-		allOps := []spi.FilterOp{
-			spi.FilterEq,             // 0
-			spi.FilterNe,             // 1
-			spi.FilterGt,             // 2
-			spi.FilterLt,             // 3
-			spi.FilterGte,            // 4
-			spi.FilterLte,            // 5
-			spi.FilterContains,       // 6
-			spi.FilterStartsWith,     // 7
-			spi.FilterIEq,            // 8
-			spi.FilterEndsWith,       // 9
-			spi.FilterBetween,        // 10
-			spi.FilterLike,           // 11
-			spi.FilterMatchesRegex,   // 12
-			spi.FilterIsNull,         // 13
-			spi.FilterNotNull,        // 14
-			spi.FilterINe,            // 15
-			spi.FilterIContains,      // 16
-			spi.FilterINotContains,   // 17
-			spi.FilterIStartsWith,    // 18
-			spi.FilterINotStartsWith, // 19
-			spi.FilterIEndsWith,      // 20
-			spi.FilterINotEndsWith,   // 21
-		}
-		op := allOps[int(opIdx)%len(allOps)]
-
-		source := spi.SourceData
-		if sourceIdx%2 == 1 {
-			source = spi.SourceMeta
-		}
-		// Fold the raw fuzzer path into one spi.Prepare can evaluate — see
-		// sanitizeFuzzPath's doc comment.
-		path = sanitizeFuzzPath(path, source)
-
-		// Build a leaf filter. Declared:String so the comparison/range ops
-		// (Eq/Ne/Gt/Lt/Gte/Lte/Between) are evaluable — spi.Prepare now
-		// errors on an operand fitting no declared type, and this fuzz
-		// target exercises planQuery's structural properties, not operand
-		// typing.
-		leaf := spi.Filter{
-			Op:       op,
-			Path:     path,
-			Source:   source,
-			Value:    value,
-			Declared: []spi.DataType{spi.String},
-		}
-		if op == spi.FilterBetween {
-			leaf.Values = []any{value, value + "z"}
-			leaf.Value = nil
-		}
-
-		// Optionally wrap in a tree structure.
-		var filter spi.Filter
-		switch treeShape % 4 {
-		case 0:
-			filter = leaf
-		case 1:
-			// AND with the leaf and a pushable sibling.
-			filter = spi.Filter{
-				Op: spi.FilterAnd,
-				Children: []spi.Filter{
-					leaf,
-					{Op: spi.FilterEq, Path: "x", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-				},
-			}
-		case 2:
-			// OR with the leaf and a pushable sibling.
-			filter = spi.Filter{
-				Op: spi.FilterOr,
-				Children: []spi.Filter{
-					leaf,
-					{Op: spi.FilterEq, Path: "x", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-				},
-			}
-		case 3:
-			// Nested: AND(OR(leaf, eq), gt)
-			filter = spi.Filter{
-				Op: spi.FilterAnd,
-				Children: []spi.Filter{
-					{
-						Op: spi.FilterOr,
-						Children: []spi.Filter{
-							leaf,
-							{Op: spi.FilterEq, Path: "x", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-						},
-					},
-					{Op: spi.FilterGt, Path: "z", Source: spi.SourceData, Value: float64(1), Declared: []spi.DataType{spi.Double}},
-				},
-			}
-		}
-
-		// The core property: planQuery must not panic. A random path/operand
-		// legitimately failing spi.Prepare's evaluability checks (a
-		// SourceMeta path outside the canonical vocabulary, a SourceData
-		// path that fails to parse, ...) is an expected, non-fatal outcome
-		// under the new ErrUnevaluableLeaf contract, not a planner defect —
-		// there is nothing further to assert about a plan that was never
-		// produced. Any other error is still a failure.
-		plan, err := planQuery(filter)
-		if err != nil {
-			if errors.Is(err, spi.ErrUnevaluableLeaf) {
-				return
-			}
-			t.Fatalf("planQuery: %v", err)
-		}
-
-		// Verify consistency: if postFilter is nil, original filter was fully pushable.
-		if plan.postFilter == nil && plan.where == "" {
-			// Empty where + nil postFilter is valid only for empty AND children
-			// (which produces no filter at all). Otherwise, one must be non-empty.
-			if filter.Op != spi.FilterAnd || len(filter.Children) > 0 {
-				// This is OK — the leaf was pushable and produced SQL, or the
-				// tree was fully pushable. Just verify no panic occurred.
-			}
-		}
-
-		// Verify: if where is non-empty, it should not contain raw Go
-		// format verbs (%!...) which would indicate a broken Sprintf.
-		if plan.where != "" {
-			if containsFormatVerb(plan.where) {
-				t.Errorf("WHERE clause contains Go format verb: %q", plan.where)
-			}
-		}
-
-		// Verify: postFilter (if present) should only contain non-pushable ops
-		// at leaf level (or AND/OR wrapping them).
-		if plan.postFilter != nil {
-			verifyResidualOps(t, *plan.postFilter)
-		}
-	})
-}
-
-// containsFormatVerb returns true if the string contains a Go format verb
-// like "%!(EXTRA..." which would indicate a broken fmt.Sprintf call.
-func containsFormatVerb(s string) bool {
-	return strings.Contains(s, "%!(")
-}
-
-// verifyResidualOps checks that a residual filter tree contains only
-// non-pushable leaf ops (or AND/OR branches wrapping them).
-func verifyResidualOps(t *testing.T, f spi.Filter) {
-	t.Helper()
-	switch f.Op {
-	case spi.FilterAnd, spi.FilterOr:
-		for _, child := range f.Children {
-			verifyResidualOps(t, child)
-		}
-	default:
-		if isPushable(f.Op) {
-			// A pushable op in the residual is valid when it was part of an OR
-			// that contained a non-pushable sibling (conservative OR). The OR
-			// becomes fully residual, including its pushable children. This is
-			// by design — we don't split OR children.
-		}
-	}
-}
-
-// TestFieldExpr_RendersSubscript is a CHARACTERIZATION test: SQLite's own
-// JSON path syntax already spells a positional subscript "$.tags[0]", which
-// is exactly what fieldExpr emits once validateJSONPath admits the bracket
-// form — fieldExpr needs no rewrite for SQLite. Do not "fix" this into a
-// hop-by-hop rewrite; the postgres plugin needs that, SQLite does not.
-func TestFieldExpr_RendersSubscript(t *testing.T) {
-	cases := []struct{ path, want string }{
-		{"amount", "json_extract(data, '$.amount')"},
-		{"obj.0", "json_extract(data, '$.obj.0')"},
-		{"tags[0]", "json_extract(data, '$.tags[0]')"},
-		{"items[2].sku", "json_extract(data, '$.items[2].sku')"},
+	cases := []struct {
+		name     string
+		filter   spi.Filter
+		where    string
+		args     []any
+		residual bool
+	}{
+		{"match-all", spi.Filter{}, "", nil, false},
+		{"empty AND", group(spi.FilterAnd), "", nil, false},
+		{"empty OR", group(spi.FilterOr), "", nil, true},
+		{"one leaf", state, "state = ?", []any{"S"}, false},
+		{"AND", group(spi.FilterAnd, state, id), "(state = ?) AND (entity_id = ?)", []any{"S", "x"}, false},
+		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) OR (state = ?)", []any{"x", "S"}, false},
+		{"OR inside AND", group(spi.FilterAnd, group(spi.FilterOr, id, creation), state),
+			"((entity_id = ?) OR (created_at >= ? AND created_at < ?)) AND (state = ?)", []any{"x", int64(0), int64(1000), "S"}, false},
+		{"superset leaf", group(spi.FilterAnd, number, state), "(json_type(data, '$.n') IN ('integer','real')) AND (state = ?)", []any{"S"}, true},
+		{"unpushable leaf beside a pushed one", group(spi.FilterAnd, regex, state), "state = ?", []any{"S"}, true},
+		{"unpushable leaf", regex, "", nil, true},
 	}
 	for _, tc := range cases {
-		got, err := fieldExpr(spi.Filter{Source: spi.SourceData, Path: tc.path})
-		if err != nil || got != tc.want {
-			t.Errorf("fieldExpr(%q) = %q, want %q", tc.path, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planFor(tc.filter)
+			if err != nil {
+				t.Fatalf("planFor: %v", err)
+			}
+			if plan.where != tc.where {
+				t.Errorf("where:\n  got  %s\n  want %s", plan.where, tc.where)
+			}
+			if len(plan.args)+len(tc.args) > 0 && !reflect.DeepEqual(plan.args, tc.args) {
+				t.Errorf("args = %#v, want %#v", plan.args, tc.args)
+			}
+			if (plan.residual != nil) != tc.residual {
+				t.Errorf("residual != nil is %v, want %v", plan.residual != nil, tc.residual)
+			}
+		})
+	}
+}
+
+// A filter the kernel cannot evaluate has no plan, whatever the rest of it
+// would push: a malformed path never reaches SQL text, and a metadata name
+// outside the vocabulary (a storage column's name among them) reads nothing.
+func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
+	refused := map[string]spi.Filter{
+		"one bound of BETWEEN":    {Op: spi.FilterBetween, Source: spi.SourceData, Path: "val", Values: []any{float64(10)}, Declared: []spi.DataType{spi.Double}},
+		"beside a presence test":  {Op: spi.FilterAnd, Children: []spi.Filter{compareOn("name", spi.FilterIsNull, nil), metaOn("bogus", spi.FilterIsNull, nil)}},
+		"operand of no such type": compareOn("n", spi.FilterEq, "abc", spi.Integer),
+	}
+	for _, path := range []string{"", "a[", "a]", "a[-1]", "a[?(@.x)]", "a'b"} {
+		refused["data path "+strconv.Quote(path)] = compareOn(path, spi.FilterIsNull, nil)
+	}
+	for _, name := range []string{"entity_id", "version", "created_at", "updated_at",
+		"model_name", "model_version", "change_type", "transaction_id", "deleted"} {
+		refused["metadata name "+name] = metaOn(name, spi.FilterIsNull, nil)
+		if err := validateOrderSpecs([]spi.OrderSpec{{Source: spi.SourceMeta, Path: name}}); !errors.Is(err, ErrInvalidFilterPath) {
+			t.Errorf("validateOrderSpecs(metadata name %q) = %v, want ErrInvalidFilterPath", name, err)
+		}
+	}
+	for name, f := range refused {
+		t.Run(name, func(t *testing.T) {
+			if plan, err := planFor(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("planFor = %+v, %v; want ErrUnevaluableLeaf", plan, err)
+			}
+		})
+	}
+}
+
+// Search asks SQL for one row over its limit when nothing is re-checked, and
+// for every candidate when something is: a limit on candidates cuts off
+// matches.
+func TestCommittedSearchQuery_LimitOnlyWithoutResidual(t *testing.T) {
+	s := &entityStore{tenantID: "t"}
+	at := time.UnixMicro(1_000_000)
+	for _, tc := range []struct {
+		name   string
+		filter spi.Filter
+		bound  bool
+	}{
+		{"exact plan", compareOn("k", spi.FilterEq, "v", spi.String), true},
+		{"match-all", spi.Filter{}, true},
+		{"superset plan", compareOn("k", spi.FilterEq, json.Number("5"), spi.Integer), false},
+		{"residual plan", compareOn("k", spi.FilterNe, "v", spi.String), false},
+	} {
+		plan, err := planFor(tc.filter)
+		if err != nil {
+			t.Fatalf("%s: planFor: %v", tc.name, err)
+		}
+		for _, pit := range []*time.Time{nil, &at} {
+			_, args, err := s.committedSearchQuery(plan, spi.SearchOptions{ModelName: "M", ModelVersion: "1", Limit: 776, PointInTime: pit})
+			if err != nil {
+				t.Fatalf("%s: committedSearchQuery: %v", tc.name, err)
+			}
+			bound := false
+			for _, a := range args {
+				bound = bound || a == 777
+			}
+			if bound != tc.bound {
+				t.Errorf("%s, at an instant: %v: limit 777 is in the SQL: %v, want %v (args %v)", tc.name, pit != nil, bound, tc.bound, args)
+			}
 		}
 	}
 }
 
-// TestPlanQuery_WildcardIsResidual: a wildcard leaf has no SQL form until a
-// quantifier node exists. Pushing it as a scalar comparison would drop every
-// matching row, and a narrowing WHERE cannot be recovered by the residual
-// re-check, so the wildcard leaf must be installed as a residual instead.
-func TestPlanQuery_WildcardIsResidual(t *testing.T) {
-	plan, err := planQuery(spi.Filter{
-		Op: spi.FilterEq, Path: "tags[*]", Source: spi.SourceData,
-		Value: "A", Declared: []spi.DataType{spi.String},
-	})
+// --- How SQLite reads a number ---------------------------------------------
+
+func openPlannerDB(t *testing.T) *StoreFactory {
+	t.Helper()
+	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "numbers.db"))
 	if err != nil {
-		t.Fatalf("planQuery: %v", err)
+		t.Fatalf("NewStoreFactoryForTest: %v", err)
 	}
-	if plan.where != "" {
-		t.Errorf("wildcard leaf must not narrow; got WHERE %q", plan.where)
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+// stepsBetween is how many binary64 steps lie between a and b.
+func stepsBetween(a, b float64) uint64 {
+	position := func(x float64) int64 {
+		p := int64(math.Float64bits(math.Abs(x)))
+		if x < 0 {
+			return -p
+		}
+		return p // 0 and -0 are one value
 	}
-	if plan.postFilter == nil {
-		t.Error("wildcard leaf must be installed as a residual")
+	d := position(a) - position(b)
+	if d < 0 {
+		d = -d
+	}
+	return uint64(d)
+}
+
+// spellings are ways to write the value of the JSON number lit: as it is, as a
+// whole number with an exponent, in scientific notation, with a leading zero,
+// and with zeros behind the last digit.
+func spellings(t *testing.T, lit string) []string {
+	t.Helper()
+	d, err := spi.ParseDecimal(lit)
+	if err != nil {
+		t.Fatalf("ParseDecimal(%q): %v", lit, err)
+	}
+	sign, digits, exp := "", d.Unscaled().String(), -int64(d.Scale())
+	if digits[0] == '-' {
+		sign, digits = "-", digits[1:]
+	}
+	e := func(n int64) string { return "e" + strconv.FormatInt(n, 10) }
+	if digits == "0" { // a JSON number has no second leading zero
+		return []string{lit, "0.000", "0e5", "-0.0E-5"}
+	}
+	n := int64(len(digits))
+	return []string{
+		lit,
+		sign + digits + e(exp),
+		sign + digits + "0000" + e(exp-4),
+		sign + digits + ".0" + strings.ToUpper(e(exp)),
+		sign + digits[:1] + "." + digits[1:] + "0" + e(exp+n-1),
+		sign + "0." + digits + e(exp+n),
+		sign + "0.000" + digits + e(exp+n+3),
 	}
 }
 
-// TestPathHasWildcard_ParseFailureIsTreatedAsWildcard pins pathHasWildcard's
-// default on a path spi.ParseFilterPath cannot parse. f.Path reaching this
-// function has already passed validateFilterPaths, so this is unreachable in
-// practice with a well-formed caller — but the DEFAULT direction still
-// matters, for exactly the reason TestPlanQuery_WildcardIsResidual states:
-// treating an unparseable path as "definitely not a wildcard" would let
-// isLeafPushable push it down as a scalar comparison, which for an ACTUAL
-// wildcard drops every matching row with no way for the residual re-check to
-// recover them. Returning true (fail closed: "might be a wildcard, don't
-// push") is the safe default, matching
-// .claude/rules/correctness-over-availability.md.
-func TestPathHasWildcard_ParseFailureIsTreatedAsWildcard(t *testing.T) {
-	for _, p := range []string{"a[", "a]", "a[-1]", "a[?(@.x)]"} {
-		if !pathHasWildcard(p) {
-			t.Errorf("pathHasWildcard(%q): want true (fail-closed, not pushable) on a path that fails to parse", p)
+// halfwayLiteral is a decimal of 15 to 40 significant digits at or beside the
+// midpoint of two neighbouring binary64 values, where a conversion that drops
+// digits rounds to the wrong one.
+func halfwayLiteral(rng *rand.Rand) string {
+	var x float64
+	if rng.IntN(2) == 0 {
+		x = math.Float64frombits(rng.Uint64N(math.Float64bits(math.MaxFloat64)))
+	} else { // the magnitudes of ordinary data
+		x = math.Ldexp(1+rng.Float64(), rng.IntN(160)-60)
+	}
+	mid := new(big.Float).SetPrec(2200).SetFloat64(x)
+	mid.Add(mid, new(big.Float).SetFloat64(math.Nextafter(x, math.Inf(1))))
+	mid.Mul(mid, big.NewFloat(0.5))
+	digits, exp, _ := strings.Cut(mid.Text('e', 14+rng.IntN(26)), "e")
+	last := digits[len(digits)-1]
+	switch rng.IntN(3) {
+	case 0:
+		last = max(last, '1') - 1
+	case 1:
+		last = min(last, '8') + 1
+	}
+	digits = digits[:len(digits)-1] + string(last)
+	power, _ := strconv.Atoi(exp)
+	sign := []string{"", "-"}[rng.IntN(2)]
+	if rng.IntN(2) == 0 { // a whole number with an exponent
+		return sign + digits[:1] + digits[2:] + "e" + strconv.Itoa(power-len(digits)+2)
+	}
+	return sign + digits + "e" + strconv.Itoa(power)
+}
+
+// TestNumericMargin holds SQLite to what the margin around a numeric operand
+// relies on: a stored literal of up to 1000 characters converts to a value
+// less than numericMarginSteps away from Go's correctly rounded one. A driver
+// whose conversion is worse loses rows and fails here.
+func TestNumericMargin(t *testing.T) {
+	f := openPlannerDB(t)
+	stmt, err := f.db.Prepare(`SELECT CAST(json_extract(jsonb(?), '$') AS REAL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+
+	checked, off, furthest := 0, 0, uint64(0)
+	check := func(lit string) {
+		if len(lit) > longLiteralLength {
+			return
+		}
+		var got float64
+		if err := stmt.QueryRow(lit).Scan(&got); err != nil {
+			t.Fatalf("SQLite does not read %q: %v", lit, err)
+		}
+		want, _ := strconv.ParseFloat(lit, 64)
+		d := stepsBetween(got, want)
+		checked++
+		if d > 0 {
+			off++
+		}
+		furthest = max(furthest, d)
+		if d >= numericMarginSteps {
+			t.Errorf("SQLite reads %s as %v, %d steps from %v", lit, got, d, want)
 		}
 	}
+	for _, lit := range spitest.PushdownStoredNumbers() {
+		if len(lit) > longLiteralLength {
+			continue
+		}
+		for _, s := range spellings(t, lit) {
+			check(s)
+		}
+	}
+	// As long as the margin has to cover: digits, zeros before them, and an
+	// exponent that cancels either.
+	digits := strings.Repeat("167296634425856245799", 47)
+	zeros := strings.Repeat("0", 900)
+	for _, lit := range []string{
+		digits, "0." + digits, digits + "e-980", digits[:300], digits[:309], "0." + digits + "e300",
+		"0." + zeros + digits[:40] + "e900", "0." + zeros + digits[:40] + "e1200", "0." + zeros + "1e99999", "0." + zeros + "1e100000",
+		digits[:40] + zeros + "e-900", digits[:40] + zeros + "e-1230", "1" + zeros + "e-99999", "1" + zeros + "e-100000",
+	} {
+		check(lit)
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 100_000 {
+		check(halfwayLiteral(rng))
+	}
+	t.Logf("%d literals, %d converted to another value than Go's, at most %d steps away", checked, off, furthest)
 }
 
-// TestPlanQuery_PositionalIsPushed: a positional subscript is a sound,
-// pushable leaf and renders SQLite's own bracket-index spelling.
-func TestPlanQuery_PositionalIsPushed(t *testing.T) {
-	plan, err := planQuery(spi.Filter{
-		Op: spi.FilterEq, Path: "tags[0]", Source: spi.SourceData,
-		Value: "A", Declared: []spi.DataType{spi.String},
-	})
+// An operand beyond binary64 has an infinite bound. The driver binds it as a
+// REAL that compares with the stored numbers, and never as NULL, which
+// compares with nothing.
+func TestNumericBounds_InfinityBindsAsANumber(t *testing.T) {
+	f := openPlannerDB(t)
+	above, err := spi.ParseDecimal("1e2000000000")
 	if err != nil {
-		t.Fatalf("planQuery: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(plan.where, "'$.tags[0]'") {
-		t.Errorf("positional leaf must push its dialect index; got WHERE %q", plan.where)
-	}
-}
-
-// TestSoundness_NotNeverPushed pins that spi.FilterNot is residual-only:
-// isPushable's switch has no FilterNot case, so dissect's default arm
-// (via isLeafPushable) routes any NOT node straight to the residual, and no
-// "not" ever appears in the WHERE fragment.
-//
-// This is deliberate today by construction rather than by a written
-// soundness rule: the rule one would otherwise author — push a NOT only over
-// an exactly-translatable child — would authorize almost nothing, since only
-// IS_NULL/NOT_NULL are EXACT (see allPushedExact). Negating an approximate
-// (sound-superset) child turns a superset into a subset and silently drops
-// rows a narrowing WHERE never returns — the opposite of sound. This test
-// guards against a future isPushable edit making NOT pushable without that
-// rule being written first: adding spi.FilterNot to isPushable's switch
-// makes this test fail (verified during development; not asserted here).
-func TestSoundness_NotNeverPushed(t *testing.T) {
-	f := spi.Filter{Op: spi.FilterNot, Children: []spi.Filter{
-		{Op: spi.FilterEq, Path: "status", Source: spi.SourceData, Value: "CLOSED", Declared: []spi.DataType{spi.String}},
-	}}
-	plan, err := planQuery(f)
+	below, err := spi.ParseDecimal("-1e400")
 	if err != nil {
-		t.Fatalf("planQuery: %v", err)
+		t.Fatal(err)
 	}
-	if plan.where != "" {
-		t.Errorf("NOT must never be pushed to SQL, got WHERE %q", plan.where)
+	_, hi := numericBounds(above)
+	lo, _ := numericBounds(below)
+	if !math.IsInf(hi, 1) || !math.IsInf(lo, -1) {
+		t.Fatalf("bounds = %v and %v, want +Inf and -Inf", lo, hi)
 	}
-	if plan.postFilter == nil || plan.postFilter.Op != spi.FilterNot {
-		t.Fatalf("postFilter should be the full NOT filter (residual-only), got %+v", plan.postFilter)
+	for _, stored := range []string{"5", "-5", "9223372036854775807", "1e308", "-1e308", "1e400", "-1e400"} {
+		var loType, hiType string
+		var within bool
+		if err := f.db.QueryRow(
+			`SELECT typeof(?1), typeof(?2), CAST(json_extract(jsonb(?3), '$') AS REAL) BETWEEN ?1 AND ?2`, lo, hi, stored,
+		).Scan(&loType, &hiType, &within); err != nil {
+			t.Fatal(err)
+		}
+		if loType != "real" || hiType != "real" || !within {
+			t.Errorf("%s between -Inf (%s) and +Inf (%s) is %v, want true between two reals", stored, loType, hiType, within)
+		}
 	}
 }

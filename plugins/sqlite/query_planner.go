@@ -1,696 +1,307 @@
 package sqlite
 
 import (
-	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// sqlPlan holds the result of translating a spi.Filter into SQL.
-// where + args represent the pushable portion as a SQL WHERE fragment.
-// postFilter is the residual filter that must be evaluated in Go.
+// sqlPlan is a spi.Filter split into SQL and a Go re-check.
 //
-// SQL-pushdown soundness contract: the pushed SQL WHERE is a best-effort
-// NARROWING — the kernel (spi.Prepare/PreparedFilter.Match, re-run over the
-// candidates the SQL returns) is authoritative. The invariant is that the
-// pushed SQL returns a SUPERSET of the kernel's matches (it never misses
-// one). A leaf is EXACT when its SQL matches the kernel bit-for-bit (only
-// IsNull/NotNull — see leafExact); every other pushed leaf is at best a
-// SOUND SUPERSET (SQLite storage-class / text comparison can over-select
-// relative to the precise bignum/temporal kernel, so the kernel must
-// re-check). The SQL LIMIT/OFFSET/GROUP-BY fast path (gated on postFilter ==
-// nil) is allowed ONLY when the whole plan is exact.
+// where selects every row the filter matches, and may select more; it is ""
+// when there is nothing to narrow by. residual is the whole filter, to be
+// matched on every row where selects. It is nil exactly when where alone
+// decides the filter, and only then may a caller skip the re-check, push a row
+// limit, or aggregate in SQL. A nil residual is not a zero spi.PreparedFilter,
+// which matches everything: giving one to a plan that needs none would leave
+// every answer right and lose the limit and the native GROUP BY.
 type sqlPlan struct {
-	where      string
-	args       []any
-	postFilter *spi.Filter
-	// preparedPostFilter is postFilter compiled for per-row evaluation. It is
-	// non-nil EXACTLY when postFilter is non-nil.
-	//
-	// postFilter itself stays a *spi.Filter and stays the field the planner's
-	// own predicates read, because its NIL-NESS is what gates LIMIT pushdown and
-	// native GROUP BY. A zero spi.PreparedFilter means match-all, not absent, so
-	// replacing the field outright — or pairing a value with a bool — would put
-	// that invariant back in play at every consumer. Row loops read this field;
-	// planner decisions read postFilter.
-	preparedPostFilter *spi.PreparedFilter
+	where    string
+	args     []any
+	residual *spi.PreparedFilter
 }
 
-// leafExact reports whether a pushed leaf's SQL matches the kernel bit-for-bit.
-// Only presence checks (IsNull/NotNull) are exact: SQL IS NULL / IS NOT NULL is
-// identical to the kernel's absent/null semantics. Every other pushable op is at
-// best a SOUND SUPERSET (see leafToSQL), so its candidates must be re-checked by
-// the kernel. Mirrors postgres's leafExact exactly.
-func leafExact(op spi.FilterOp) bool {
-	return op == spi.FilterIsNull || op == spi.FilterNotNull
-}
-
-// allPushedExact walks a pushed filter subtree (as produced by dissect) and
-// reports whether every leaf in it is leafExact. AND/OR branches recurse.
-// Used by planQuery to decide whether the SQL is provably exact (fast path) or
-// must trigger a full kernel re-check.
-func allPushedExact(f spi.Filter) bool {
-	switch f.Op {
-	case spi.FilterAnd, spi.FilterOr:
-		// An empty group is never EXACT: exactness is a claim about leaves and
-		// an empty group has none — its identity semantics (empty AND = true,
-		// empty OR = false) are the kernel's to apply. Unreachable by
-		// construction (dissect never pushes an empty group); fails safe.
-		if len(f.Children) == 0 {
-			return false
-		}
-		for _, c := range f.Children {
-			if !allPushedExact(c) {
-				return false
-			}
-		}
-		return true
-	default:
-		return leafExact(f.Op)
-	}
-}
-
-// planFor is the entry point every search path plans through. It adds the
-// match-all guard planQuery cannot make on its own: a zero-value spi.Filter
-// means "match all", but planQuery treats the empty Op as a non-pushable leaf
-// and would install the zero filter as its own residual. That residual matches
-// everything, so results stay correct while LIMIT pushdown and native GROUP BY
-// are silently lost. Mirrors the guard in the postgres plugin.
+// planFor splits filter with the split every backend shares (spi.PlanPushdown)
+// and renders its pushed part. Every read that takes a filter plans through
+// it. The zero Filter matches everything and gives the zero plan.
 //
-// The error return is spi.Prepare's: a leaf the kernel genuinely cannot
-// evaluate (a comparison or range operand fitting no declared type, a
-// pattern that will not compile, ...) makes the whole filter unplannable, wrapping
-// spi.ErrUnevaluableLeaf. Callers propagate it rather than degrading to a
-// plan that matches nothing.
+// A filter the kernel cannot evaluate is refused with the kernel's error
+// (spi.ErrUnevaluableLeaf), whatever the rest of it would push.
 func planFor(filter spi.Filter) (sqlPlan, error) {
-	if filter.Op == "" {
-		return sqlPlan{}, nil
-	}
-	return planQuery(filter)
-}
-
-// planQuery translates a spi.Filter tree into a SQL WHERE clause and an
-// optional residual filter for post-processing in Go.
-//
-// Dissection strategy:
-//   - Greedy AND: extract pushable children into SQL, collect non-pushable as residual
-//   - Conservative OR: only push down if ALL children are pushable, otherwise entire OR is residual
-//   - Leaf nodes: pushable ops produce SQL fragments; non-pushable become residual
-//
-// Soundness gate: unless the plan is fully EXACT — no residual AND every pushed
-// leaf satisfies leafExact — the FULL original filter is installed as postFilter
-// so the kernel re-checks every candidate the narrowing SQL returns. This also
-// disables the SQL LIMIT/OFFSET/GROUP-BY fast path (gated on postFilter == nil).
-//
-// Callers go through planFor, not here: planQuery has no match-all guard.
-//
-// The error return propagates spi.Prepare's — see planFor's doc comment.
-// Evaluability is checked UNCONDITIONALLY, on the whole input filter, before
-// dissection ever runs — never as a by-product of preparing the residual.
-// Only IsNull/NotNull are leafExact, so a filter built entirely from those
-// (e.g. a single bogus-path IsNull leaf, or an AND/OR of two IsNull/NotNull
-// leaves where one addresses a path spi.Prepare cannot resolve) plans fully
-// pushable and EXACT: postFilter stays nil and no residual is ever prepared.
-// Gating the spi.Prepare call on "postFilter != nil" would let that shape
-// skip the check entirely and push SQL that means something else — IS NULL
-// on a JSON key that never exists is true for EVERY row, so an unevaluable
-// filter would silently select everything (fail-open), while the memory
-// backend correctly rejects the same filter — a three-backend divergence
-// this project treats as a defect. Preparing the full filter up front closes
-// that gap for every plan shape, and its result is reused below instead of
-// preparing the same full filter a second time when it also becomes the
-// residual.
-func planQuery(filter spi.Filter) (sqlPlan, error) {
-	preparedFull, err := spi.Prepare(filter)
+	push, err := spi.PlanPushdown(filter, classifyLeaf)
 	if err != nil {
 		return sqlPlan{}, err
 	}
-
-	pushed, residual := dissect(filter)
-	plan := sqlPlan{postFilter: residual}
-	if pushed != nil {
-		plan.where, plan.args, err = toSQL(*pushed)
-		if err != nil {
+	plan := sqlPlan{residual: push.Residual}
+	if push.Pushed != nil {
+		if plan.where, plan.args, err = nodeSQL(*push.Pushed); err != nil {
 			return sqlPlan{}, err
 		}
-	}
-	// If the plan is not provably exact (there is a residual, or any pushed leaf
-	// is only a SOUND SUPERSET), the narrowing SQL may over-select, so the kernel
-	// must re-check every candidate against the FULL original filter.
-	if residual != nil || (pushed != nil && !allPushedExact(*pushed)) {
-		full := filter
-		plan.postFilter = &full
-		plan.preparedPostFilter = &preparedFull
 	}
 	return plan, nil
 }
 
-// dissect splits a filter tree into a pushable portion and a residual portion.
-func dissect(f spi.Filter) (pushed *spi.Filter, residual *spi.Filter) {
-	switch f.Op {
-	case spi.FilterAnd:
-		return dissectAnd(f)
-	case spi.FilterOr:
-		return dissectOr(f)
-	default:
-		if isLeafPushable(f) {
-			return &f, nil
-		}
-		return nil, &f
-	}
-}
-
-// dissectAnd implements greedy AND dissection: push pushable children to SQL,
-// collect non-pushable children as residual.
-func dissectAnd(f spi.Filter) (*spi.Filter, *spi.Filter) {
-	var pushedChildren, residualChildren []spi.Filter
-	for _, child := range f.Children {
-		p, r := dissect(child)
-		if p != nil {
-			pushedChildren = append(pushedChildren, *p)
-		}
-		if r != nil {
-			residualChildren = append(residualChildren, *r)
-		}
-	}
-
-	var pushed, residual *spi.Filter
-
-	switch len(pushedChildren) {
-	case 0:
-		// nothing to push
-	case 1:
-		pushed = &pushedChildren[0]
-	default:
-		pushed = &spi.Filter{Op: spi.FilterAnd, Children: pushedChildren}
-	}
-
-	switch len(residualChildren) {
-	case 0:
-		// no residual
-	case 1:
-		residual = &residualChildren[0]
-	default:
-		residual = &spi.Filter{Op: spi.FilterAnd, Children: residualChildren}
-	}
-
-	return pushed, residual
-}
-
-// dissectOr implements conservative OR dissection: only push if ALL children
-// are fully pushable, otherwise the entire OR is residual.
-func dissectOr(f spi.Filter) (*spi.Filter, *spi.Filter) {
-	// An explicit empty OR is the OR identity (false, matches nothing) — a
-	// shape toSQL cannot express: joining zero fragments yields no predicate
-	// at all (i.e. TRUE, matches everything). Route it to the residual so the
-	// kernel applies the identity. Note the asymmetry with the empty AND,
-	// whose identity (true) IS what dissectAnd's (nil, nil) means.
-	if len(f.Children) == 0 {
-		return nil, &f
-	}
-	for _, child := range f.Children {
-		if !isFullyPushable(child) {
-			return nil, &f
-		}
-	}
-	return &f, nil
-}
-
-// isFullyPushable returns true if the entire filter subtree can be pushed to SQL.
-func isFullyPushable(f spi.Filter) bool {
-	switch f.Op {
-	case spi.FilterAnd, spi.FilterOr:
-		// Empty groups are identity shapes (empty AND = true, empty OR =
-		// false) that toSQL cannot express — joinChildren over zero children
-		// emits "" standalone and a malformed "()" nested. Never pushable;
-		// the enclosing OR goes residual and the kernel applies the identity.
-		if len(f.Children) == 0 {
-			return false
-		}
-		for _, c := range f.Children {
-			if !isFullyPushable(c) {
-				return false
-			}
-		}
-		return true
-	default:
-		return isLeafPushable(f)
-	}
-}
-
-// isPushable returns true if a leaf operation can be translated to SQL as a
-// sound superset of the kernel (see the sqlPlan soundness contract).
+// classifyLeaf says how well SQL answers a leaf.
 //
-// Ne is deliberately NOT pushable: SQL "!=" UNDER-selects under storage-class /
-// text collision (a value != operand precisely but SQLite-equal is a kernel
-// match the SQL "!=" wrongly excludes), and "!=" rarely narrows anyway — so Ne
-// is residual-only (kernel-evaluated). BetweenInclusive IS pushable: SQL BETWEEN
-// is inclusive [lo,hi], a sound superset of the inclusive kernel between.
-//
-// Like is deliberately NOT pushable (as of this commit), but the ORIGINAL reason
-// no longer holds and is recorded here so it is not repeated: the kernel used to
-// translate LIKE into a regex, whose grammar SQL LIKE could not be aligned to.
-// The kernel now matches LIKE as a glob whose grammar IS SQL's — see
-// cyoda-go-spi like_pattern.go and the FilterLike godoc, which names
-// `LIKE ... ESCAPE '\'` as the reference. What still blocks a pushdown is
-// collation, not grammar: SQLite's LIKE is ASCII-case-INsensitive by default
-// while the kernel is case-sensitive (an over-select, so sound, but only if
-// the residual re-check is kept), and postgres's LIKE is case-sensitive but
-// differs on non-ASCII folding. Enabling it needs its own soundness argument
-// per backend; until one exists Like stays residual-only so the kernel
-// evaluates it correctly. leafToSQL's LIKE branch is kept
-// below (unreachable via isPushable, like Ne) for mirror totality with
-// postgres.
-//
-// IMPORTANT: this OP-LEVEL set MUST match postgres's isPushable exactly.
-// Adding or removing an op here without doing the same in postgres breaks the
-// op-level parity invariant relied on by the cross-backend tests in
-// e2e/parity/. The LEAF-LEVEL pushability decision (isLeafPushable) may
-// diverge from postgres deliberately — see its doc comment.
-func isPushable(op spi.FilterOp) bool {
-	switch op {
-	case spi.FilterEq, spi.FilterGt, spi.FilterLt,
-		spi.FilterGte, spi.FilterLte, spi.FilterContains,
-		spi.FilterStartsWith, spi.FilterEndsWith,
-		spi.FilterIsNull, spi.FilterNotNull,
-		spi.FilterBetween, spi.FilterBetweenInclusive:
-		return true
+//   - A leaf that has to parse the stored text (a date, a UUID) is left to the
+//     kernel: several spellings denote one value, and a comparison over the
+//     text misses some of them.
+//   - A leaf that tests numbers selects too many rows: the operand has a
+//     margin (numericMarginSteps), and which numbers the declared type admits
+//     is the re-check's to decide.
+//   - Every other leaf is exact. Text compares in byte order on both sides.
+func classifyLeaf(l spi.LeafView) spi.LeafClass {
+	switch {
+	case l.ParsesStoredText():
+		return spi.LeafResidual
+	case len(l.Numeric) > 0 || l.NumericRange != nil:
+		return spi.LeafSuperset
 	}
-	return false
+	return spi.LeafExact
 }
 
-// isComparisonOp reports whether op is a scalar comparison whose SQL bind is
-// sensitive to the stored value's storage class (Eq/Ne/Gt/Lt/Gte/Lte/Between).
-// String ops (Contains/StartsWith/EndsWith) and presence checks
-// (IsNull/NotNull) are NOT comparisons in this sense and are unaffected by the
-// type-family routing.
-func isComparisonOp(op spi.FilterOp) bool {
-	switch op {
-	case spi.FilterEq, spi.FilterNe, spi.FilterGt, spi.FilterLt,
-		spi.FilterGte, spi.FilterLte, spi.FilterBetween, spi.FilterBetweenInclusive:
-		return true
+// nodeSQL renders a pushed tree: a group's children in parentheses, joined
+// with its operator, and the arguments in the order of their placeholders.
+func nodeSQL(n spi.PushNode) (string, []any, error) {
+	if n.Leaf != nil {
+		return leafSQL(*n.Leaf)
 	}
-	return false
-}
-
-// isLeafPushable is the LEAF-LEVEL pushability decision: it layers a
-// type-family check on top of the op-level isPushable. A comparison leaf
-// (isComparisonOp) whose DECLARED type set is polymorphic (len > 1) is NOT
-// pushable on sqlite: json_extract preserves each stored scalar's native
-// storage class and SQLite never equates different classes (30 = '30' is
-// false), so no single-storage-class-bound SQL predicate can be a SUPERSET of
-// every kernel branch. Such leaves are routed to the residual, where the
-// kernel (spi.Prepare/PreparedFilter.Match) evaluates all branches correctly.
-//
-// This is NOT a guard against a monomorphic leaf spanning SQLite storage
-// classes on its own: a single-Declared `[DOUBLE]` leaf routinely holds both
-// INTEGER-class (30) and REAL-class (30.5) stored scalars, and pushing that
-// is fine — SQLite compares INTEGER and REAL numerically (both convert to
-// REAL for the comparison), the same total order the kernel's float64
-// compare gives. The real danger the gate guards against is TEXT landing in
-// the same predicate as a numeric comparison: SQLite's storage-class
-// ordering (NULL < INTEGER/REAL < TEXT < BLOB) would then override the
-// kernel's type-directed compare and silently diverge from it. That never
-// happens within a single Declared type — the JSON-kind admission rule keeps
-// a value that would classify as STRING out of any field declared numeric,
-// and vice versa — so `len(f.Declared) > 1` (more than one JSON kind
-// observed for the field) is exactly the condition where a TEXT/numeric mix
-// becomes possible, which is what this check catches.
-//
-// DELIBERATE MIRROR DIVERGENCE from postgres: postgres's `->>` extraction
-// stringifies every stored scalar to text, so a single text bind IS already a
-// sound superset across storage classes there — postgres keeps pushing these
-// leaves. The mirror contract requires identical RESULTS (the kernel is
-// authoritative on both backends), NOT identical pushed WHERE clauses; the
-// spec explicitly permits sqlite to push FEWER leaves. Presence checks
-// (IsNull/NotNull) are type-family-independent and stay pushable. Temporal
-// leaves (Coercion == CoerceTemporal) compare as a single normalized epoch-ms
-// integer regardless of declared subtype, so the polymorphic rule does not
-// apply to them either.
-func isLeafPushable(f spi.Filter) bool {
-	if !isPushable(f.Op) {
-		return false
-	}
-	if pathHasWildcard(f.Path) {
-		return false
-	}
-	if f.Coercion == spi.CoerceTemporal {
-		// Meta temporal fields store a single full instant (a µs-integer here /
-		// an offset-bearing RFC3339 string on postgres) that the epoch-ms push
-		// (temporalLeafToSQL) compares soundly. DATA temporal fields store bare
-		// ISO-subtype strings whose comparison needs the kernel's temporal-
-		// subtype resolution — an imprecise-floor op mutation (e.g. `>=
-		// 2024-09-09` on a Year field becomes `> 2024`) that a flat epoch-ms
-		// compare cannot reproduce as a sound superset. Route data temporal
-		// COMPARISONS to the residual, where the kernel
-		// (spi.Prepare/PreparedFilter.Match) is authoritative; presence checks
-		// (IsNull/NotNull) are coercion-independent and stay pushable.
-		if f.Source == spi.SourceData && isComparisonOp(f.Op) {
-			return false
-		}
-		return true
-	}
-	if isComparisonOp(f.Op) && len(f.Declared) > 1 {
-		return false
-	}
-	return true
-}
-
-// pathHasWildcard reports whether path contains a "[*]" array subscript
-// anywhere along its hops. There is no SQL form for a wildcard leaf until a
-// quantifier node exists — pushing it as a scalar comparison would silently
-// drop every matching row, and a narrowing WHERE cannot be recovered by the
-// residual re-check. Detected structurally via spi.ParseFilterPath and
-// PathSub.Wildcard, never by matching the literal "[*]" substring: the parse
-// is the one place that knows what is a subscript versus what merely looks
-// like one.
-//
-// f.Path reaching isLeafPushable has already passed validateFilterPaths at
-// the Search()/GroupedAggregate() boundary, so a parse error here is not
-// expected in practice. But the default direction still matters: treating
-// an unparseable path as "definitely not a wildcard" would let
-// isLeafPushable push it down as a scalar comparison, which for an ACTUAL
-// wildcard drops every matching row with no way for the residual re-check
-// to recover them (the exact hazard this function's own doc above
-// describes). true — "might be a wildcard, don't push" — is the fail-closed
-// default, matching .claude/rules/correctness-over-availability.md.
-func pathHasWildcard(path string) bool {
-	hops, err := spi.ParseFilterPath(path)
-	if err != nil {
-		return true
-	}
-	for _, hop := range hops {
-		for _, sub := range hop.Subs {
-			if sub.Wildcard {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// comparisonBind returns the operand-binding form for a NON-temporal
-// comparison leaf, directed by the STORAGE CLASS json_extract yields for the
-// leaf's DECLARED type family rather than by the operand's own Go/JSON kind,
-// so the pushed SQL is a sound superset of the kernel on SQLite (where
-// json_extract preserves each stored scalar's native storage class):
-//   - monomorphic TEXT-storage-class declared (String/Character/UUID/…, see
-//     isTextStorageClass) -> TEXT bind (the normalized text form of the
-//     operand), so a json.Number operand text-compares against the text-stored
-//     scalar a text field yields (json_extract('"30"') is TEXT '30').
-//   - everything else (numeric, Boolean, empty/unstamped) -> bindArg (native):
-//     an integral json.Number becomes int64 / a fractional one float64,
-//     matching the INTEGER/REAL json_extract yields for a numeric field; a Go
-//     bool binds to the INTEGER 1/0 that json_extract yields for a JSON
-//     boolean (json_extract('true') is 1, NOT the text 'true' — so a Boolean
-//     field must NOT text-bind). This is the existing large-int/float-precision
-//     path, unchanged.
-//
-// Polymorphic leaves (len(Declared) > 1) never reach here — isLeafPushable
-// routes them to the residual.
-func comparisonBind(f spi.Filter, v any) any {
-	if len(f.Declared) == 1 && isTextStorageClass(f.Declared[0]) {
-		return operandText(v)
-	}
-	return bindArg(v)
-}
-
-// isTextStorageClass reports whether json_extract yields a SQLite TEXT storage
-// class for a stored value of declared type dt. These are the JSON-string-
-// serialized families: a text bind is needed so a numeric-looking operand
-// (json.Number) does not miss the text-stored scalar. Numeric types yield
-// INTEGER/REAL and Boolean yields INTEGER 1/0 — neither is text, so both keep
-// the native bindArg path.
-func isTextStorageClass(dt spi.DataType) bool {
-	switch dt {
-	case spi.String, spi.Character, spi.UUIDType, spi.TimeUUIDType, spi.ByteArray:
-		return true
-	}
-	return false
-}
-
-// operandText normalizes an operand to its text form for a TEXT bind, mirroring
-// the SPI's operandString for the kinds a search operand can take (json.Number
-// keeps its exact lexical form; a bool becomes "true"/"false"; nil becomes the
-// empty string). A json.Number is a string-kind type, so fmt.Sprint yields its
-// literal digits.
-func operandText(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case bool:
-		if x {
-			return "true"
-		}
-		return "false"
-	default:
-		return fmt.Sprint(x)
-	}
-}
-
-// toSQL recursively converts a (fully pushable) filter tree to a SQL WHERE
-// fragment and bound arguments. The tree must contain no empty groups —
-// joining zero fragments renders "" standalone and a malformed "()" nested;
-// dissect guarantees none reach here (empty groups are identity shapes the
-// kernel owns).
-//
-// The error is a meta field with no column (metaColumnFor): it fails the plan
-// rather than falling back to some other reading of the field.
-func toSQL(f spi.Filter) (string, []any, error) {
-	switch f.Op {
-	case spi.FilterAnd:
-		return joinChildren(f.Children, " AND ")
-	case spi.FilterOr:
-		return joinChildren(f.Children, " OR ")
-	default:
-		return leafToSQL(f)
-	}
-}
-
-// joinChildren produces a parenthesized, joined SQL fragment for each child.
-func joinChildren(children []spi.Filter, sep string) (string, []any, error) {
-	parts := make([]string, 0, len(children))
-	var allArgs []any
-	for _, c := range children {
-		sql, args, err := toSQL(c)
+	parts := make([]string, len(n.Children))
+	var args []any
+	for i, c := range n.Children {
+		sql, childArgs, err := nodeSQL(c)
 		if err != nil {
 			return "", nil, err
 		}
-		parts = append(parts, "("+sql+")")
-		allArgs = append(allArgs, args...)
+		parts[i] = sql
+		args = append(args, childArgs...)
 	}
-	return strings.Join(parts, sep), allArgs, nil
+	if n.Op == spi.FilterOr {
+		return joinConditions(parts, " OR "), args, nil
+	}
+	return joinConditions(parts, " AND "), args, nil
 }
 
-// fieldExpr returns the SQL expression for a filter field's value.
-//
-// A SourceMeta path names a metadata field, which is a column
-// (metaFieldColumn, shared with orderByFieldExpr in searcher.go). A meta name
-// with no column is an error: it has no other reading, and the data column
-// holds the entity's data, not its metadata.
-//
-// A SourceData path uses json_extract on the data BLOB column.
-//
-// Safety invariant: f.Path is interpolated into a JSON-path literal and
-// therefore MUST have been validated by validateFilterPaths at the
-// Search() boundary (see path_validation.go). Adding a new caller that
-// bypasses Search() re-introduces SQL injection — call validateJSONPath
-// or validateFilterPaths before invoking this function.
-func fieldExpr(f spi.Filter) (string, error) {
-	if f.Source == spi.SourceMeta {
-		return metaColumnFor(f.Path)
+// joinConditions joins conditions with sep, each in parentheses when there are
+// several.
+func joinConditions(parts []string, sep string) string {
+	if len(parts) == 1 {
+		return parts[0]
 	}
-	return fmt.Sprintf("json_extract(data, '$.%s')", f.Path), nil
+	return "(" + strings.Join(parts, ")"+sep+"(") + ")"
 }
 
-// bindArg normalizes an operand for binding as a `?` placeholder. The SPI's
-// predicate parser decodes numeric search operands as json.Number (a
-// string-kind type, via json.Decoder.UseNumber) to preserve precision
-// losslessly. database/sql has no driver.Valuer for json.Number, so it
-// binds one raw as TEXT — flipping SQLite's storage-class comparison from
-// numeric to lexicographic and diverging from the memory/SPI kernel, which
-// compares the underlying numeric value regardless of Go kind. Converting
-// to a native numeric Go value here restores INTEGER/REAL affinity. Integral
-// values convert to int64 (matching how the engine stores whole-number JSON
-// fields); fractional values convert to float64. Non-json.Number operands
-// pass through unchanged — this only ever changes json.Number binding.
-func bindArg(v any) any {
-	n, ok := v.(json.Number)
-	if !ok {
-		return v
-	}
-	if i, err := n.Int64(); err == nil {
-		return i
-	}
-	f, err := n.Float64()
-	if err != nil {
-		// Unreachable in practice: the SPI parser only ever produces a
-		// json.Number from a syntactically valid JSON number literal, so
-		// neither Int64() nor Float64() can fail on it. Fail closed rather
-		// than bind a malformed value: this leaf never matches.
-		return nil
-	}
-	return f
-}
-
-// leafToSQL translates a single leaf filter node to SQL with NULL/3VL handling.
+// leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
+// kernel's own reading of the operand and never from the operand as it was
+// sent. A stored value is tested only against the conditions of its own JSON
+// kind, so each condition carries a test of the kind and they are joined with
+// OR; a leaf with no condition matches no row.
 //
-// NULL/3VL rules:
-//   - is_null/not_null: presence checks, handled first — see below.
-//   - eq/gt/lt/gte/lte/between: wrap with IS NOT NULL guard so missing fields
-//     don't silently evaluate to NULL (which WHERE would filter out, diverging
-//     from Go semantics where missing != value is true)
-//   - ne: wrap with IS NULL OR so missing fields match (Go treats missing != value as true)
-//   - String ops (contains, starts_with, ends_with): use instr/substr, not LIKE
-//   - like: uses LIKE with ESCAPE '\' and value preprocessing
-func leafToSQL(f spi.Filter) (string, []any, error) {
-	col, err := fieldExpr(f)
+// A metadata leaf is declared as spi.ConditionToFilter declares it: String on
+// a text column, ZonedDateTime on an instant column.
+//
+// The error is a metadata field with no column: it fails the plan rather than
+// falling back to some other reading of the field.
+//
+// Safety invariant: l.Path is interpolated into a JSON-path literal, so it has
+// to satisfy the filter-path grammar, which admits no character that could end
+// the literal. spi.PlanPushdown refuses any other path, and
+// validateFilterPaths does at the Search() boundary (path_validation.go).
+func leafSQL(l spi.LeafView) (string, []any, error) {
+	field, err := storedFieldOf(l)
 	if err != nil {
 		return "", nil, err
 	}
-	// Presence checks (IS_NULL/NOT_NULL) are coercion-independent: a raw
-	// null-check on the field expression is correct regardless of f.Coercion, so
-	// they are handled here BEFORE the CoerceTemporal routing below —
-	// mirroring spi.evalLeafFilter's ordering. Routing these into
-	// temporalLeafToSQL would divide a NULL by 1000 (still NULL, harmless)
-	// but then fall through sqlOpForTemporal's op switch, which has no
-	// case for IsNull/NotNull and previously silently dropped the
-	// predicate (sqlite: emitted "1=1"; postgres: emitted "col = 0").
-	switch f.Op {
-	case spi.FilterIsNull:
-		return fmt.Sprintf("%s IS NULL", col), nil, nil
-	case spi.FilterNotNull:
-		return fmt.Sprintf("%s IS NOT NULL", col), nil, nil
+	var parts []string
+	var args []any
+	add := func(sql string, a []any) {
+		parts = append(parts, sql)
+		args = append(args, a...)
 	}
-	if f.Coercion == spi.CoerceTemporal {
-		sql, args := temporalLeafToSQL(f, col)
-		return sql, args, nil
-	}
-	switch f.Op {
-	case spi.FilterEq:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s = ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterNe:
-		return fmt.Sprintf("(%s IS NULL OR %s != ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterGt:
-		// SOUND SUPERSET: strict ">" would UNDER-select — a stored value a
-		// sub-ULP beyond the operand collides to the same REAL, so ">" wrongly
-		// excludes a kernel match. Relax to ">=" (float rounding is monotonic);
-		// the kernel re-check removes the boundary false-positives.
-		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterLt:
-		// SOUND SUPERSET: strict "<" relaxed to "<=" for the same reason.
-		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterGte:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s >= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterLte:
-		return fmt.Sprintf("(%s IS NOT NULL AND %s <= ?)", col, col), []any{comparisonBind(f, f.Value)}, nil
-	case spi.FilterContains:
-		return fmt.Sprintf("instr(%s, ?) > 0", col), []any{f.Value}, nil
-	case spi.FilterStartsWith:
-		return fmt.Sprintf("substr(%s, 1, length(?)) = ?", col), []any{f.Value, f.Value}, nil
-	case spi.FilterEndsWith:
-		return fmt.Sprintf("substr(%s, -length(?)) = ?", col), []any{f.Value, f.Value}, nil
-	case spi.FilterLike:
-		return fmt.Sprintf("%s LIKE ? ESCAPE '\\'", col), []any{escapeLike(fmt.Sprint(f.Value))}, nil
-	case spi.FilterBetween, spi.FilterBetweenInclusive:
-		// SOUND SUPERSET: SQL BETWEEN is inclusive [lo,hi]. For the inclusive
-		// kernel between that is exact-on-value; for the exclusive kernel between
-		// (FilterBetween) the inclusive SQL is a strict superset (kernel re-check
-		// enforces the open bounds).
-		//
-		// f.Values holds exactly two scalar bounds: this function only runs on
-		// the pushed half planQuery's dissect produces, and planQuery calls
-		// spi.Prepare on the WHOLE filter first, which refuses a range leaf
-		// whose Values is not such a pair (spi.ValidateOperand).
-		return fmt.Sprintf("(%s IS NOT NULL AND %s BETWEEN ? AND ?)", col, col),
-			[]any{comparisonBind(f, f.Values[0]), comparisonBind(f, f.Values[1])}, nil
-	}
-	// Unreachable: leafToSQL only ever receives a genuine leaf (dissect never
-	// pushes a branch op into it). FilterNot is the first branch op whose
-	// accidental arrival here would have been silently absorbed as this
-	// match-all default instead of failing loudly — AND/OR never risked it,
-	// since a group either stayed fully residual or was flattened per-child
-	// before reaching this function.
-	return "1=1", nil, nil
-}
-
-// temporalLeafToSQL translates a CoerceTemporal leaf (spi.Filter.Coercion ==
-// spi.CoerceTemporal) into SQL. Presence checks (IsNull/NotNull) never reach
-// this function — leafToSQL handles them first, coercion-independent. Only
-// meta leaves reach it (isLeafPushable routes data temporal comparisons to
-// the residual), and the meta instant columns (created_at, updated_at) store
-// microsecond integers, so the field expression is divided by 1000 (µs->ms floor) — mirroring
-// orderByFieldExpr's OrderTemporal handling exactly, so filter and ORDER BY
-// compare the same representation.
-//
-// Operands are parsed to int64 epoch-ms Go-side via spi.ParseTemporalMillis
-// and bound as ordinary ? args (never string-formatted into the SQL text);
-// upstream validation guarantees operands here are valid offset-bearing
-// RFC3339 instants — a parse failure degrades to ms=0, defensive only.
-//
-// NULL/3VL rules mirror the non-temporal leaf shapes: BETWEEN/Eq/Gt/Lt/Gte/Lte
-// require the column IS NOT NULL (a NULL/unparseable stored value never
-// matches a positive comparison); NE uses IS NULL OR != so a NULL/unparseable
-// stored value vacuously satisfies "not equal" (matching CompareTemporal's
-// vacuous-true-for-NE rule).
-func temporalLeafToSQL(f spi.Filter, field string) (string, []any) {
-	// SQLite integer division truncates toward zero; postgres' floor()
-	// (used by cyoda_epoch_millis in the postgres plugin) truncates toward
-	// -inf. The two floors coincide for non-negative operands, which holds
-	// here because the engine only ever stores post-1970 (non-negative µs)
-	// timestamps — so the cross-backend µs->ms floor is consistent in
-	// practice despite the differing primitive semantics.
-	col := "(" + field + " / 1000)"
-	switch f.Op {
-	case spi.FilterBetween, spi.FilterBetweenInclusive:
-		// f.Values holds exactly two scalar bounds, as in leafToSQL's arm.
-		lo, _ := spi.ParseTemporalMillis(fmt.Sprint(f.Values[0]))
-		hi, _ := spi.ParseTemporalMillis(fmt.Sprint(f.Values[1]))
-		return fmt.Sprintf("(%s IS NOT NULL AND %s BETWEEN ? AND ?)", col, col), []any{lo, hi}
-	case spi.FilterNe:
-		ms, _ := spi.ParseTemporalMillis(fmt.Sprint(f.Value))
-		return fmt.Sprintf("(%s IS NULL OR %s != ?)", col, col), []any{ms}
-	default:
-		sqlOp := sqlOpForTemporal(f.Op)
-		if sqlOp == "" {
-			return "1=1", nil
+	switch l.Kind {
+	case spi.LeafUnary:
+		if l.Op == spi.FilterIsNull {
+			add(field.value+" IS NULL", nil)
+		} else {
+			add(field.value+" IS NOT NULL", nil)
 		}
-		ms, _ := spi.ParseTemporalMillis(fmt.Sprint(f.Value))
-		return fmt.Sprintf("(%s IS NOT NULL AND %s %s ?)", col, col, sqlOp), []any{ms}
+
+	case spi.LeafStringOp:
+		add(field.contains(l.Op, l.Operand))
+
+	case spi.LeafCompare:
+		for _, c := range l.Numeric {
+			add(field.number(c))
+		}
+		for _, c := range l.Temporal {
+			add(field.instant(c.Op, c.Millis))
+		}
+		for _, c := range l.Others {
+			switch v := c.Value.(type) {
+			case string:
+				add(field.text(field.value+compareSQL[l.Op]), []any{v})
+			case rune:
+				add(field.text(field.value+compareSQL[l.Op]+" AND length("+field.value+") = 1"), []any{string(v)})
+			case bool:
+				if l.Op == spi.FilterEq { // booleans have no order
+					add(fmt.Sprintf("%s = '%t'", field.kind, v), nil)
+				}
+			}
+		}
+
+	case spi.LeafBetween:
+		lower, upper := spi.FilterGt, spi.FilterLt
+		if l.Op == spi.FilterBetweenInclusive {
+			lower, upper = spi.FilterGte, spi.FilterLte
+		}
+		if r := l.NumericRange; r != nil {
+			lo, _ := numericBounds(r.Lo)
+			_, hi := numericBounds(r.Hi)
+			add(field.numberWithin(" BETWEEN ? AND ?"), []any{lo, hi})
+		}
+		for _, r := range l.TemporalRanges {
+			from, start := field.instant(lower, r.LoMillis)
+			to, end := field.instant(upper, r.HiMillis)
+			add(from+" AND "+to, append(start, end...))
+		}
+		if r := l.StringRange; r != nil {
+			add(field.text(field.value+compareSQL[lower]+" AND "+field.value+compareSQL[upper]), []any{r.Lo, r.Hi})
+		}
 	}
+	if len(parts) == 0 {
+		return "0", nil, nil
+	}
+	return joinConditions(parts, " OR "), args, nil
 }
 
-// sqlOpForTemporal maps a comparison FilterOp to its SQL operator for
-// temporal leaves. Returns "" for ops that don't reach here: Between/Ne are
-// handled separately by temporalLeafToSQL, and IsNull/NotNull are handled
-// earlier still, in leafToSQL, before CoerceTemporal routing even applies
-// (a presence check is coercion-independent — see leafToSQL's doc comment).
-func sqlOpForTemporal(op spi.FilterOp) string {
+// compareSQL is the comparison with a placeholder, per operator.
+var compareSQL = map[spi.FilterOp]string{
+	spi.FilterEq: " = ?", spi.FilterGt: " > ?", spi.FilterGte: " >= ?", spi.FilterLt: " < ?", spi.FilterLte: " <= ?",
+}
+
+// storedField is the SQL of the value a leaf addresses.
+type storedField struct {
+	value string // the value
+	kind  string // its JSON type, NULL when absent; "" for a metadata column, whose type is fixed
+	raw   string // a data field's JSON text, a number as it was written
+}
+
+func storedFieldOf(l spi.LeafView) (storedField, error) {
+	if l.Source == spi.SourceMeta {
+		col, err := metaColumnFor(l.Path)
+		return storedField{value: col}, err
+	}
+	return storedField{
+		value: fmt.Sprintf("json_extract(data, '$.%s')", l.Path),
+		kind:  fmt.Sprintf("json_type(data, '$.%s')", l.Path),
+		raw:   fmt.Sprintf("data -> '$.%s'", l.Path),
+	}, nil
+}
+
+// text restricts cond to stored text. The columns of the text metadata fields
+// hold nothing else and are never NULL, so there cond stands alone.
+func (f storedField) text(cond string) string {
+	if f.kind == "" {
+		return cond
+	}
+	return f.kind + " = 'text' AND " + cond
+}
+
+// contains renders CONTAINS, STARTS_WITH and ENDS_WITH, which test stored text
+// only. Every text contains, starts with and ends with the empty operand.
+func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
+	switch {
+	case operand == "" && f.kind == "":
+		return "1", nil
+	case operand == "":
+		return f.kind + " = 'text'", nil
+	case op == spi.FilterContains:
+		return f.text("instr(" + f.value + ", ?) > 0"), []any{operand}
+	case op == spi.FilterStartsWith:
+		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
+	}
+	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
+}
+
+// instant renders a comparison of an instant column with a millisecond. The
+// column holds microseconds and the kernel compares whole milliseconds, so the
+// millisecond m is the half-open range [1000*m, 1000*(m+1)) of the column,
+// which is compared as it is stored.
+func (f storedField) instant(op spi.FilterOp, m int64) (string, []any) {
+	start, next := 1000*m, 1000*(m+1)
 	switch op {
-	case spi.FilterEq:
-		return "="
-	case spi.FilterGt:
-		// SOUND SUPERSET: relaxed from strict ">" to ">=" (the kernel does
-		// temporal-subtype resolution the SQL doesn't, so the strict form can
-		// UNDER-select; the full-filter kernel re-check enforces strictness).
-		return ">="
 	case spi.FilterLt:
-		return "<="
-	case spi.FilterGte:
-		return ">="
+		return f.value + " < ?", []any{start}
 	case spi.FilterLte:
-		return "<="
+		return f.value + " < ?", []any{next}
+	case spi.FilterGt:
+		return f.value + " >= ?", []any{next}
+	case spi.FilterGte:
+		return f.value + " >= ?", []any{start}
 	}
-	return ""
+	return f.value + " >= ? AND " + f.value + " < ?", []any{start, next}
 }
 
-// escapeLike escapes LIKE wildcards (%, _, \) in a user-provided value
-// so they are treated as literal characters with ESCAPE '\'.
-func escapeLike(s string) string {
-	s = strings.ReplaceAll(s, "\\", "\\\\")
-	s = strings.ReplaceAll(s, "%", "\\%")
-	s = strings.ReplaceAll(s, "_", "\\_")
-	return s
+// number renders one numeric condition as a range that no number the kernel
+// matches falls out of.
+func (f storedField) number(c spi.NumericSubCondition) (string, []any) {
+	if c.NotNull {
+		return f.kind + " IN ('integer','real')", nil
+	}
+	lo, hi := numericBounds(c.Value)
+	switch c.Op {
+	case spi.FilterGt, spi.FilterGte:
+		return f.numberWithin(" >= ?"), []any{lo}
+	case spi.FilterLt, spi.FilterLte:
+		return f.numberWithin(" <= ?"), []any{hi}
+	}
+	return f.numberWithin(" BETWEEN ? AND ?"), []any{lo, hi}
+}
+
+// numberWithin restricts the field to numbers that satisfy bounds as binary64,
+// or that are too long for SQLite's conversion to be relied on
+// (longLiteralLength). The stored number is cast because SQLite compares an
+// INTEGER with a REAL exactly: as REAL on both sides, every stored number is
+// rounded once, which is what numericMarginSteps is derived for.
+func (f storedField) numberWithin(bounds string) string {
+	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s OR length(%s) > %d)",
+		f.kind, f.value, bounds, f.raw, longLiteralLength)
+}
+
+// numericMarginSteps is how many binary64 steps a numeric bound lies outside
+// the operand.
+//
+// The operand is converted by Go, correctly rounded, and the stored number by
+// SQLite, whose conversion is not: sqlite3AtoF (SQLite 3.54.1, translated in
+// github.com/ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032) keeps the
+// first 19 or 20 significant digits and drops the rest toward zero, a relative
+// error below 5.5e-19. That is far below half a step, so the result is at most
+// one step away from the correctly rounded one. Rounding is monotonic: a
+// stored number at or above the operand converts to at least the operand's
+// binary64 value minus that one step, and the same holds below. The second
+// step is reserve. TestNumericMargin checks the distance on the embedded
+// SQLite.
+const numericMarginSteps = 2
+
+// longLiteralLength is the length in characters up to which a stored number's
+// conversion is relied on. sqlite3AtoF reads a written exponent of 100,000 or
+// more as 10,000, so a literal with 100,000 zeros behind the point and an
+// exponent that cancels them reads as 0. A shorter literal cannot cancel such
+// an exponent: its value is beyond binary64 either way.
+const longLiteralLength = 1000
+
+// numericBounds are the binary64 values numericMarginSteps below and above v.
+// For a v beyond binary64 range they are infinite, or the outermost finite
+// values next to it, and never NaN, which would bind as NULL.
+func numericBounds(v spi.Decimal) (lo, hi float64) {
+	// The only error is a value out of range, which comes with ±Inf.
+	x, _ := strconv.ParseFloat(v.ExponentString(), 64)
+	lo, hi = x, x
+	for range numericMarginSteps {
+		lo, hi = math.Nextafter(lo, math.Inf(-1)), math.Nextafter(hi, math.Inf(1))
+	}
+	return lo, hi
 }

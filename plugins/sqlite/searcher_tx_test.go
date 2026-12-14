@@ -426,8 +426,7 @@ func TestSearchTx_TrackingReadFalse_RecordsNothing(t *testing.T) {
 // SQL candidate set. It cannot — the residual re-checks the FULL original
 // filter, so a full scan returns the same two rows as a narrowed one. Rows
 // examined was observable only through the scan budget, which is gone. The
-// narrowing is pinned at the planner instead, by
-// TestPlanFor_MixedFilterPushesTheEqLeaf (plan_for_test.go).
+// narrowing is pinned at the planner instead, by TestPlanFor_Groups.
 func TestSearchTx_MixedFilterOverLargeModel(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "tx_broad_residual.db")

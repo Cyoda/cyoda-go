@@ -25,7 +25,7 @@ var ErrInvalidFilterPath = fmt.Errorf("%w", spi.ErrInvalidFilterPath)
 // This rejects every character that could terminate the surrounding
 // single-quoted SQL literal or otherwise inject SQL — notably ', ", \, ;,
 // /, whitespace, and control bytes — which is also why the grammar is the
-// injection guard for fieldExpr's interpolation, not just a syntax check.
+// injection guard for leafSQL's interpolation, not just a syntax check.
 //
 // Hyphens are safe inside single-quoted SQLite JSON-path literals: SQL
 // comments ('--') and other hyphen sequences only have special meaning
