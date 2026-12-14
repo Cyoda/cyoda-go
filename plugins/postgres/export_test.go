@@ -422,3 +422,6 @@ func testInstant(pit bool) *time.Time {
 	t := time.Unix(0, 0)
 	return &t
 }
+
+// AdmissionSQLForTest exposes admissionSQL to the external postgres_test package.
+var AdmissionSQLForTest = admissionSQL

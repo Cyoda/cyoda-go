@@ -906,3 +906,38 @@ func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, "_", "\\_")
 	return s
 }
+
+// admissionSQL renders, as a SQL boolean, whether the numeric value expr is
+// admitted by the declared numeric type t. The rule and every bound come from
+// spi.NumericAdmissionOf; no bound is written here. A type with no numeric
+// admission is never admitted.
+//
+// expr is interpolated into the SQL text, once per test, and must be a SQL
+// expression of type numeric that the caller built from a validated path
+// (for example cyoda_jsonb_numeric over a path expression the planner has
+// already checked). Nothing taken from a request may reach expr except through
+// such a path expression. For a type with a test, a NULL expr yields NULL, which
+// a WHERE clause treats as not admitted; UNBOUND_DECIMAL renders TRUE, so the
+// caller excludes a NULL value itself.
+func admissionSQL(expr string, t spi.DataType) string {
+	a, ok := spi.NumericAdmissionOf(t)
+	if !ok {
+		return "FALSE"
+	}
+	var tests []string
+	if a.Whole {
+		tests = append(tests, "("+expr+") = trunc("+expr+")")
+	}
+	if a.Bounded {
+		tests = append(tests, "("+expr+") BETWEEN '"+a.Min.ExponentString()+"'::numeric AND '"+a.Max.ExponentString()+"'::numeric")
+	}
+	if a.MaxDigits > 0 {
+		tests = append(tests,
+			"scale(trim_scale("+expr+")) <= "+strconv.Itoa(a.MaxScale),
+			"cyoda_numeric_digits("+expr+") <= "+strconv.Itoa(a.MaxDigits))
+	}
+	if len(tests) == 0 {
+		return "TRUE"
+	}
+	return "(" + strings.Join(tests, " AND ") + ")"
+}

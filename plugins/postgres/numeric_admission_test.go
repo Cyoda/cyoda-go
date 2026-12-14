@@ -1,0 +1,248 @@
+package postgres_test
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go-spi/spitest"
+
+	"github.com/cyoda/cyoda-go/plugins/postgres"
+)
+
+var numericTypes = []spi.DataType{
+	spi.Integer, spi.Long, spi.BigInteger, spi.UnboundInteger,
+	spi.Double, spi.BigDecimal, spi.UnboundDecimal,
+}
+
+// migratedPool returns a pool on a fresh database with every migration applied.
+func migratedPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := newCTPool(t, freshCTDatabase(t), 4, nil)
+	if err := postgres.Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return pool
+}
+
+// neighbours returns d and the decimals one unit of its last stored digit
+// below and above it, and one unit of the units digit when d is a whole
+// number written with an exponent.
+func neighbours(t *testing.T, d spi.Decimal) []string {
+	t.Helper()
+	s := d.ExponentString()
+	mant, exp, hasExp := strings.Cut(s, "e")
+	m, ok := new(big.Int).SetString(mant, 10)
+	if !ok {
+		t.Fatalf("bad mantissa in %q", s)
+	}
+	out := []string{s}
+	suffix := ""
+	if hasExp {
+		suffix = "e" + exp
+	}
+	for _, delta := range []int64{-1, 1} {
+		out = append(out, new(big.Int).Add(m, big.NewInt(delta)).String()+suffix)
+	}
+	if hasExp {
+		var e int
+		fmt.Sscanf(exp, "%d", &e)
+		if e > 0 && e < 400 {
+			whole := new(big.Int).Mul(m, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(e)), nil))
+			for _, delta := range []int64{-1, 1} {
+				out = append(out, new(big.Int).Add(whole, big.NewInt(delta)).String())
+			}
+		}
+	}
+	return out
+}
+
+func randomDecimal(r *rand.Rand) string {
+	digits := 1 + r.Intn(40)
+	var b strings.Builder
+	if r.Intn(2) == 0 {
+		b.WriteByte('-')
+	}
+	b.WriteByte(byte('1' + r.Intn(9)))
+	for i := 1; i < digits; i++ {
+		b.WriteByte(byte('0' + r.Intn(10)))
+	}
+	if r.Intn(3) == 0 { // trailing zeros
+		b.WriteString(strings.Repeat("0", r.Intn(6)))
+	}
+	switch r.Intn(3) {
+	case 0:
+		fmt.Fprintf(&b, "e%d", r.Intn(700)-350)
+	case 1:
+		fmt.Fprintf(&b, "e-%d", r.Intn(60))
+	}
+	return b.String()
+}
+
+func TestAdmissionSQL_MatchesKernel(t *testing.T) {
+	pool := migratedPool(t)
+
+	values := append([]string{}, spitest.PushdownStoredNumbers()...)
+	for _, typ := range numericTypes {
+		a, _ := spi.NumericAdmissionOf(typ)
+		if !a.Bounded {
+			continue
+		}
+		for _, d := range []spi.Decimal{a.Min, a.Max} {
+			values = append(values, neighbours(t, d)...)
+		}
+	}
+	r := rand.New(rand.NewSource(442))
+	for i := 0; i < 20000; i++ {
+		values = append(values, randomDecimal(r))
+	}
+
+	const batch = 2000
+	for _, typ := range numericTypes {
+		sqlText := fmt.Sprintf(
+			"SELECT ord, %s FROM unnest($1::text[]) WITH ORDINALITY AS u(v, ord) ORDER BY ord",
+			postgres.AdmissionSQLForTest("cyoda_jsonb_numeric(u.v::jsonb)", typ))
+		for from := 0; from < len(values); from += batch {
+			to := min(from+batch, len(values))
+			rows, err := pool.Query(context.Background(), sqlText, values[from:to])
+			if err != nil {
+				t.Fatalf("%s: batch %d: %v", typ, from, err)
+			}
+			for rows.Next() {
+				var ord int64
+				var got *bool
+				if err := rows.Scan(&ord, &got); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
+				raw := values[from+int(ord)-1]
+				dec, err := spi.ParseDecimal(raw)
+				if err != nil {
+					t.Fatalf("parse %q: %v", raw, err)
+				}
+				want := spi.AdmitsNumeric(typ, dec)
+				if got == nil || *got != want {
+					t.Errorf("%s admits %q: SQL %s, kernel %v", typ, raw, boolText(got), want)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s: batch %d: %v", typ, from, err)
+			}
+		}
+	}
+}
+
+func TestJSONBNumeric(t *testing.T) {
+	pool := migratedPool(t)
+	rows := []struct {
+		name string
+		doc  string // a document; the field is "a"
+		want *string
+	}{
+		{"number", `{"a": 42.50}`, ptr("42.50")},
+		{"numeric-looking string", `{"a": "42"}`, nil},
+		{"boolean", `{"a": true}`, nil},
+		{"json null", `{"a": null}`, nil},
+		{"object", `{"a": {"b": 1}}`, nil},
+		{"array", `{"a": [1]}`, nil},
+		{"missing key", `{"b": 1}`, nil},
+		{"huge exponent", `{"a": 1e5000}`, ptr("1" + strings.Repeat("0", 5000))},
+	}
+	for _, c := range rows {
+		var got *string
+		if err := pool.QueryRow(context.Background(),
+			`SELECT cyoda_jsonb_numeric($1::jsonb -> 'a')::text`, c.doc).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, deref(got), deref(c.want))
+		}
+	}
+	var got *string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT cyoda_jsonb_numeric(NULL::jsonb)::text`).Scan(&got); err != nil || got != nil {
+		t.Errorf("SQL NULL: got %v, err %v; want NULL", deref(got), err)
+	}
+}
+
+func TestNumericDigits(t *testing.T) {
+	pool := migratedPool(t)
+	for in, want := range map[string]int{
+		"0": 1, "0.000": 1, "1": 1, "-1": 1, "100": 1, "1.50": 2, "0.00120": 2,
+		"123456789012345": 15, "1234567890123456": 16, "-1e20": 1,
+	} {
+		var got int
+		if err := pool.QueryRow(context.Background(),
+			`SELECT cyoda_numeric_digits($1::numeric)`, in).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("digits(%s) = %d, want %d", in, got, want)
+		}
+	}
+	var got *int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT cyoda_numeric_digits(NULL::numeric)`).Scan(&got); err != nil || got != nil {
+		t.Errorf("digits(NULL): got %v, err %v; want NULL", got, err)
+	}
+}
+
+// The helpers must be IMMUTABLE and PARALLEL SAFE so that an expression index
+// can use them, and must leave migrate-down clean.
+func TestNumericHelpers_DeclarationAndDown(t *testing.T) {
+	pool := migratedPool(t)
+	check := func(wantPresent bool) {
+		t.Helper()
+		for _, fn := range []string{"cyoda_jsonb_numeric", "cyoda_numeric_digits"} {
+			var vol, par string
+			err := pool.QueryRow(context.Background(),
+				`SELECT provolatile::text, proparallel::text FROM pg_proc WHERE proname = $1`, fn).Scan(&vol, &par)
+			if !wantPresent {
+				if err == nil {
+					t.Errorf("%s still exists after down", fn)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", fn, err)
+			}
+			if vol != "i" || par != "s" {
+				t.Errorf("%s: volatility %q parallel %q, want i and s", fn, vol, par)
+			}
+		}
+	}
+	check(true)
+	if _, err := pool.Exec(context.Background(),
+		`CREATE TABLE ix_probe (doc jsonb); CREATE INDEX ix_probe_n ON ix_probe (cyoda_jsonb_numeric(doc->'a'))`); err != nil {
+		t.Fatalf("expression index: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), `DROP TABLE ix_probe`); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.MigrateToVersionForTest(pool, 19); err != nil {
+		t.Fatalf("migrate down to 19: %v", err)
+	}
+	check(false)
+}
+
+func ptr(s string) *string { return &s }
+
+func deref(s *string) string {
+	if s == nil {
+		return "NULL"
+	}
+	return *s
+}
+
+func boolText(b *bool) string {
+	if b == nil {
+		return "NULL"
+	}
+	return fmt.Sprint(*b)
+}
