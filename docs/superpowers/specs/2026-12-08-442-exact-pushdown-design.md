@@ -607,6 +607,8 @@ current planners for the defect's own reason before the fix:
 | `ENDS_WITH ""` matches nothing | SQLite |
 | quoted number compared as text (`EQUALS "42.0"`, `GREATER_THAN "42"`) | PostgreSQL, SQLite |
 | quoted boolean compared as text (`EQUALS "true"`) | SQLite |
+| unquoted boolean operand of a string op (`CONTAINS true`) bound as a boolean | SQLite |
+| unquoted number with an ordering op on a text field (`> 0`) compared as a number | PostgreSQL |
 | another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
 
 - unit: a planner test asserts the SQL and bound arguments of that leaf;

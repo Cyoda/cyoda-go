@@ -219,6 +219,8 @@ Named cases, each with its expected ids (these are the regression tests of spec 
 | `QuotedBoolean` | `true`, `false` | `[BOOLEAN]`: `v = "true"` → `true` |
 | `QuotedNumberOnMixedField` | `42`, `42.0`, `"42"`, `100` | `[INTEGER, STRING]`: `v = "42"` → the first three; `v = "42.0"` → the two numbers; `v > "42"` → `100` |
 | `CoarseTemporalMeta` | any | `creationDate < "2099-01-01"`; BETWEEN `"2001"`, `"2099"` |
+| `BooleanOperandOfStringOp` | texts with and without `true` | `[STRING] v CONTAINS / STARTS_WITH / ENDS_WITH true` |
+| `NumberOperandOnTextField` | texts; a number and a text | `[STRING] v > 0`, BETWEEN unquoted numbers; `[INTEGER, STRING] v > 0` |
 | `EndsWithEmpty` | `"abc"`, `""`, `5` | `[STRING] v ENDS_WITH ""` |
 | `UUIDSpelling` | `"550E8400-E29B-41D4-A716-446655440000"` | `[UUID] v = 550e8400-e29b-41d4-a716-446655440000` |
 | `BigDecimalMinimum` | `-170141183460469231731.687303715884105728` | `[BIG_DECIMAL]` `=` itself; `< 1e400` |
@@ -348,6 +350,7 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 | `SearchLargeAndLongNumbers` — the LONG, 20-digit and BIG_DECIMAL-minimum cases | 4, 5 |
 | `SearchQuotedNumber` — on an integer field `= "42"`, `= "42.0"`, `> "42"`, BETWEEN `"9"`, `"101"`; on a boolean field `= "true"`: the same ids as the unquoted form | quoted number |
 | `SearchQuotedNumberOnMixedField` — the corpus case over HTTP | quoted on `[INTEGER, STRING]` |
+| `SearchUnquotedOperandOnTextField` — on a text field `CONTAINS true`, `> 0`, BETWEEN unquoted numbers: the same ids as the quoted form | unquoted operand on text |
 | `SearchCoarseDateOnMeta` — `creationDate < "2099-01-01"`, BETWEEN years | coarse temporal |
 | `SearchEndsWithEmpty` | `ENDS_WITH ""` |
 | `SearchLimitOnNumericCondition` — limit = matches: 200; matches − 1: `400 SEARCH_RESULT_LIMIT` | exact plan |
@@ -355,8 +358,8 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 
 **`internal/e2e` (PostgreSQL):** `TestSearch_NumberBeyondFloat64`, `TestSearch_OperandBeyondStorableNumber`, `TestSearch_CoarseDateOnMeta`, `TestSearch_NumericCondition_BoundedOrFail`, `TestGroupedStats_NumericCondition`, and `TestQuotedNumber_SameOnEverySurface` (direct search, async search, grouped statistics, conditional delete, workflow criterion: `GREATER_THAN "42"` selects what `GREATER_THAN 42` selects). gRPC: waived — the same service call, no envelope change (spec §10).
 
-- [ ] **Step 1: Write them.** These land after the fix, so prove each can fail: run the parity scenarios on a checkout of the release base (`git worktree` at 0ef63554 with the new scenario file copied in): SQLite fails every scenario except `SearchQuotedNumberOnMixedField`, `SearchLimitOnNumericCondition` and `GroupedStats_NumericCondition`; PostgreSQL fails `SearchNumberBeyondFloat64`, `SearchQuotedNumber`, `SearchQuotedNumberOnMixedField`, `SearchCoarseDateOnMeta`. A scenario that passes there on both and guards nothing new is dropped (the limit and grouped ones stay: they guard Task 5's new fast path). Remove that worktree.
-- [ ] **Step 2: T2** on memory, sqlite, postgres with the nine names — PASS, each confirmed run. Then the six e2e tests — PASS.
+- [ ] **Step 1: Write them.** These land after the fix, so prove each can fail: run the parity scenarios on a checkout of the release base (`git worktree` at 0ef63554 with the new scenario file copied in): SQLite fails every scenario except `SearchQuotedNumberOnMixedField`, `SearchLimitOnNumericCondition` and `GroupedStats_NumericCondition`; PostgreSQL fails `SearchNumberBeyondFloat64`, `SearchQuotedNumber`, `SearchQuotedNumberOnMixedField`, `SearchUnquotedOperandOnTextField`, `SearchCoarseDateOnMeta`. A scenario that passes there on both and guards nothing new is dropped (the limit and grouped ones stay: they guard Task 5's new fast path). Remove that worktree.
+- [ ] **Step 2: T2** on memory, sqlite, postgres with the ten names — PASS, each confirmed run. Then the six e2e tests — PASS.
 - [ ] **Step 3: If `GroupedStats_NumericCondition` differs between backends**, the native path and the Go tally disagree on a value; fix the backend that departs from the unconditioned aggregate's documented behaviour (`cmd/cyoda/help/content/crud.md:542`), and say so in the report.
 - [ ] **Step 4: Commit** `test: boundary searches on every backend and surface`.
 
