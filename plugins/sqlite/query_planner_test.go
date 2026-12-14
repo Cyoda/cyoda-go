@@ -65,6 +65,10 @@ func TestLeafSQL(t *testing.T) {
 	// 2024-01-01T00:00:00Z and 2025-01-01T00:00:00Z in microseconds; one
 	// millisecond is 1000 of them.
 	const y2024, y2025 = int64(1704067200000000), int64(1735689600000000)
+	// 100,001 digits behind an exponent of -100,000, for a value next to 1.
+	nextToOne := "1." + strings.Repeat("0", 99_999) + "1"
+	// As many digits and a larger exponent, for a value next to 0.00001.
+	nextToTiny := "0.00001" + strings.Repeat("0", 99_999) + "1"
 
 	cases := []struct {
 		name   string
@@ -94,6 +98,10 @@ func TestLeafSQL(t *testing.T) {
 		{"operand above binary64, <", compareOn("f", spi.FilterLt, num("1e2000000000"), spi.UnboundDecimal), spi.LeafSuperset, atMost, []any{inf}},
 		{"operand below binary64, >", compareOn("f", spi.FilterGt, num("-1e400"), spi.UnboundDecimal), spi.LeafSuperset, atLeast, []any{-inf}},
 		{"operand too small for binary64", compareOn("f", spi.FilterEq, num("1e-400"), spi.UnboundDecimal), spi.LeafSuperset, within, []any{stepsFrom(0, -2), stepsFrom(0, 2)}},
+		{"operand of many digits", compareOn("f", spi.FilterGt, num(nextToOne), spi.UnboundDecimal), spi.LeafSuperset, atLeast, []any{stepsFrom(1, -2)}},
+		{"negative operand of many digits", compareOn("f", spi.FilterLt, num("-"+nextToOne), spi.UnboundDecimal), spi.LeafSuperset, atMost, []any{stepsFrom(-1, 2)}},
+		{"small operand of many digits", compareOn("f", spi.FilterEq, num(nextToTiny), spi.UnboundDecimal), spi.LeafSuperset, within, []any{stepsFrom(0.00001, -2), stepsFrom(0.00001, 2)}},
+		{"BETWEEN from an operand of many digits", rangeOn("f", spi.FilterBetween, num(nextToOne), num("10"), spi.Integer), spi.LeafSuperset, within, []any{stepsFrom(1, -2), stepsFrom(10, 2)}},
 
 		{"text =", compareOn("f", spi.FilterEq, "Berlin", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"Berlin"}},
 		{"text >", compareOn("f", spi.FilterGt, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} > ?", []any{"b"}},
