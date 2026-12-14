@@ -63,22 +63,31 @@ func neighbours(t *testing.T, d spi.Decimal) []string {
 	return out
 }
 
-// doubleEdgeDecimal draws a value near the DOUBLE rule: 13 to 18 significant
-// digits and a scale from 288 to 296, with either sign.
+// doubleEdgeDecimal draws a value that DOUBLE's precision rule decides: an
+// integer coefficient of 13 to 18 digits whose first and last digits are
+// non-zero, so the stored scale is exactly the exponent. Half of the values
+// have a scale from 288 to 296, around the scale limit of 292; the rest have
+// a scale from 0 to 30, where the 15-digit rule alone decides. Either sign.
 func doubleEdgeDecimal(r *rand.Rand) string {
 	digits := 13 + r.Intn(6)
-	scale := 288 + r.Intn(9)
+	var scale int
+	if r.Intn(2) == 0 {
+		scale = 288 + r.Intn(9)
+	} else {
+		scale = r.Intn(31)
+	}
 	var b strings.Builder
 	if r.Intn(2) == 0 {
 		b.WriteByte('-')
 	}
 	b.WriteByte(byte('1' + r.Intn(9)))
-	for i := 1; i < digits; i++ {
+	for i := 1; i < digits-1; i++ {
 		b.WriteByte(byte('0' + r.Intn(10)))
 	}
-	// The last digit is non-zero so the scale is the stripped scale.
 	b.WriteByte(byte('1' + r.Intn(9)))
-	fmt.Fprintf(&b, "e-%d", scale+digits)
+	if scale > 0 {
+		fmt.Fprintf(&b, "e-%d", scale)
+	}
 	return b.String()
 }
 
@@ -122,12 +131,27 @@ func TestAdmissionSQL_MatchesKernel(t *testing.T) {
 	}
 	r := rand.New(rand.NewSource(20240607))
 	values = append(values, "0.00", "-0.0", "0e5")
+	admitted, rejected := 0, 0
 	for i := 0; i < 20000; i++ {
 		if i%4 == 0 {
-			values = append(values, doubleEdgeDecimal(r))
+			v := doubleEdgeDecimal(r)
+			values = append(values, v)
+			d, err := spi.ParseDecimal(v)
+			if err != nil {
+				t.Fatalf("parse %q: %v", v, err)
+			}
+			if spi.AdmitsNumeric(spi.Double, d) {
+				admitted++
+			} else {
+				rejected++
+			}
 		} else {
 			values = append(values, randomDecimal(r))
 		}
+	}
+
+	if admitted < 300 || rejected < 300 {
+		t.Fatalf("the DOUBLE edge values split %d admitted / %d rejected; want at least 300 of each", admitted, rejected)
 	}
 
 	const batch = 2000
@@ -271,7 +295,7 @@ func TestAdmissionSQL_QueryShape(t *testing.T) {
 	ctx := context.Background()
 	docs := []string{
 		`{"a": 5}`, `{"a": 5.5}`, `{"a": 3000000000}`, `{"a": 1e5000}`, `{"a": -2147483648}`,
-		`{"a": "5"}`, `{"a": true}`, `{"a": null}`, `{"a": {"b": 5}}`, `{"a": [5]}`, `{"b": 5}`, `{}`,
+		`{"a": "5"}`, `{"a": true}`, `{"a": null}`, `{"a": {"b": 5}}`, `{"a": [5]}`, `{"b": 5}`, `{}`, `{"a": 1234567890123456}`,
 	}
 	// A TEMP table belongs to one connection, so use one throughout.
 	conn, err := pool.Acquire(ctx)
@@ -294,8 +318,10 @@ func TestAdmissionSQL_QueryShape(t *testing.T) {
 		want  []int
 	}{
 		{spi.Integer, postgres.AdmissionSQLForTest(expr, spi.Integer), []int{0, 4}},
-		{spi.UnboundInteger, postgres.AdmissionSQLForTest(expr, spi.UnboundInteger), []int{0, 2, 3, 4}},
-		{spi.UnboundDecimal, expr + " IS NOT NULL AND " + postgres.AdmissionSQLForTest(expr, spi.UnboundDecimal), []int{0, 1, 2, 3, 4}},
+		{spi.UnboundInteger, postgres.AdmissionSQLForTest(expr, spi.UnboundInteger), []int{0, 2, 3, 4, 12}},
+		{spi.Double, postgres.AdmissionSQLForTest(expr, spi.Double), []int{0, 1, 2, 4}},
+		{spi.BigDecimal, postgres.AdmissionSQLForTest(expr, spi.BigDecimal), []int{0, 1, 2, 4, 12}},
+		{spi.UnboundDecimal, expr + " IS NOT NULL AND " + postgres.AdmissionSQLForTest(expr, spi.UnboundDecimal), []int{0, 1, 2, 3, 4, 12}},
 	} {
 		rows, err := conn.Query(ctx, `SELECT id FROM shape WHERE `+c.where+` ORDER BY id`)
 		if err != nil {
