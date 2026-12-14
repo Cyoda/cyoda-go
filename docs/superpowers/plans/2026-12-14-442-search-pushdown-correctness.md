@@ -2,19 +2,19 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A search on PostgreSQL and SQLite returns exactly the rows the kernel matches — the row-losing bugs are fixed, each with its own regression test — a quoted operand on a number field is refused, and a plan proven exact skips the Go re-check.
+**Goal:** A search on PostgreSQL and SQLite returns exactly the rows the kernel matches — the row-losing bugs are fixed, each with its own regression test — and a plan proven exact skips the Go re-check.
 
 **Architecture:** The split of a filter into pushed SQL and Go re-check moves from the two plugins into the SPI, once. Each plugin keeps only a leaf classifier and a leaf renderer, and renders the kernel's own expansion of the operand instead of the raw operand. One exported corpus in `spitest` compares pushed SQL, full search and kernel on every backend; it replaces the per-plugin copies.
 
 **Tech Stack:** Go 1.27.4, cyoda-go-spi, PostgreSQL 18 (pgx v5, golang-migrate), SQLite 3.54.1 (ncruces/go-sqlite3), `spitest`, `e2e/parity`, `internal/e2e`.
 
-**Spec:** `docs/superpowers/specs/2026-12-08-442-exact-pushdown-design.md`. This plan covers §4.1–4.3, §4.5, the corpus half of §4.6, §5 (with the refusal of §5.7), §8 and the matching rows of §10 and §11. The unique-key lookup (§4.4, §6) and operator indexes with their measurements (§7, §9) are separate plans that build on this one.
+**Spec:** `docs/superpowers/specs/2026-12-08-442-exact-pushdown-design.md`. This plan covers §4.1–4.3, §4.5, the corpus half of §4.6, §5, §8 and the matching rows of §10 and §11. The unique-key lookup (§4.4, §6) and operator indexes with their measurements (§7, §9) are separate plans that build on this one.
 
 ## Global Constraints
 
 - **Never under-select.** A pushed predicate may return too many rows, never too few. A leaf is EXACT only where spec §5 proves it and the corpus checks it.
 - SQL is rendered from the kernel's expansion (`spi.LeafView`), never from `Filter.Value` / `Filter.Values`.
-- One new refusal only: a quoted operand on a number or boolean field, `400 CONDITION_TYPE_MISMATCH` (spec §5.7). No other rejection, error code, status or API shape changes. An operand beyond PostgreSQL `numeric` never becomes a 500.
+- No new rejection, error code, status or API shape. An operand beyond PostgreSQL `numeric` never becomes a 500.
 - Numeric bounds in SQL come from `spi.NumericAdmissionOf`; no bound is retyped in a plugin, and none is written as `abs(v) <= max`.
 - PostgreSQL limits given to `spi.LimitNumericCondition`: 131072 digits before the point, 16383 after.
 - SQLite numeric margin K = 2 binary64 steps; long-literal guard `length(data -> '$.p') > 1000`.
@@ -31,27 +31,26 @@
 |---|---|---|
 | T0 — one test | `go test ./plugins/<p> -run '^TestName$' -v` (SPI: `go test . -run …`) | every RED and GREEN step |
 | T1 — one module | `cd plugins/<p> && go test ./... > <scratchpad>/<task>-t1.log 2>&1` (SPI: `go test ./...`) | once at the end of a task that changes it |
-| T2 — named parity scenarios | `go test -count=1 ./e2e/parity/<backend> -run '^TestParity$/^(A\|B)$' -v` | Task 7, all three backends |
-| T3 — `make test` | `make test > <scratchpad>/<task>-t3.log 2>&1` | once, Task 9, before the PR |
-| `internal/e2e` | `go test -timeout 30m ./internal/e2e -run '^(TestA\|TestB)$' -v` | only Task 7's new tests |
+| T2 — named parity scenarios | `go test -count=1 ./e2e/parity/<backend> -run '^TestParity$/^(A\|B)$' -v` | Task 6, all three backends |
+| T3 — `make test` | `make test > <scratchpad>/<task>-t3.log 2>&1` | once, Task 8, before the PR |
+| `internal/e2e` | `go test -timeout 30m ./internal/e2e -run '^(TestA\|TestB)$' -v` | only Task 6's new tests |
 | T4 — CI | push to the PR | the full suite; never `make test-full` / `make race` locally |
 
 Rules: T1/T3 logs go to a file and are read from the file. Never two T1/T3 runs at once. A selector that matches nothing prints `ok … [no tests to run]`: confirm `--- PASS: <name>`. Reviewers run no suites. A T3 failure outside the touched area is compared with the release base before it is called pre-existing.
 
 ## Review Focus
 
-1. **A quoted number hidden inside a larger condition** — in a NOT, an `array` clause, or as one bound of a BETWEEN: refused like a plain one, and nothing is deleted by a conditional delete that carries it. Task 6 (`TestValidateConditionTypes_QuotedOperand`), Task 7 (`TestQuotedNumber_RefusedOnEverySurface`).
+1. **A quoted number on every surface that takes a condition** — `GREATER_THAN "42"` in conditional delete, grouped statistics and a workflow criterion, not only search: the same entities as the unquoted form. Task 6 (`TestQuotedNumber_SameOnEverySurface`).
 2. **Nested, positional and digit-named paths** — `$.a.b`, `$.tags[0]`, `$.obj.0` with a numeric operand: rendered as jsonb accessors, same rows as the kernel. Task 2 corpus paths.
 3. **Search inside a transaction and at a point in time** — the new SQL runs over the transaction overlay and the version table: same rows as outside. Task 2 corpus modes.
 4. **A limit equal to the number of matches** — an exact plan now pushes `LIMIT limit+1`: limit = matches succeeds, limit = matches − 1 is refused, for an exact and for a re-checked filter. Task 2 corpus, `limit` cases.
-5. **Grouped statistics with a numeric condition over values beyond float64** — native `GROUP BY` now runs: same buckets, counts and aggregates on every backend. Task 7 (`GroupedStats_NumericCondition`).
+5. **Grouped statistics with a numeric condition over values beyond float64** — native `GROUP BY` now runs: same buckets, counts and aggregates on every backend. Task 6 (`GroupedStats_NumericCondition`).
 
 ## Streams
 
 - **A (SPI):** Tasks 1, 2 — first.
-- **B (SQLite):** Task 3. **C (PostgreSQL):** Tasks 4, 5. Disjoint directories; may run in parallel worktrees branched after Task 2's pin. Merge C and D into B's branch before Task 7.
-- **D:** Task 6 (root module only; independent of A–C, may run at any time).
-- **E:** Tasks 7, 8, 9, after B, C and D are merged.
+- **B (SQLite):** Task 3. **C (PostgreSQL):** Tasks 4, 5. Disjoint directories; may run in parallel worktrees branched after Task 2's pin. Merge C into B's branch before Task 6.
+- **D:** Tasks 6, 7, 8, after B and C are merged.
 
 SPI work happens in a worktree of `../cyoda-go-spi` on branch `feat/pushdown-plan` from `main` a34a66a.
 
@@ -215,6 +214,9 @@ Named cases, each with its expected ids (these are the regression tests of spec 
 | `LargeIntegerWrittenWithFraction` | `9007199254740993.0` | `[LONG] v = 9007199254740993` |
 | `TwentyDigitDecimal` | `167296.634425856245799` | `[UNBOUND_DECIMAL] v = 167296.634425856245799` |
 | `LongLiteralHugeExponent` | `0.<100000 zeros>25e100001` | `[DOUBLE] v = 2.5` |
+| `QuotedNumberEquals` | `42`, `42.0`, `100` | `[INTEGER]`: `v = "42"` and `v = "42.0"` → the first two |
+| `QuotedNumberOrders` | `42`, `100` | `[INTEGER]`: `v > "42"` → `100`; BETWEEN `"9"`, `"101"` → both |
+| `QuotedBoolean` | `true`, `false` | `[BOOLEAN]`: `v = "true"` → `true` |
 | `QuotedNumberOnMixedField` | `42`, `42.0`, `"42"`, `100` | `[INTEGER, STRING]`: `v = "42"` → the first three; `v = "42.0"` → the two numbers; `v > "42"` → `100` |
 | `CoarseTemporalMeta` | any | `creationDate < "2099-01-01"`; BETWEEN `"2001"`, `"2099"` |
 | `EndsWithEmpty` | `"abc"`, `""`, `5` | `[STRING] v ENDS_WITH ""` |
@@ -224,7 +226,7 @@ Named cases, each with its expected ids (these are the regression tests of spec 
 
 - [ ] **Step 1: Write the corpus, harness and `Searcher/Boundary` registration.** Inside the SPI there is no store to run it on; `spitest/pushdown_test.go` checks the corpus itself: `TestPushdownCorpus_NamedCasesMatchKernel` evaluates every named case in-process and compares with its ids.
 - [ ] **Step 2: Run** `go test ./spitest -run '^TestPushdownCorpus'` — PASS; change one expected id, see it FAIL, change it back.
-- [ ] **Step 3: See it RED on the current planners.** In the cyoda-go worktree add the SPI to `go.work` (uncommitted) and run the memory, SQLite and PostgreSQL conformance selectors `go test ./plugins/<p> -run 'TestConformance/.*/Boundary' -v`. Expected: memory PASS; SQLite FAIL on `OperandAboveFloat64`, `FractionalOperandBesideLargeInteger`, `LargeIntegerWrittenWithFraction`, `TwentyDigitDecimal`, `LongLiteralHugeExponent`, `CoarseTemporalMeta`, `EndsWithEmpty`, `UUIDSpelling`; PostgreSQL FAIL on `OperandAboveFloat64`, `StoredAboveFloat64`, `QuotedNumberOnMixedField`, `CoarseTemporalMeta`, `UUIDSpelling`. Record the actual list in the task report. A listed case that passes: correct spec §8.5's table, and keep the case only if it still guards a rule.
+- [ ] **Step 3: See it RED on the current planners.** In the cyoda-go worktree add the SPI to `go.work` (uncommitted) and run the memory, SQLite and PostgreSQL conformance selectors `go test ./plugins/<p> -run 'TestConformance/.*/Boundary' -v`. Expected: memory PASS; SQLite FAIL on `OperandAboveFloat64`, `FractionalOperandBesideLargeInteger`, `LargeIntegerWrittenWithFraction`, `TwentyDigitDecimal`, `LongLiteralHugeExponent`, `QuotedNumberEquals`, `QuotedNumberOrders`, `QuotedBoolean`, `CoarseTemporalMeta`, `EndsWithEmpty`, `UUIDSpelling`; PostgreSQL FAIL on `OperandAboveFloat64`, `StoredAboveFloat64`, `QuotedNumberEquals`, `QuotedNumberOrders`, `QuotedNumberOnMixedField`, `CoarseTemporalMeta`, `UUIDSpelling`. Record the actual list in the task report. A listed case that passes: correct spec §8.5's table, and keep the case only if it still guards a rule.
 - [ ] **Step 4: Commit** `feat(spitest): pushdown corpus`. Push, open the SPI PR into `main`. Pin cyoda-go and its plugins to the pushed commit (`go get` in the root and each plugin, `go mod tidy`, `make check-spi-pin-sync`), update `COMPATIBILITY.md`'s pin. The pin commit carries `Skip` entries for exactly the red cases, so every commit builds green; Tasks 3 and 4 remove them.
 
 ---
@@ -270,7 +272,7 @@ The operand's float is `strconv.ParseFloat(v.ExponentString(), 64)` with the ran
 - [ ] **Step 4: Implement** the planner; `planFor` renders `Pushdown.Pushed`, and consumers gate on `plan.residual == nil` where they read `postFilter`, and match with `*plan.residual` where they read `preparedPostFilter`. Delete what nothing calls: `dissect*`, `isFullyPushable`, `isPushable`, `isLeafPushable`, `pathHasWildcard`, `planQuery`, `leafExact`, `allPushedExact`, `toSQL`'s leaf path, `bindArg`, `comparisonBind`, `isTextStorageClass`, `operandText`, `temporalLeafToSQL`, `sqlOpForTemporal`, `escapeLike`, the `FilterNe` and `FilterLike` branches.
 - [ ] **Step 5: GREEN** — run Steps 1–3's tests. PASS. Run the fuzz test 60 s: `go test ./plugins/sqlite -run '^$' -fuzz '^FuzzPushdown$' -fuzztime 60s` — no failure.
 - [ ] **Step 6: Delete the replaced tests.** For each removed test name, write in the commit body the corpus case, `TestLeafSQL` row or SPI `TestPlanPushdown` row that replaces it; a test with no replacement is ported, not dropped. Check: `grep -nE 'KNOWNBUG|Task [0-9]+' plugins/sqlite/*_test.go` prints nothing for the files touched.
-- [ ] **Step 7: T1** for `plugins/sqlite` — PASS. **Commit** `fix(sqlite): search no longer loses rows on large or long numbers, coarse dates and empty suffixes`.
+- [ ] **Step 7: T1** for `plugins/sqlite` — PASS. **Commit** `fix(sqlite): search no longer loses rows on quoted, large or long numbers, coarse dates and empty suffixes`.
 
 ---
 
@@ -331,38 +333,7 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 
 ---
 
-### Task 6: Refuse a quoted operand on a number or boolean field
-
-**Files:**
-- Modify: `internal/domain/search/condition_type_validate.go` (`validateSimpleConditionType`, `:110`), `condition_type_validate_test.go`
-- Modify: every test or fixture that quotes a number on a number field — known: `internal/domain/workflow/handler_test.go:1632` (import only; change to `100`), `e2e/externalapi/scenarios/06-entity-delete.yaml:119` (`10`). Find the rest by running the packages below.
-- Modify: `cmd/cyoda/help/content/predicates.md:54`, `search.md:404`, `errors.md:88`, `errors/CONDITION_TYPE_MISMATCH.md`, `docs/cloud-parity/operator-semantics.md` §1
-
-**Interfaces — Produces:** `func typesForOperand(applicable []schema.DataType, operand any) []schema.DataType` — `applicable` without the numeric types and `BOOLEAN` when `operand` is a Go `string`; otherwise `applicable` unchanged. The existing parse checks (scalar, each BETWEEN bound, both bounds together) run against its result; for BETWEEN, the intersection over both bounds. An empty result is the same `errConditionTypeMismatch`.
-
-- [ ] **Step 1: RED** — `TestValidateConditionTypes_QuotedOperand`:
-
-| declared | condition | want |
-|---|---|---|
-| `[INTEGER]` | `= "42"`, `!= "42"`, `> "42"` | mismatch |
-| `[DOUBLE]` | BETWEEN `"9"`, `"101"`; BETWEEN `9`, `"101"` | mismatch |
-| `[INTEGER]` | `array` clause `EQUALS`, values `["1"]`; NOT over `= "42"` | mismatch |
-| `[BOOLEAN]` | `= "true"` | mismatch |
-| `[INTEGER, BOOLEAN]` | `= "42"` | mismatch |
-| `[INTEGER]` / `[BOOLEAN]` | `= 42` / `= true` | accepted |
-| `[INTEGER, STRING]` | `= "42"`, `= 42`; BETWEEN `"1"`, `"9"` | accepted |
-| `[STRING]` | `= "42"`, `= 42` | accepted |
-| `[LOCAL_DATE]` / `[YEAR]` | `> "2024"` | accepted |
-| `[UUID]` | `=` a UUID string | accepted |
-
-  The error names the field, the operand (bounded by `truncateOperand`) and says a number or boolean operand is written without quotes. Run `go test ./internal/domain/search -run '^TestValidateConditionTypes_QuotedOperand$' -v` — FAIL on the mismatch rows.
-- [ ] **Step 2: Implement.** Run — PASS. Then `go test ./internal/domain/... ./internal/grpc/... ./internal/match/...`: a failing test that quoted a number on a number field by accident is changed to a JSON number; one that asserts quoted equals unquoted on such a field is changed to assert the refusal.
-- [ ] **Step 3: Documents.** State the rule as a client needs it: write a number or boolean without quotes; a quoted operand fits text, date/time and UUID fields, and on a field that holds both numbers and text it matches either form. Remove the "treated the same" sentences. Check the result: `grep -rniE 'treated (the same|identically)|parsed identically' cmd/cyoda/help docs/cloud-parity` shows no such claim for a number field. Cloud: §1 says Cloud must refuse it too.
-- [ ] **Step 4: Commit** `fix(search)!: a quoted operand on a number or boolean field is refused`.
-
----
-
-### Task 7: Parity and end-to-end
+### Task 6: Parity and end-to-end
 
 **Files:**
 - Create: `e2e/parity/search_boundary.go`, `internal/e2e/search_boundary_test.go`
@@ -375,23 +346,23 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 | `SearchNumberBeyondFloat64` — `amount < 1e400`, stored `1e400` with `> 100` | 1, 2 |
 | `SearchOperandBeyondStorableNumber` — `1e2000000000`, `1e-20000`, `-5e-16384`, BETWEEN from `0e2000000000`: 200 and the kernel's answer | 3, 6 |
 | `SearchLargeAndLongNumbers` — the LONG, 20-digit and BIG_DECIMAL-minimum cases | 4, 5 |
-| `SearchQuotedNumberRefused400` — `= "42"`, `> "42"`, BETWEEN `"9"`, `"101"` on an integer field and `= "true"` on a boolean field: `400 CONDITION_TYPE_MISMATCH` | quoted on its own type |
+| `SearchQuotedNumber` — on an integer field `= "42"`, `= "42.0"`, `> "42"`, BETWEEN `"9"`, `"101"`; on a boolean field `= "true"`: the same ids as the unquoted form | quoted number |
 | `SearchQuotedNumberOnMixedField` — the corpus case over HTTP | quoted on `[INTEGER, STRING]` |
 | `SearchCoarseDateOnMeta` — `creationDate < "2099-01-01"`, BETWEEN years | coarse temporal |
 | `SearchEndsWithEmpty` | `ENDS_WITH ""` |
 | `SearchLimitOnNumericCondition` — limit = matches: 200; matches − 1: `400 SEARCH_RESULT_LIMIT` | exact plan |
 | `GroupedStats_NumericCondition` — group by state with `amount >= 10`, count, sum, avg, min, max, one stored `1e400`; same buckets and aggregates, with the tolerance the existing grouped scenarios use | grouped aggregate |
 
-**`internal/e2e` (PostgreSQL):** `TestSearch_NumberBeyondFloat64`, `TestSearch_OperandBeyondStorableNumber`, `TestSearch_CoarseDateOnMeta`, `TestSearch_NumericCondition_BoundedOrFail`, `TestGroupedStats_NumericCondition`, and `TestQuotedNumber_RefusedOnEverySurface` (direct search, async submit, grouped statistics, conditional delete: `400 CONDITION_TYPE_MISMATCH` and, for delete, no entity removed; a workflow criterion: the save fails with `WORKFLOW_FAILED` and stores nothing). gRPC: `internal/grpc` `TestSearch_QuotedNumber_ConditionTypeMismatch` asserts `Success == false` and `Error.Code`; the rest is waived (spec §10).
+**`internal/e2e` (PostgreSQL):** `TestSearch_NumberBeyondFloat64`, `TestSearch_OperandBeyondStorableNumber`, `TestSearch_CoarseDateOnMeta`, `TestSearch_NumericCondition_BoundedOrFail`, `TestGroupedStats_NumericCondition`, and `TestQuotedNumber_SameOnEverySurface` (direct search, async search, grouped statistics, conditional delete, workflow criterion: `GREATER_THAN "42"` selects what `GREATER_THAN 42` selects). gRPC: waived — the same service call, no envelope change (spec §10).
 
-- [ ] **Step 1: Write them.** These land after the fix, so prove each can fail: run the parity scenarios on a checkout of the release base (`git worktree` at 0ef63554 with the new scenario file copied in): SQLite fails every scenario except `SearchQuotedNumberOnMixedField`, `SearchLimitOnNumericCondition` and `GroupedStats_NumericCondition`; PostgreSQL fails `SearchNumberBeyondFloat64`, `SearchQuotedNumberRefused400`, `SearchQuotedNumberOnMixedField`, `SearchCoarseDateOnMeta`. A scenario that passes there on both and guards nothing new is dropped (the limit and grouped ones stay: they guard Task 5's new fast path). Remove that worktree.
+- [ ] **Step 1: Write them.** These land after the fix, so prove each can fail: run the parity scenarios on a checkout of the release base (`git worktree` at 0ef63554 with the new scenario file copied in): SQLite fails every scenario except `SearchQuotedNumberOnMixedField`, `SearchLimitOnNumericCondition` and `GroupedStats_NumericCondition`; PostgreSQL fails `SearchNumberBeyondFloat64`, `SearchQuotedNumber`, `SearchQuotedNumberOnMixedField`, `SearchCoarseDateOnMeta`. A scenario that passes there on both and guards nothing new is dropped (the limit and grouped ones stay: they guard Task 5's new fast path). Remove that worktree.
 - [ ] **Step 2: T2** on memory, sqlite, postgres with the nine names — PASS, each confirmed run. Then the six e2e tests — PASS.
 - [ ] **Step 3: If `GroupedStats_NumericCondition` differs between backends**, the native path and the Go tally disagree on a value; fix the backend that departs from the unconditioned aggregate's documented behaviour (`cmd/cyoda/help/content/crud.md:542`), and say so in the report.
 - [ ] **Step 4: Commit** `test: boundary searches on every backend and surface`.
 
 ---
 
-### Task 8: Prove the suite catches the bugs
+### Task 7: Prove the suite catches the bugs
 
 **Files:** none committed.
 
@@ -400,7 +371,7 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 | plugin | change |
 |---|---|
 | both | bind a number operand beyond float64 as NULL |
-| PostgreSQL | compare a quoted number on `[INTEGER, STRING]` as text only |
+| both | compare a quoted number as text |
 | both | bind a coarse temporal operand as 0 |
 | both | push a UUID leaf as text equality, EXACT |
 | both | drop the kind gate of the String family |
@@ -418,16 +389,15 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 
 ---
 
-### Task 9: Documentation, gates, PR
+### Task 8: Documentation, gates, PR
 
 **Files:**
-- Modify: `docs/cloud-parity/operator-semantics.md` §7 (numbers and meta instants are exact on PostgreSQL, numbers a superset on SQLite; nothing about past behaviour), `cmd/cyoda/help/content/search.md:50` (last sentence: results are identical on every backend), `cmd/cyoda/help/content/crud.md:561-580` (SQLite: index `CAST(json_extract(data, '$.p') AS REAL)` for a number field), `CHANGELOG.md` (Breaking: the refusal of Task 6, with what a client changes; Fixed: the user-visible searches of Task 7), `COMPATIBILITY.md` (final SPI pin)
+- Modify: `docs/cloud-parity/operator-semantics.md` §7 (numbers and meta instants are exact on PostgreSQL, numbers a superset on SQLite; nothing about past behaviour), `cmd/cyoda/help/content/search.md:50` (last sentence: results are identical on every backend), `cmd/cyoda/help/content/crud.md:561-580` (SQLite: index `CAST(json_extract(data, '$.p') AS REAL)` for a number field), `CHANGELOG.md` (Fixed: the user-visible searches of Task 6), `COMPATIBILITY.md` (final SPI pin)
 - Check and correct if they describe the old planner: `docs/ARCHITECTURE.md`, `docs/plugins.md`, `docs/CONSISTENCY.md` — `grep -niE 'superset|post-?filter|residual|try_float8|pushdown'`
 
 - [ ] **Step 1: Edit the documents.** Read every changed sentence as a client would: rules and what to do, no storage internals beyond the index expression.
 - [ ] **Step 2: Exit checks**, each printing nothing: `grep -rnE 'func (dissect|isFullyPushable|allPushedExact|leafExact|numericArg|bindArg|escapeLike)\b' plugins/`; `grep -rnE 'preparedPostFilter|postFilter\b' plugins/ --include='*.go'`; `grep -rn 'SourceData.*f\.Value' plugins/*/query_planner.go`; `git diff origin/release/v0.10.0 -- go.work`.
 - [ ] **Step 3: `go vet ./...`** in the root and each touched plugin, `make check-gofmt`, `make todos` (no new entry), then **T3** — PASS.
 - [ ] **Step 4: Fresh-context code review** (superpowers:requesting-code-review) over the whole branch and the SPI PR; fix; then the SPI PR merges, re-pin to the merge commit, `make repin-plugins`, `go mod tidy`.
-- [ ] **Step 5: Cloud ticket** — a `[CaaS]` ticket for the refusal of Task 6, in the form of the earlier ones; Paul reads it before it is filed.
-- [ ] **Step 6: PR** into `release/v0.10.0` (check the base first), milestone v0.10.0. Wait for CI green on the head, read from the printed check list.
-- [ ] **Step 7: `cyoda-go-security-audit`** by a new reviewer over the whole PR range on the exact final head; repeat after any fix. Focus for this change: every operand is bound, only validated paths and SPI constants are interpolated, tenant predicates unchanged in every statement shape.
+- [ ] **Step 5: PR** into `release/v0.10.0` (check the base first), milestone v0.10.0. Wait for CI green on the head, read from the printed check list.
+- [ ] **Step 6: `cyoda-go-security-audit`** by a new reviewer over the whole PR range on the exact final head; repeat after any fix. Focus for this change: every operand is bound, only validated paths and SPI constants are interpolated, tenant predicates unchanged in every statement shape.
