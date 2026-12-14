@@ -63,6 +63,25 @@ func neighbours(t *testing.T, d spi.Decimal) []string {
 	return out
 }
 
+// doubleEdgeDecimal draws a value near the DOUBLE rule: 13 to 18 significant
+// digits and a scale from 288 to 296, with either sign.
+func doubleEdgeDecimal(r *rand.Rand) string {
+	digits := 13 + r.Intn(6)
+	scale := 288 + r.Intn(9)
+	var b strings.Builder
+	if r.Intn(2) == 0 {
+		b.WriteByte('-')
+	}
+	b.WriteByte(byte('1' + r.Intn(9)))
+	for i := 1; i < digits; i++ {
+		b.WriteByte(byte('0' + r.Intn(10)))
+	}
+	// The last digit is non-zero so the scale is the stripped scale.
+	b.WriteByte(byte('1' + r.Intn(9)))
+	fmt.Fprintf(&b, "e-%d", scale+digits)
+	return b.String()
+}
+
 func randomDecimal(r *rand.Rand) string {
 	digits := 1 + r.Intn(40)
 	var b strings.Builder
@@ -89,6 +108,9 @@ func TestAdmissionSQL_MatchesKernel(t *testing.T) {
 	pool := migratedPool(t)
 
 	values := append([]string{}, spitest.PushdownStoredNumbers()...)
+	if len(values) == 0 {
+		t.Fatal("the stored-number corpus is empty")
+	}
 	for _, typ := range numericTypes {
 		a, _ := spi.NumericAdmissionOf(typ)
 		if !a.Bounded {
@@ -98,9 +120,14 @@ func TestAdmissionSQL_MatchesKernel(t *testing.T) {
 			values = append(values, neighbours(t, d)...)
 		}
 	}
-	r := rand.New(rand.NewSource(442))
+	r := rand.New(rand.NewSource(20240607))
+	values = append(values, "0.00", "-0.0", "0e5")
 	for i := 0; i < 20000; i++ {
-		values = append(values, randomDecimal(r))
+		if i%4 == 0 {
+			values = append(values, doubleEdgeDecimal(r))
+		} else {
+			values = append(values, randomDecimal(r))
+		}
 	}
 
 	const batch = 2000
@@ -114,7 +141,9 @@ func TestAdmissionSQL_MatchesKernel(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: batch %d: %v", typ, from, err)
 			}
+			seen := 0
 			for rows.Next() {
+				seen++
 				var ord int64
 				var got *bool
 				if err := rows.Scan(&ord, &got); err != nil {
@@ -133,6 +162,9 @@ func TestAdmissionSQL_MatchesKernel(t *testing.T) {
 			rows.Close()
 			if err := rows.Err(); err != nil {
 				t.Fatalf("%s: batch %d: %v", typ, from, err)
+			}
+			if seen != to-from {
+				t.Fatalf("%s: batch %d returned %d rows, want %d", typ, from, seen, to-from)
 			}
 		}
 	}
@@ -175,7 +207,7 @@ func TestNumericDigits(t *testing.T) {
 	pool := migratedPool(t)
 	for in, want := range map[string]int{
 		"0": 1, "0.000": 1, "1": 1, "-1": 1, "100": 1, "1.50": 2, "0.00120": 2,
-		"123456789012345": 15, "1234567890123456": 16, "-1e20": 1,
+		"123456789012345": 15, "1234567890123456": 16, "-1e20": 1, "-1e-5": 1,
 	} {
 		var got int
 		if err := pool.QueryRow(context.Background(),
@@ -229,6 +261,120 @@ func TestNumericHelpers_DeclarationAndDown(t *testing.T) {
 		t.Fatalf("migrate down to 19: %v", err)
 	}
 	check(false)
+}
+
+// The query shape the planner will render: a jsonb column holding every JSON
+// kind under one key, filtered by the admission of a declared type. It must
+// not raise and must return exactly the admitted numbers.
+func TestAdmissionSQL_QueryShape(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	docs := []string{
+		`{"a": 5}`, `{"a": 5.5}`, `{"a": 3000000000}`, `{"a": 1e5000}`, `{"a": -2147483648}`,
+		`{"a": "5"}`, `{"a": true}`, `{"a": null}`, `{"a": {"b": 5}}`, `{"a": [5]}`, `{"b": 5}`, `{}`,
+	}
+	// A TEMP table belongs to one connection, so use one throughout.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE shape (id int, doc jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, d := range docs {
+		if _, err := conn.Exec(ctx, `INSERT INTO shape VALUES ($1, $2::jsonb)`, i, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expr := "cyoda_jsonb_numeric(doc->'a')"
+	for _, c := range []struct {
+		typ   spi.DataType
+		where string
+		want  []int
+	}{
+		{spi.Integer, postgres.AdmissionSQLForTest(expr, spi.Integer), []int{0, 4}},
+		{spi.UnboundInteger, postgres.AdmissionSQLForTest(expr, spi.UnboundInteger), []int{0, 2, 3, 4}},
+		{spi.UnboundDecimal, expr + " IS NOT NULL AND " + postgres.AdmissionSQLForTest(expr, spi.UnboundDecimal), []int{0, 1, 2, 3, 4}},
+	} {
+		rows, err := conn.Query(ctx, `SELECT id FROM shape WHERE `+c.where+` ORDER BY id`)
+		if err != nil {
+			t.Fatalf("%s: %v", c.typ, err)
+		}
+		var got []int
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: %v", c.typ, err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("%s: ids %v, want %v", c.typ, got, c.want)
+		}
+	}
+}
+
+// Both helpers are inlined by the planner, and an expression index over
+// cyoda_jsonb_numeric is used by a query that writes the same expression.
+func TestNumericHelpers_InlineAndIndex(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	explain := func(q string) string {
+		t.Helper()
+		rows, err := conn.Query(ctx, "EXPLAIN (VERBOSE, COSTS OFF) "+q)
+		if err != nil {
+			t.Fatalf("explain: %v", err)
+		}
+		defer rows.Close()
+		var b strings.Builder
+		for rows.Next() {
+			var l string
+			if err := rows.Scan(&l); err != nil {
+				t.Fatal(err)
+			}
+			b.WriteString(l + "\n")
+		}
+		return b.String()
+	}
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE inl (doc jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	plan := explain(`SELECT cyoda_jsonb_numeric(doc->'p'), cyoda_numeric_digits(2.50) FROM inl`)
+	if strings.Contains(plan, "cyoda_jsonb_numeric(") || strings.Contains(plan, "cyoda_numeric_digits(") {
+		t.Errorf("a helper was not inlined:\n%s", plan)
+	}
+	t.Logf("inline plan:\n%s", plan)
+	if !strings.Contains(plan, "CASE") {
+		t.Errorf("plan shows no inlined CASE:\n%s", plan)
+	}
+
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE ix (id int, doc jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `INSERT INTO ix SELECT i, jsonb_build_object('p', i) FROM generate_series(1, 20000) i`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `CREATE INDEX ix_p ON ix (cyoda_jsonb_numeric(doc->'p'))`); err != nil {
+		t.Fatalf("expression index: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `ANALYZE ix`); err != nil {
+		t.Fatal(err)
+	}
+	plan = explain(`SELECT id FROM ix WHERE cyoda_jsonb_numeric(doc->'p') = 777`)
+	t.Logf("index plan:\n%s", plan)
+	if !strings.Contains(plan, "ix_p") {
+		t.Errorf("the expression index is not used:\n%s", plan)
+	}
 }
 
 func ptr(s string) *string { return &s }

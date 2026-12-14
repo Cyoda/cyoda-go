@@ -10,19 +10,22 @@
 -- stripped from both ends of its digits, 1 for zero.
 --
 -- Both are plain SQL with no SET clause, so the planner inlines them, and both
--- are IMMUTABLE PARALLEL SAFE, so they can appear in an expression index. They
--- use only built-ins, which resolve through pg_catalog whatever the
--- search_path is.
+-- are IMMUTABLE PARALLEL SAFE, so they can appear in an expression index. The
+-- bodies are written in the SQL-standard form (BEGIN ATOMIC), which resolves
+-- every name when the function is created and stores the parsed body, so the
+-- result does not depend on the search_path of a later caller.
 CREATE FUNCTION cyoda_jsonb_numeric(v jsonb) RETURNS numeric
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT CASE WHEN jsonb_typeof(v) = 'number' THEN v::numeric END
-$$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+BEGIN ATOMIC
+  SELECT CASE WHEN jsonb_typeof(v) = 'number' THEN v::numeric END;
+END;
 
 CREATE FUNCTION cyoda_numeric_digits(v numeric) RETURNS integer
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+BEGIN ATOMIC
   SELECT CASE WHEN v = 0 THEN 1
-    ELSE length(rtrim(ltrim(replace(trim_scale(abs(v))::text, '.', ''), '0'), '0')) END
-$$;
+    ELSE length(rtrim(ltrim(replace(trim_scale(abs(v))::text, '.', ''), '0'), '0')) END;
+END;
 
 COMMENT ON FUNCTION cyoda_jsonb_numeric(jsonb) IS
   'The jsonb number as numeric; NULL for SQL NULL and every other JSON kind. Total, so usable in an expression index.';
