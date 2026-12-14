@@ -35,8 +35,16 @@ Four things stand in the way today:
      returns nothing;
    - SQLite `ENDS_WITH ""`: `substr(col, -0)` is the whole string, so the kernel's `true`
      becomes `false` for every row (`sqlite/query_planner.go:594`);
-   - SQLite `creationDate`/`lastUpdateTime`: microseconds `/1000` truncates toward zero,
-     the kernel floors; they differ for instants before 1970.
+   - a quoted number: validation accepts `"value": "42"` on a numeric field and the kernel
+     reads it as the number 42, but both planners choose the comparison from the operand's
+     Go type and compare text (`postgres/query_planner.go:585-593`, `:733-740`;
+     `sqlite/query_planner.go:412-417`, where a text bind never equals a stored number).
+     Over HTTP, with `i` = 42 and 100: `i EQUALS "42"` returns nothing on SQLite;
+     `i EQUALS "42.0"` and `i GREATER_THAN "42"` return nothing on either; memory answers
+     all three;
+   - UUID-typed fields, where the kernel compares parsed UUIDs and the SQL compares text, so
+     another spelling of the same UUID is dropped. Model inference never declares that type
+     today, so no search over the API reaches it; the planner must still not under-select.
 3. No index serves a data-field condition out of the box, and the operator indexes that
    `cyoda help crud` recommends (`cmd/cyoda/help/content/crud.md:561-580`) are no longer used
    on PostgreSQL since #489: the filter reads the document through the lateral
@@ -109,22 +117,30 @@ Settled in this design (the author's calls, open to Paul's review):
 
 ## 4. SPI changes
 
-### 4.1 A read-only view of a leaf's expansion
+### 4.1 One pushdown split, with a read-only view of each leaf
 
-`PreparedFilter` keeps each leaf's `Expansion` private (`prepared_filter.go`). Add an
-exported, read-only view a planner walks alongside the `Filter` it plans:
+Both plugins carry the same split of a filter into pushed SQL and Go re-check (greedy AND,
+all-or-nothing OR, empty groups and `NOT` never pushed, match-all, "exact or re-check the
+whole filter"), each with the same tests and a comment that the two must stay identical. The
+split depends on the filter alone, so it moves to the SPI, once. A plugin supplies two
+things: how it classifies a leaf — residual, SUPERSET or EXACT — and the SQL of a leaf.
 
-- per leaf: the operator family (unary / compare / between / string op);
+The SPI prepares the filter, walks the prepared tree and hands the plugin, per leaf, a
+read-only view of the leaf's expansion, which `PreparedFilter` keeps private today:
+
+- the operator family (unary / compare / between / string op);
 - compare: the numeric sub-conditions (type, value as `Decimal`, op, NotNull), the temporal
   sub-conditions (type, floored epoch milliseconds, op), the other-type conditions (type,
   parsed value);
 - between: numeric types and `Decimal` bounds, temporal ranges, string bounds;
-- per family, whether it has no sub-condition (for a positive operator: no row of that
-  family matches).
+- string op: the operand.
 
-The view exposes values only; it adds no evaluation. Its Go shape is the builder's call,
-under two rules: a planner reaches the view of the leaf it renders without re-preparing,
-and the view cannot be mutated.
+A family without a sub-condition is empty in the view (for a positive operator: no row of
+that family matches). The view exposes values only and adds no evaluation; a planner never
+re-prepares a leaf, and what it receives is a copy it cannot use to change the kernel's.
+
+The residual the SPI returns is the whole prepared filter, present exactly when the plan is
+not exact.
 
 ### 4.2 Numeric admission as data
 
@@ -330,12 +346,14 @@ test that every connection carries the function; otherwise D9 stands.
   `(length(?) = 0 OR substr(col, -length(?)) = ?)`.
 - BETWEEN on a String field: lexicographic bounds, `COLLATE "C"` on PostgreSQL.
 
-### 5.5 What stays SUPERSET everywhere
+### 5.5 What stays SUPERSET or is not pushed
 
-Temporal data fields (already residual-only, `postgres/query_planner.go:317-319`); any leaf
-whose declared types include a temporal, UUID or TimeUUID type (the kernel parses stored
-strings; `uuid.Parse` accepts spellings SQL equality does not); wildcard paths; SQLite
-numbers (§5.3). SQLite's multi-declared comparison leaves (`sqlite/query_planner.go:355`)
+SQLite numbers (§5.3). Not pushed at all: wildcard paths; a data-field leaf whose expansion
+holds a temporal, UUID or TimeUUID condition (the kernel parses the stored string, and no SQL
+over its text is a superset worth pushing: `uuid.Parse` accepts spellings SQL equality does
+not). The decision reads the expansion, not the declared types, so a
+`[ZONED_DATE_TIME, STRING]` field compared with a plain string is a String condition and is
+pushed. SQLite's multi-declared comparison leaves (`sqlite/query_planner.go:355`)
 become eligible under §5.1, since the kind gate separates families.
 
 ### 5.6 Meta fields
@@ -356,8 +374,8 @@ become eligible under §5.1, since the kind gate separates families.
   millisecond interval the kernel's floor implies: `< m` is `c < start(m)`, `<= m` is
   `c < start(m+1)`, `>= m` is `c >= start(m)`, `> m` is `c >= start(m+1)`, `= m` is
   `start(m) <= c < start(m+1)`, where `start(m)` is the first instant of millisecond `m`
-  (a timestamptz on PostgreSQL, `1000·m` microseconds on SQLite). This is exact, can use an
-  index, and removes the question of how negative values round.
+  (a timestamptz on PostgreSQL, `1000·m` microseconds on SQLite). This is exact and can use an
+  index.
 
 ## 6. Unique-key lookup
 
@@ -505,7 +523,9 @@ admission bounds and bounds ±1 in the last digit (both BIG_DECIMAL bounds),
 `0.<100000 zeros>25e100001` (2.5, which SQLite reads as 0), `10e6144` as a
 stored unique key searched by `1e6145`, `"42"` beside `42`, booleans,
 non-ASCII and 4-byte UTF-8 strings, empty string, absent field, JSON null; temporal meta
-operands `"2024-01-01"`, `"2023"`, and instants before 1970 with sub-millisecond parts.
+operands `"2024-01-01"`, `"2023"`, and an instant inside a stored millisecond. Every numeric
+operand both as a JSON number and as a quoted string; UUID spellings (upper case, braces,
+`urn:uuid:`) under `[UUID]`.
 Fields declared with each single type and with `[INTEGER, STRING]` and `[LONG, DOUBLE]`.
 
 ### 8.2 Verification points (settled by the logic review, PG 18.7 / SQLite 3.54.1)
@@ -522,7 +542,7 @@ Fields declared with each single type and with `[INTEGER, STRING]` and `[LONG, D
 | V8 substring ops agree | true except SQLite `ENDS_WITH ""` | fixed in §5.4 |
 | V9 empty/`[Null]` Declared comparison | rejected by `Prepare` | §5.1 |
 | V10 meta text NULL vs `""` | agree; columns NOT NULL | 000019; SQLite 000015 |
-| V11 temporal meta | PG column side true; SQLite negative epochs and the operand side false | fixed in §5.6 |
+| V11 temporal meta | column side true (no store holds an instant before 1970: submit times are raised above it); operand side false | fixed in §5.6 |
 | V12 memory claim lookup consistent | outside a transaction under one read lock; not inside | §6.4 |
 | V13 string index use | true with `COLLATE "C"`; STARTS_WITH via `^@` | EXPLAIN, 50k rows |
 | V14 numeric index use | true for ranges and ORDER BY; stored-column placement required | EXPLAIN |
@@ -582,7 +602,8 @@ current planners for the defect's own reason before the fix:
 | long literal with a huge written exponent read as `0` | SQLite |
 | coarse temporal meta operand bound as `0`, comparison and BETWEEN | PostgreSQL, SQLite |
 | `ENDS_WITH ""` matches nothing | SQLite |
-| `creationDate`/`lastUpdateTime` before 1970 truncated, not floored | SQLite |
+| quoted number compared as text (`EQUALS "42.0"`, `GREATER_THAN "42"`) | PostgreSQL, SQLite |
+| another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
 
 - unit: a planner test asserts the SQL and bound arguments of that leaf;
 - differential: a corpus case asserts the candidate set and the search result against the
@@ -604,11 +625,13 @@ Cassandra call it. The two plugin copies (corpus, builders, oracle) are deleted.
   runs on both backends.
 - The `_KNOWNBUG` tests pin bugs that are fixed. Their cases become corpus cases; the tests
   go.
+- The split (§4.1) is tested once, in the SPI; the plugins' copies of those tests (AND/OR/NOT
+  splitting, empty groups, residual presence, match-all, wildcards) go with the copies of the
+  code.
 - One test per operator and operand kind (`…_JSONNumberOperand`, `…_ComparisonOps_*`,
   `…_Between_*`, the temporal meta family) becomes one table per plugin: leaf → SQL,
-  arguments, EXACT or SUPERSET. Plan-shape tests (AND/OR/NOT splitting, empty groups,
-  residual presence, match-all) become a second table. 35 test names exist in both
-  plugins' `query_planner_test.go`; each table covers one subject in one place per plugin.
+  arguments, class. 35 test names exist in both plugins' `query_planner_test.go`; after this
+  the only planner tests a plugin holds are about its own SQL.
 - Where a test asserts that SQL is *correct*, the assertion moves to the corpus; the unit
   tables assert only what SQL a plugin renders and how it classifies it.
 - `Task N` markers and comments that tell the history of a past bug are removed from the
@@ -652,7 +675,9 @@ becoming a 500.
 | BIG_DECIMAL minimum found by EQUALS and `< 1e400` (PG exact path) | ✓ | ✓ | — | ✓ | — |
 | BETWEEN with bound `0e2000000000`; `> -5e-16384` keeps `0` | ✓ | ✓ | ✓ | ✓ | — |
 | `creationDate < "2024-01-01"` | ✓ | ✓ | ✓ | ✓ | — |
-| SQLite `ENDS_WITH ""`; pre-1970 `creationDate` | ✓ | ✓ | — | ✓ | — |
+| SQLite `ENDS_WITH ""` | ✓ | ✓ | — | ✓ | — |
+| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` | ✓ | ✓ | ✓ | ✓ | — |
+| UUID spellings under `[UUID]` (API cannot reach it) | ✓ | ✓ | — | — | — |
 | exact plan: no re-check, LIMIT probe, bounded-or-fail unchanged | ✓ | ✓ | ✓ | ✓ | — |
 | conditioned grouped aggregate runs native GROUP BY, same buckets | ✓ | ✓ | ✓ | ✓ | — |
 | polymorphic `[INTEGER, STRING]` EQUALS | ✓ | ✓ | — | ✓ (exists) | — |
@@ -684,7 +709,7 @@ envelope or error class changes, so no new gRPC test (waiver).
 
 ## 12. Left to the builder
 
-The view's Go shape (§4.1); SQL helper names; admission as one function per type or one with
+SQL helper names; admission as one function per type or one with
 a type argument; the §7.2 placement and the §5.3 option, by measurement; the split into PRs
 (the harness rebase is independent and goes first; the bug fixes of §1 item 2 and their tests
 come before the exact plans, the key lookup and the index work that build on them).
