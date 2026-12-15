@@ -161,6 +161,27 @@ func RunSearchNumberBeyondFloat64(t *testing.T, fixture BackendFixture) {
 	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.above", "EQUALS", "1e400"), "above-1e400")
 }
 
+// RunSearchNumberBelowFloat64: a stored subnormal and a stored value below the
+// smallest binary64 compare as the numbers they are written as, not as the 0
+// a binary64 reading of the second gives.
+func RunSearchNumberBelowFloat64(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-below-float64"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"zero", `{"tiny":0}`},
+		{"subnormal", `{"tiny":1e-320}`},
+		{"underflow", `{"tiny":1e-400}`},
+		{"negative-underflow", `{"tiny":-1e-400}`},
+		{"five", `{"tiny":5}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.tiny", "EQUALS", "0"), "zero")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.tiny", "GREATER_THAN", "0"), "subnormal", "underflow", "five")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.tiny", "LESS_THAN", "0"), "negative-underflow")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.tiny", "EQUALS", "1e-400"), "underflow")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.tiny", "LESS_THAN", "1e-320"), "zero", "underflow", "negative-underflow")
+}
+
 // RunSearchOperandBeyondStorableNumber: an operand that no backend can store —
 // a huge exponent, or more fractional digits than a decimal column holds — is
 // accepted and answered as the kernel compares it.
@@ -582,7 +603,30 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 		{"cancel-3", `{"case":"cancel","x":-1e308}`},
 		{"above-limit", `{"case":"above","x":1.79769313486231580794e308}`},
 		{"below-limit", `{"case":"below","x":1.79769313486231580793e308}`},
+		// 1e-320 is a subnormal float64; 1e-400 is below the smallest one and
+		// reads as 0.
+		{"subnormal-min-1", `{"case":"subnormal-min","x":1e-320}`},
+		{"subnormal-min-2", `{"case":"subnormal-min","x":1}`},
+		{"subnormal-min-3", `{"case":"subnormal-min","x":2}`},
+		{"subnormal-max-1", `{"case":"subnormal-max","x":1e-320}`},
+		{"subnormal-max-2", `{"case":"subnormal-max","x":-1}`},
+		{"subnormal-max-3", `{"case":"subnormal-max","x":-2}`},
+		{"subnormal-sum-1", `{"case":"subnormal-sum","x":1e-320}`},
+		{"subnormal-sum-2", `{"case":"subnormal-sum","x":2e-320}`},
+		{"underflow-min-1", `{"case":"underflow-min","x":1e-400}`},
+		{"underflow-min-2", `{"case":"underflow-min","x":1}`},
+		{"underflow-min-3", `{"case":"underflow-min","x":2}`},
+		{"underflow-max-1", `{"case":"underflow-max","x":-1e-400}`},
+		{"underflow-max-2", `{"case":"underflow-max","x":-1}`},
+		{"underflow-max-3", `{"case":"underflow-max","x":-2}`},
+		{"underflow-sum-1", `{"case":"underflow-sum","x":1e-400}`},
+		{"underflow-sum-2", `{"case":"underflow-sum","x":1e-320}`},
+		{"zero-sign-1", `{"case":"zero-sign","x":-0}`},
+		{"zero-sign-2", `{"case":"zero-sign","x":-1e-400}`},
 	}
+	// Read at run time: a constant expression is computed exactly and rounded
+	// once, where the tally adds two float64 values.
+	sub1, sub2 := 1e-320, 2e-320
 	ids := setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, docs)
 	var pit time.Time
 	for _, id := range ids {
@@ -616,6 +660,13 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 			{"limit", 2, map[string]float64{"avg": 1e308, "min": 1e308, "max": 1e308, "stdev": 0}},
 			{"cancel", 3, map[string]float64{"sum": 1e308, "avg": 3.3333333333333335e307, "min": -1e308, "max": 1e308, "stdev": 1.1547005383792515e308}},
 			{"below", 1, map[string]float64{"sum": math.MaxFloat64, "avg": math.MaxFloat64, "min": math.MaxFloat64, "max": math.MaxFloat64}},
+			{"subnormal-min", 3, map[string]float64{"sum": 3, "min": sub1, "max": 2}},
+			{"subnormal-max", 3, map[string]float64{"sum": -3, "min": -2, "max": sub1}},
+			{"subnormal-sum", 2, map[string]float64{"sum": sub1 + sub2, "min": sub1, "max": sub2}},
+			{"underflow-min", 3, map[string]float64{"sum": 3, "min": 0, "max": 2}},
+			{"underflow-max", 3, map[string]float64{"sum": -3, "min": -2, "max": 0}},
+			{"underflow-sum", 2, map[string]float64{"sum": sub1, "min": 0, "max": sub1}},
+			{"zero-sign", 2, map[string]float64{"sum": 0, "avg": 0, "min": 0, "max": 0}},
 		} {
 			for op, want := range tc.want {
 				buckets, err := c.QueryGroupedStats(t, modelName, 1, request(tc.name, at, op))
@@ -628,8 +679,9 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 					continue
 				}
 				got := floatFromAgg(buckets[0].Aggregations[op])
-				// A relative tolerance, also for values below 1.
-				if math.IsNaN(got) || math.Abs(got-want) > avgTol*math.Abs(want) {
+				// A relative tolerance, also for values below 1. A zero is
+				// answered as 0, whatever the sign of the numbers it comes from.
+				if math.IsNaN(got) || math.Abs(got-want) > avgTol*math.Abs(want) || got == 0 && math.Signbit(got) {
 					t.Errorf("%s %s, %s: got %v, want %v", op, tc.name, label, buckets[0].Aggregations[op], want)
 				}
 			}

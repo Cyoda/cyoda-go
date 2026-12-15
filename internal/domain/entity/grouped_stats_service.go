@@ -53,7 +53,22 @@ func (s *GroupedStatsService) QueryGroupedStats(
 	if err != nil {
 		return nil, classifyGroupedStatsError(err)
 	}
+	unsignZeros(buckets)
 	return buckets, nil
+}
+
+// unsignZeros answers every zero aggregate as 0. Which of -0 and 0 a minimum
+// or a maximum keeps depends on the order its numbers are read in, and that
+// order differs between backends and the tally, so the sign of a zero is not
+// part of a result.
+func unsignZeros(buckets []GroupedStatsBucket) {
+	for _, b := range buckets {
+		for alias, v := range b.Aggregations {
+			if f, ok := v.(float64); ok && f == 0 {
+				b.Aggregations[alias] = 0.0
+			}
+		}
+	}
 }
 
 // nonFiniteAggregate reports the first aggregate in aggs that is not a finite

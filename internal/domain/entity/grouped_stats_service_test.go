@@ -864,3 +864,53 @@ func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 		}
 	})
 }
+
+// A zero aggregate is answered as 0. Which of -0 and 0 a minimum or a maximum
+// keeps depends on the order the numbers are read in, which differs between
+// backends and the tally, so the sign of a zero is not part of the answer.
+func TestQueryGroupedStats_ZeroIsAnsweredWithoutSign(t *testing.T) {
+	req := &entity.ValidatedGroupedStatsRequest{
+		GroupBy: []entity.GroupExprValidated{{IsState: true}},
+		Aggregations: []entity.AggregationExprValidated{
+			{Op: entity.AggMin, Field: "$.v", Alias: "min_v"},
+			{Op: entity.AggMax, Field: "$.v", Alias: "max_v"},
+		},
+	}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	row := func(v string) *spi.Entity {
+		return &spi.Entity{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"v":` + v + `}`)}
+	}
+	negZero := math.Copysign(0, -1)
+	assertUnsignedZero := func(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("QueryGroupedStats: %v", err)
+		}
+		if len(buckets) != 1 {
+			t.Fatalf("got %+v, want one bucket", buckets)
+		}
+		for _, alias := range []string{"min_v", "max_v"} {
+			f, ok := buckets[0].Aggregations[alias].(float64)
+			if !ok || f != 0 || math.Signbit(f) {
+				t.Errorf("%s = %v, want 0 without a sign", alias, buckets[0].Aggregations[alias])
+			}
+		}
+	}
+	t.Run("Native", func(t *testing.T) {
+		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: map[string]any{"min_v": negZero, "max_v": negZero},
+		}}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
+		if !agg.called {
+			t.Fatal("the native path was not tried")
+		}
+		assertUnsignedZero(t, buckets, err)
+	})
+	t.Run("Tally", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("-0"), row("-1e-400")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
+		assertUnsignedZero(t, buckets, err)
+	})
+}

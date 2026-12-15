@@ -24,7 +24,9 @@ So the number `5` and the string `"5"` share the bucket `"5"`.
 **Aggregated values.** Every operator — `sum`, `avg`, `min`, `max`, `stdev` —
 aggregates JSON numbers only. Text (numeric-looking text such as `"7"`
 included), booleans, objects, arrays, `null` and absent values are skipped,
-not read as zero; so is a number beyond the float64 range. `min` and `max` are
+not read as zero; so is a number beyond the float64 range. A number is read as
+the nearest float64, so one closer to zero than the smallest float64 (`1e-400`)
+is aggregated as `0`, and a subnormal (`1e-320`) as itself. `min` and `max` are
 numeric; they never compare text. An aggregate over no numbers is `null`, and
 `stdev` (the sample standard deviation) over fewer than two numbers is `null`.
 
@@ -34,7 +36,9 @@ number, also when a running value on the way to it is not: the average of
 `2e300` is finite. A result beyond the float64 range — the sum of `1e308` and
 `1e308` — has no JSON form; the request fails with `500` and a ticket, and no
 bucket is returned. A value that stands in for the result (`0`, `null`, a
-clamped maximum) is never answered.
+clamped maximum) is never answered. An aggregate that is zero is answered as
+`0`, never `-0`: which of the two a `min` or `max` keeps depends on the order
+the numbers are read in.
 
 ## Invariant Cloud must mirror
 
@@ -46,3 +50,5 @@ clamped maximum) is never answered.
    result is beyond float64 fails the request with a `5xx` and a ticket.
 4. The answer does not depend on the path that computes it, apart from the
    last digits of `avg` and `stdev`.
+5. A stored number is read as the nearest float64: below the smallest one it
+   is aggregated as `0`, and a zero result is answered as `0`, never `-0`.

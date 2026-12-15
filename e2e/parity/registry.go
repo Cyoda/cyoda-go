@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 295 scenarios in this package: the entries of its literal
+// allTests holds 296 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -491,6 +491,7 @@ var allTests = []NamedTest{
 	// backend represents, and grouped statistics over values of mixed kinds:
 	// every backend returns the rows the kernel selects (search_boundary.go).
 	{"SearchNumberBeyondFloat64", RunSearchNumberBeyondFloat64},
+	{"SearchNumberBelowFloat64", RunSearchNumberBelowFloat64},
 	{"SearchOperandBeyondStorableNumber", RunSearchOperandBeyondStorableNumber},
 	{"SearchLargeAndLongNumbers", RunSearchLargeAndLongNumbers},
 	{"SearchQuotedNumber", RunSearchQuotedNumber},

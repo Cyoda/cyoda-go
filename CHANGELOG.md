@@ -168,6 +168,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   A number with a long coefficient and an exponent of 100,000 or more was
   misread (`0.<10,000 zeros>1e100000` as `0.1`), and SQLite aggregated a
   number just above the largest double, which the other backends leave out.
+- **A grouped-statistics aggregate that is zero is answered as `0`.** A `min`
+  or `max` of zero was answered as `-0` or `0` depending on the order the
+  backend read the numbers in, for example over a stored `-0` and `0`.
 - **On PostgreSQL a position over a value that is no array is absent.**
   For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
   `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
