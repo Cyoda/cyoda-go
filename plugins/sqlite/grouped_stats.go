@@ -431,12 +431,22 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 }
 
 // tallyReadDigits is the number of digits from which SQLite may read a JSON
-// number literal differently from a correctly rounded conversion.
-// sqlite3AtoF keeps the first 19 or 20 significant digits and drops the rest
-// (numericMarginSteps), so a literal of 19 digits or fewer is read from all of
-// them, and that conversion matched spi.JSONNumberFloat64 on 399,790
-// near-halfway literals. Next to float64's limit one step decides whether the
-// value is left out, and elsewhere the last digit of a minimum or a maximum.
+// number literal differently from spi.JSONNumberFloat64.
+//
+// sqlite3AtoF gathers the significant digits into a 64-bit integer while it
+// is below 0x1999999999999998, so it keeps the first 19 or 20 and drops the
+// rest without rounding (numericMarginSteps). A literal of 19 digits or fewer
+// reaches the conversion whole. sqlite3Fp10Convert2 converts that integer and
+// the decimal exponent: it multiplies the integer by a power of ten held in at
+// most 96 bits (a 64-bit word and a 32-bit extension, the extension zero from
+// 10^0 to 10^26), keeps the top of the 128-bit product with a guard and a
+// sticky bit, and rounds to nearest, ties to even. It has no exact fallback,
+// so the function does not show that a whole significand is read correctly
+// rounded. That rests on a measurement: on literals of 19 digits or fewer it
+// matched spi.JSONNumberFloat64 on 399,790 near-halfway literals.
+//
+// Next to float64's limit one step decides whether the value is left out, and
+// elsewhere the last digit of a minimum or a maximum.
 const tallyReadDigits = 20
 
 // ErrInvalidAggregate signals a malformed AggregateExpr reaching the plugin.

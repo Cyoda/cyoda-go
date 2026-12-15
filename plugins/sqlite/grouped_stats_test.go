@@ -1265,8 +1265,8 @@ func TestSqliteGroupedAggregate_ExtremeValuesTrueOrNonFinite(t *testing.T) {
 	}
 }
 
-// A number SQLite may read differently from the Go tally (20 or more
-// characters: a long coefficient, or a value next to the float64 limit) gives
+// A number SQLite may read differently from the Go tally (20 or more digits:
+// a long coefficient, or a value next to the float64 limit) gives
 // the tally's aggregate or one that is not finite, which the service answers
 // through its tally. The tally reads a JSON number correctly rounded, and
 // leaves out one beyond float64.
