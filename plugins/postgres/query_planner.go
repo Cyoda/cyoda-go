@@ -328,30 +328,29 @@ func metaLeafSQL(l spi.LeafView, b *binder) (string, error) {
 	if metaColumnIsTimestamp(col) {
 		return instantLeafSQL(l, col, b)
 	}
-	stored := storedText{equals: col, ordering: col + ` COLLATE "C"`, emptyAbsent: true}
+	stored := storedText{equals: col, ordering: col + ` COLLATE "C"`}
 	if indexCollatedC[col] {
 		stored.equals = stored.ordering
 	}
-	switch l.Kind {
-	case spi.LeafUnary:
-		if l.Op == spi.FilterIsNull {
-			return stored.equals + " = ''", nil
-		}
-		return stored.present(), nil
-	case spi.LeafStringOp:
+	present := stored.equals + " <> ''"
+	if l.SelectsEmptyText() {
+		stored.gate = present
+	}
+	switch {
+	case l.Kind == spi.LeafUnary && l.Op == spi.FilterIsNull:
+		return stored.equals + " = ''", nil
+	case l.Kind == spi.LeafUnary:
+		return present, nil
+	case l.Kind == spi.LeafStringOp:
 		return stored.contains(l.Op, l.Operand, b), nil
-	case spi.LeafBetween:
-		if r := l.StringRange; r != nil {
-			return stored.between(l.Op, *r, b), nil
-		}
-	case spi.LeafCompare:
-		if len(l.Others) == 1 {
-			switch v := l.Others[0].Value.(type) {
-			case string:
-				return stored.compare(l.Op, v, b), nil
-			case uuid.UUID: // the column holds the canonical spelling
-				return stored.compare(l.Op, v.String(), b), nil
-			}
+	case l.StringRange != nil:
+		return stored.between(l.Op, *l.StringRange, b), nil
+	case len(l.Others) == 1:
+		switch v := l.Others[0].Value.(type) {
+		case string:
+			return stored.compare(l.Op, v, b), nil
+		case uuid.UUID: // the column holds the canonical spelling
+			return stored.compare(l.Op, v.String(), b), nil
 		}
 	}
 	return "", errNoSQL(l, fmt.Sprintf("a %s condition", l.OperandType))
@@ -400,48 +399,33 @@ func rangeOps(op spi.FilterOp) (lower, upper spi.FilterOp) {
 // column has the collation of its index instead, without which the index does
 // not serve the condition.
 type storedText struct {
-	gate     string // the test that the value is text; "" for a text column
+	// gate is the test of the stored value that a condition needs beside it: that
+	// it is text, or in a metadata column, where the condition selects the empty
+	// text, that it is not the empty text of an absent value. "" for none.
+	gate     string
 	equals   string // the value under EQUALS
 	ordering string // the value under every other operator
-	// emptyAbsent is set for a metadata column, which holds an absent value as
-	// the empty text.
-	emptyAbsent bool
 }
 
-// present is the test that a metadata column holds a value.
-func (s storedText) present() string { return s.equals + " <> ''" }
-
-// gated restricts cond to stored text. In a metadata column that is every
-// value but the empty one, which is excluded where cond would select it
-// (selectsEmpty); elsewhere cond stands alone.
-func (s storedText) gated(cond string, selectsEmpty bool) string {
-	switch {
-	case !s.emptyAbsent:
-		return s.gate + " AND " + cond
-	case selectsEmpty:
-		return s.present() + " AND " + cond
+// gated adds the gate to cond.
+func (s storedText) gated(cond string) string {
+	if s.gate == "" {
+		return cond
 	}
-	return cond
+	return s.gate + " AND " + cond
 }
 
 func (s storedText) compare(op spi.FilterOp, operand string, b *binder) string {
 	value := s.ordering
 	if op == spi.FilterEq {
-		if operand == "" && s.emptyAbsent {
-			return "FALSE"
-		}
 		value = s.equals
 	}
-	selectsEmpty := op == spi.FilterLte || op == spi.FilterLt && operand != "" || op == spi.FilterGte && operand == ""
-	return s.gated(value+compareSQL[op]+b.bind(operand), selectsEmpty)
+	return s.gated(value + compareSQL[op] + b.bind(operand))
 }
 
 func (s storedText) between(op spi.FilterOp, r spi.StringRange, b *binder) string {
 	lower, upper := rangeOps(op)
-	// The lower bound leaves the empty text out, unless it is the empty text
-	// itself and inclusive.
-	return s.gated(s.ordering+compareSQL[lower]+b.bind(r.Lo)+" AND "+s.ordering+compareSQL[upper]+b.bind(r.Hi),
-		lower == spi.FilterGte && r.Lo == "")
+	return s.gated(s.ordering + compareSQL[lower] + b.bind(r.Lo) + " AND " + s.ordering + compareSQL[upper] + b.bind(r.Hi))
 }
 
 // contains renders CONTAINS, STARTS_WITH and ENDS_WITH, which test stored text
@@ -451,24 +435,21 @@ func (s storedText) between(op spi.FilterOp, r spi.StringRange, b *binder) strin
 // derives that range from a constant, but not from the parameter of a cached
 // generic plan, and an index serves the range only.
 func (s storedText) contains(op spi.FilterOp, operand string, b *binder) string {
-	switch {
-	case operand == "" && s.emptyAbsent:
-		return s.present()
-	case operand == "":
+	if operand == "" {
 		return s.gate
 	}
 	p := b.bind(operand)
 	switch op {
 	case spi.FilterContains:
-		return s.gated("strpos("+s.ordering+", "+p+") > 0", false)
+		return s.gated("strpos(" + s.ordering + ", " + p + ") > 0")
 	case spi.FilterEndsWith:
-		return s.gated("right("+s.ordering+", char_length("+p+")) = "+p, false)
+		return s.gated("right(" + s.ordering + ", char_length(" + p + ")) = " + p)
 	}
 	cond := s.ordering + " ^@ " + p + " AND " + s.ordering + " >= " + p
 	if next, ok := prefixSuccessor(operand); ok {
 		cond += " AND " + s.ordering + " < " + b.bind(next)
 	}
-	return s.gated(cond, false)
+	return s.gated(cond)
 }
 
 // numericLimits are the digits PostgreSQL's numeric holds. A stored number is
@@ -516,23 +497,13 @@ func numericRangeSQL(number string, op spi.FilterOp, r spi.NumericRange, b *bind
 		" AND (" + strings.Join(admitted, " OR ") + ")", true
 }
 
-// instantConditionSQL renders a comparison of an instant column with at. The
-// column holds whole microseconds. An instant between two of them equals
-// neither, is after the lower one and before the upper one, so the comparison
-// with the lower one is exact once it includes or excludes that one as at does.
-// UnixMicro is the lower one, before 1970 too, and every operand the kernel
-// reads is in the column's range.
+// instantConditionSQL renders a comparison of an instant column, which holds
+// whole microseconds, with at. Every operand the kernel reads is in the
+// column's range.
 func instantConditionSQL(col string, op spi.FilterOp, at time.Time, b *binder) string {
-	lower := time.UnixMicro(at.UnixMicro()).UTC()
-	if !at.Equal(lower) {
-		switch op {
-		case spi.FilterEq:
-			return "FALSE"
-		case spi.FilterGte:
-			op = spi.FilterGt
-		case spi.FilterLt:
-			op = spi.FilterLte
-		}
+	op, lower, ok := spi.StoredInstantCondition(op, at, time.Microsecond)
+	if !ok {
+		return "FALSE"
 	}
 	return col + compareSQL[op] + b.bind(lower)
 }

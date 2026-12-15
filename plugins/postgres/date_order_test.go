@@ -2,11 +2,15 @@ package postgres_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/tidwall/gjson"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/plugins/postgres"
@@ -23,12 +27,10 @@ func TestDateOrder_ReadsDatesAsTheKernel(t *testing.T) {
 	}
 	types := []spi.DataType{spi.Year, spi.YearMonth, spi.LocalDate, spi.LocalTime, spi.LocalDateTime, spi.ZonedDateTime}
 
-	var texts []string
-	for _, v := range mixedValues {
-		var s string
-		if json.Unmarshal([]byte(v), &s) == nil {
-			texts = append(texts, s)
-		}
+	texts := []string{
+		"", "abc", "é", "٢٠٢٤", "２０２４", " 2024-01-01", "2024-01-01 ", "2024-01-01\n", "\n2024-01-01", "2024\n2024",
+		"+2024", "-2024", "02024", "2024-1", "2024-01-01 00:00:00Z", "2024-01-01t00:00:00Z", "2024-01-01T00:00:00z",
+		"2024-01-01T00:00:00+0100", "0000-01-01T00:00:00+24:60", "9999-12-31T23:59:59.999999999-24:60", "9:00", "10:00:60",
 	}
 	// Every day of years around each leap rule, and one day past each month.
 	for _, y := range []int{0, 1, 4, 100, 400, 1582, 1900, 1969, 1970, 1972, 2000, 2023, 2024, 2100, 9999} {
@@ -98,5 +100,67 @@ func TestDateOrder_ReadsDatesAsTheKernel(t *testing.T) {
 		if dates < 100 {
 			t.Errorf("only %d of the texts are a %s: this compares too little", dates, typ)
 		}
+	}
+}
+
+// A stored number, which a field of dates holds only until its schema
+// catches up, has the key of the kernel's text for it: its digits when it has
+// nothing else, otherwise the shortest decimal of its float64, written out.
+func TestDateOrder_ReadsNumbersAsTheKernel(t *testing.T) {
+	// The answer does not depend on the session's precision of a float8 text.
+	pool := newCTPool(t, freshCTDatabase(t), 4, func(cfg *pgxpool.Config) {
+		cfg.ConnConfig.RuntimeParams["extra_float_digits"] = "0"
+	})
+	if err := postgres.Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	numbers := []string{
+		"0", "-0", "0.0", "-0.0", "5", "5.0", "-1.50", "1e3", "0.1", "0.1234567890123456789", "0.12345678901234568",
+		"1e400", "-1e400", "1e-400", "-1e-400", "4.9e-324", "2.4e-324", "2.5e-324", "2.2250738585072014e-308", "2.2250738585072011e-308",
+		"1.7976931348623157e308", "1.7976931348623159e308", "0.000001", "0.0000001", "123456789012345678901234567890", "123456789012345678901234567890.5",
+		"9007199254740993.5", "9007199254740992.5", "-9007199254740991.75",
+	}
+	whole := strings.Repeat("9", 400)
+	numbers = append(numbers, whole, whole+".5", "-"+whole+".5")
+	// Every power of two: around one, the gap to the next float64 below is
+	// half the gap above.
+	for e := -1074; e < 1024; e++ {
+		x := math.Ldexp(1, e)
+		numbers = append(numbers, strconv.FormatFloat(x, 'e', -1, 64), strconv.FormatFloat(math.Nextafter(x, 0), 'e', -1, 64))
+	}
+	rng := rand.New(rand.NewPCG(3, 4))
+	for range 20000 {
+		if x := math.Float64frombits(rng.Uint64()); !math.IsNaN(x) && !math.IsInf(x, 0) {
+			numbers = append(numbers, strconv.FormatFloat(x, 'e', -1, 64))
+		}
+		// Halfway between two float64, 4 apart here: one of them has this
+		// shorter spelling, which PostgreSQL's own text of it does not use.
+		numbers = append(numbers, fmt.Sprintf("%d0.0", 1801439850948199+2*rng.Int64N(900000000000000)))
+		// Few digits, and more than a float64 has.
+		numbers = append(numbers, fmt.Sprintf("%d.%d", rng.IntN(1000)-500, rng.IntN(100000)), fmt.Sprintf("0.%d%d", rng.Uint64(), rng.Uint64()))
+	}
+
+	rows, err := pool.Query(context.Background(),
+		`SELECT n::jsonb::text, cyoda_date_order(n::jsonb, 'LOCAL_DATE', false) FROM unnest($1::text[]) AS n`, numbers)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	wrong := 0
+	for rows.Next() {
+		var stored, got string
+		if err := rows.Scan(&stored, &got); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if want := "1" + gjson.Parse(stored).String(); got != want {
+			if wrong++; wrong <= 20 {
+				t.Errorf("%.60s = %.60q, want %.60q", stored, got, want)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if wrong > 0 {
+		t.Errorf("%d of %d numbers are wrong", wrong, len(numbers))
 	}
 }

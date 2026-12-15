@@ -156,7 +156,7 @@ func TestLeafSQL(t *testing.T) {
 		// text satisfies leaves it out.
 		{"state IS_NULL", metaFilter(spi.FilterIsNull, "state", nil), `state = ''`, nil},
 		{"transactionId NOT_NULL", metaFilter(spi.FilterNotNull, "transactionId", nil), `transaction_id <> ''`, nil},
-		{"state EQUALS the empty text", metaFilter(spi.FilterEq, "state", ""), `FALSE`, nil},
+		{"state EQUALS the empty text", metaFilter(spi.FilterEq, "state", ""), `state <> '' AND state = $1`, []any{""}},
 		{"state GREATER_THAN the empty text", metaFilter(spi.FilterGt, "state", ""), `state COLLATE "C" > $1`, []any{""}},
 		{"state GREATER_OR_EQUAL the empty text", metaFilter(spi.FilterGte, "state", ""), `state <> '' AND state COLLATE "C" >= $1`, []any{""}},
 		{"state LESS_THAN", metaFilter(spi.FilterLt, "state", "s"), `state <> '' AND state COLLATE "C" < $1`, []any{"s"}},

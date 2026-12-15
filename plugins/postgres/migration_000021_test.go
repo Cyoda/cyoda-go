@@ -28,15 +28,19 @@ func TestMigration21_DateOrder(t *testing.T) {
 	if functionSource(t, pool, "cyoda_epoch_millis") != "" {
 		t.Error("cyoda_epoch_millis still exists")
 	}
-	if functionSource(t, pool, "cyoda_date_order") == "" {
-		t.Error("cyoda_date_order does not exist")
+	for _, name := range []string{"cyoda_date_order", "cyoda_number_text"} {
+		if functionSource(t, pool, name) == "" {
+			t.Errorf("%s does not exist", name)
+		}
 	}
 
 	if err := postgres.MigrateToVersionForTest(pool, 20); err != nil {
 		t.Fatalf("migrate down to 20: %v", err)
 	}
-	if functionSource(t, pool, "cyoda_date_order") != "" {
-		t.Error("cyoda_date_order still exists after down")
+	for _, name := range []string{"cyoda_date_order", "cyoda_number_text"} {
+		if functionSource(t, pool, name) != "" {
+			t.Errorf("%s still exists after down", name)
+		}
 	}
 	if after := functionSource(t, pool, "cyoda_epoch_millis"); after != before {
 		t.Errorf("cyoda_epoch_millis after down:\n%s\nwant\n%s", after, before)

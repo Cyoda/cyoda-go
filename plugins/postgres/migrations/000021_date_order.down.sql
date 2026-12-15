@@ -1,6 +1,7 @@
 -- Reverse of 000021_date_order.up.sql. cyoda_epoch_millis is the function of
 -- 000005_temporal_epoch_millis.up.sql, unchanged.
 DROP FUNCTION cyoda_date_order(jsonb, text, boolean);
+DROP FUNCTION cyoda_number_text(text);
 
 CREATE OR REPLACE FUNCTION cyoda_epoch_millis(t text) RETURNS bigint AS $$
 DECLARE

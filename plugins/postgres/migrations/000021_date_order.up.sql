@@ -1,3 +1,48 @@
+-- The kernel's text of a stored number, whose JSON text s is as jsonb writes it,
+-- without an exponent: a whole number's own digits, and for any other number
+-- the shortest decimal that its float64 reads back from, written out. Beyond
+-- float64 that is +Inf or -Inf, and below it 0 or -0.
+--
+-- PostgreSQL's text of a float8 is that decimal but for one case. Where a
+-- decimal with fewer digits lies halfway to the next float8 and still reads as
+-- this one, PostgreSQL keeps the longer text and the kernel takes the shorter.
+-- It has a digit less at the least, so it is one of the two neighbours tried
+-- here. The setting is the function's own: below 1 the text is rounded.
+CREATE FUNCTION cyoda_number_text(s text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SET extra_float_digits = 1 AS $$
+DECLARE
+  f       float8;
+  n       numeric;
+  place   integer;  -- the decimal place of the last digit of n that is not 0
+  shorter numeric;
+BEGIN
+  IF s ~ '^-?[0-9]+$' THEN
+    RETURN s;
+  END IF;
+  f := cyoda_try_float8(s);
+  IF f IS NULL THEN
+    RETURN CASE WHEN s LIKE '-%' THEN '-' WHEN abs(s::numeric) > 1 THEN '+' ELSE '' END
+           || CASE WHEN abs(s::numeric) > 1 THEN 'Inf' ELSE '0' END;
+  ELSIF f = 0 THEN
+    RETURN '0';
+  END IF;
+  n := trim_scale(f::text::numeric);
+  place := CASE WHEN scale(n) > 0 THEN scale(n) ELSE length(rtrim(n::text, '0')) - length(n::text) END;
+  shorter := trunc(n, place - 1);
+  IF cyoda_try_float8(shorter::text) = f THEN
+    RETURN trim_scale(shorter)::text;
+  END IF;
+  shorter := shorter + sign(n) * ('1e' || 1 - place)::numeric;
+  IF cyoda_try_float8(shorter::text) = f THEN
+    RETURN trim_scale(shorter)::text;
+  END IF;
+  RETURN n::text;
+END;
+$$;
+
+COMMENT ON FUNCTION cyoda_number_text(text) IS
+  'The text the filter kernel gives a stored number.';
+
 -- The sort key of a data field that holds dates or times, at full precision.
 --
 -- cyoda_date_order(v, t, descending) is a text that sorts, as COLLATE "C" in
@@ -8,9 +53,9 @@
 --   - a string that is a value of the type is a class character, its seconds
 --     since 1970 (UTC, or the wall clock of a type without an offset) plus
 --     10^12 in 13 digits, and 9 digits of its fraction;
---   - any other value is the other class character and its text, a number
---     without trailing zeros. These sort after the dates in both directions,
---     so the class characters are exchanged when descending;
+--   - any other value is the other class character and the kernel's text of it,
+--     for a number cyoda_number_text. These sort after the dates in both
+--     directions, so the class characters are exchanged when descending;
 --   - SQL NULL and JSON null have the key NULL.
 --
 -- Two spellings of one value have one key. What is a value of a type is the
@@ -40,7 +85,7 @@ BEGIN
     RETURN NULL;
   END IF;
   IF jsonb_typeof(v) = 'number' THEN
-    RETURN other || trim_scale(s::numeric)::text;
+    RETURN other || cyoda_number_text(s);
   ELSIF jsonb_typeof(v) <> 'string' THEN
     RETURN other || s;
   END IF;

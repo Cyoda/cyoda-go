@@ -361,8 +361,10 @@ func (it *postgresIter) Close() error {
 
 // GroupedAggregate implements spi.GroupedAggregator. Returns
 // ErrAggregationNotPushdownable for request shapes the SQL path cannot
-// safely cover (a residual filter, an aggregate that overflows); the caller is
-// expected to fall back to Iterate-driven streaming tally.
+// safely cover (the list at the top of this file: a residual filter, two
+// spellings of one date where the request has an aggregate or the statement
+// reaches its bound, an aggregate that overflows); the caller is expected to
+// fall back to Iterate-driven streaming tally.
 func (s *entityStore) GroupedAggregate(
 	ctx context.Context,
 	model spi.ModelRef,
@@ -481,21 +483,16 @@ func (s *entityStore) GroupedAggregate(
 	return mergeGroups(out, opts)
 }
 
-// groupKeyOf is the kernel's key (spi.GroupKeyValue) in the dimension g of an
-// SQL group, whose column groupExprToSQL renders.
+// groupKeyOf is the kernel's key in the dimension g of an SQL group, whose
+// column groupExprToSQL renders: a state, or a data value as JSON text.
 func groupKeyOf(column *string, g spi.GroupExpr) (any, error) {
-	if column == nil {
+	switch {
+	case column == nil:
 		return nil, nil
-	}
-	if g.Kind == spi.GroupExprState {
+	case g.Kind == spi.GroupExprState:
 		return spi.GroupKeyValue(g, &spi.Entity{Meta: spi.EntityMeta{State: *column}})
 	}
-	// The kernel reads the value at g.Path of a document. The path has passed
-	// validateGroupAndAggregatePaths: it has no subscript, and its names need no
-	// escaping in JSON.
-	names := strings.Split(g.Path, ".")
-	doc := `{"` + strings.Join(names, `":{"`) + `":` + *column + strings.Repeat("}", len(names))
-	return spi.GroupKeyValue(g, &spi.Entity{Data: []byte(doc)})
+	return spi.GroupKeyOfJSON(g, []byte(*column))
 }
 
 // mergeGroups turns SQL's groups into the kernel's. SQL tells apart every two
