@@ -205,12 +205,6 @@ rather than diverging silently.
 - The kernel: `FilterNot`, its arity guard and its universal-quantifier
   semantics, in `cyoda-go-spi`'s `prepared_filter_test.go` and
   `condition_filter_test.go`.
-- The engine's own evaluator, kept aligned to the SPI kernel:
-  `internal/match/prepared_test.go`; the equivalence corpus extended to emit
-  `NOT` groups in `internal/match/prepared_equivalence_test.go`. The SPI's
-  own `prepared_filter_equivalence_test.go` is not extended to emit `NOT` —
-  see `cyoda-go-spi/prepared_filter_equivalence_test.go`'s `genFilter` for
-  why and where the real gate lives.
 - Filter-path validation recursing through `NOT`:
   `plugins/memory/path_validation_internal_test.go`,
   `plugins/sqlite/path_validation_test.go`,

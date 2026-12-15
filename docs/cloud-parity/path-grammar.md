@@ -575,9 +575,6 @@ than diverging silently.
   against section 3's addressing table and section 5's vacuity table),
   `prepared_filter_test.go` and `condition_filter_test.go` (the `array` clause's
   desugaring into positional comparisons, section 8).
-- The engine's own resolver, kept aligned to the SPI kernel it must agree with:
-  `internal/match/resolver_parity_test.go` and
-  `internal/match/prepared_equivalence_test.go`.
 - Each plugin's path validator and query planner, against the grammar and the
   bracket-versus-dot rendering of section 9: `plugins/memory/path_validation_test.go`,
   `plugins/sqlite/path_validation_test.go`, `plugins/sqlite/query_planner_test.go`,

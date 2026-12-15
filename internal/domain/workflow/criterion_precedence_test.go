@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"github.com/cyoda/cyoda-go/internal/platformclock"
+	"strings"
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -35,11 +36,9 @@ func newEngineWithFailingModelStore(t *testing.T) (*Engine, *spi.Entity, *criter
 // newEngineWithHealthyModelStore builds an engine on the standard
 // setupEngine fixture with a model registered that declares BOTH $.age
 // (Integer) and $.x (String), so the criterion's leaves genuinely resolve
-// declared types/known paths. $.x must be declared too — Task 7's
-// model-boundary check (search.ValidateKnownPaths) now runs before the
-// unsupported-operator structural fault this fixture's own test wants to
-// isolate; an undeclared $.x would abort on the field-path check first and
-// the test would never reach the operator-name fault it is pinning.
+// declared types/known paths. $.x must be declared too: an undeclared $.x
+// would abort on the field-path check and the test would never reach the
+// operator-name fault it is pinning.
 func newEngineWithHealthyModelStore(t *testing.T) (*Engine, *spi.Entity, *criterionContext) {
 	t.Helper()
 	engine, factory := setupEngine(t)
@@ -113,7 +112,7 @@ func TestEvaluateCriterion_StructuralErrorReportedWhenStoreIsHealthy(t *testing.
 	if errors.Is(err, ErrCriterionTypingInfra) {
 		t.Fatalf("evaluateCriterion() error = %v, want the structural fault, not an infra error", err)
 	}
-	if err.Error() != "unsupported operator: IS_CHANGED" {
-		t.Errorf("evaluateCriterion() error = %q, want %q", err.Error(), "unsupported operator: IS_CHANGED")
+	if !strings.Contains(err.Error(), `"IS_CHANGED"`) {
+		t.Errorf("evaluateCriterion() error = %q, want it to name the operator", err)
 	}
 }

@@ -85,8 +85,6 @@ internal/
   contract/               Consumer-side interfaces internal to cyoda-go:
                           AuthenticationService, ExternalProcessingService and the
                           callout types, NodeRegistry
-  match/                  gjson-based evaluator of a predicate.Condition tree;
-                          evaluates workflow criteria
   logging/                slog wrappers
   observability/          OpenTelemetry SDK init, tracing decorators
   auth/                   JWT (RS256, JWKS), M2M clients, OBO token exchange, trusted keys,
@@ -188,7 +186,7 @@ Four importable packages:
 - **`spitest`** — the behavioural conformance harness. A plugin runs it against its own `StoreFactory` to prove it satisfies the contract; all three stock plugins do.
 - **`strictjson`** — decodes a client's typed JSON with exact, unique member names and unknown members refused (`Decode`, `Within`); used by `predicate` and by cyoda-go's request decoding.
 
-The `predicate` package imports only the standard library and the SPI's own `strictjson`. A plugin that translates predicates to its own query dialect (SQL, CQL) can import it without pulling in a match engine. The in-process evaluator of a `predicate.Condition` tree, which evaluates workflow criteria, lives in `cyoda-go/internal/match/`.
+The `predicate` package imports only the standard library and the SPI's own `strictjson`. A plugin that translates predicates to its own query dialect (SQL, CQL) can import it without pulling in a match engine. Workflow criteria evaluate in process with the SPI's filter kernel (`spi.ConditionToFilter`, `spi.Prepare`), the one that defines what a search condition matches.
 
 ### Plugin Contract (summary)
 

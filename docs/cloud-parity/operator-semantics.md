@@ -324,7 +324,6 @@ above:
 - The unsatisfiable-comparison polarity rule, per operator and per stored-value
   type family, including the polymorphic `[INTEGER, String]` case: `cyoda-go-spi`'s
   `eval_leaf_test.go` (`TestEvalLeaf_UnsatisfiableComparisonFollowsPolarity`,
-  `TestEvalLeaf_UnsatisfiableComparisonReachabilityMatrix`), mirrored in
-  `internal/match/operators_test.go`, and cross-backend in
+  `TestEvalLeaf_UnsatisfiableComparisonReachabilityMatrix`), and cross-backend in
   `e2e/parity/negation.go`.
 - `NOT` itself: see the Test surface section of `docs/cloud-parity/negation.md`.

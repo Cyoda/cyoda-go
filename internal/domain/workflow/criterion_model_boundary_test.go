@@ -12,7 +12,6 @@ import (
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
-	"github.com/cyoda/cyoda-go/internal/match"
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
@@ -22,17 +21,11 @@ import (
 // internal/e2e/workflow_criterion_undeclared_field_test.go for the
 // full-stack/rollback proof) rather than silently answering "not satisfied".
 
-// TestEvaluateCriterion_UndeclaredPathAbortsTheSave proves the rule for all
-// 26 operators by sampling one from each disposition group: GREATER_THAN
-// (Group A — a comparison operator that, before this task, already failed
-// closed via internal/match's own "no declared type" guard, since it needs a
-// declared type to expand its operand) and IS_NULL/CONTAINS (Group B — a
-// null-presence test and a string operator, both declaration-independent at
-// the match-kernel level per internal/match/match.go's FieldTypes doc, so
-// they answered a real true/false today for a field the model never
-// declared). The model here declares only "amount"; the criterion names
-// "amonut" — a plausible typo, the exact shape of the defect this task
-// closes.
+// TestEvaluateCriterion_UndeclaredPathAbortsTheSave samples one operator of
+// each kind: a comparison, a presence test and a text operator. The model
+// declares only "amount"; the criterion names "amonut", a plausible typo. The
+// presence test matters most: it takes no operand, so no type check refuses
+// it, and on an absent field it would answer a plain true.
 func TestEvaluateCriterion_UndeclaredPathAbortsTheSave(t *testing.T) {
 	for _, op := range []string{"GREATER_THAN", "IS_NULL", "CONTAINS"} {
 		t.Run(op, func(t *testing.T) {
@@ -55,8 +48,8 @@ func TestEvaluateCriterion_UndeclaredPathAbortsTheSave(t *testing.T) {
 				t.Fatalf("%s on undeclared path $.amonut must abort, got no error", op)
 			}
 			// The error must NOT be a pre-classified *common.AppError: that
-			// would let search.ValidateKnownPaths' own 400 INVALID_FIELD_PATH
-			// (correct for /search, which IS about field paths) leak through
+			// would let the 400 INVALID_FIELD_PATH a search gets
+			// (correct there: the request names the path) leak through
 			// classifyWorkflowError's `errors.As` fast path unchanged. A
 			// criterion failure is a workflow-domain failure — matching the
 			// existing unevaluable-criterion contract means it falls through
@@ -70,10 +63,7 @@ func TestEvaluateCriterion_UndeclaredPathAbortsTheSave(t *testing.T) {
 			}
 			// The detail must carry exactly ONE code (WORKFLOW_FAILED, stamped
 			// by classifyWorkflowError above this layer) — not two
-			// ("WORKFLOW_FAILED: ...: INVALID_FIELD_PATH: ..."). The re-wrap
-			// in evaluateCriterion strips search.ValidateKnownPaths' own
-			// "INVALID_FIELD_PATH: " prefix (baked into its AppError.Message)
-			// before discarding the AppError typing.
+			// ("WORKFLOW_FAILED: ...: INVALID_FIELD_PATH: ...").
 			if strings.Contains(err.Error(), "INVALID_FIELD_PATH") {
 				t.Errorf("%s: error must not carry the INVALID_FIELD_PATH code prefix (that classification is wrong here, not merely redundant): %v", op, err)
 			}
@@ -119,9 +109,8 @@ func TestEvaluateCriterion_UndeclaredPathLeavesStateUnchanged(t *testing.T) {
 // "2024"` carries NO data path at all (a LifecycleCondition contributes
 // nothing to search.ConditionFieldPaths), so gating the model READ correctly
 // skips it — and the validation call still runs with a nil fields map, so
-// search.ValidateConditionValueTypes's lifecycle branch
-// (validateLifecycleType) makes at evaluation the same check import makes
-// (criterion_temporal_test.go).
+// search.ValidateConditionValueTypes makes at evaluation the same check
+// import makes (criterion_temporal_test.go).
 // The model store is made to error so a
 // regression that accidentally started reading the model on this path would
 // surface as an infra error instead of the expected structural one.
@@ -145,8 +134,8 @@ func TestEvaluateCriterion_TemporalMetaUnderTextOperatorIsRefused(t *testing.T) 
 	if errors.Is(err, ErrCriterionTypingInfra) {
 		t.Fatalf("must be a structural refusal (no model read happened for a lifecycle-only criterion), got infra error: %v", err)
 	}
-	if !errors.Is(err, search.ErrConditionTypeMismatch) {
-		t.Fatalf("expected search.ErrConditionTypeMismatch (operator does not apply to a temporal field), got: %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Fatalf("expected spi.ErrOperandTypeMismatch (operator does not apply to a temporal field), got: %v", err)
 	}
 }
 
@@ -163,7 +152,7 @@ func TestEvaluateCriterion_TemporalMetaUnderTextOperatorIsRefused(t *testing.T) 
 // ONE read (search.LoadFieldsMap — the fields map it types against, not a
 // second independent read)
 // plus, on the rare path where that read misses a path, the ONE bounded
-// refresh search.ValidateKnownPaths performs internally; this fallback
+// refresh search.ValidateConditionsOnModel performs internally; this fallback
 // keeps the fixture correct for any OTHER caller in this file that issues
 // a Get after a refresh (e.g. a future test), not because evaluateCriterion
 // itself needs a second Get today.
@@ -350,19 +339,56 @@ func TestEvaluateCriterion_PathAddedByAPeer_OperatorTypeChecked(t *testing.T) {
 	entity := makeEntity("e1", ref, map[string]any{"peer_field": 10})
 
 	out, err := engine.evaluateCriterion(simpleCriterion("$.peer_field", "NOT_CONTAINS", "7"), entity, &criterionContext{ctx: ctx})
-	if !errors.Is(err, search.ErrConditionTypeMismatch) {
-		t.Fatalf("NOT_CONTAINS on a numeric field a peer just added: want search.ErrConditionTypeMismatch, got match=%v err=%v", out.matched, err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Fatalf("NOT_CONTAINS on a numeric field a peer just added: want spi.ErrOperandTypeMismatch, got match=%v err=%v", out.matched, err)
+	}
+}
+
+// TestEvaluateCriterion_TypeAddedByAPeerIsNotRefused: the cached schema types
+// the field YEAR, and a peer has widened it to [YEAR, STRING]. The text
+// operator the cached schema refuses is decided on the refreshed one, and the
+// leaf evaluates by its types.
+func TestEvaluateCriterion_TypeAddedByAPeerIsNotRefused(t *testing.T) {
+	baseFactory := memory.NewStoreFactory()
+	t.Cleanup(func() { baseFactory.Close() })
+	uuids := common.NewTestUUIDGenerator()
+	ref := spi.ModelRef{EntityName: "person", ModelVersion: "1.0"}
+
+	widened := schema.NewObjectNode()
+	born := schema.NewLeafNode(schema.Year)
+	born.AddScalarTypes(schema.String)
+	widened.SetChild("born", born)
+	raw, err := schema.Marshal(widened)
+	if err != nil {
+		t.Fatalf("schema.Marshal: %v", err)
+	}
+	ms := &refreshingModelStore{
+		getQueue:     []*spi.ModelDescriptor{buildBoundaryDescriptor(t, ref, map[string]schema.DataType{"born": schema.Year})},
+		refreshQueue: []*spi.ModelDescriptor{{Ref: ref, Schema: raw}},
+	}
+	engine := NewEngine(&refreshingModelStoreFactory{StoreFactory: baseFactory, store: ms}, uuids,
+		baseFactory.NewTransactionManager(uuids), platformclock.Real())
+
+	out, err := engine.evaluateCriterion(simpleCriterion("$.born", "CONTAINS", "unk"),
+		makeEntity("e1", ref, map[string]any{"born": "unknown"}), &criterionContext{ctx: ctxWithTenant(testTenant)})
+	if err != nil {
+		t.Fatalf("got %v, want the widened schema to admit the criterion", err)
+	}
+	if !out.matched {
+		t.Error(`"unknown" CONTAINS "unk" must match`)
+	}
+	if rc := ms.RefreshCount(); rc != 1 {
+		t.Errorf("refreshed %d times, want 1", rc)
 	}
 }
 
 // buildNestedAddressModel saves a model whose schema declares ONLY
 // "address.street" (String) — "address" itself is a KNOWN CONTAINER (a
 // structural node with substructure) but never a leaf. Used to isolate
-// search.ValidateConditionValueTypes' container-vs-scalar check: a
-// container path IS accepted by search.ValidateKnownPaths (a container with
-// at least one known leaf beneath it counts as "known" — see
-// isKnownContainerPath), so ONLY the type-soundness check refuses a scalar
-// comparison against it.
+// search.ValidateConditionValueTypes' container-vs-scalar check: the path
+// check accepts a container path (one with at least one known leaf beneath it
+// counts as "known"), so ONLY the type check refuses a scalar comparison
+// against it.
 func buildNestedAddressModel(t *testing.T, ctx context.Context, factory spi.StoreFactory, ref spi.ModelRef) {
 	t.Helper()
 	addr := schema.NewObjectNode()
@@ -376,23 +402,10 @@ func buildNestedAddressModel(t *testing.T, ctx context.Context, factory spi.Stor
 	saveLockedModel(t, factory, ctx, &spi.ModelDescriptor{Ref: ref, Schema: raw})
 }
 
-// TestEvaluateCriterion_ContainerPathScalarComparisonAbortsTheSave covers the
-// search.ValidateConditionValueTypes matrix row: a scalar-carrying operator
-// (CONTAINS) compared against a path the model declares as a CONTAINER (an
-// object with substructure, never itself a leaf) must abort — "$.address"
-// is a JSON object in the entity's data, not a string to substring-match.
-//
-// This is NOT the same gap the undeclared-path checks close: the model DOES
-// declare "$.address" (as a container), so search.ValidateKnownPaths accepts
-// it (a container with a known leaf beneath it counts as known). And
-// match.Prepare does not reject it either — CONTAINS is one of the
-// declaration-independent string operators (internal/match/match.go's
-// FieldTypes doc), so Prepare builds the leaf fine regardless of declared
-// types, and Match() would silently answer non-match at runtime (the
-// container value never string-matches). Only
-// search.ValidateConditionValueTypes's container-vs-scalar check catches
-// this — deleting its call site in evaluateCriterion makes this test fail
-// (verified: see task 7 fix-round-1 report).
+// TestEvaluateCriterion_ContainerPathScalarComparisonAbortsTheSave: an operand
+// compared with a path the model declares only as a container aborts. The path
+// counts as declared, so the path check accepts it, and the type check is what
+// refuses it: "$.address" is an object in the entity's data, not a string.
 func TestEvaluateCriterion_ContainerPathScalarComparisonAbortsTheSave(t *testing.T) {
 	engine, factory := setupEngine(t)
 	ctx := ctxWithTenant(testTenant)
@@ -413,12 +426,11 @@ func TestEvaluateCriterion_ContainerPathScalarComparisonAbortsTheSave(t *testing
 // Import refuses such a criterion first, in every position
 // (TestValidateWorkflowStructure_RejectsMalformedLike* in
 // criterion_pattern_test.go; a pre-check in TestImport_FunctionConditionsRefused),
-// and the engine's compile phase refuses it again: match.Prepare asks
-// spi.ValidateLeafPattern for every LIKE / MATCHES_PATTERN leaf and fails the
-// leaf as match.ErrUnevaluableLeaf. This feeds evaluateCriterion directly, as
+// and the engine's compile phase refuses it again: spi.Prepare fails the leaf
+// as spi.ErrUnevaluableLeaf. This feeds evaluateCriterion directly, as
 // no import would let it, to pin that refusal. The field is declared and
-// correctly typed, so the model-boundary checks (ValidateKnownPaths,
-// ValidateConditionValueTypes) have nothing to say about it.
+// correctly typed, so the checks against the model have nothing to say about
+// it.
 func TestEvaluateCriterion_UncompilablePatternAbortsTheSave(t *testing.T) {
 	engine, factory := setupEngine(t)
 	ctx := ctxWithTenant(testTenant)
@@ -428,8 +440,8 @@ func TestEvaluateCriterion_UncompilablePatternAbortsTheSave(t *testing.T) {
 	entity := makeEntity("e1", ref, map[string]any{"name": "Alice"})
 
 	_, err := engine.evaluateCriterion(simpleCriterion("$.name", "LIKE", `a\`), entity, &criterionContext{ctx: ctx})
-	if !errors.Is(err, match.ErrUnevaluableLeaf) {
-		t.Fatalf("an uncompilable LIKE pattern (trailing unpaired escape) must abort as match.ErrUnevaluableLeaf, got %v", err)
+	if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+		t.Fatalf("an uncompilable LIKE pattern (trailing unpaired escape) must abort as spi.ErrUnevaluableLeaf, got %v", err)
 	}
 }
 

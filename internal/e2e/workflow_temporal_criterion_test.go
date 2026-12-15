@@ -10,10 +10,8 @@ import (
 // ---------------------------------------------------------------------------
 // Workflow-criterion temporal coverage (task 16): proves that a
 // transition gated by a LifecycleCondition on creationDate evaluates
-// chronologically at fire time through the full HTTP stack — the same
-// match.Prepare -> prepareLifecycle path already made temporal-correct for
-// ad-hoc search (routed through spi.CompareTemporal). This is coverage for
-// an already-correct evaluation path, not a fix: a GREATER_THAN threshold
+// chronologically at fire time through the full HTTP stack, by the filter
+// kernel a search condition gets: a GREATER_THAN threshold
 // safely in the past must fire an automated transition, and a threshold in
 // the future must not.
 // ---------------------------------------------------------------------------

@@ -5,20 +5,17 @@ import (
 	"testing"
 )
 
-// Tests for import-time rejection of type-unsound lifecycle/meta criteria
-// (a non-offset-RFC3339 operand on creationDate/lastUpdateTime; unknown meta
-// field paths). These conditions previously imported successfully and only
-// failed — or silently misbehaved — at transition-evaluation time
-// (criterion_eval.go's prepareLocalUnits -> match.Prepare -> prepareLifecycle path). This closes that
-// fail-open gap by delegating to the shared search.ValidateLifecycleCondition
-// at import time, the same validator the search API boundary already uses.
+// Tests for import-time rejection of type-unsound criteria on built-in fields:
+// an unknown field, and an operand that does not have the field's one type.
+// Import runs search.ValidateLifecycleCondition, the rules a search condition
+// gets, so such a criterion is never stored.
 
 // lifecycleCriterion (scenarios_test.go) already builds the
 // {"type":"lifecycle","field":...,"operatorType":...,"value":...} shape
 // used below.
 
-// (a) a comparison operand that parses into no temporal type on a temporal
-// field is rejected, and the error names the offending workflow/transition.
+// (a) a comparison operand that is no date-time on a date-time field is
+// rejected, and the error names the offending workflow/transition.
 // GREATER_THAN is used rather than a string operator so this test isolates
 // the operand-type rejection from the operator-class rejection (a2) covers.
 func TestValidateWorkflowStructure_RejectsBadTemporalOperandOnTemporalField(t *testing.T) {
@@ -86,7 +83,7 @@ func TestValidateWorkflowStructure_ValidStringMetaCriterionAccepted(t *testing.T
 }
 
 // (f) workflow-level lifecycle criterion is also validated, not just
-// transition-level (a comparison operand that parses into no temporal type).
+// transition-level (a comparison operand that is no date-time).
 func TestValidateWorkflowStructure_RejectsTypeUnsoundWorkflowLevelLifecycleCriterion(t *testing.T) {
 	wf := wfWithWorkflowCriterion(lifecycleCriterion("creationDate", "GREATER_THAN", "not-a-date"))
 	err := validateWorkflowStructure(wf)
