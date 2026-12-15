@@ -611,7 +611,6 @@ current planners for the defect's own reason before the fix:
 | unquoted boolean operand of a string op (`CONTAINS true`) bound as a boolean | SQLite |
 | unquoted number with an ordering op on a text field (`> 0`) compared as a number | PostgreSQL |
 | date operand on a `[ZONED_DATE_TIME, STRING]` field; string op on a date field | PostgreSQL |
-| numeric operand of about 100,000 digits bound as infinity | SQLite |
 | native grouped statistics: booleans keyed `1`/`0`, `5` and `"5"` in two buckets, text aggregated as 0 (SQLite); numeric-looking text aggregated (PostgreSQL) | PostgreSQL, SQLite |
 | another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
 
