@@ -332,7 +332,7 @@ func TestSqliteIterate_InTxPlusPointInTime_CommittedOnly(t *testing.T) {
 	// Sleep briefly so the PIT capture is strictly after the commit's
 	// micro-timestamp; the entity_versions search uses strict <= PIT.
 	time.Sleep(10 * time.Millisecond)
-	pit := time.Now()
+	pit := time.Now() // realtime: an instant after the commit
 
 	tm, err := factory.TransactionManager(ctx)
 	if err != nil {
@@ -608,7 +608,7 @@ func TestSqliteGroupedAggregate_StdevClassification(t *testing.T) {
 		_, store, ctx := gsNewStore(t)
 		gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0})
 
-		at := time.Now()
+		at := time.Now() // realtime: an instant after the seeded commit
 		ga := store.(spi.GroupedAggregator)
 		_, err := ga.GroupedAggregate(ctx, gsModel,
 			[]spi.GroupExpr{{Kind: spi.GroupExprState}},
@@ -674,7 +674,7 @@ func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
 	on := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "on", Value: true, Declared: []spi.DataType{spi.Boolean}}
 	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "available", Declared: []spi.DataType{spi.String}}
 	before := spi.Filter{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "creationDate", Value: "2999", Coercion: spi.CoerceTemporal, Declared: []spi.DataType{spi.ZonedDateTime}}
-	at := time.Now().Add(time.Minute)
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
 	for _, tc := range []struct {
 		name   string
 		filter spi.Filter
@@ -747,7 +747,7 @@ func TestSqliteGroupedAggregate_AnswersAsTheTally(t *testing.T) {
 			"open": {14, 12.0, 4.0, 2.0, 5.0}, nil: none(2), "low": one(1, minLong),
 		}},
 	}
-	at := time.Now().Add(time.Minute)
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
 	exact := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "kind", Value: "k", Declared: []spi.DataType{spi.String}}
 	for _, g := range groupings {
 		for _, read := range []struct {
@@ -863,7 +863,7 @@ func TestSqliteGroupedAggregate_PointInTimePushesDown(t *testing.T) {
 	gsSave(t, ctx, store, "b", "available", map[string]any{"price": 20.0, "tag": "y"})
 	gsSave(t, ctx, store, "c", "allocated", map[string]any{"price": 5.0})
 
-	pit := time.Now().Add(time.Minute)
+	pit := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
 	ga := store.(spi.GroupedAggregator)
 	aggs := []spi.AggregateExpr{{Op: spi.AggSum, Field: "price", Alias: "sum_price"}}
 
@@ -917,7 +917,7 @@ func TestSqliteGroupedAggregate_PointInTimePushesDown(t *testing.T) {
 func TestSqliteGroupedAggregate_PointInTimeExcludesLaterAndDeleted(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0})
-	before := time.Now().Add(-time.Hour)
+	before := time.Now().Add(-time.Hour) // realtime: an instant before the seeded commit
 	ga := store.(spi.GroupedAggregator)
 	res, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
@@ -933,7 +933,7 @@ func TestSqliteGroupedAggregate_PointInTimeExcludesLaterAndDeleted(t *testing.T)
 	if err := store.Delete(ctx, "a"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	after := time.Now().Add(time.Minute)
+	after := time.Now().Add(time.Minute) // realtime: an instant after the delete
 	res, err = ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
 		spi.Filter{},
