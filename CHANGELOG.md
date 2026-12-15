@@ -185,6 +185,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
   holding `"ab"` now returns that entity.
 
+### Security
+
+- Bumped the Go toolchain `go 1.27.4` → `go 1.27.5` (root, all three plugin
+  modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
+  -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
+
 ## [0.9.1] — 2026-11-25
 
 ### Fixed

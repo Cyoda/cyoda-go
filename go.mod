@@ -1,6 +1,6 @@
 module github.com/cyoda/cyoda-go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/charmbracelet/glamour v1.0.0

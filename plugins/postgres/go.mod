@@ -1,6 +1,6 @@
 module github.com/cyoda/cyoda-go/plugins/postgres
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215041445-4d756b90bdc7
