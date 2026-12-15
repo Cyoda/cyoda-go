@@ -26,10 +26,13 @@ import (
 // What this suite does NOT cover:
 //   - per-plugin contract bugs (iterator Err stickiness, ctx cancellation):
 //     those live in plugin-local tests under plugins/*/grouped_stats_test.go.
-//   - low-level rounding (postgres returns float64 STDDEV_SAMP, memory and
-//     sqlite use Welford): the service layer normalises the wire shape, so
-//     the parity assertion uses a 1e-9 relative tolerance for stdev, exact
-//     for sum/min/max, and a smaller tolerance for avg.
+//   - low-level rounding: a sum, an average or a standard deviation may
+//     round differently by backend path and by the order the values are
+//     read in, so a scenario compares stdev within a 1e-9 relative
+//     tolerance and avg within avgTol. min and max pick a stored value and
+//     compare exactly. Scenarios 6 and 8 compare sum exactly only because
+//     their values are small integers, whose float64 sum is exact in any
+//     order and on every path.
 //
 // Scope (spec §7 matrix, pragmatically scoped to v1):
 //   1. ParityGroupedStats_CountByState                   group-by lifecycle state
@@ -528,9 +531,9 @@ func RunParityGroupedStats_PointInTime(t *testing.T, fixture BackendFixture) {
 
 // RunParityGroupedStats_AggregationsTier1 creates a single-group corpus
 // with deterministic numeric values, requests sum/avg/min/max on
-// $.price, and asserts the exact result. Tier-1 aggregations are
-// bit-identical across backends (sum/min/max trivially, avg modulo a
-// few ULPs which sit comfortably inside avgTol).
+// $.price, and asserts the result. The prices are small integers, so the
+// sum is exact on every path and compares exactly, as min and max do; avg
+// compares within avgTol.
 func RunParityGroupedStats_AggregationsTier1(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -566,8 +569,8 @@ func RunParityGroupedStats_AggregationsTier1(t *testing.T, fixture BackendFixtur
 	if b.Count != 4 {
 		t.Errorf("count: got %d, want 4", b.Count)
 	}
-	// sum/min/max must be bit-identical across backends — float64 sum
-	// of integer-typed inputs is exact, min/max are by-comparison.
+	// The float64 sum of small integers is exact in any order; min and max
+	// pick a stored value.
 	if got := floatFromAgg(b.Aggregations["total"]); got != 100 {
 		t.Errorf("sum: got %.17g, want 100", got)
 	}
@@ -694,7 +697,8 @@ func RunParityGroupedStats_NonNumericSkipped(t *testing.T, fixture BackendFixtur
 	if b.Count != 5 {
 		t.Errorf("count: got %d, want 5 (numeric + missing)", b.Count)
 	}
-	// Aggregations computed over the numeric subset {10, 20, 30}.
+	// Aggregations computed over the numeric subset {10, 20, 30}: small
+	// integers, so the sum is exact in any order.
 	if got := floatFromAgg(b.Aggregations["total"]); got != 60 {
 		t.Errorf("sum: got %.17g, want 60", got)
 	}
