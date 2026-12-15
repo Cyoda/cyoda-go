@@ -242,10 +242,11 @@ func TestPostgresGroupedAggregate_OverflowInTransactionIsAnError(t *testing.T) {
 
 // STDDEV_SAMP over float8 squares the differences between the values, and for
 // values this small the squares fall below float8's normal numbers: it answers
-// 0 for 1e-300 and 2e-300. The native path declines such a group, now and at an
-// instant, and the tally answers. Values of ordinary size, and values that are
-// all zero, are answered in SQL.
-func TestPostgresGroupedAggregate_DeclinesStdevOfVerySmallValues(t *testing.T) {
+// 0 for 1e-300 and 2e-300, a finite wrong value. The native deviation of such a
+// group is NaN instead, now and at an instant, which the grouped statistics
+// service answers through its tally. Values of ordinary size, and values that
+// are all zero, are answered in SQL.
+func TestPostgresGroupedAggregate_StdevOfVerySmallValuesIsNaN(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	for id, d := range map[string]string{"a": `{"x":1e-300}`, "b": `{"x":2e-300}`, "c": `{"y":0}`, "d": `{"y":0}`, "e": `{"z":1}`, "f": `{"z":3}`} {
 		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: id, ModelRef: gsModel, State: "open"}, Data: []byte(d)}); err != nil {
@@ -253,19 +254,24 @@ func TestPostgresGroupedAggregate_DeclinesStdevOfVerySmallValues(t *testing.T) {
 		}
 	}
 	at := time.Now().Add(time.Hour) // realtime: an instant after every seeded commit
-	stdev := func(field string, pit *time.Time) ([]spi.GroupedAggregateBucket, error) {
-		return store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+	stdev := func(field string, pit *time.Time) any {
+		t.Helper()
+		res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
 			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: spi.AggStdev, Field: field, Alias: "s"}}})
+		if err != nil || len(res) != 1 {
+			t.Fatalf("stdev of %s (at %v): %+v, %v", field, pit, res, err)
+		}
+		return res[0].Aggregations["s"]
 	}
 	for _, pit := range []*time.Time{nil, &at} {
-		if res, err := stdev("x", pit); !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-			t.Errorf("stdev of 1e-300 and 2e-300 (at %v): %+v, %v; want ErrAggregationNotPushdownable", pit, res, err)
+		if got, ok := stdev("x", pit).(float64); !ok || !math.IsNaN(got) {
+			t.Errorf("stdev of 1e-300 and 2e-300 (at %v) = %v, want NaN", pit, got)
 		}
-		if res, err := stdev("y", pit); err != nil || len(res) != 1 || res[0].Aggregations["s"] != 0.0 {
-			t.Errorf("stdev of zeros (at %v): %+v, %v; want 0 in SQL", pit, res, err)
+		if got := stdev("y", pit); got != 0.0 {
+			t.Errorf("stdev of zeros (at %v) = %v, want 0", pit, got)
 		}
-		if res, err := stdev("z", pit); err != nil || len(res) != 1 || res[0].Aggregations["s"] != math.Sqrt2 {
-			t.Errorf("stdev of 1 and 3 (at %v): %+v, %v; want √2 in SQL", pit, res, err)
+		if got := stdev("z", pit); got != math.Sqrt2 {
+			t.Errorf("stdev of 1 and 3 (at %v) = %v, want √2", pit, got)
 		}
 	}
 }

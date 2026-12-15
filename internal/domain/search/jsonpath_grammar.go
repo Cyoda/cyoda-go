@@ -49,7 +49,7 @@ const jsonPathLeader = "$."
 //     path directly (see [spi.ResolvePath]) — a positional index pushes down
 //     as a JSON array access on every backend, while a wildcard leaf has no
 //     SQL form on either backend until a quantifier node exists (the split
-//     every backend shares, spi.PlanPushdown, leaves it to the residual, same
+//     both SQL backends share, spi.PlanPushdown, leaves it to the residual, same
 //     as a shape neither backend can push down at all) and the backend's own residual
 //     evaluates it instead. Either way the request is served, not refused.
 //   - [ValidateScalarJSONPath] — the groupBy, aggregation-field and SORT-key

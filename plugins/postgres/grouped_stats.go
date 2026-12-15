@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -33,8 +32,6 @@ import (
 //   - An aggregate overflows float8 on the way to its result
 //     (isAggregateOverflow), and the statement did not run in the caller's
 //     transaction, which its failure aborts.
-//   - A standard deviation of a group of very small values, which float8
-//     cannot compute exactly (aggregateExprToSQL).
 //
 // Cardinality detection: LIMIT MaxBuckets+1 and surface
 // ErrGroupCardinalityExceeded the moment we observe MaxBuckets+1 rows.
@@ -469,10 +466,6 @@ func (s *entityStore) GroupedAggregate(
 		if nAggs > 0 {
 			bucket.Aggregations = make(map[string]any, nAggs)
 			for i, a := range opts.Aggregations {
-				if v := aggVals[i]; v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0)) {
-					// A deviation SQL cannot compute exactly (aggregateExprToSQL).
-					return nil, spi.ErrAggregationNotPushdownable
-				}
 				if aggVals[i] != nil {
 					bucket.Aggregations[a.Alias] = *aggVals[i]
 				} else {
@@ -517,14 +510,14 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 		groupPaths[i] = path
 	}
 
-	aggFns := make([]string, len(opts.Aggregations))
+	aggFormats := make([]string, len(opts.Aggregations))
 	aggArgs := make([]string, len(opts.Aggregations))
 	for i, a := range opts.Aggregations {
-		agg, arg, err := aggregateExprToSQL(a)
+		format, arg, err := aggregateExprToSQL(a)
 		if err != nil {
 			return "", nil, nil, err
 		}
-		aggFns[i], aggArgs[i] = agg, arg
+		aggFormats[i], aggArgs[i] = format, arg
 	}
 
 	args := groupedBaseArgs(tenant, model.EntityName, model.ModelVersion, opts.PointInTime)
@@ -532,7 +525,7 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 	if len(aggArgs) == 0 && !readsDocument(strings.Join(groupExprs, " ")) && !readsDocument(plan.where) {
 		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
 	} else {
-		q = groupedDocOnceQuery(groupExprs, aggFns, aggArgs, opts.PointInTime != nil, plan, len(args))
+		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, len(args))
 	}
 	args = append(args, plan.args...)
 	// Cardinality detection: select one over the cap so we can detect
@@ -605,7 +598,7 @@ func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int)
 // group keys gk_i and the aggregate arguments ag_j. The grouping above it,
 // sorted or hashed, therefore never carries a document. OFFSET 0 keeps the
 // planner from pulling the inner query up into the grouping.
-func groupedDocOnceQuery(groupExprs, aggFns, aggArgs []string, pit bool, plan sqlPlan, baseArgs int) string {
+func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, plan sqlPlan, baseArgs int) string {
 	inner := make([]string, 0, len(groupExprs)+len(aggArgs))
 	outer := make([]string, 0, len(groupExprs)+1+len(aggArgs))
 	keys := make([]string, 0, len(groupExprs))
@@ -617,7 +610,7 @@ func groupedDocOnceQuery(groupExprs, aggFns, aggArgs []string, pit bool, plan sq
 	outer = append(outer, "COUNT(*) AS gs_count")
 	for j, arg := range aggArgs {
 		inner = append(inner, fmt.Sprintf("%s AS ag_%d", arg, j))
-		outer = append(outer, fmt.Sprintf(aggFns[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
+		outer = append(outer, fmt.Sprintf(aggFormats[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
 	}
 	q := "SELECT " + strings.Join(outer, ", ") +
 		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, baseArgs) + " OFFSET 0) g"
@@ -676,7 +669,8 @@ var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 // STDDEV_SAMP squares the differences between the values, and when every
 // value is below 1e-120 those squares can fall below float8's normal numbers
 // and lose the answer: 1e-300 and 2e-300 give 0. Such a group's deviation is
-// 'NaN', which GroupedAggregate declines, and the tally answers. From a
+// 'NaN', a value that is not a finite number, which the grouped statistics
+// service answers through its tally. From a
 // largest magnitude M of 1e-120 up the answer holds: unless the values are all
 // equal, one differs from the value of magnitude M by at least M·2^-53, so the
 // sum of squares is at least about 1e-272, and a square too small for a normal
@@ -690,7 +684,7 @@ var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 //
 // Safety invariant: a.Field is re-validated at the SQL boundary even though
 // the caller validates it.
-func aggregateExprToSQL(a spi.AggregateExpr) (fn, arg string, err error) {
+func aggregateExprToSQL(a spi.AggregateExpr) (format, arg string, err error) {
 	if err := validateJSONPath(a.Field); err != nil {
 		return "", "", err
 	}

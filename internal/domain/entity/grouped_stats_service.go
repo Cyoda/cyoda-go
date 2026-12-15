@@ -53,24 +53,30 @@ func (s *GroupedStatsService) QueryGroupedStats(
 	if err != nil {
 		return nil, classifyGroupedStatsError(err)
 	}
-	if err := requireFiniteAggregates(buckets); err != nil {
-		return nil, err
-	}
 	return buckets, nil
 }
 
-// requireFiniteAggregates fails a result holding an aggregate that is not a
-// finite number — a sum or a standard deviation beyond float64 — whichever
-// path computed it. Every path answers a finite number when the true result is
-// one, so such a value is the result itself; it has no JSON form, and no other
-// value may stand in for it, so the request fails as an internal error before
-// anything is written.
+// nonFiniteAggregate reports the first aggregate in aggs that is not a finite
+// number.
+func nonFiniteAggregate(aggs map[string]any) (alias string, value float64, found bool) {
+	for alias, v := range aggs {
+		if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+			return alias, f, true
+		}
+	}
+	return "", 0, false
+}
+
+// requireFiniteAggregates fails a tally result holding an aggregate that is
+// not a finite number — a sum or a standard deviation beyond float64. The
+// tally answers a finite number whenever the true result is one, so such a
+// value is the result itself; it has no JSON form, and no other value may
+// stand in for it, so the request fails as an internal error before anything
+// is written.
 func requireFiniteAggregates(buckets []GroupedStatsBucket) error {
 	for _, b := range buckets {
-		for alias, v := range b.Aggregations {
-			if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
-				return fmt.Errorf("grouped statistics: aggregation %q is %v, not a finite number", alias, f)
-			}
+		if alias, f, found := nonFiniteAggregate(b.Aggregations); found {
+			return fmt.Errorf("grouped statistics: aggregation %q is %v, not a finite number", alias, f)
 		}
 	}
 	return nil
@@ -102,14 +108,11 @@ func classifyGroupedStatsError(err error) error {
 		// match.ErrUnevaluableLeaf / match.ErrUnsupportedOperator reach here
 		// from the criterion evaluator this package shares, not from grouped
 		// stats itself: the streaming tally has no in-process predicate of
-		// its own any more.
+		// its own.
 		//
-		// All five used to propagate raw, with no case here to catch them, so
-		// they fell through to the generic 500 below — the identical defect
-		// SearchService.Search's own match.Prepare/Iterate call sites had
-		// before search.ClassifyStoreQueryError learned these sentinels (see
-		// that function's doc). Delegating keeps one mapping table instead of
-		// several.
+		// Each is a request error, never the generic 500 below. Search maps
+		// the same sentinels through search.ClassifyStoreQueryError;
+		// delegating keeps one mapping table.
 		return search.ClassifyStoreQueryError(err)
 	}
 	return err
@@ -127,9 +130,12 @@ func classifyGroupedStatsError(err error) error {
 //  2. Otherwise stream Iterate with the translated filter and tally.
 //
 // A condition that will not translate is refused before either branch, so
-// neither ever sees a filter that does not match the request. Spec §4's D15
-// — pass a zero-value filter and re-apply the predicate per yielded entity —
-// is retired with the whole-model-scan family it belonged to.
+// neither ever sees a filter that does not match the request, and neither
+// scans the whole model to re-match a predicate in this process.
+//
+// A native result holding an aggregate that is not a finite number falls
+// through to the tally: a native aggregate may keep a running sum or square
+// that leaves float64 on the way to a finite result, and the tally answers it.
 func (s *GroupedStatsService) queryGroupedStatsInner(
 	ctx context.Context,
 	store spi.EntityStore,
@@ -157,7 +163,7 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 	// costs no valid request.
 	//
 	// Translating is not the same as pushing down: a wildcard leaf still has
-	// no SQL form on either backend (the split every backend shares,
+	// no SQL form on either backend (the split both SQL backends share,
 	// spi.PlanPushdown, leaves it to that backend's own residual, see
 	// spi.ErrAggregationNotPushdownable below), so a
 	// successfully-translated wildcard Filter can still fall through to the
@@ -197,27 +203,43 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 			MaxBuckets:   s.maxBuckets,
 			Aggregations: spiAggs,
 		})
-		if err == nil {
+		switch {
+		case err == nil && !anyNonFinite(out):
 			return postProcessPushdown(out, req), nil
-		}
-		if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+		case err == nil:
+			// A native aggregate is not a finite number; the tally answers.
+		case !errors.Is(err, spi.ErrAggregationNotPushdownable):
 			return nil, err
 		}
 		// Plugin declined this shape; fall through to streaming.
 	}
 
 	// 2. Stream and tally.
-	return s.tallyStreaming(ctx, store, model, fields, req, pushFilter)
+	buckets, err := s.tallyStreaming(ctx, store, model, fields, req, pushFilter)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireFiniteAggregates(buckets); err != nil {
+		return nil, err
+	}
+	return buckets, nil
 }
 
-// tallyStreaming implements the spec §4 streaming branch: iterate the
-// translated filter, group, accumulate, materialize.
-//
-// It used to carry a residual of its own: when the condition would not
-// translate, it passed a zero-value filter and re-applied the predicate per
-// yielded entity — a whole-model scan matched in this process. The caller
-// refuses a translation failure now, so pushFilter is always what the
-// condition translated to and every yielded entity already matches.
+// anyNonFinite reports whether a native result holds an aggregate that is not
+// a finite number.
+func anyNonFinite(out []spi.GroupedAggregateBucket) bool {
+	for _, b := range out {
+		if _, _, found := nonFiniteAggregate(b.Aggregations); found {
+			return true
+		}
+	}
+	return false
+}
+
+// tallyStreaming implements the streaming branch: iterate the translated
+// filter, group, accumulate, materialize. pushFilter is what the condition
+// translated to, so every yielded entity matches the request; the tally has
+// no residual of its own.
 func (s *GroupedStatsService) tallyStreaming(
 	ctx context.Context,
 	store spi.EntityStore,
@@ -233,18 +255,14 @@ func (s *GroupedStatsService) tallyStreaming(
 
 	acc := newAccumulators(req)
 	// bucketErr (a definitive business-logic stop, not a scan fault) takes
-	// priority over scanErr when both are set — it mirrors the pre-fix
-	// code's immediate `return nil, spi.ErrGroupCardinalityExceeded`, which
-	// never consulted iter.Err() at all.
+	// priority over scanErr when both are set: exceeding the bucket cap
+	// answers ErrGroupCardinalityExceeded whatever the scan reports.
 	var bucketErr, scanErr error
 	func() {
 		// Close() before Err(), inside a defer so both run even on the
-		// early return below (bucketErr) — the trap this reorders away
-		// from: some iterator implementations only surface a sticky scan
-		// error at Close, not at the last Next(), so reading Err() before
-		// Close() runs (the previous shape here, with a bare
-		// `defer iter.Close()` registered ahead of a same-function
-		// `iter.Err()` call that executed first) can miss it. Err() is
+		// early return below (bucketErr): some iterator implementations
+		// surface a sticky scan error only at Close, not at the last
+		// Next(), so reading Err() before Close() can miss it. Err() is
 		// read after Close() everywhere an iterator is drained.
 		defer func() {
 			if closeErr := iter.Close(); closeErr != nil {

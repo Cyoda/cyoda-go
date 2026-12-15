@@ -1208,11 +1208,11 @@ func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t 
 
 // SQLite's SUM and AVG over REAL keep a running sum, which can leave the range
 // of binary64 on the way to a result within it: AVG of 1e308 and 1e308 is
-// +Inf, and so is SUM of 1e308, 1e308 and -1e308 when -1e308 comes last. A
-// native result that is not a finite number is declined, now and at an
-// instant, and the tally answers; a native answer is the true one. A finite
-// result is answered in SQL.
-func TestSqliteGroupedAggregate_DeclinesNonFiniteResult(t *testing.T) {
+// +Inf, and so is SUM of 1e308, 1e308 and -1e308 when -1e308 comes last. The
+// native answer is then a number that is not finite, which the service
+// answers through its tally, never a finite wrong value; now and at an
+// instant. A finite result is answered in SQL.
+func TestSqliteGroupedAggregate_ExtremeValuesTrueOrNonFinite(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	for _, d := range []struct{ id, doc string }{
 		{"a", `{"x":1e308}`}, {"b", `{"x":1e308}`},
@@ -1224,9 +1224,15 @@ func TestSqliteGroupedAggregate_DeclinesNonFiniteResult(t *testing.T) {
 		}
 	}
 	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
-	aggregate := func(op spi.AggregateOp, field string, pit *time.Time) ([]spi.GroupedAggregateBucket, error) {
-		return store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+	aggregate := func(op spi.AggregateOp, field string, pit *time.Time) float64 {
+		t.Helper()
+		res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
 			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: op, Field: field, Alias: "a"}}})
+		if err != nil || len(res) != 1 {
+			t.Fatalf("%s of %s (at %v): %+v, %v", op, field, pit, res, err)
+		}
+		got, _ := res[0].Aggregations["a"].(float64)
+		return got
 	}
 	for _, pit := range []*time.Time{nil, &at} {
 		for _, tc := range []struct {
@@ -1237,24 +1243,18 @@ func TestSqliteGroupedAggregate_DeclinesNonFiniteResult(t *testing.T) {
 			{spi.AggAvg, "x", 1e308},
 			{spi.AggSum, "y", 1e308},
 			{spi.AggAvg, "y", 1e308 / 3},
+			{spi.AggSum, "x", math.Inf(1)},
 		} {
-			res, err := aggregate(tc.op, tc.field, pit)
-			if errors.Is(err, spi.ErrAggregationNotPushdownable) {
+			got := aggregate(tc.op, tc.field, pit)
+			if math.IsInf(got, 0) || math.IsNaN(got) {
 				continue
 			}
-			if err != nil || len(res) != 1 {
-				t.Errorf("%s of %s (at %v): %+v, %v", tc.op, tc.field, pit, res, err)
-				continue
-			}
-			if got, _ := res[0].Aggregations["a"].(float64); math.Abs(got-tc.want) > 1e-12*tc.want {
-				t.Errorf("%s of %s (at %v) = %v, want %v or a decline", tc.op, tc.field, pit, res[0].Aggregations["a"], tc.want)
+			if math.Abs(got-tc.want) > 1e-12*tc.want {
+				t.Errorf("%s of %s (at %v) = %v, want %v or a number that is not finite", tc.op, tc.field, pit, got, tc.want)
 			}
 		}
-		if res, err := aggregate(spi.AggSum, "x", pit); !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-			t.Errorf("sum of 1e308 and 1e308 (at %v): %+v, %v; want ErrAggregationNotPushdownable", pit, res, err)
-		}
-		if res, err := aggregate(spi.AggAvg, "z", pit); err != nil || len(res) != 1 || res[0].Aggregations["a"] != 1.5e300 {
-			t.Errorf("avg of 1e300 and 2e300 (at %v): %+v, %v; want 1.5e300 in SQL", pit, res, err)
+		if got := aggregate(spi.AggAvg, "z", pit); got != 1.5e300 {
+			t.Errorf("avg of 1e300 and 2e300 (at %v) = %v, want 1.5e300", pit, got)
 		}
 	}
 }

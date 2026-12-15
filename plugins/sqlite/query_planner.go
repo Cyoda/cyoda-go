@@ -24,7 +24,7 @@ type sqlPlan struct {
 	residual *spi.PreparedFilter
 }
 
-// planFor splits filter with the split every backend shares (spi.PlanPushdown)
+// planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
 // and renders its pushed part. Every read that takes a filter plans through
 // it. The zero Filter matches everything and gives the zero plan.
 //

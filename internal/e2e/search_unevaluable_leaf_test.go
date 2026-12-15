@@ -20,7 +20,7 @@ package e2e_test
 // boundary and the evaluator this classifier exists to paper over with a 400
 // instead of a 500 — not a contrived fault injection.
 //
-// The split every backend shares (spi.PlanPushdown) prepares the WHOLE filter
+// The split both SQL backends share (spi.PlanPushdown) prepares the WHOLE filter
 // before it splits it into a pushed part and a residual, and refuses a filter
 // the kernel cannot evaluate whatever the rest of it would push, so a plain
 // (non-NOT) comparison against a bare-leaf field already reaches it — no NOT

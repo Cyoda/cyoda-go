@@ -785,9 +785,11 @@ func assertFailsAsInternal(t *testing.T, buckets []entity.GroupedStatsBucket, er
 	}
 }
 
-// An aggregate whose result is not a finite number has no JSON form: the
-// request fails, on the native path as on the tally. A finite result whose
-// intermediates are not finite is answered.
+// An aggregate whose result is not a finite number has no JSON form. A native
+// result that is not a finite number may come from a running sum or square
+// that left float64 on the way to a finite result, so the request falls back
+// to the tally, which answers a finite result; a tally result that is not a
+// finite number is the result itself, and the request fails.
 func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
@@ -800,23 +802,40 @@ func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 	row := func(v string) *spi.Entity {
 		return &spi.Entity{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"v":` + v + `}`)}
 	}
+	native := func(aggs map[string]any) *fakeAggregator {
+		return &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: aggs,
+		}}}
+	}
 
-	t.Run("NativeInfinity", func(t *testing.T) {
-		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
-			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
-			Count:        2,
-			Aggregations: map[string]any{"sum_v": math.Inf(1), "stdev_v": nil},
-		}}}
-		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
-		assertFailsAsInternal(t, buckets, err)
-	})
-	t.Run("NativeNaN", func(t *testing.T) {
-		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
-			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
-			Count:        2,
-			Aggregations: map[string]any{"sum_v": 1.0, "stdev_v": math.NaN()},
-		}}}
-		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
+	for _, tc := range []struct {
+		name string
+		aggs map[string]any
+	}{
+		{"NativeInfinityFallsBackToTally", map[string]any{"sum_v": math.Inf(1), "stdev_v": 1.0}},
+		{"NativeNaNFallsBackToTally", map[string]any{"sum_v": 1.0, "stdev_v": math.NaN()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg := native(tc.aggs)
+			store := &fakeIterable{entities: []*spi.Entity{row("1e300"), row("3e300")}}
+			buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: store, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
+			if err != nil {
+				t.Fatalf("native %v: %v, want the tally's answer", tc.aggs, err)
+			}
+			if !agg.called {
+				t.Fatal("the native path was not tried")
+			}
+			if len(buckets) != 1 || buckets[0].Aggregations["sum_v"] != 4e300 {
+				t.Errorf("got %+v, want the tally's sum_v 4e300", buckets)
+			}
+		})
+	}
+	t.Run("NativeAndTallyBeyondFloat64", func(t *testing.T) {
+		agg := native(map[string]any{"sum_v": math.Inf(1), "stdev_v": 0.0})
+		store := &fakeIterable{entities: []*spi.Entity{row("1e308"), row("1e308")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: store, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
 		assertFailsAsInternal(t, buckets, err)
 	})
 	t.Run("TallySumBeyondFloat64", func(t *testing.T) {
