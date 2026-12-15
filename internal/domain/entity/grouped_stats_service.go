@@ -3,6 +3,7 @@ package entity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"sort"
@@ -52,7 +53,26 @@ func (s *GroupedStatsService) QueryGroupedStats(
 	if err != nil {
 		return nil, classifyGroupedStatsError(err)
 	}
+	if err := requireFiniteAggregates(buckets); err != nil {
+		return nil, err
+	}
 	return buckets, nil
+}
+
+// requireFiniteAggregates fails a result holding an aggregate that is not a
+// finite number — a sum beyond float64, or a standard deviation whose squares
+// are — whichever path computed it. Such a value has no JSON form, and no other
+// value may stand in for it, so the request fails as an internal error before
+// anything is written.
+func requireFiniteAggregates(buckets []GroupedStatsBucket) error {
+	for _, b := range buckets {
+		for alias, v := range b.Aggregations {
+			if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+				return fmt.Errorf("grouped statistics: aggregation %q is %v, not a finite number", alias, f)
+			}
+		}
+	}
+	return nil
 }
 
 // classifyGroupedStatsError maps the known sentinels to operational
@@ -136,8 +156,8 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 	// costs no valid request.
 	//
 	// Translating is not the same as pushing down: a wildcard leaf still has
-	// no SQL form on either backend (each SQL planner's isLeafPushable
-	// routes it to that backend's own residual, see
+	// no SQL form on either backend (the split every backend shares,
+	// spi.PlanPushdown, leaves it to that backend's own residual, see
 	// spi.ErrAggregationNotPushdownable below), so a
 	// successfully-translated wildcard Filter can still fall through to the
 	// streaming branch below. That residual is the backend's, applied to a

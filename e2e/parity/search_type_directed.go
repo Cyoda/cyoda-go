@@ -36,17 +36,13 @@ import (
 // CONDITION_TYPE_MISMATCH requires the operand to parse into NONE of them,
 // and STRING alone is enough).
 //
-// This scenario originally surfaced a genuine sqlite-only pushdown
-// under-selection bug and is now the cross-backend guard for its fix. On
-// sqlite, EQUALS "30" against a polymorphic $.code (declared [INTEGER,
-// STRING]) once bound the operand as a single SQLite storage class, so
-// json_extract's storage-class-preserving extraction (unlike postgres's
-// stringifying `doc->>'path'`) made `30 = '30'` false and dropped the int-30
-// row from the WHERE candidate set before the kernel re-check could see it —
-// an under-select the residual cannot recover. The fix
-// (plugins/sqlite/query_planner.go isLeafPushable) routes polymorphic
-// comparison leaves to the residual on sqlite, so the kernel evaluates all
-// branches and every backend returns the same set.
+// A pushed predicate that bound the operand as one SQLite storage class would
+// miss the other: json_extract keeps the storage class (unlike postgres's
+// stringifying `doc->>'path'`), so `30 = '30'` is false, and a row dropped
+// from the WHERE candidate set is one the kernel re-check never sees. A SQL
+// planner therefore tests each stored value only against the condition of its
+// own JSON kind and ORs the conditions, and every backend returns the same
+// set.
 func RunSearchPolymorphicIntStringExpansion(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"testing"
 
@@ -768,4 +769,73 @@ func mustParseCond(t *testing.T, raw []byte) predicate.Condition {
 		t.Fatalf("parse condition: %v", err)
 	}
 	return c
+}
+
+// assertFailsAsInternal asserts that a grouped-statistics query failed with an
+// error the transport answers through its internal-error path: a 5xx problem
+// document with a ticket, never a 4xx and never a 200 with a broken body.
+func assertFailsAsInternal(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("got buckets %+v and no error, want an error for a result that is not a finite number", buckets)
+	}
+	var appErr *common.AppError
+	if errors.As(err, &appErr) && appErr.Status < http.StatusInternalServerError {
+		t.Fatalf("got %d %s, want an internal error", appErr.Status, appErr.Code)
+	}
+}
+
+// An aggregate whose result is not a finite number has no JSON form: the
+// request fails, on the native path as on the tally.
+func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
+	req := &entity.ValidatedGroupedStatsRequest{
+		GroupBy: []entity.GroupExprValidated{{IsState: true}},
+		Aggregations: []entity.AggregationExprValidated{
+			{Op: entity.AggSum, Field: "$.v", Alias: "sum_v"},
+			{Op: entity.AggStdev, Field: "$.v", Alias: "stdev_v"},
+		},
+	}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	row := func(v string) *spi.Entity {
+		return &spi.Entity{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"v":` + v + `}`)}
+	}
+
+	t.Run("NativeInfinity", func(t *testing.T) {
+		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: map[string]any{"sum_v": math.Inf(1), "stdev_v": nil},
+		}}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("NativeNaN", func(t *testing.T) {
+		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: map[string]any{"sum_v": 1.0, "stdev_v": math.NaN()},
+		}}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("TallySumBeyondFloat64", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("1e308"), row("1e308")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("TallyStdevBeyondFloat64", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("1e200"), row("2e200")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("FiniteResultsAnswer", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("1e150"), row("3e150")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
+		if err != nil {
+			t.Fatalf("finite sum and stdev: %v", err)
+		}
+		if got := buckets[0].Aggregations["sum_v"]; got != 4e150 {
+			t.Errorf("sum_v = %v, want 4e150", got)
+		}
+	})
 }

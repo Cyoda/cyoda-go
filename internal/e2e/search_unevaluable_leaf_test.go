@@ -20,12 +20,11 @@ package e2e_test
 // boundary and the evaluator this classifier exists to paper over with a 400
 // instead of a 500 — not a contrived fault injection.
 //
-// The postgres query planner (plugins/postgres/query_planner.go planQuery)
-// calls spi.Prepare on the WHOLE filter UNCONDITIONALLY, before any
-// pushed/residual dissection ("Evaluability is checked UNCONDITIONALLY... —
-// never as a by-product of preparing the residual"), so a plain (non-NOT)
-// comparison against a bare-leaf field already reaches it — no NOT node is
-// needed to force residual evaluation for this specific reproduction.
+// The split every backend shares (spi.PlanPushdown) prepares the WHOLE filter
+// before it splits it into a pushed part and a residual, and refuses a filter
+// the kernel cannot evaluate whatever the rest of it would push, so a plain
+// (non-NOT) comparison against a bare-leaf field already reaches it — no NOT
+// node is needed to force residual evaluation for this specific reproduction.
 //
 // Model setup goes around the normal SAMPLE_DATA import (which infers a
 // concrete scalar type from every sample value, and so can never produce a

@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 282 scenarios in this package: the entries of its literal
+// allTests holds 295 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -450,13 +450,11 @@ var allTests = []NamedTest{
 	// parity scenario (search_type_directed.go). Data-field temporal
 	// resolution is registered separately below.
 	//
-	// SearchPolymorphicIntStringExpansion guards the polymorphic [INTEGER,
-	// STRING] pushdown soundness fix: an operand matching stored values of
-	// different SQLite storage classes (int-30 and string-"30") must return
-	// both on every backend. sqlite achieves this by routing polymorphic
-	// comparison leaves to the residual (kernel-evaluated) rather than pushing
-	// a single-storage-class-bound WHERE that under-selects — see
-	// plugins/sqlite/query_planner.go isLeafPushable.
+	// SearchPolymorphicIntStringExpansion: on a field declared [INTEGER,
+	// STRING] an operand matching stored values of both JSON kinds (30 and
+	// "30") returns both on every backend. A SQL planner tests each stored
+	// value only against the condition of its own JSON kind and ORs the
+	// conditions, so neither kind is dropped from the candidate set.
 	{"SearchPolymorphicIntStringExpansion", RunSearchPolymorphicIntStringExpansion},
 	{"SearchNumericBucketRounding", RunSearchNumericBucketRounding},
 	{"SearchLikeAnchoredEscapedGlob", RunSearchLikeAnchoredEscapedGlob},
@@ -489,6 +487,23 @@ var allTests = []NamedTest{
 	// resolves that same operand to `> 2024` (imprecise-floor op mutation) —
 	// matching 2025, not 2024. See search_type_directed.go.
 	{"SearchDataFieldTemporalResolution", RunSearchDataFieldTemporalResolution},
+
+	// Searches whose operand or stored value sits at the edge of what a SQL
+	// backend represents, and grouped statistics over values of mixed kinds:
+	// every backend returns the rows the kernel selects (search_boundary.go).
+	{"SearchNumberBeyondFloat64", RunSearchNumberBeyondFloat64},
+	{"SearchOperandBeyondStorableNumber", RunSearchOperandBeyondStorableNumber},
+	{"SearchLargeAndLongNumbers", RunSearchLargeAndLongNumbers},
+	{"SearchQuotedNumber", RunSearchQuotedNumber},
+	{"SearchQuotedNumberOnMixedField", RunSearchQuotedNumberOnMixedField},
+	{"SearchUnquotedOperandOnTextField", RunSearchUnquotedOperandOnTextField},
+	{"SearchCoarseDateOnMeta", RunSearchCoarseDateOnMeta},
+	{"SearchEndsWithEmpty", RunSearchEndsWithEmpty},
+	{"SearchLimitOnNumericCondition", RunSearchLimitOnNumericCondition},
+	{"GroupedStats_NumericCondition", RunParityGroupedStats_NumericCondition},
+	{"SearchDateOperandOnMixedField", RunSearchDateOperandOnMixedField},
+	{"SearchVeryLongNumber", RunSearchVeryLongNumber},
+	{"GroupedStats_MixedValues", RunParityGroupedStats_MixedValues},
 
 	// Async-search result ordering (task E7.2, design §9 row 19): per-backend
 	// deterministic order respecting the requested sort key, with entity-ID

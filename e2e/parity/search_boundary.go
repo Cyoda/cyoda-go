@@ -1,0 +1,541 @@
+package parity
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/cyoda/cyoda-go/e2e/parity/client"
+)
+
+// search_boundary.go holds the searches whose operand or stored value sits at
+// the edge of what a SQL backend can represent: numbers beyond binary64 or
+// beyond a decimal column, numbers that binary64 rounds, quoted numbers and
+// booleans, unquoted operands on text fields, coarse dates on metadata, an
+// empty suffix, and grouped statistics over values of mixed kinds. The kernel
+// (cyoda-go-spi EvalLeaf) defines every answer, and every backend must return
+// the rows the kernel selects: a pushed SQL predicate may select more rows
+// than the kernel, never fewer.
+//
+// Each scenario imports every document it stores as a model sample before the
+// lock, so each field is declared with the types of the values stored in it.
+// A document holds only the fields of its own check, so a document of another
+// check is absent from the field and never matches a comparison. The expected
+// rows are written by hand from the kernel's rules.
+
+// boundaryDoc is one stored document and the label a check refers to it by.
+type boundaryDoc struct {
+	label string
+	doc   string
+}
+
+// setupBoundaryEntities imports every document as a sample, locks the model,
+// imports workflowJSON and creates one entity per document. It returns the
+// entity ids by label.
+func setupBoundaryEntities(t *testing.T, c *client.Client, modelName, workflowJSON string, docs []boundaryDoc) map[string]string {
+	t.Helper()
+	const modelVersion = 1
+	for _, d := range docs {
+		if err := c.ImportModel(t, modelName, modelVersion, d.doc); err != nil {
+			t.Fatalf("ImportModel %s: %v", d.doc, err)
+		}
+	}
+	if err := c.LockModel(t, modelName, modelVersion); err != nil {
+		t.Fatalf("LockModel: %v", err)
+	}
+	if err := c.ImportWorkflow(t, modelName, modelVersion, workflowJSON); err != nil {
+		t.Fatalf("ImportWorkflow: %v", err)
+	}
+	ids := make(map[string]string, len(docs))
+	for _, d := range docs {
+		id, err := c.CreateEntity(t, modelName, modelVersion, d.doc)
+		if err != nil {
+			t.Fatalf("CreateEntity %s: %v", d.doc, err)
+		}
+		ids[d.label] = id.String()
+	}
+	return ids
+}
+
+// simpleCondition is a simple condition whose operand is the JSON text value,
+// written as is, so a number keeps every digit it is written with.
+func simpleCondition(path, op, value string) string {
+	return fmt.Sprintf(`{"type":"simple","jsonPath":%q,"operatorType":%q,"value":%s}`, path, op, value)
+}
+
+// assertBoundarySearch runs a direct search and asserts that it answers 200
+// with exactly the entities of the given labels.
+func assertBoundarySearch(t *testing.T, c *client.Client, modelName string, ids map[string]string, condition string, wantLabels ...string) {
+	t.Helper()
+	label := abbreviateCondition(condition)
+	status, body, err := c.SyncSearchRaw(t, modelName, 1, condition)
+	if err != nil {
+		t.Fatalf("search %s: %v", label, err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("search %s: status %d, want 200; body: %s", label, status, body)
+		return
+	}
+	got := resultIDs(t, body)
+	want := make([]string, len(wantLabels))
+	for i, l := range wantLabels {
+		id, ok := ids[l]
+		if !ok {
+			t.Fatalf("no document labelled %q", l)
+		}
+		want[i] = id
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("search %s: got documents %v, want %v", label, labelsOf(ids, got), wantLabels)
+	}
+}
+
+// resultIDs reads the entity ids of an NDJSON search answer. The documents are
+// not decoded: a number beyond binary64 is not a Go float64.
+func resultIDs(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var r struct {
+			Meta struct {
+				ID string `json:"id"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode search answer line: %v; line: %s", err, abbreviateCondition(line))
+		}
+		out = append(out, r.Meta.ID)
+	}
+	return out
+}
+
+// labelsOf names the documents of the given entity ids, for a failure message.
+func labelsOf(ids map[string]string, got []string) []string {
+	byID := make(map[string]string, len(ids))
+	for l, id := range ids {
+		byID[id] = l
+	}
+	names := make([]string, len(got))
+	for i, id := range got {
+		names[i] = byID[id]
+	}
+	return names
+}
+
+// abbreviateCondition shortens a condition with a very long operand for a
+// failure message.
+func abbreviateCondition(condition string) string {
+	if len(condition) <= 200 {
+		return condition
+	}
+	return condition[:120] + "…" + condition[len(condition)-60:]
+}
+
+// RunSearchNumberBeyondFloat64: an operand above the binary64 range and a
+// stored value above it compare as the numbers they are written as.
+func RunSearchNumberBeyondFloat64(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-beyond-float64"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"below-5", `{"below":5}`},
+		{"below-1e308", `{"below":1e308}`},
+		{"above-1e400", `{"above":1e400}`},
+		{"above-5", `{"above":5}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.below", "LESS_THAN", "1e400"), "below-5", "below-1e308")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.above", "GREATER_THAN", "100"), "above-1e400")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.above", "EQUALS", "1e400"), "above-1e400")
+}
+
+// RunSearchOperandBeyondStorableNumber: an operand that no backend can store —
+// a huge exponent, or more fractional digits than a decimal column holds — is
+// accepted and answered as the kernel compares it.
+func RunSearchOperandBeyondStorableNumber(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-beyond-storable"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"0", `{"n":0}`},
+		{"5", `{"n":5}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "LESS_THAN", "1e2000000000"), "0", "5")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "GREATER_THAN", "1e-20000"), "5")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "GREATER_THAN", "-5e-16384"), "0", "5")
+	// 0e2000000000 is zero, and BETWEEN excludes its bounds.
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "BETWEEN", "[0e2000000000, 10]"), "5")
+}
+
+// RunSearchLargeAndLongNumbers: integers beyond 2^53 and decimals with more
+// digits than binary64 holds compare exactly, whatever their written form.
+func RunSearchLargeAndLongNumbers(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-large-long"
+	const bigDecimalMin = "-170141183460469231731.687303715884105728"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		// As binary64 the operand below is 18014398509481988, above this value.
+		{"long", `{"long":18014398509481987}`},
+		// A LONG written with a fraction.
+		{"fraction", `{"fraction":9007199254740993.0}`},
+		{"twenty", `{"twenty":167296.634425856245799}`},
+		// The smallest BIG_DECIMAL: the unscaled value is -2^127.
+		{"bigmin", `{"bigmin":` + bigDecimalMin + `}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.long", "GREATER_THAN", "18014398509481986.5"), "long")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.fraction", "EQUALS", "9007199254740993"), "fraction")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.twenty", "EQUALS", "167296.634425856245799"), "twenty")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.bigmin", "EQUALS", bigDecimalMin), "bigmin")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.bigmin", "LESS_THAN", "1e400"), "bigmin")
+}
+
+// RunSearchQuotedNumber: a quoted number on a number field, and a quoted
+// boolean on a boolean field, select what the unquoted operand selects.
+func RunSearchQuotedNumber(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-quoted-number"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"42", `{"i":42}`},
+		{"42.0", `{"i":42.0}`},
+		{"100", `{"i":100}`},
+		{"true", `{"b":true}`},
+		{"false", `{"b":false}`},
+	})
+	for _, tc := range []struct {
+		op, quoted, unquoted string
+		want                 []string
+	}{
+		{"EQUALS", `"42"`, `42`, []string{"42", "42.0"}},
+		{"EQUALS", `"42.0"`, `42.0`, []string{"42", "42.0"}},
+		// As text, "100" is below "42".
+		{"GREATER_THAN", `"42"`, `42`, []string{"100"}},
+		// As text, "100" is below "9".
+		{"BETWEEN", `["9", "101"]`, `[9, 101]`, []string{"42", "42.0", "100"}},
+	} {
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", tc.op, tc.quoted), tc.want...)
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", tc.op, tc.unquoted), tc.want...)
+	}
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.b", "EQUALS", `"true"`), "true")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.b", "EQUALS", `true`), "true")
+}
+
+// RunSearchQuotedNumberOnMixedField: on a field declared [INTEGER, STRING] a
+// quoted number is a number for the stored numbers and text for the stored
+// text.
+func RunSearchQuotedNumberOnMixedField(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-quoted-mixed"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"42", `{"m":42}`},
+		{"42.0", `{"m":42.0}`},
+		{"text-42", `{"m":"42"}`},
+		{"100", `{"m":100}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42"`), "42", "42.0", "text-42")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42.0"`), "42", "42.0")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "GREATER_THAN", `"42"`), "100")
+}
+
+// RunSearchUnquotedOperandOnTextField: on a text field an unquoted boolean or
+// number operand is its text, and selects what the quoted operand selects.
+// Text compares byte by byte: "-1" < "0" < "1" < "10" < "3" < "5" < "a".
+func RunSearchUnquotedOperandOnTextField(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-unquoted-text"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"true", `{"word":"true"}`},
+		{"untrue", `{"word":"untrue"}`},
+		{"trueish", `{"word":"trueish"}`},
+		{"abc", `{"word":"abc"}`},
+		{"a", `{"code":"a"}`},
+		{"-1", `{"code":"-1"}`},
+		{"10", `{"code":"10"}`},
+		{"3", `{"code":"3"}`},
+	})
+	for _, tc := range []struct {
+		path, op, quoted, unquoted string
+		want                       []string
+	}{
+		{"$.word", "CONTAINS", `"true"`, `true`, []string{"true", "untrue", "trueish"}},
+		{"$.word", "STARTS_WITH", `"true"`, `true`, []string{"true", "trueish"}},
+		{"$.word", "ENDS_WITH", `"true"`, `true`, []string{"true", "untrue"}},
+		{"$.code", "GREATER_THAN", `"0"`, `0`, []string{"a", "10", "3"}},
+		{"$.code", "LESS_THAN", `"5"`, `5`, []string{"-1", "10", "3"}},
+		{"$.code", "BETWEEN", `["1", "5"]`, `[1, 5]`, []string{"10", "3"}},
+	} {
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition(tc.path, tc.op, tc.quoted), tc.want...)
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition(tc.path, tc.op, tc.unquoted), tc.want...)
+	}
+}
+
+// RunSearchCoarseDateOnMeta: a date or a year compared with creationDate is
+// the first instant of that period.
+func RunSearchCoarseDateOnMeta(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-coarse-date"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"a", `{"n":1}`},
+		{"b", `{"n":2}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "LESS_THAN", "2099-01-01"), "a", "b")
+	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "BETWEEN", []string{"2001", "2099"}), "a", "b")
+	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "GREATER_THAN", "2001"), "a", "b")
+}
+
+// RunSearchEndsWithEmpty: every text ends with "", and a number is not text.
+func RunSearchEndsWithEmpty(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-ends-with-empty"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"abc", `{"s":"abc"}`},
+		{"empty", `{"s":""}`},
+		{"5", `{"s":5}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.s", "ENDS_WITH", `""`), "abc", "empty")
+}
+
+// RunSearchLimitOnNumericCondition: a numeric condition with a limit is
+// bounded or fails — limit equal to the matches answers every match, one
+// below answers 400 SEARCH_RESULT_LIMIT.
+func RunSearchLimitOnNumericCondition(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-limit-numeric"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"1", `{"amount":1}`},
+		{"2", `{"amount":2}`},
+		{"3", `{"amount":3}`},
+		{"4", `{"amount":4}`},
+		{"5", `{"amount":5}`},
+	})
+	cond := simpleCondition("$.amount", "GREATER_OR_EQUAL", "3")
+
+	status, body, err := c.SyncSearchRawLimit(t, modelName, 1, cond, 3)
+	if err != nil {
+		t.Fatalf("search at the limit: %v", err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("3 matches, limit 3: status %d, want 200; body: %s", status, body)
+	}
+	got := resultIDs(t, body)
+	sort.Strings(got)
+	want := []string{ids["3"], ids["4"], ids["5"]}
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("3 matches, limit 3: got documents %v, want 3, 4, 5", labelsOf(ids, got))
+	}
+
+	status, body, err = c.SyncSearchRawLimit(t, modelName, 1, cond, 2)
+	if err != nil {
+		t.Fatalf("search over the limit: %v", err)
+	}
+	if status != http.StatusBadRequest {
+		t.Errorf("3 matches, limit 2: status %d, want 400; body: %s", status, body)
+	}
+	if !containsErrorCode(body, "SEARCH_RESULT_LIMIT") {
+		t.Errorf("3 matches, limit 2: body lacks SEARCH_RESULT_LIMIT: %s", body)
+	}
+}
+
+// RunSearchDateOperandOnMixedField: on a field declared [ZONED_DATE_TIME,
+// STRING] a date operand is an instant for the stored instants and text for
+// the stored text. "2024-01" is the first instant of January, which two stored
+// values name; 01:00+01:00 is before 00:30Z, though not as text.
+func RunSearchDateOperandOnMixedField(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-date-mixed"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"utc", `{"d":"2024-01-01T00:00:00Z"}`},
+		{"offset", `{"d":"2024-01-01T01:00:00+01:00"}`},
+		{"next-day", `{"d":"2024-01-02T00:00:00Z"}`},
+		{"text-0", `{"d":"0-text"}`},
+		{"text-abc", `{"d":"abc"}`},
+	})
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "EQUALS", `"2024-01"`), "utc", "offset")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "LESS_THAN", `"2024-01-01T00:30:00Z"`), "utc", "offset", "text-0")
+}
+
+// RunSearchVeryLongNumber: an operand with a coefficient of about 100,000
+// digits compares as the number it is written as — a little above 1.
+func RunSearchVeryLongNumber(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-very-long-number"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
+		{"1", `{"n":1}`},
+		{"5", `{"n":5}`},
+	})
+	operand := "1." + strings.Repeat("0", 99999) + "1"
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "GREATER_THAN", operand), "5")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "BETWEEN", "["+operand+", 10]"), "5")
+}
+
+// assertBucket asserts one bucket's count and its sum, avg, min and max; a nil
+// want is JSON null.
+func assertBucket(t *testing.T, buckets []client.GroupedStatsBucket, key []client.GroupKeyEntry, count int64, sum, avg, lo, hi *float64) {
+	t.Helper()
+	b := findBucketByGroupKey(buckets, key)
+	if b == nil {
+		t.Errorf("no bucket %+v in %+v", key, buckets)
+		return
+	}
+	if b.Count != count {
+		t.Errorf("bucket %+v: count %d, want %d", key, b.Count, count)
+	}
+	for _, a := range []struct {
+		alias string
+		want  *float64
+	}{{"sum", sum}, {"avg", avg}, {"min", lo}, {"max", hi}} {
+		got, present := b.Aggregations[a.alias]
+		if !present {
+			t.Errorf("bucket %+v: aggregation %q missing", key, a.alias)
+			continue
+		}
+		if a.want == nil {
+			if got != nil {
+				t.Errorf("bucket %+v: %s = %v, want null", key, a.alias, got)
+			}
+			continue
+		}
+		assertAggFloat(t, fmt.Sprintf("%+v %s", key, a.alias), floatFromAgg(got), *a.want, avgTol)
+	}
+}
+
+func fp(f float64) *float64 { return &f }
+
+// mustUUID parses an entity id setupBoundaryEntities returned.
+func mustUUID(t *testing.T, id string) uuid.UUID {
+	t.Helper()
+	u, err := uuid.Parse(id)
+	if err != nil {
+		t.Fatalf("parse entity id %q: %v", id, err)
+	}
+	return u
+}
+
+// fourAggregations asks for sum, avg, min and max of field.
+func fourAggregations(field string) []client.AggregationExpr {
+	return []client.AggregationExpr{
+		{Op: "sum", Field: field, As: "sum"},
+		{Op: "avg", Field: field, As: "avg"},
+		{Op: "min", Field: field, As: "min"},
+		{Op: "max", Field: field, As: "max"},
+	}
+}
+
+// RunParityGroupedStats_NumericCondition: grouped statistics under a numeric
+// condition count every matching entity, including one holding a number
+// beyond binary64, and aggregate only the finite numbers.
+func RunParityGroupedStats_NumericCondition(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-stats-numeric-condition"
+	docs := []boundaryDoc{
+		{"5", `{"amount":5}`},
+		{"10", `{"amount":10}`},
+		{"1e400", `{"amount":1e400}`},
+		{"20", `{"amount":20}`},
+		{"30", `{"amount":30}`},
+	}
+	ids := setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, docs)
+	for _, l := range []string{"20", "30"} {
+		if err := c.UpdateEntity(t, mustUUID(t, ids[l]), "ship", `{"amount":`+l+`}`); err != nil {
+			t.Fatalf("ship %s: %v", l, err)
+		}
+	}
+
+	buckets, err := c.QueryGroupedStats(t, modelName, 1, client.GroupedStatsRequest{
+		GroupBy:      []string{"state"},
+		Condition:    &client.AggregationCond{"type": "simple", "jsonPath": "$.amount", "operatorType": "GREATER_OR_EQUAL", "value": 10},
+		Aggregations: fourAggregations("$.amount"),
+	})
+	if err != nil {
+		t.Fatalf("QueryGroupedStats: %v", err)
+	}
+	if len(buckets) != 2 {
+		t.Fatalf("want 2 buckets, got %d: %+v", len(buckets), buckets)
+	}
+	// CREATED holds 10 and 1e400; 5 does not match. 1e400 is counted, not
+	// aggregated.
+	assertBucket(t, buckets, []client.GroupKeyEntry{{Path: "state", Value: "CREATED"}}, 2, fp(10), fp(10), fp(10), fp(10))
+	assertBucket(t, buckets, []client.GroupKeyEntry{{Path: "state", Value: "SHIPPED"}}, 2, fp(50), fp(25), fp(20), fp(30))
+}
+
+// RunParityGroupedStats_MixedValues: a bucket key is the JSON text of a scalar
+// — true, the number as stored, a string's content — and null for anything
+// else, so 5 and "5" share a bucket; only finite JSON numbers are aggregated.
+// The same holds with a condition on state, which every backend can answer in
+// SQL.
+func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-stats-mixed-values"
+	docs := []boundaryDoc{
+		{"true-10", `{"k":true,"v":10}`},
+		{"true-40", `{"k":true,"v":40}`},
+		{"false-20", `{"k":false,"v":20}`},
+		{"5-30", `{"k":5,"v":30}`},
+		{"text5-text7", `{"k":"5","v":"7"}`},
+		{"null-abc", `{"k":null,"v":"abc"}`},
+		{"object-true", `{"k":{"x":1},"v":true}`},
+		{"missing-1e400", `{"v":1e400}`},
+	}
+	ids := setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, docs)
+	if err := c.UpdateEntity(t, mustUUID(t, ids["true-40"]), "ship", `{"k":true,"v":40}`); err != nil {
+		t.Fatalf("ship true-40: %v", err)
+	}
+
+	key := func(v any) []client.GroupKeyEntry { return []client.GroupKeyEntry{{Path: "$.k", Value: v}} }
+
+	t.Run("NoCondition", func(t *testing.T) {
+		buckets, err := c.QueryGroupedStats(t, modelName, 1, client.GroupedStatsRequest{
+			GroupBy:      []string{"$.k"},
+			Aggregations: fourAggregations("$.v"),
+		})
+		if err != nil {
+			t.Fatalf("QueryGroupedStats: %v", err)
+		}
+		if len(buckets) != 4 {
+			t.Errorf("want 4 buckets, got %d: %+v", len(buckets), buckets)
+		}
+		assertBucket(t, buckets, key("true"), 2, fp(50), fp(25), fp(10), fp(40))
+		assertBucket(t, buckets, key("false"), 1, fp(20), fp(20), fp(20), fp(20))
+		assertBucket(t, buckets, key("5"), 2, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
+	})
+
+	t.Run("StateCondition", func(t *testing.T) {
+		buckets, err := c.QueryGroupedStats(t, modelName, 1, client.GroupedStatsRequest{
+			GroupBy:      []string{"$.k"},
+			Condition:    &client.AggregationCond{"type": "lifecycle", "field": "state", "operatorType": "EQUALS", "value": "CREATED"},
+			Aggregations: fourAggregations("$.v"),
+		})
+		if err != nil {
+			t.Fatalf("QueryGroupedStats: %v", err)
+		}
+		if len(buckets) != 4 {
+			t.Errorf("want 4 buckets, got %d: %+v", len(buckets), buckets)
+		}
+		assertBucket(t, buckets, key("true"), 1, fp(10), fp(10), fp(10), fp(10))
+		assertBucket(t, buckets, key("false"), 1, fp(20), fp(20), fp(20), fp(20))
+		assertBucket(t, buckets, key("5"), 2, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
+	})
+}
