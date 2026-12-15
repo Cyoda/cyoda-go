@@ -22,8 +22,8 @@ github.com/cpuguy83/dockercfg v0.3.2 h1:DlJTyZGBDlXqUZ2Dk2Q3xHs/FtnooJJVaad2S9GK
 github.com/cpuguy83/dockercfg v0.3.2/go.mod h1:sugsbF4//dDlL/i+S+rtpIWp+5h0BHJHfjj5/jFyUJc=
 github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
 github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215041445-4d756b90bdc7 h1:36eQrw15qpn0+9Gf6FQqNHU2/tj6TpcmNDPhaKroPBw=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215041445-4d756b90bdc7/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215211841-e0ac21a8bb34 h1:oo2AIYjMPPadI0F8eEK+q7scLH+7BFAJETZAIyGSSDg=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215211841-e0ac21a8bb34/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dhui/dktest v0.4.6 h1:+DPKyScKSEp3VLtbMDHcUq6V5Lm5zfZZVb0Sk7Ahom4=
 github.com/dhui/dktest v0.4.6/go.mod h1:JHTSYDtKkvFNFHJKqCzVzqXecyv+tKt8EzceOmQOgbU=
