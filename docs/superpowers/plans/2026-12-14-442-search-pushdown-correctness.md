@@ -392,6 +392,15 @@ Rendering (`N` = `cyoda_jsonb_numeric(doc->'p')`, `S` = `(doc->>'p') COLLATE "C"
 | PostgreSQL | `>=` for `>` on a number, EXACT |
 | PostgreSQL | `abs(v) <= max` for BIG_DECIMAL |
 | SPI | push a NOT over a SUPERSET leaf |
+| both | bind an unquoted boolean operand of a string op as a boolean |
+| both | compare an unquoted number on a text field as a number |
+| both | parse a long numeric operand with `ParseFloat(ExponentString())` |
+| both | key a boolean group as `1`/`0`; aggregate a numeric-looking text |
+| PostgreSQL | treat a date operand on `[ZONED_DATE_TIME, STRING]` as text only |
+| PostgreSQL | drop the array check on a path ending in a subscript |
+| PostgreSQL | push a leaf whose operand holds U+0000 |
+| PostgreSQL | drop the underflow guard of `stdev` |
+| engine | skip the fallback to the tally for a native non-finite value |
 
 - [ ] **Step 2:** A change nothing catches means a missing case: add it to the SPI corpus (Task 2) and repeat. Report the table with the test that failed for each row. Remove the worktree.
 
