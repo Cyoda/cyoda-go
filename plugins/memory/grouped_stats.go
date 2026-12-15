@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -28,14 +29,15 @@ import (
 //   - D14: the read lock is held only for the snapshot build (one append per
 //     matching entity). Filter evaluation and bucket tally happen lock-free.
 //
-//   - D18: encodeGroupKey produces a collision-free encoding of a group-key
-//     tuple (sentinel byte 0x00=null / 0x01=string + 8-byte big-endian
-//     length + raw bytes). It only keys this function's own bucket map and
-//     never leaves it; a bucket's response key is its spi.GroupKeyEntry
-//     values.
+//   - D18: encodeGroupKey produces a collision-free encoding of a tuple of
+//     typed group keys: the number 5 and the text "5" are two keys. It only
+//     keys this function's own bucket map and never leaves it; a bucket's
+//     response key is its spi.GroupKeyEntry values.
 //
 //   - D4: a group-key value is spi.GroupKeyValue's and an aggregate's sample
-//     spi.AggregateSample's, the rules the engine's tally applies too.
+//     spi.AggregateSample's, the rules the engine's tally applies too. A
+//     stored date the request's declared types do not cover fails the request
+//     with spi.ErrStaleSchema.
 //
 //   - Filter evaluation delegates to the shared spi.Prepare/PreparedFilter
 //     kernel — the same evaluator plugins/sqlite/post_filter.go and
@@ -48,8 +50,8 @@ import (
 // evaluated per row by the shared kernel — the same evaluator the sqlite
 // (plugins/sqlite/post_filter.go) and postgres (plugins/postgres/
 // grouped_stats.go) backends use, so all three backends agree bit-for-bit on
-// filter semantics, including CoerceTemporal and the canonical client-name
-// meta vocabulary. A zero-value filter prepares to match-all, matching the
+// filter semantics, including dates and the canonical client-name meta
+// vocabulary. A zero-value filter prepares to match-all, matching the
 // historical "no filter" contract.
 func (s *EntityStore) Iterate(
 	ctx context.Context,
@@ -444,8 +446,11 @@ func (s *EntityStore) GroupedAggregate(
 		if !pf.Match(e.Data, e.Meta) {
 			continue
 		}
-		rawVals, keys := groupKeyOf(groupBy, e)
-		k := encodeGroupKey(rawVals)
+		keys, err := groupKeyOf(groupBy, e)
+		if err != nil {
+			return nil, fmt.Errorf("GroupedAggregate: %w", err)
+		}
+		k := encodeGroupKey(keys)
 		b, ok := buckets[k]
 		if !ok {
 			if opts.MaxBuckets > 0 && len(buckets) >= opts.MaxBuckets {
@@ -514,57 +519,55 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 	}
 }
 
-// groupKeyOf returns e's group-key values, for encodeGroupKey, and its
-// group-key entries. Every value is spi.GroupKeyValue's; each g.Path passed
-// validateJSONPath at the GroupedAggregate boundary.
-func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]any, []spi.GroupKeyEntry) {
-	values := make([]any, len(groups))
+// groupKeyOf returns e's group key, one entry per dimension. Every value is
+// spi.GroupKeyValue's; each g.Path passed validateJSONPath at the
+// GroupedAggregate boundary.
+func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]spi.GroupKeyEntry, error) {
 	keys := make([]spi.GroupKeyEntry, len(groups))
 	for i, g := range groups {
 		path := g.Path
 		if g.Kind == spi.GroupExprState {
 			path = "state"
 		}
-		values[i] = spi.GroupKeyValue(g, e)
-		keys[i] = spi.GroupKeyEntry{Path: path, Value: values[i]}
+		value, err := spi.GroupKeyValue(g, e)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = spi.GroupKeyEntry{Path: path, Value: value}
 	}
-	return values, keys
+	return keys, nil
 }
 
-// encodeGroupKey produces a collision-free encoding of a group-key tuple as
-// a Go string, the key of GroupedAggregate's bucket map: sentinel byte
-// 0x00=null / 0x01=string + 8-byte big-endian length prefix + raw bytes. It
+// encodeGroupKey encodes a group key as a Go string, the key of
+// GroupedAggregate's bucket map: per value a byte for its type, and for a
+// number or a text an 8-byte big-endian length and its bytes. Two keys have
+// one encoding exactly when every value has the same type and is equal. It
 // never leaves the map, so no other encoder has to agree with it.
-func encodeGroupKey(values []any) string {
-	var size int
-	for _, v := range values {
-		if v == nil {
-			size++
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			size++
-			continue
-		}
-		size += 1 + 8 + len(s)
-	}
-	buf := make([]byte, 0, size)
-	var lenBuf [8]byte
-	for _, v := range values {
-		if v == nil {
-			buf = append(buf, 0x00)
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			buf = append(buf, 0x00)
-			continue
-		}
-		buf = append(buf, 0x01)
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		buf = append(buf, lenBuf[:]...)
+//
+// The values are those spi.GroupKeyValue returns: nil, a bool, a json.Number
+// or a string.
+func encodeGroupKey(key []spi.GroupKeyEntry) string {
+	buf := make([]byte, 0, 64)
+	text := func(tag byte, s string) {
+		buf = append(buf, tag)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
 		buf = append(buf, s...)
+	}
+	for _, e := range key {
+		switch v := e.Value.(type) {
+		case nil:
+			buf = append(buf, 'n')
+		case bool:
+			if v {
+				buf = append(buf, 't')
+			} else {
+				buf = append(buf, 'f')
+			}
+		case json.Number:
+			text('#', v.String())
+		case string:
+			text('s', v)
+		}
 	}
 	return string(buf)
 }

@@ -495,15 +495,9 @@ func TestMemoryGroupedAggregate_NumericSegmentIsNotAnIndex(t *testing.T) {
 }
 
 // TestMemoryGroupedAggregate_TemporalFilterOnCreationDate pins grouped-stats
-// filtering to the shared spi.Prepare/PreparedFilter.Match temporal kernel: a
-// filter with Coercion: CoerceTemporal on the canonical meta path
-// "creationDate" must be evaluated chronologically, not lexically/string-wise.
-// This is the regression guard for the memory plugin's prepared-filter
-// evaluation, which previously had no Coercion handling and no "creationDate" case at all
-// in its meta vocabulary (only storage-key names like entity_id/state/version)
-// — so this filter either silently no-matched everything or (if it happened
-// to fall back to string comparison) compared instants lexically instead of
-// chronologically. Delegating to the shared kernel fixes both.
+// filtering to the shared spi.Prepare/PreparedFilter.Match kernel: a filter on
+// the canonical meta path "creationDate" is evaluated chronologically, not by
+// its text.
 func TestMemoryGroupedAggregate_TemporalFilterOnCreationDate(t *testing.T) {
 	clock := memory.NewTestClockAt(msBase)
 	factory := memory.NewStoreFactory(memory.WithClock(clock))
@@ -529,7 +523,6 @@ func TestMemoryGroupedAggregate_TemporalFilterOnCreationDate(t *testing.T) {
 			Op:       spi.FilterGt,
 			Source:   spi.SourceMeta,
 			Path:     "creationDate",
-			Coercion: spi.CoerceTemporal,
 			Value:    threshold,
 			Declared: []spi.DataType{spi.ZonedDateTime},
 		},
