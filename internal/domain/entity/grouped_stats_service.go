@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 
 	"github.com/tidwall/gjson"
 
@@ -352,10 +353,48 @@ func extractNumerics(aggs []AggregationExprValidated, data []byte) []float64 {
 			out[i] = math.NaN()
 			continue
 		}
-		out[i] = res.Float()
+		out[i] = jsonNumberFloat64(res.Raw)
 	}
 	return out
 }
+
+// jsonNumberFloat64 is the JSON number literal raw as its correctly rounded
+// float64: infinite beyond float64's range, zero below its smallest value.
+//
+// strconv.ParseFloat reads every digit of the coefficient but at most five of
+// a written exponent, so it misreads a literal whose exponent is 100,000 or
+// more in magnitude and whose long coefficient moves the value back towards
+// float64's range: 0.<10,000 zeros>1e100000 reads as 0.1. Moving a value back
+// by n decimal places takes a coefficient of about n characters, so a literal
+// of up to maxDirectFloatLiteral characters is beyond float64 whichever way it
+// is read, and ParseFloat reads it as it is. A longer literal is rewritten with
+// one digit before the point, where the exponent is the magnitude of the value
+// and short enough to be read in full.
+func jsonNumberFloat64(raw string) float64 {
+	if len(raw) <= maxDirectFloatLiteral {
+		x, _ := strconv.ParseFloat(raw, 64)
+		return x
+	}
+	d, err := spi.ParseDecimal(raw)
+	if err != nil || d.IsZero() {
+		// An exponent beyond what a decimal holds is beyond what any
+		// coefficient can move back; ParseFloat gives its infinity or zero.
+		x, _ := strconv.ParseFloat(raw, 64)
+		return x
+	}
+	sign, digits := "", d.Unscaled().String()
+	if digits[0] == '-' {
+		sign, digits = "-", digits[1:]
+	}
+	exponent := int64(len(digits)) - 1 - int64(d.Scale())
+	// The only error is a value out of range, which comes with its infinity.
+	x, _ := strconv.ParseFloat(sign+digits[:1]+"."+digits[1:]+"e"+strconv.FormatInt(exponent, 10), 64)
+	return x
+}
+
+// maxDirectFloatLiteral is the length up to which strconv.ParseFloat reads a
+// JSON number literal correctly (jsonNumberFloat64).
+const maxDirectFloatLiteral = 1000
 
 // resolveScalarPath resolves a normalized groupBy/aggregation JSONPath
 // ("$.foo.bar" or "foo.bar") against data through [spi.ParseFilterPath] and

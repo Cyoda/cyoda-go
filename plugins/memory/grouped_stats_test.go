@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -764,5 +765,52 @@ func TestMemoryGroupedAggregate_CardinalityCeilingExceeded_AtScale(t *testing.T)
 	)
 	if !errors.Is(err, spi.ErrGroupCardinalityExceeded) {
 		t.Fatalf("err=%v, want ErrGroupCardinalityExceeded", err)
+	}
+}
+
+// The native aggregate reads a JSON number as its correctly rounded float64,
+// also when the literal has a long coefficient and an exponent of five or more
+// digits, which strconv.ParseFloat does not read in full; a number beyond
+// float64 is left out. It answers as the engine's tally does.
+func TestMemoryGroupedAggregate_ReadsEveryDigitOfALongNumber(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	zeros := strings.Repeat("0", 10000)
+	cases := []struct {
+		name, literal string
+		want          any // sum, min and max; nil when the number is left out
+	}{
+		{"beyond float64", "0." + zeros + "1e100000", nil},
+		{"below float64's smallest", "1" + zeros + "e-100000", 0.0},
+		{"next to the limit, above", "1.79769313486231580794e308", nil},
+		{"next to the limit, below", "1.79769313486231580793e308", math.MaxFloat64},
+	}
+	for i, c := range cases {
+		doc := fmt.Sprintf(`{"case":%q,"x":%s}`, c.name, c.literal)
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("e%d", i), ModelRef: gsModel, State: "s"}, Data: []byte(doc)}); err != nil {
+			t.Fatalf("Save %s: %v", c.name, err)
+		}
+	}
+	res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel,
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "case"}}, spi.Filter{},
+		spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: []spi.AggregateExpr{
+			{Op: spi.AggSum, Field: "x", Alias: "sum"}, {Op: spi.AggMin, Field: "x", Alias: "min"}, {Op: spi.AggMax, Field: "x", Alias: "max"},
+		}})
+	if err != nil {
+		t.Fatalf("GroupedAggregate: %v", err)
+	}
+	if len(res) != len(cases) {
+		t.Fatalf("%d buckets, want %d", len(res), len(cases))
+	}
+	for _, b := range res {
+		for _, c := range cases {
+			if c.name != b.GroupKey[0].Value {
+				continue
+			}
+			for _, alias := range []string{"sum", "min", "max"} {
+				if got := b.Aggregations[alias]; got != c.want {
+					t.Errorf("%s of %s = %v, want %v", alias, c.name, got, c.want)
+				}
+			}
+		}
 	}
 }
