@@ -1048,8 +1048,8 @@ func TestSearch_SortByDataField_PushesOrderSpecToSearcher(t *testing.T) {
 	// Model declares "surname" as a String field.
 	desc := buildSearchDescriptor(t, ref, "surname")
 	ms := &refreshingModelStore{
-		// EnsureModelRegistered + the path step of ValidateConditionForModel
-		// (for $.surname) + its type step + resolveSortKeys each call Get once.
+		// EnsureModelRegistered and the condition's read of the fields call
+		// Get; the sort key is resolved on that same read.
 		getQueue: []*spi.ModelDescriptor{desc, desc, desc, desc},
 	}
 
@@ -1828,10 +1828,9 @@ func TestSearch_ThreadsFieldsMapIntoConditionToFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// A non-nil, correctly-typed FieldsMap is what makes this EQUALS leaf
-	// match at all — an empty Declared set (the hardcoded-nil regression
-	// this test guards against) annihilates a comparison leaf to a
-	// non-match per spi.ConditionToFilter's own godoc.
+	// A non-nil, correctly-typed FieldsMap is what lets this EQUALS leaf be
+	// evaluated at all: with an empty Declared set (the hardcoded-nil
+	// regression this test guards against) the kernel refuses the leaf.
 	if len(results) != 1 {
 		t.Fatalf("got %d result(s), want 1: the EQUALS leaf against $.name must match when FieldsMap is threaded correctly", len(results))
 	}

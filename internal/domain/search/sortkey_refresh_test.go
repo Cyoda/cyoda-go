@@ -3,11 +3,13 @@ package search_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
@@ -341,5 +343,50 @@ func TestResolveSortKeys_ArrayPath_OneRefreshPerRequest(t *testing.T) {
 	// remembered, so each repeat reads again and pays exactly one refresh.
 	if got := ms.refreshCount.Load(); got != reqCount {
 		t.Errorf("inner RefreshSchemaNode count: want %d (one per request), got %d", reqCount, got)
+	}
+}
+
+// TestSearch_OneRefreshPerRequest: the condition names a field the cached
+// schema lacks and the refreshed one has, and the sort names a field neither
+// has. The condition step refreshes the model; the sort is decided on the
+// fields it refreshed, so the request refreshes once, on direct and async
+// search alike.
+func TestSearch_OneRefreshPerRequest(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "person", ModelVersion: "1"}
+	cond := &predicate.SimpleCondition{JsonPath: "$.z", OperatorType: "EQUALS", Value: "x"}
+	opts := search.SearchOptions{Limit: 10, OrderBy: []search.OrderKey{{Path: "$.missing", Source: spi.SourceData}}}
+
+	for name, run := range map[string]func(*search.SearchService, context.Context) error{
+		"direct": func(svc *search.SearchService, ctx context.Context) error {
+			_, err := svc.Search(ctx, ref, cond, opts)
+			return err
+		},
+		"async": func(svc *search.SearchService, ctx context.Context) error {
+			_, err := svc.SubmitAsync(ctx, ref, cond, opts)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := memory.NewStoreFactory()
+			defer base.Close()
+			stale := buildSearchDescriptor(t, ref, "a")
+			fresh := buildSearchDescriptor(t, ref, "a", "z")
+			ms := &refreshingModelStore{
+				getQueue:     []*spi.ModelDescriptor{stale, stale, stale, stale, stale},
+				refreshQueue: []*spi.ModelDescriptor{fresh, fresh},
+			}
+			factory := &modelStoreFactory{StoreFactory: base, modelStore: ms}
+			searchStore, _ := base.AsyncSearchStore(context.Background())
+			svc := search.NewSearchService(factory, common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, factory), platformclock.Real())
+
+			err := run(svc, tenantCtx("tenant-1"))
+			var appErr *common.AppError
+			if !errors.As(err, &appErr) || appErr.Code != common.ErrCodeInvalidFieldPath || !strings.Contains(appErr.Message, "missing") {
+				t.Fatalf("got %v, want 400 INVALID_FIELD_PATH naming $.missing", err)
+			}
+			if got := ms.RefreshCount(); got != 1 {
+				t.Errorf("%d refreshes, want 1", got)
+			}
+		})
 	}
 }

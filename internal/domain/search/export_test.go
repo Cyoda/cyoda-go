@@ -63,7 +63,7 @@ func (s *SearchService) RegisteredJobCountForTest() int {
 // TestSearch_StaleSchema_RefreshesOnceAndSucceeds (path_validate_test.go)
 // drives Search's condition-path validation.
 func (s *SearchService) ResolveSortKeysForTest(ctx context.Context, modelRef spi.ModelRef, keys []OrderKey) ([]spi.OrderSpec, error) {
-	return s.resolveSortKeys(ctx, modelRef, keys)
+	return s.resolveSortKeys(ctx, modelRef, keys, schemaRead{})
 }
 
 // JobAttemptsExhausted returns the caller-facing message the reclaim sweep

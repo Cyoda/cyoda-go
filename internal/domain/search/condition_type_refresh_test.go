@@ -214,10 +214,18 @@ func TestValidateConditionForModel_MismatchDetail(t *testing.T) {
 }
 
 // TestValidateConditionForModel_UnreadableNumber: a JSON number beyond the
-// decimal range is no value of any type, so the operand itself is at fault.
+// decimal range is no value of any type, so the operand itself is at fault. No
+// schema can read it, so the model is not refreshed, and a refresh that would
+// fail cannot turn the refusal into a server error.
 func TestValidateConditionForModel_UnreadableNumber(t *testing.T) {
-	model := leafModel(schema.Integer)
-	_, err := validateStale(&widenedModelStore{fresh: model}, model,
-		&predicate.SimpleCondition{JsonPath: "$.f", OperatorType: "EQUALS", Value: json.Number("1e99999999999")})
-	requireRefusal(t, err, common.ErrCodeInvalidCondition)
+	for _, declared := range []schema.DataType{schema.Integer, schema.Double} {
+		model := leafModel(declared)
+		store := &widenedModelStore{fresh: model, err: errors.New("model store unavailable")}
+		_, err := validateStale(store, model,
+			&predicate.SimpleCondition{JsonPath: "$.f", OperatorType: "GREATER_THAN", Value: json.Number("1e99999999999")})
+		requireRefusal(t, err, common.ErrCodeInvalidCondition)
+		if store.refreshes != 0 {
+			t.Errorf("%s: %d refreshes, want none", declared, store.refreshes)
+		}
+	}
 }

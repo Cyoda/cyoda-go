@@ -142,9 +142,9 @@ func LoadFieldsMap(
 // Returns (nil, nil) when the descriptor has no schema bound — a model
 // declaring no fields, which is a real answer and not a failure. Every other
 // error propagates and every caller FAILS the request on it: the schema is
-// what decides whether a condition's paths exist, so proceeding without it
-// answers with a filter whose comparison leaves annihilate while its string
-// leaves keep matching (see spi.ConditionToFilter).
+// what decides whether a condition's paths exist and which types its operands
+// have. Without it every data leaf declares no type and the kernel refuses
+// it, so an outage would be reported as a fault of the client's condition.
 func loadFieldsMap(
 	ctx context.Context, store spi.ModelStore, ref spi.ModelRef,
 ) (map[string]schema.FieldDescriptor, error) {

@@ -18,17 +18,12 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
-// A search validates its condition's field paths against the model's schema.
-// When that schema cannot be loaded, validateConditionPaths returned nil —
-// "validation passed" — and the search answered anyway.
-//
-// The answer it gives is not merely unvalidated, it is wrong. With no fields
-// map, spi.ConditionToFilter stamps an empty Declared on every leaf, and per
-// its own godoc that does not degrade every leaf the same way: the eight
-// comparison and ordering leaves annihilate to a non-match while the other
-// eighteen evaluate normally. So a comparison that should have matched
-// silently matches nothing, and the caller receives 200 with a short result
-// set indistinguishable from a legitimate one.
+// A search validates its condition's field paths and operand types against
+// the model's schema. When that schema cannot be loaded, the search fails.
+// Without the schema every data leaf declares no type, so the kernel refuses
+// it, and the search would answer 400 CONDITION_TYPE_MISMATCH: an outage
+// reported as a fault of the client's condition. The search must fail as a
+// server error instead.
 
 // brokenSchemaModelStore answers Get with a descriptor whose schema blob does
 // not parse. Model EXISTENCE therefore still resolves — EnsureModelRegistered
@@ -248,8 +243,8 @@ func (s *breakOnCreateStore) CreateJob(ctx context.Context, job *spi.SearchJob) 
 // TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails covers the executor's own
 // load. runAsyncJob discarded the fields-map error outright
 // ("fields, _ := loadFieldsMap(...) // best-effort; nil-tolerant") and
-// translated the condition against a nil map, so the job completed
-// SUCCESSFUL with a result set built from part-annihilated leaves.
+// translated the condition against a nil map. The job must fail as a server
+// error, not report the outage as a fault of the condition.
 func TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails(t *testing.T) {
 	base := memory.NewStoreFactory()
 	defer base.Close()

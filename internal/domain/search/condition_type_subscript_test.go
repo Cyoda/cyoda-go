@@ -42,7 +42,7 @@ func TestValidateConditionTypes_PositionalSubscript_TypeMismatch(t *testing.T) {
 	}
 }
 
-// The positive control: an operand that DOES parse into the declared type is
+// The positive control: an operand that HAS the declared type is
 // accepted at every spelling.
 func TestValidateConditionTypes_PositionalSubscript_Accepted(t *testing.T) {
 	model := buildArrayModel()

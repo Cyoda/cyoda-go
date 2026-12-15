@@ -35,9 +35,8 @@ const (
 	// field). Equivalent to Cloud's
 	// FoundIncompatibleTypeWithEntityModelException. Distinct from
 	// ErrCodeConditionTypeMismatch which is the search-side equivalent
-	// for a condition whose operator applies to none of the field's
-	// declared types, or whose comparison or range operand parses into none
-	// of the types the operator applies to.
+	// for a condition whose operand has no type the field declares and the
+	// operator applies to.
 	ErrCodeIncompatibleType     = "INCOMPATIBLE_TYPE"
 	ErrCodeInvalidChangeLevel   = "INVALID_CHANGE_LEVEL"
 	ErrCodeInvalidFieldPath     = "INVALID_FIELD_PATH"
@@ -125,12 +124,14 @@ const (
 	ErrCodeSearchJobNotFound        = "SEARCH_JOB_NOT_FOUND"
 	ErrCodeSearchJobAlreadyTerminal = "SEARCH_JOB_ALREADY_TERMINAL"
 	ErrCodeSearchResultLimit        = "SEARCH_RESULT_LIMIT"
-	// ErrCodeConditionTypeMismatch is returned when a simple condition's
-	// operator applies to none of the field's declared DataTypes, or a
-	// comparison or range operand parses into none of the types the operator
-	// applies to (e.g. EQUALS "abc" against a DOUBLE field). A string or
-	// pattern operand is not parsed against the field's types. Equivalent to
-	// Cloud's InvalidTypesInClientConditionException for the operand case.
+	// ErrCodeConditionTypeMismatch is returned when a condition's operand has
+	// no type among the field's declared DataTypes that the operator applies
+	// to. An operand's type is that of its JSON kind: a number has the
+	// numeric types, a boolean BOOLEAN, and a string the date or time type it
+	// is written in, else STRING; a text operator's operand needs STRING
+	// (e.g. EQUALS "7" or CONTAINS "a" against a DOUBLE field, EQUALS 5 on
+	// state). Equivalent to Cloud's InvalidTypesInClientConditionException
+	// for the operand case.
 	ErrCodeConditionTypeMismatch = "CONDITION_TYPE_MISMATCH"
 	// ErrCodeInvalidCondition is returned when a request body condition
 	// (QueryConditionDto) cannot be parsed. Non-retryable: the client

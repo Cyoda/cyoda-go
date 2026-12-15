@@ -33,6 +33,22 @@ type FieldsLoader func() (map[string]schema.FieldDescriptor, error)
 // failed load, or a failed refresh wrapping [ErrPathRefreshInfra] — is not
 // the client's fault and is returned as it is.
 func ValidateConditionForModel(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef, cond predicate.Condition, extraPaths []string, load FieldsLoader) (map[string]schema.FieldDescriptor, error) {
+	read, err := validateConditionSequence(ctx, modelStore, ref, cond, extraPaths, load)
+	return read.fields, err
+}
+
+// schemaRead is the model's fields as a check of a request read them, and
+// whether that check already refreshed the model. A later check of the same
+// request decides on these fields and does not refresh again: one refresh per
+// request.
+type schemaRead struct {
+	fields    map[string]schema.FieldDescriptor
+	refreshed bool
+}
+
+// validateConditionSequence is [ValidateConditionForModel], reporting also
+// whether it refreshed the model.
+func validateConditionSequence(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef, cond predicate.Condition, extraPaths []string, load FieldsLoader) (schemaRead, error) {
 	var conds []predicate.Condition
 	if cond != nil {
 		conds = []predicate.Condition{cond}
@@ -41,20 +57,20 @@ func ValidateConditionForModel(ctx context.Context, modelStore spi.ModelStore, r
 			if code == "" {
 				code = common.ErrCodeBadRequest // too deeply nested
 			}
-			return nil, common.Operational(http.StatusBadRequest, code, cErr.Error())
+			return schemaRead{}, common.Operational(http.StatusBadRequest, code, cErr.Error())
 		}
 		if rErr := ValidatePatterns(cond); rErr != nil {
-			return nil, common.Operational(http.StatusBadRequest, common.ErrCodeInvalidCondition, rErr.Error())
+			return schemaRead{}, common.Operational(http.StatusBadRequest, common.ErrCodeInvalidCondition, rErr.Error())
 		}
 	}
-	fields, err := ValidateConditionsOnModel(ctx, modelStore, ref, conds, extraPaths, load)
+	read, err := validateConditionsOnModel(ctx, modelStore, ref, conds, extraPaths, load)
 	if err != nil {
 		if code := conditionErrCode(err); code != "" {
-			return nil, common.Operational(http.StatusBadRequest, code, err.Error())
+			return schemaRead{}, common.Operational(http.StatusBadRequest, code, err.Error())
 		}
-		return nil, err
+		return schemaRead{}, err
 	}
-	return fields, nil
+	return read, nil
 }
 
 // ValidateConditionsOnModel holds conds to the model: every data path must be
@@ -66,9 +82,11 @@ func ValidateConditionForModel(ctx context.Context, modelStore spi.ModelStore, r
 // another node has made — a new field, or one more type on a field — so a
 // refusal is never decided on them: the model is refreshed once and the
 // refreshed fields decide. One refresh covers every path and type of the
-// call, so a misconfigured client cannot amplify into a refresh storm. An
-// operand that has not the type of a built-in field is refused at once: that
-// type is fixed, and no refresh can change it.
+// call, so a misconfigured client cannot amplify into a refresh storm. A
+// refusal no schema can lift is made at once, without a refresh: an operand
+// that has not the type of a built-in field, whose type is fixed, and a
+// malformed operand, such as a number beyond the decimal range, which no
+// schema reads.
 //
 // It returns the fields the conditions were accepted on, which are the ones
 // the caller translates with: typing a leaf against an older read would
@@ -79,35 +97,43 @@ func ValidateConditionForModel(ctx context.Context, modelStore spi.ModelStore, r
 // [ErrInvalidCondition]. An error of load is returned as it is, and a failed
 // refresh wraps [ErrPathRefreshInfra].
 func ValidateConditionsOnModel(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef, conds []predicate.Condition, extraPaths []string, load FieldsLoader) (map[string]schema.FieldDescriptor, error) {
+	read, err := validateConditionsOnModel(ctx, modelStore, ref, conds, extraPaths, load)
+	return read.fields, err
+}
+
+func validateConditionsOnModel(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef, conds []predicate.Condition, extraPaths []string, load FieldsLoader) (schemaRead, error) {
 	paths := dataPaths(conds, extraPaths)
 	if len(paths) == 0 {
-		return nil, validateTypes(nil, conds)
+		return schemaRead{}, validateTypes(nil, conds)
 	}
 	fields, err := load()
 	if err != nil {
-		return nil, err
+		return schemaRead{}, err
 	}
 	refusal := validateOnFields(fields, paths, conds)
 	if refusal == nil {
-		return fields, nil
+		return schemaRead{fields: fields}, nil
 	}
 	var unknown *unknownPathsError
 	if !errors.As(refusal, &unknown) {
+		if errors.Is(refusal, ErrInvalidCondition) {
+			return schemaRead{}, refusal
+		}
 		if fixed := validateTypes(nil, conds); fixed != nil {
-			return nil, fixed
+			return schemaRead{}, fixed
 		}
 	}
 	fresh, err := refreshFields(ctx, modelStore, ref)
 	if err != nil {
-		return nil, err
+		return schemaRead{}, err
 	}
 	if fresh == nil {
-		return nil, refusal
+		return schemaRead{}, refusal
 	}
 	if refusal := validateOnFields(fresh, paths, conds); refusal != nil {
-		return nil, refusal
+		return schemaRead{}, refusal
 	}
-	return fresh, nil
+	return schemaRead{fields: fresh, refreshed: true}, nil
 }
 
 // validateOnFields checks paths, then the operands of conds, against fields.
@@ -155,15 +181,16 @@ func (e *unknownPathsError) Unwrap() error { return errInvalidFieldPath }
 
 // validateConditionForModel is the search service's run of the sequence. The
 // model is resolved first (404 MODEL_NOT_FOUND before any condition verdict).
-func (s *SearchService) validateConditionForModel(ctx context.Context, modelRef spi.ModelRef, cond predicate.Condition) (map[string]schema.FieldDescriptor, error) {
+// The sort keys of the request are resolved on the schemaRead it returns.
+func (s *SearchService) validateConditionForModel(ctx context.Context, modelRef spi.ModelRef, cond predicate.Condition) (schemaRead, error) {
 	modelStore, err := s.factory.ModelStore(ctx)
 	if err != nil {
-		return nil, common.Internal("failed to access model store", err)
+		return schemaRead{}, common.Internal("failed to access model store", err)
 	}
 	if appErr := common.EnsureModelRegistered(ctx, modelStore, modelRef); appErr != nil {
-		return nil, appErr
+		return schemaRead{}, appErr
 	}
-	return ValidateConditionForModel(ctx, modelStore, modelRef, cond, nil, func() (map[string]schema.FieldDescriptor, error) {
+	return validateConditionSequence(ctx, modelStore, modelRef, cond, nil, func() (map[string]schema.FieldDescriptor, error) {
 		fields, err := loadFieldsMap(ctx, modelStore, modelRef)
 		if err != nil {
 			// Fail closed: the schema decides whether the condition's paths

@@ -867,12 +867,15 @@ func (s *SearchService) ReleaseRegisteredJobs(ctx context.Context) int {
 // otherwise 400 INVALID_CONDITION. There is one path: the store's Search.
 // No whole-model read exists anywhere in the engine.
 //
-// Pre-execution path validation: every condition path is checked against
-// the cached model schema's FieldsMap. When a path is unknown, the model is
-// refreshed from storage exactly once so a search referencing a peer's
-// freshly-extended path succeeds after one authoritative read.
-// Truly-unknown paths surface as 400 INVALID_FIELD_PATH. Unregistered
-// models surface as 404 MODEL_NOT_FOUND.
+// Pre-execution validation: every condition path, and every operand's type,
+// is checked against the cached model schema's FieldsMap. When the cached
+// schema refuses a path or a type, the model is refreshed from storage once,
+// so a search naming a field or a type a peer has just added succeeds after
+// one authoritative read; the sort keys are resolved on the same read, so the
+// request refreshes at most once. A path still unknown is 400
+// INVALID_FIELD_PATH, an operand still without a type 400
+// CONDITION_TYPE_MISMATCH. Unregistered models surface as 404
+// MODEL_NOT_FOUND.
 func (s *SearchService) Search(ctx context.Context, modelRef spi.ModelRef, cond predicate.Condition, opts SearchOptions) ([]*spi.Entity, error) {
 	if opts.Limit <= 0 {
 		return nil, fmt.Errorf("search: limit must be >= 1, got %d", opts.Limit)
@@ -895,12 +898,13 @@ func (s *SearchService) Search(ctx context.Context, modelRef spi.ModelRef, cond 
 	// types — see ValidateConditionForModel), shared with async submit,
 	// conditional delete and grouped stats. This is the single boundary
 	// every transport (HTTP, gRPC) funnels through.
-	validatedFields, vErr := s.validateConditionForModel(ctx, modelRef, cond)
+	read, vErr := s.validateConditionForModel(ctx, modelRef, cond)
 	if vErr != nil {
 		return nil, vErr
 	}
+	validatedFields := read.fields
 
-	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy)
+	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy, read)
 	if oerr != nil {
 		return nil, oerr
 	}
@@ -1060,10 +1064,11 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 
 	// The same sequence as Search, so an async job is never created for a
 	// malformed or type-unsound condition regardless of transport.
-	validatedFields, vErr := s.validateConditionForModel(ctx, modelRef, cond)
+	read, vErr := s.validateConditionForModel(ctx, modelRef, cond)
 	if vErr != nil {
 		return "", vErr
 	}
+	validatedFields := read.fields
 
 	// Translate once at submission: a persisted job carries a condition that
 	// translates. (The result is discarded; the executor translates against
@@ -1081,7 +1086,7 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	// what we persist so a SelfExecutingSearchStore (which executes from
 	// the persisted opts and never runs the domain resolver) orders with
 	// the correct comparison class.
-	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy)
+	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy, read)
 	if oerr != nil {
 		return "", oerr
 	}
@@ -1127,7 +1132,7 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	}
 
 	// spi.OrderSpec has no json tags, so the OrderBy slice serializes with
-	// PascalCase field names (Path/Source/Desc/Kind). SelfExecutingSearchStore
+	// PascalCase field names (Path/Source/Desc/Kind/Type). SelfExecutingSearchStore
 	// implementations that decode this blob must expect that casing.
 	optsJSON, err := json.Marshal(struct {
 		Limit       int             `json:"limit"`
@@ -1337,11 +1342,10 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 	}
 	// Fail the job rather than answering without the schema. This load is
 	// SEPARATE from the one submit-time validation performed, so the schema
-	// can become unreadable in between — and a nil fields map does not make
-	// the condition unevaluable, it makes it evaluate WRONGLY: empty Declared
-	// annihilates the eight comparison and ordering leaves to a non-match
-	// while the other eighteen keep matching (see spi.ConditionToFilter), so
-	// the job would record a short result set as SUCCESSFUL.
+	// can become unreadable in between. Without the fields every data leaf
+	// declares no type, so the kernel refuses it, and the job would fail
+	// with CONDITION_TYPE_MISMATCH: an outage reported as a fault of the
+	// client's condition.
 	fields, fieldsErr := loadFieldsMap(jobCtx, modelStore, modelRef)
 	if fieldsErr != nil {
 		// Classify before recording, naming the step: jobFailureMessage
@@ -1761,13 +1765,17 @@ func AlreadyTerminalError(jobID, currentStatus string) *common.AppError {
 // scalar-leaf data paths and the meta allowlist. Returns a 400-classified
 // AppError on bad input.
 //
-// The model is refreshed exactly once before a DATA sort key is refused for
-// what the schema says about it (refreshFields), as for a condition: a field a
+// read is what the request's condition check read of the schema. The keys are
+// resolved on its fields, which the check has read when its condition names a
+// data path; otherwise the cached schema is read here. Before a DATA sort key
+// is refused for what the schema says about it, the model is refreshed once
+// (refreshFields), unless the condition check already refreshed it: a field a
 // peer node had just added or typed sorts on every node, not only the ones
-// that already saw the extension. The bound is required: an unbounded refresh turns a
-// misconfigured client naming a field that will never exist into a refresh
-// storm. No refusal is remembered between requests.
-func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelRef, keys []OrderKey) ([]spi.OrderSpec, error) {
+// that already saw the extension. The bound is one refresh per request: an
+// unbounded refresh turns a misconfigured client naming a field that will
+// never exist into a refresh storm. No refusal is remembered between
+// requests.
+func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelRef, keys []OrderKey, read schemaRead) ([]spi.OrderSpec, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -1788,17 +1796,19 @@ func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelR
 	if err != nil {
 		return nil, fmt.Errorf("failed to get model store: %w", err)
 	}
-	fields, err := loadFieldsMap(ctx, modelStore, modelRef)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load schema for sort validation: %w", err)
+	fields := read.fields
+	if fields == nil {
+		if fields, err = loadFieldsMap(ctx, modelStore, modelRef); err != nil {
+			return nil, fmt.Errorf("failed to load schema for sort validation: %w", err)
+		}
 	}
 	specs, rerr := resolveOrderBy(keys, fields)
 	if rerr == nil {
 		return specs, nil
 	}
-	if !errors.Is(rerr, errUnknownSortField) && !errors.Is(rerr, errUnsortableField) {
-		// Grammar, an unknown META field or an array field: no refresh can
-		// change these.
+	if read.refreshed || !errors.Is(rerr, errUnknownSortField) && !errors.Is(rerr, errUnsortableField) {
+		// Decided on a refreshed schema already; or grammar, an unknown META
+		// field or an array field, which no refresh can change.
 		return nil, common.Operational(http.StatusBadRequest, common.ErrCodeInvalidFieldPath, rerr.Error())
 	}
 

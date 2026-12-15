@@ -314,11 +314,10 @@ var _ entity.StoreResolver = func(_ *http.Request, _, _ string) (spi.EntityStore
 // --- Schema-membership validation (grouped stats) ---
 //
 // /search/direct and conditional DELETE both reject a condition naming a field
-// the model does not declare, with 400 INVALID_FIELD_PATH. Grouped stats did
-// not check at all — not the condition, not the groupBy paths, not the
-// aggregate fields — so such a request was answered from a filter whose
-// comparison leaves annihilate while its string leaves keep matching. The
-// numbers came back looking like a real answer.
+// the model does not declare, with 400 INVALID_FIELD_PATH. Grouped stats
+// refuses the same way for the condition, the groupBy paths and the aggregate
+// fields; without the check an undeclared groupBy would bucket every entity
+// together and an undeclared aggregate would report 0.
 
 // declaredFieldsModelStore serves a descriptor declaring the given String
 // leaves. Its refresh finds the same schema, so a miss on the cached read is

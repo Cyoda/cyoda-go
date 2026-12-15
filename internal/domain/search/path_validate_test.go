@@ -308,9 +308,9 @@ func TestSearch_SortKeyRefreshFailure_ReportedAsInfraNot4xx(t *testing.T) {
 
 	stale := buildSearchDescriptor(t, ref, "a")
 	ms := &refreshingModelStore{
-		// Generous supply: EnsureModelRegistered, the condition's
-		// loadFieldsMap Get, and resolveSortKeys' loadFieldsMap Get all
-		// consume from this queue before the sort-key refresh is reached.
+		// Generous supply: EnsureModelRegistered and resolveSortKeys' read
+		// of the fields (the condition names no data path) consume from
+		// this queue before the sort-key refresh is reached.
 		getQueue:   []*spi.ModelDescriptor{stale, stale, stale, stale, stale},
 		refreshErr: errors.New("connection refused"),
 	}

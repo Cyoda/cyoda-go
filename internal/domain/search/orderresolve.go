@@ -13,7 +13,8 @@ import (
 // sort key that depend on the schema it was resolved against: the field is
 // absent from it, or the types it declares there give no order. Another node
 // may have added the field, or its first non-null type, since this node read
-// the schema, so resolveSortKeys refreshes once before it refuses either. No
+// the schema, so resolveSortKeys refreshes once before it refuses either,
+// unless the request's condition check has already refreshed. No
 // other refusal (grammar, an unknown META field, an array field) can change
 // with a refresh.
 var (

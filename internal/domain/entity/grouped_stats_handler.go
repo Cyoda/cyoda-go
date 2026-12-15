@@ -154,12 +154,12 @@ func (h *GroupedStatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Hold the request to the model, the way /search/direct and conditional
-	// DELETE do. Grouped stats used to check none of it, so a condition, a
-	// groupBy or an aggregate naming a field the model does not declare was
-	// answered rather than refused — and the numbers came back looking like a
-	// real answer: an undeclared condition leaf annihilates to a non-match, an
-	// undeclared groupBy buckets every entity under "absent", and an
-	// undeclared SUM reports 0 as though it were the total.
+	// DELETE do: a condition, a groupBy or an aggregate naming a field the
+	// model does not declare is refused as 400 INVALID_FIELD_PATH. Without the
+	// check an undeclared condition leaf would be refused as a type mismatch
+	// instead of a path fault, an undeclared groupBy would bucket every entity
+	// under "absent", and an undeclared SUM would report 0 as though it were
+	// the total.
 	//
 	// The condition runs the one sequence every surface shares
 	// (search.ValidateConditionForModel: structure, patterns, paths, types);
