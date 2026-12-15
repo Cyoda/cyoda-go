@@ -76,7 +76,7 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261215010620-003535e6c26b`**, a pseudo-version of the
+`v0.9.2-0.20261215015220-3cbe9716b2ae`**, a pseudo-version of the
 `cyoda-go-spi` branch `feat/pushdown-plan` for the `v0.10.0` milestone (on top of
 `main` it adds `PlanPushdown`, `AggregateAccumulator` and the `Searcher/Boundary` conformance cases;
 `main` adds `EntityVersionMeta.Transition`, the conformance cases for a `_meta` field in entity data and an as-at read
