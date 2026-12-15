@@ -274,15 +274,18 @@ func (f storedField) numberWithin(bounds string) string {
 // the operand.
 //
 // The operand is converted by Go, correctly rounded, and the stored number by
-// SQLite, whose conversion is not: sqlite3AtoF (SQLite 3.54.1, translated in
-// github.com/ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032) keeps the
-// first 19 or 20 significant digits and drops the rest toward zero, a relative
-// error below 5.5e-19. That is far below half a step, so the result is at most
-// one step away from the correctly rounded one. Rounding is monotonic: a
-// stored number at or above the operand converts to at least the operand's
-// binary64 value minus that one step, and the same holds below. The second
-// step is reserve. TestNumericMargin checks the distance on the embedded
-// SQLite.
+// SQLite, whose conversion is not shown to be. sqlite3AtoF (SQLite 3.54.1,
+// translated in github.com/ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032)
+// keeps the first 19 or 20 significant digits and drops the rest toward zero,
+// a relative error below 5.5e-19. That is far below half a step, so dropping
+// them moves the result at most one step from the correctly rounded one. The
+// conversion of the kept digits has no exact fallback for a value next to the
+// halfway point between two binary64 values (tallyReadDigits), so it may land
+// one step further. Two steps is the bound itself, with no reserve. Rounding
+// is monotonic: a stored number at or above the operand converts to at least
+// the operand's binary64 value minus two steps, and the same holds below, so
+// a bound two steps out, compared inclusively, keeps it. TestNumericMargin
+// checks the distance on the embedded SQLite.
 const numericMarginSteps = 2
 
 // longLiteralLength is the length in characters up to which a stored number's

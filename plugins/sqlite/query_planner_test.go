@@ -408,9 +408,9 @@ func halfwayLiteral(rng *rand.Rand) string {
 }
 
 // TestNumericMargin holds SQLite to what the margin around a numeric operand
-// relies on: a stored literal of up to 1000 characters converts to a value
-// less than numericMarginSteps away from Go's correctly rounded one. A driver
-// whose conversion is worse loses rows and fails here.
+// relies on: a stored literal of up to 1000 characters converts to a value at
+// most numericMarginSteps away from Go's correctly rounded one. A driver whose
+// conversion is worse loses rows and fails here.
 func TestNumericMargin(t *testing.T) {
 	f := openPlannerDB(t)
 	stmt, err := f.db.Prepare(`SELECT CAST(json_extract(jsonb(?), '$') AS REAL)`)
@@ -435,7 +435,7 @@ func TestNumericMargin(t *testing.T) {
 			off++
 		}
 		furthest = max(furthest, d)
-		if d >= numericMarginSteps {
+		if d > numericMarginSteps {
 			t.Errorf("SQLite reads %s as %v, %d steps from %v", lit, got, d, want)
 		}
 	}
