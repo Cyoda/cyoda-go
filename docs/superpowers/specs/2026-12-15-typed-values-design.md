@@ -303,14 +303,13 @@ group-by path's declared types), returned in one canonical form:
 | STRING | exact text | the string |
 | ZONED_DATE_TIME | instant, at the precision of §4.7 | ISO-8601 in UTC with `Z`, seconds always present, fractional seconds only as needed |
 | other date and time types | value of that type, at the precision of §4.7 | the type's ISO-8601 form, seconds always present where the type has them, fractional seconds only as needed |
-| UUID (`id`, `transactionId`) | value | lowercase 8-4-4-4-12 |
-| null, absent, or an empty built-in value | — | `null` |
+| null or absent | — | `null` |
 | object or array, on a path that also declares a scalar | — | `null` (unchanged) |
 | `state` | text | the state name |
 
 Round trip: for every key except `null`, `EQUALS <key>` on the group-by path
 finds exactly the entities its group counted. For `null`, IS_NULL finds the
-null, absent and empty-built-in members, not the objects and arrays.
+null and absent members, not the objects and arrays.
 
 ### 5.2 Order
 
