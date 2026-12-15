@@ -64,11 +64,11 @@
 
 ## Review Focus
 
-1. A mixed field `[ZONED_DATE_TIME, STRING]` holding both a date-time and text. A SQL backend answering a text leaf exactly would return the date-time rows. Task 5 must have a parity scenario with an exact-pushable operator: EQUALS, a text operator, and an ordering.
-2. Sub-millisecond date values. `…00.0001Z` and `…00.0009Z` are different in a filter, in a group key and in `orderBy`. Covered by Task 2 (kernel) and Task 5 (backends), including the SQL range rendering.
-3. A number group key beyond float64, such as `123456789012345678901234567890`. It must come back with the exact digits, and EQUALS on the key must find the group. Covered by Task 4 (kernel) and Task 7 (each backend's native grouping, or its decline).
-4. `transactionId IS_NULL` on writes made outside a transaction. It must be true on memory, SQLite and PostgreSQL, where the SQL columns hold `''`. Covered by Task 3 (kernel) and Task 5 (parity).
-5. An async search admitted on one schema and run on another. It is never an empty success. Covered by Task 6.
+1. A mixed field `[ZONED_DATE_TIME, STRING]` holding both a date-time and text. A SQL backend answering a text leaf exactly would return the date-time rows. Task 6 must have a parity scenario with an exact-pushable operator: EQUALS, a text operator, and an ordering.
+2. Sub-millisecond date values. `…00.0001Z` and `…00.0009Z` are different in a filter, in a group key and in `orderBy`. Covered by Task 2 (kernel), Task 5 (backends, SQL range rendering) and Task 6 (parity).
+3. A number group key beyond float64, such as `123456789012345678901234567890`. It must come back with the exact digits, and EQUALS on the key must find the group. Covered by Task 4 (kernel) and Task 5 (each backend's native grouping, or its decline).
+4. `transactionId IS_NULL` on writes made outside a transaction. It must be true on memory, SQLite and PostgreSQL, where the SQL columns hold `''`. Covered by Task 3 (kernel), Task 5 (backends) and Task 6 (parity).
+5. An async search admitted on one schema and run on another. It is never an empty success. Covered by Task 7.
 
 ---
 
@@ -255,39 +255,67 @@ Produces:
 - [ ] **Step 6: Run.** `go test ./...` (SPI). Expected: PASS.
 - [ ] **Step 7: CHANGELOG and commit.** Breaking entry. Commit as `feat!: typed group keys`.
 
-After Task 4 the controller pushes the SPI branch and pins cyoda-go (Global Constraints). cyoda-go does not build between this pin and the end of Task 5, so Task 5 is one dispatch.
+After Task 4 the controller pushes the SPI branch and pins cyoda-go (Global Constraints). The controller pins the SPI after Task 4. Each plugin module then builds on its own in Task 5; the root module builds again after Task 6.
 
 ---
 
 ## cyoda-go tasks
 
-### Task 5: cyoda-go on the typed kernel: validator, criteria, plugins
+### Task 5: Storage plugins on the typed kernel
+
+**Files**
+- Modify:
+  - `plugins/postgres/query_planner.go`, `plugins/postgres/searcher.go`, `plugins/postgres/grouped_stats.go`;
+  - `plugins/sqlite/query_planner.go`, `plugins/sqlite/searcher.go`, `plugins/sqlite/grouped_stats.go`;
+  - `plugins/memory/grouped_stats.go` (`encodeGroupKey`) and any other file that no longer compiles;
+  - a new PostgreSQL migration only if a SQL function must change (see below).
+- Test: each plugin's existing unit tests, and the spitest conformance each plugin already runs.
+
+**Interfaces**
+
+Consumes: Tasks 1–4 (SPI surface), pinned by the controller.
+
+Produces: the three plugins pass the SPI conformance (`Searcher/*`, `GroupedAggregator/*`, PushdownSoundness, the pushdown corpus) with the new SPI.
+
+Rules the plugins must follow (spec §4.4, §4.5, §4.7, §5.4):
+- An operand the kernel refuses makes `Search` fail with an error that wraps `spi.ErrOperandTypeMismatch` with `%w`.
+- Date leaves compare at full precision. A SQL comparison coarser than the operand is `LeafSuperset` only if it rounds outward. The meta columns (microseconds) can be exact for an operand at microsecond precision or coarser. An operand with a bound outside the column's range is handled by the kernel's outward-rounding rule, never by wrapping.
+- A leaf with `TextAmongDates()` is `LeafExact` only when the SQL excludes strings that the kernel types as dates; otherwise it is `LeafSuperset`.
+- `id` and `transactionId` compare by the canonical text of the UUID operand.
+- An empty `state`, `transactionId` or `transitionForLatestSave` (`''` in the column) reads as absent in every predicate, IS_NULL and NOT_NULL included.
+- `ORDER BY` on meta dates does not floor to milliseconds. A data-field sort under `OrderTemporal` renders exactly or is left to the engine; say which in the report.
+- Native grouping returns typed keys equal to the tally (`spi.GroupKeyValue`), or declines. Numbers group by exact value. A group-by path that declares a date or time type declines, unless the plugin can render the canonical key exactly. `encodeGroupKey` and every bucket encoder carry a type tag.
+
+PostgreSQL functions: the millisecond helper from migration `000005` is dropped in a new up migration if nothing uses it any more, with a down migration that restores it.
+
+- [ ] **Step 1: Compile.** Make each plugin build against the new SPI. Run each plugin's suite and record every failure, with its cause, in the report.
+- [ ] **Step 2: Fix by rule.** For each failure, decide from the rules above, fix it, and add a unit test in the plugin where the conformance does not already cover the case: a sub-microsecond operand on a meta date, a NOT_CONTAINS over a mixed text-and-date field, an empty `transactionId` under NOT_EQUAL, and a 30-digit number as a group key.
+- [ ] **Step 3: Run.** `go test ./...` in each plugin. Expected: PASS. PostgreSQL uses testcontainers.
+- [ ] **Step 4: Commit** one commit per plugin: `fix(postgres): typed values`, `fix(sqlite): typed values`, `fix(memory): typed values`.
+
+### Task 6: Validator, workflow criteria and sort on the typed kernel
 
 **Files**
 - Modify:
   - `internal/domain/search/condition_type_validate.go`: replace `operandParsesDeclared`, `rangeBoundsParseTogether` and the lifecycle branch with a kernel admission call;
-  - `condition_validation.go`: refresh once on a type mismatch;
-  - `service.go`;
-  - `internal/domain/workflow/criterion_eval.go` and `criterion_tree.go`: evaluate with `spi.ConditionToFilter` + `spi.Prepare`;
-  - delete the `internal/match` evaluator (`prepared.go`, `operators.go`) and move any still-used helper next to its caller;
-  - `plugins/postgres/query_planner.go`, `plugins/postgres/searcher.go`, `plugins/sqlite/query_planner.go`: full precision, `TextAmongDates`, typed operands;
-  - `plugins/memory/*`: compile against the new SPI;
-  - `plugins/postgres` metadata columns: `''` reads as absent for IS_NULL and NOT_NULL; same in `plugins/sqlite`;
-  - `e2e/parity/search_boundary.go`, `search_type_directed.go`, `negation.go`, `search_temporal.go`, `search_sort.go`, `registry.go`;
-  - `internal/domain/search/*_test.go` and `internal/match/*_test.go`: coercion tests rewritten to the typed rule or deleted with the package.
+  - `internal/domain/search/condition_validation.go`: refresh once on a type mismatch;
+  - `internal/domain/search/orderclass.go`, `orderresolve.go`: fold to text only for a field with several string-kind types; set `OrderSpec.Type`; delete `spi.IsTemporalMetaField` use if it becomes unused;
+  - `internal/domain/workflow/criterion_eval.go`, `criterion_tree.go`: evaluate with `spi.ConditionToFilter` + `spi.Prepare`;
+  - delete `internal/match`, moving any still-used helper next to its caller;
+  - `internal/domain/entity/grouped_stats_service.go`: compile against `GroupKeyValue(…) (any, error)` and set `GroupExpr.Declared`;
+  - `e2e/parity/*.go`, `registry.go`, `registry_count_test.go`.
 - Test:
-  - `internal/domain/search/condition_type_validate_test.go`;
+  - `internal/domain/search/condition_type_validate_test.go` and the other search tests that encode coercion;
   - `internal/domain/workflow/criterion_eval_test.go`;
-  - `internal/e2e/search_operand_type_test.go` (new);
-  - `internal/e2e/criterion_operand_type_test.go` (new);
+  - `internal/e2e/search_operand_type_test.go` (new), `internal/e2e/criterion_operand_type_test.go` (new), `internal/e2e/search_boundary_test.go`;
   - parity as listed below.
 
 **Interfaces**
 
-Consumes: Tasks 1–4.
+Consumes: Tasks 1–5.
 
 Produces:
-- `search.ValidateConditionValueTypes(fields, cond) error` keeps its signature. A kernel `ErrOperandTypeMismatch` maps to `CONDITION_TYPE_MISMATCH`. The container-path and unknown-path rows stay `INVALID_FIELD_PATH`.
+- `search.ValidateConditionValueTypes(fields, cond) error` keeps its signature. A kernel `ErrOperandTypeMismatch` maps to `CONDITION_TYPE_MISMATCH` (check it before `ErrUnevaluableLeaf`). The container-path and unknown-path rows stay `INVALID_FIELD_PATH`. The 400 detail names the field the client sent: an alias such as `previousTransition` is named as sent, not as its canonical name.
 - `ValidateConditionForModel` refreshes the model once when the type step fails, as it does for a missing path.
 - Workflow criteria hold an `spi.PreparedFilter`. `internal/match` no longer exists.
 
@@ -296,53 +324,16 @@ Produces:
   - A refresh test with a fake model store whose first read is `[Year]` and second is `[Year, String]`: `CONTAINS "x"` is admitted after one refresh.
   - The existing tests that assert acceptance of coercions are rewritten to expect refusal: `TestSearch_StringFieldWithNumericValue_Accepted`, `IntegerFieldWithStringValue`, the `"true"` on BOOLEAN case, and the state-any-operand case.
 - [ ] **Step 2: Failing tests (e2e).**
-  - `internal/e2e/search_operand_type_test.go` asserts 400 `CONDITION_TYPE_MISMATCH` for `EQUALS "7"` on a number field on each of:
-    - direct search;
-    - async submit;
-    - conditional delete;
-    - the grouped-stats condition.
-  - The same file also covers:
-    - `state EQUALS 5`, `id STARTS_WITH "ab"` and `creationDate LESS_THAN "2024"` → 400;
-    - a NULL-only field with an operand → `CONDITION_TYPE_MISMATCH`;
-    - `transactionId IS_NULL` → 200.
-  - `internal/e2e/criterion_operand_type_test.go` asserts 400 `WORKFLOW_FAILED` with the mismatch in the detail for each of:
-    - entity create;
-    - entity update;
-    - manual transition;
-    - transitions query;
-    - an automated cascade.
-  - `TestQuotedNumber_SameOnEverySurface` is rewritten as `TestQuotedNumber_RefusedOnEverySurface`.
-- [ ] **Step 3: Run.** `go test ./internal/domain/search/... ./internal/domain/workflow/...` and the two e2e files. Expected: FAIL.
-- [ ] **Step 4: Implement.** Validator, refresh, criteria on `spi.Prepare`, delete `internal/match`, and the plugin planners:
-  - temporal leaves render at full precision where the column or expression holds it;
-  - otherwise the leaf is `LeafSuperset`, and Go re-checks;
-  - a `TextAmongDates` leaf is `LeafSuperset` unless the SQL excludes date-typed text;
-  - SQL `ORDER BY` on meta dates no longer floors to milliseconds;
-  - `sortKindForData` (`internal/domain/search/orderclass.go`) folds date types to text only for a field with several string-kind types; a single-type date field sorts as `OrderTemporal`. A backend that cannot render that order exactly in SQL leaves the sort to the engine.
-- [ ] **Step 5: Parity.** Rewrite the coercion scenarios to the typed rule:
-  - `SearchQuotedNumber` → `SearchQuotedNumberRefused`;
-  - `SearchQuotedNumberOnMixedField` → each kind sees only its stored kind;
-  - `SearchUnquotedOperandOnTextField` → refused;
-  - `SearchDateOperandOnMixedField`;
-  - `SearchPolymorphicIntStringExpansion`;
-  - `SearchStringOpsCaseSensitivityAndNonTextual`;
-  - the poly part of `SearchUnsatisfiableComparisonPolarity`;
-  - `SearchCoarseDateOnMeta` → refused.
+  - `internal/e2e/search_operand_type_test.go` asserts 400 `CONDITION_TYPE_MISMATCH` for `EQUALS "7"` on a number field on direct search, async submit, conditional delete and the grouped-stats condition; `state EQUALS 5`, `id STARTS_WITH "ab"` and `creationDate LESS_THAN "2024"` → 400; a NULL-only field with an operand → `CONDITION_TYPE_MISMATCH`; `transactionId IS_NULL` → 200.
+  - `internal/e2e/criterion_operand_type_test.go` asserts 400 `WORKFLOW_FAILED` with the mismatch in the detail for entity create, entity update, manual transition, transitions query and an automated cascade.
+  - `TestQuotedNumber_SameOnEverySurface` becomes `TestQuotedNumber_RefusedOnEverySurface`.
+- [ ] **Step 3: Run** `go test ./internal/domain/search/... ./internal/domain/workflow/...` and the new e2e files. Expected: FAIL.
+- [ ] **Step 4: Implement** the changes listed under Files.
+- [ ] **Step 5: Parity.** Rewrite the coercion scenarios to the typed rule: `SearchQuotedNumber` → `SearchQuotedNumberRefused`; `SearchQuotedNumberOnMixedField` (each kind sees only its stored kind); `SearchUnquotedOperandOnTextField` (refused); `SearchDateOperandOnMixedField`; `SearchPolymorphicIntStringExpansion`; `SearchStringOpsCaseSensitivityAndNonTextual`; the poly part of `SearchUnsatisfiableComparisonPolarity`; `SearchCoarseDateOnMeta` (refused); `GroupedStats_MixedValues` to typed keys. Add `SearchMixedTextAndDates` on `[ZONED_DATE_TIME, STRING]` with EQUALS, CONTAINS, GREATER_THAN and NOT_CONTAINS; `SearchSubMillisecondDates`, filter and `orderBy` on a data date, including two offsets of one instant; `SearchEmptyTransactionId`. Update the search-sort scenario and `TestSortEntities_SubMillisecondTemporalTie` to full precision. Register the new scenarios and bump `registry_count_test.go`.
+- [ ] **Step 6: Run** the touched packages, the two e2e files, then `make test` with output to a file. Expected: PASS, 0 failed.
+- [ ] **Step 7: Commit** in logical commits: `fix(search): operands must fit a declared type`; `refactor(workflow): criteria evaluate with the SPI kernel; delete internal/match`; `test(parity): typed operand scenarios`.
 
-  Add:
-  - `SearchMixedTextAndDates`, on `[ZONED_DATE_TIME, STRING]` with EQUALS, CONTAINS, GREATER_THAN and NOT_CONTAINS;
-  - `SearchSubMillisecondDates`, filter and `orderBy` on a data date, including two offsets of one instant;
-  - `SearchEmptyTransactionId`.
-
-  Update the search-sort scenario and `TestSortEntities_SubMillisecondTemporalTie` to full precision. Register the new scenarios in `registry.go` and bump `registry_count_test.go`.
-- [ ] **Step 6: Run.** The touched packages, each plugin's `go test ./...`, the two e2e files, then `make test` with output to a file. Expected: PASS, 0 failed.
-- [ ] **Step 7: Commit** in logical commits:
-  - `fix(search): operands must fit a declared type`;
-  - `refactor(workflow): criteria evaluate with the SPI kernel; delete internal/match`;
-  - `fix(plugins): full-precision dates, mixed text and dates, empty built-ins`;
-  - `test(parity): typed operand scenarios`.
-
-### Task 6: Async jobs and gRPC conditions
+### Task 7: Async jobs and gRPC conditions
 
 **Files**
 - Modify: `internal/domain/search/service.go` (`runAsyncJob`), `internal/grpc/search.go`.
@@ -350,7 +341,7 @@ Produces:
 
 **Interfaces**
 
-Consumes: Task 5.
+Consumes: Task 6.
 
 - [ ] **Step 1: Failing tests.**
   - Async: a job whose condition the run's schema refuses after a refresh fails, with reason code `CONDITION_TYPE_MISMATCH`, and is never `SUCCESSFUL` with zero rows. Unit test with a fake schema source whose read at run time refuses.
@@ -362,7 +353,7 @@ Consumes: Task 5.
 - [ ] **Step 4: Run.** `go test ./internal/grpc/... ./internal/domain/search/...` and the async e2e file. Expected: PASS.
 - [ ] **Step 5: Commit** as `fix(search): async refusal and exact gRPC operands`.
 
-### Task 7: Grouped statistics: typed keys, order and path rules
+### Task 8: Grouped statistics: typed keys, order and path rules
 
 **Files**
 - Modify:
@@ -370,13 +361,10 @@ Consumes: Task 5.
   - `grouped_stats_service.go`: stamp `GroupExpr.Declared`; retry once on `ErrStaleSchema`, then 500;
   - `grouped_stats_validation.go` and `grouped_stats_handler.go`: the spec §5.3 path table;
   - `grouped_stats_types.go`;
-  - `plugins/memory/grouped_stats.go` (`encodeGroupKey`);
-  - `plugins/sqlite/grouped_stats.go`, `plugins/postgres/grouped_stats.go`: typed native keys, or decline;
   - `api/openapi.yaml` (`GroupKeyEntry.value`, default alias text), then `go generate ./api`;
   - `e2e/parity/grouped_stats.go`, `search_boundary.go` (`GroupedStats_MixedValues`).
 - Test:
   - `grouped_stats_accumulator_test.go`, `grouped_stats_service_test.go`, `grouped_stats_validation_test.go`;
-  - `plugins/sqlite/grouped_stats_test.go`, `plugins/postgres/grouped_stats_test.go`;
   - `internal/e2e/grouped_stats_test.go`.
 
 **Interfaces**
@@ -389,24 +377,19 @@ Produces: `GroupKeyEntryWire.Value` holds `json.Number`, `bool`, `string` or `ni
   - Accumulator: `5` and `"5"` are two buckets; `5` and `5.0` are one; keys `9` < `10`.
   - Validation: groupBy on a container-only path or a NULL-only path → `INVALID_GROUP_BY_PATH`; `sum` on a STRING field → `INVALID_AGGREGATION_FIELD`.
   - Service: `ErrStaleSchema` on the first run and success after a refresh; a persistent `ErrStaleSchema` → 500.
-  - Plugins: native result = tally, including the 30-digit key, or `ErrAggregationNotPushdownable`. Delete the tests that assert `5` = `"5"`.
   - e2e:
     - the response JSON carries `{"value": 5}` and `{"value": "5"}` as two groups;
     - one test per §5.3 error row;
     - EQUALS on a returned number key and on a returned date key counts the same as the group.
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
-  - The tally keys with `GroupKeyValue` and sorts with `CompareGroupKeyValue`.
-  - Native SQL:
-    - group numbers by exact value (PostgreSQL `numeric`);
-    - SQLite: integers, and reals only where exact; otherwise decline;
-    - strings and booleans by `jsonb_typeof` / `json_type` plus value;
-    - decline for a group-by path that declares a date or time type.
+  - The tally keys with `GroupKeyValue` and sorts with `CompareGroupKeyValue`; buckets are told apart by a type-tagged encoding.
+  - The native path of the plugins is Task 5's; this task only consumes it.
 - [ ] **Step 4: Parity.** Rewrite `GroupedStats_MixedValues`: keys `true`, `false`, `5` (number), `"5"` (string), `null`. Add `GroupedStats_TypedKeys`: `5`/`5.0`/`5e0` in one group; a 30-digit number; a ZONED_DATE_TIME at two offsets of one instant; ordering.
-- [ ] **Step 5: Run.** The touched packages, each plugin's `go test ./...`, the e2e file, then `make test`. Expected: PASS.
+- [ ] **Step 5: Run.** The touched packages, the e2e file, then `make test`. Expected: PASS.
 - [ ] **Step 6: Commit** as `fix(stats): typed group keys`.
 
-### Task 8: Documentation
+### Task 9: Documentation
 
 **Files**
 - Modify:
