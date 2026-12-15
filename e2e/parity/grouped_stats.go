@@ -140,9 +140,8 @@ func findBucketByGroupKey(buckets []client.GroupedStatsBucket, expected []client
 }
 
 // sameKeyValue compares two group-key values using the wire-shape
-// equality rules. nil ↔ nil; strings exact; everything else via ==.
-// Numbers arrive as JSON numbers — the service emits them as their raw
-// text form (string), so equality is direct.
+// equality rules: a key is null, a string, a boolean or a number, which
+// decodes as a float64. Values of two types are never equal.
 func sameKeyValue(a, b any) bool {
 	if a == nil && b == nil {
 		return true

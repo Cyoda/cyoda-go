@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 296 scenarios in this package: the entries of its literal
+// allTests holds 299 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -383,7 +383,7 @@ var allTests = []NamedTest{
 	// the exact entity-id sequence.  Divergence here is a real bug in the
 	// backend comparator or default-order path, not a test weakness.
 	{"SearchSortDataText", RunSearchSortDataText},
-	{"SearchSortDataTemporalLexical", RunSearchSortDataTemporalLexical},
+	{"SearchSortDataDate", RunSearchSortDataDate},
 	{"SearchSortDataNumeric", RunSearchSortDataNumeric},
 	{"SearchSortDataBool", RunSearchSortDataBool},
 	{"SearchSortMetaCreationDate", RunSearchSortMetaCreationDate},
@@ -479,13 +479,11 @@ var allTests = []NamedTest{
 	{"DeleteConditionalNotOverCondition", RunDeleteConditionalNotOverCondition},
 	{"SearchBadPathInsideNot", RunSearchBadPathInsideNot},
 
-	// Data-field temporal search. Model discovery content-sniffs
-	// ISO-8601 sample strings into a temporal subtype, so a data field
-	// compares chronologically with cross-subtype resolution: a LocalDate
-	// field's `>= 2024-09-09` is a chronological compare, and a Year field
-	// resolves that same operand to `> 2024` (imprecise-floor op mutation) —
-	// matching 2025, not 2024. See search_type_directed.go.
-	{"SearchDataFieldTemporalResolution", RunSearchDataFieldTemporalResolution},
+	// Data-field date search. Model discovery gives a field whose samples are
+	// dates the date type they are written in; the field compares
+	// chronologically with operands of that type and refuses every other.
+	// See search_type_directed.go.
+	{"SearchDataFieldDates", RunSearchDataFieldDates},
 
 	// Searches whose operand or stored value sits at the edge of what a SQL
 	// backend represents, and grouped statistics over values of mixed kinds:
@@ -494,14 +492,17 @@ var allTests = []NamedTest{
 	{"SearchNumberBelowFloat64", RunSearchNumberBelowFloat64},
 	{"SearchOperandBeyondStorableNumber", RunSearchOperandBeyondStorableNumber},
 	{"SearchLargeAndLongNumbers", RunSearchLargeAndLongNumbers},
-	{"SearchQuotedNumber", RunSearchQuotedNumber},
+	{"SearchQuotedNumberRefused", RunSearchQuotedNumberRefused},
 	{"SearchQuotedNumberOnMixedField", RunSearchQuotedNumberOnMixedField},
 	{"SearchUnquotedOperandOnTextField", RunSearchUnquotedOperandOnTextField},
 	{"SearchCoarseDateOnMeta", RunSearchCoarseDateOnMeta},
+	{"SearchEmptyTransactionId", RunSearchEmptyTransactionId},
 	{"SearchEndsWithEmpty", RunSearchEndsWithEmpty},
 	{"SearchLimitOnNumericCondition", RunSearchLimitOnNumericCondition},
 	{"GroupedStats_NumericCondition", RunParityGroupedStats_NumericCondition},
 	{"SearchDateOperandOnMixedField", RunSearchDateOperandOnMixedField},
+	{"SearchMixedTextAndDates", RunSearchMixedTextAndDates},
+	{"SearchSubMillisecondDates", RunSearchSubMillisecondDates},
 	{"GroupedStats_MixedValues", RunParityGroupedStats_MixedValues},
 	{"GroupedStats_AggregatesAtFloat64Limits", RunParityGroupedStats_AggregatesAtFloat64Limits},
 

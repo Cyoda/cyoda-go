@@ -145,8 +145,7 @@ func RunSearchNotOverOrGroup(t *testing.T, fixture BackendFixture) {
 }
 
 // RunSearchNotUniversalQuantifierOverWildcard pins the divergence
-// docs/cloud-parity and internal/match.TestPrepare_NotOverWildcardIsUniversal
-// call out explicitly, now at the HTTP layer across every backend: NOT over a
+// docs/cloud-parity/negation.md calls out explicitly: NOT over a
 // wildcard leaf negates "SOME element matches" into "NO element matches" (a
 // universal quantifier), which also gives vacuous truth for free — an empty
 // array, an explicit null, and an absent field all resolve no elements, so
@@ -243,7 +242,7 @@ func RunSearchNotVsNegativeTwinDiffer(t *testing.T, fixture BackendFixture) {
 // RunSearchNotOverAbsentField pins NOT over a SCALAR (non-wildcard) leaf
 // addressing a field the entity omits entirely: a bare path's leaf resolves
 // no value there, so the leaf is false (existentially) and NOT is true —
-// textual inversion, same disposition as internal/match's TestPrepare_Not.
+// textual inversion.
 // Distinct from RunSearchNotUniversalQuantifierOverWildcard's vacuity trio,
 // which is about a WILDCARD path over an empty/null/absent container; this
 // is the plain absent-scalar-field case.
@@ -426,23 +425,15 @@ func RunSearchBadPathInsideNot(t *testing.T, fixture BackendFixture) {
 	}
 }
 
-// RunSearchUnsatisfiableComparisonPolarity pins the Task 1 fix (cyoda-go-spi
-// eval_leaf.go EvalLeaf/evalCompare): a comparison for which the stored
-// value's own type family has NO surviving sub-condition now answers by
-// operator polarity — false for a positive operator, true for a negative
-// one — rather than the old blanket "false for everything" bug. $.n
-// NOT_EQUAL 12.5 on an INTEGER-only field used to answer false for every
-// entity; PostgreSQL agrees the correct answer is true (select 5::int <>
-// 12.5 is t), because no integer equals 12.5.
+// RunSearchUnsatisfiableComparisonPolarity: a comparison no stored value can
+// satisfy answers by operator polarity, false for a positive operator and true
+// for a negative one. No integer equals 12.5, so $.n NOT_EQUAL 12.5 on an
+// INTEGER field is true for every entity.
 //
-// The second half is the polymorphic carve-out the fix's own commit message
-// calls out: a field declared [INTEGER, String] is not VOID for the operand
-// "12.5" (the String branch accepts it), yet the INTEGER branch still has no
-// candidate for a stored INTEGER value, so that value's answer must still
-// follow polarity — while a stored STRING value takes the ordinary String
-// comparison, unaffected. A=5 (stored int) and B="12.5" (stored string,
-// chosen to equal the operand exactly) discriminate the two paths: EQUALS
-// must select only B, and NOT_EQUAL must select only A.
+// On a field declared [INTEGER, STRING] the operand has one type. The text
+// "12.5" compares with the stored text only, and the stored number 5 is a
+// present value of another type, for which NOT_EQUAL holds. The number 12.5
+// equals no stored integer and no stored text, "12.5" included.
 func RunSearchUnsatisfiableComparisonPolarity(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -517,10 +508,18 @@ func RunSearchUnsatisfiableComparisonPolarity(t *testing.T, fixture BackendFixtu
 	if err != nil {
 		t.Fatalf("SyncSearch NOT_EQUAL \"12.5\" (poly): %v", err)
 	}
-	// intID: stored INTEGER 5, operand "12.5" has no valid Integer
-	// sub-condition (unsatisfiable in that family) -> polarity fix -> true.
-	// stringID: stored STRING "12.5" equals the operand exactly -> NOT_EQUAL
-	// is ordinarily false.
-	assertResultIDSet(t, "$.code NOT_EQUAL \"12.5\" (poly [INTEGER,String]): the stored-int value follows polarity, the exact string match doesn't",
+	assertResultIDSet(t, "$.code NOT_EQUAL \"12.5\" (poly [INTEGER,String]): the stored number, not the equal text",
 		polyNeResults, []string{intID.String()})
+
+	numEqResults, err := c.SyncSearch(t, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":12.5}`)
+	if err != nil {
+		t.Fatalf("SyncSearch EQUALS 12.5 (poly): %v", err)
+	}
+	assertResultIDSet(t, "$.code EQUALS 12.5 (poly [INTEGER,String])", numEqResults, nil)
+
+	numNeResults, err := c.SyncSearch(t, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_EQUAL","value":12.5}`)
+	if err != nil {
+		t.Fatalf("SyncSearch NOT_EQUAL 12.5 (poly): %v", err)
+	}
+	assertResultIDSet(t, "$.code NOT_EQUAL 12.5 (poly [INTEGER,String])", numNeResults, []string{intID.String(), stringID.String()})
 }

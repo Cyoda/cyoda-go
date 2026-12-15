@@ -8,50 +8,25 @@ import (
 	"github.com/cyoda/cyoda-go/e2e/parity/client"
 )
 
-// search_type_directed.go covers the spec §10 coverage matrix
-// (docs/superpowers/specs/2026-07-23-431-cloud-aligned-search-design.md)
-// marks these behaviors as needing a cross-backend parity (P) scenario, but
-// none had a dedicated named one — each was only exercised at the SPI kernel
-// unit level and/or a running-backend e2e test. These scenarios are thin: the
-// type-directed kernel (cyoda-go-spi EvalLeaf/ExpandLeaf) is the single
-// authority, so agreement across memory/sqlite/postgres is the guard, not the
-// interesting logic itself.
+// search_type_directed.go: the type-directed kernel (cyoda-go-spi
+// EvalLeaf/ExpandLeaf) decides what a condition matches, and these scenarios
+// guard that memory, sqlite and postgres return the rows it selects.
 //
-// The matrix's "temporal subtype + resolution" row for the DATA-field case is
-// pinned by RunSearchDataFieldTemporalResolution below. Model discovery now
-// content-sniffs ISO-8601 sample strings into their most specific temporal
-// subtype (schema.InferDataType via spi.ClassifyTemporalString), and
-// spi.ClassifyType buckets those subtypes under
-// spi.OrderTemporal — so a data field whose samples are date-shaped compares
-// chronologically (with cross-subtype resolution), exactly as META temporal
-// fields (creationDate/lastUpdateTime) already do.
+// Model discovery gives a field whose samples are dates the date type they are
+// written in, so such a field compares chronologically, as creationDate and
+// lastUpdateTime do; RunSearchDataFieldDates pins it.
 
-// RunSearchPolymorphicIntStringExpansion pins spec §10's polymorphic
-// `[INTEGER,STRING]` row: a field observed as an INTEGER in one sample and a
-// STRING in another becomes declared [INTEGER, STRING]. A numeric-shaped
-// operand ("30") parses against both declared types and matches whichever
-// stored branch (int or string) actually carries that value; a non-numeric
-// operand ("hello") parses only as STRING and matches just the string
-// branch — with no 400 (EQUALS applies to every declared type, so
-// CONDITION_TYPE_MISMATCH requires the operand to parse into NONE of them,
-// and STRING alone is enough).
-//
-// A pushed predicate that bound the operand as one SQLite storage class would
-// miss the other: json_extract keeps the storage class (unlike postgres's
-// stringifying `doc->>'path'`), so `30 = '30'` is false, and a row dropped
-// from the WHERE candidate set is one the kernel re-check never sees. A SQL
-// planner therefore tests each stored value only against the condition of its
-// own JSON kind and ORs the conditions, and every backend returns the same
-// set.
+// RunSearchPolymorphicIntStringExpansion: a field observed as an INTEGER in one
+// sample and a STRING in another is declared [INTEGER, STRING]. An operand has
+// one type on it, the one it is written in: 30 sees only the stored numbers and
+// "30" only the stored text. A boolean has none and is refused.
 func RunSearchPolymorphicIntStringExpansion(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 
 	const modelName = "parity-search-poly-intstr"
 	const modelVersion = 1
-	// Two samples before lock make $.code polymorphic [INTEGER, STRING]
-	// (same mechanism pinned at the unit level in
-	// TestSearch_ConditionType_IntegerFieldWithStringValue).
+	// Two samples before lock make $.code polymorphic [INTEGER, STRING].
 	if err := c.ImportModel(t, modelName, modelVersion, `{"name":"seed","code":42}`); err != nil {
 		t.Fatalf("ImportModel (int sample): %v", err)
 	}
@@ -77,29 +52,28 @@ func RunSearchPolymorphicIntStringExpansion(t *testing.T, fixture BackendFixture
 	if err != nil {
 		t.Fatalf("CreateEntity C (string \"hello\"): %v", err)
 	}
-	if _, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"D","code":99}`); err != nil {
-		t.Fatalf("CreateEntity D (int 99, control): %v", err)
+	dID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"D","code":99}`)
+	if err != nil {
+		t.Fatalf("CreateEntity D (int 99): %v", err)
 	}
 
-	// operand "30" expands into an int branch and a string branch; each
-	// stored value participates only in the branch matching its own JSON
-	// kind — int-30 (A) and string-"30" (B) both match, int-99 (D) doesn't.
-	eqResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":"30"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch EQUALS \"30\": %v", err)
+	for _, tc := range []struct {
+		label, op, value string
+		want             []string
+	}{
+		{"number", "EQUALS", `30`, []string{aID.String()}},
+		{"text holding a number", "EQUALS", `"30"`, []string{bID.String()}},
+		{"text", "EQUALS", `"hello"`, []string{cID.String()}},
+		{"number above", "GREATER_THAN", `30`, []string{dID.String()}},
+		{"text above", "GREATER_THAN", `"30"`, []string{cID.String()}},
+	} {
+		results, err := c.SyncSearch(t, modelName, modelVersion, simpleCondition("$.code", tc.op, tc.value))
+		if err != nil {
+			t.Fatalf("SyncSearch %s %s: %v", tc.op, tc.value, err)
+		}
+		assertResultIDSet(t, "code "+tc.op+" "+tc.value+" ("+tc.label+")", results, tc.want)
 	}
-	assertResultIDSet(t, "code EQUALS \"30\"", eqResults, []string{aID.String(), bID.String()})
-
-	// operand "hello" parses only as STRING (not INTEGER) -> a single
-	// branch, matching only the string entity carrying that exact value.
-	// A 200 with the expected result set (not a 400) proves the polymorphic
-	// operand isn't rejected merely because it fails one of the declared
-	// branches.
-	helloResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":"hello"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch EQUALS \"hello\": %v", err)
-	}
-	assertResultIDSet(t, "code EQUALS \"hello\"", helloResults, []string{cID.String()})
+	assertOperandRefused(t, c, modelName, simpleCondition("$.code", "EQUALS", `true`))
 }
 
 // RunSearchNumericBucketRounding pins spec §10's numeric-bucket-rounding row:
@@ -107,8 +81,8 @@ func RunSearchPolymorphicIntStringExpansion(t *testing.T, fixture BackendFixture
 // per-direction so the rounded integer still satisfies the original
 // comparison — CEILING for GREATER_OR_EQUAL/LESS_THAN, FLOOR for
 // LESS_OR_EQUAL/GREATER_THAN (cyoda-go-spi numeric_bucket.go
-// roundingModeFor). `>= "12.78"` therefore becomes `>= 13` (matches stored
-// 13, not 12); `<= "12.78"` becomes `<= 12` (matches stored 12, not 13).
+// roundingModeFor). `>= 12.78` therefore becomes `>= 13` (matches stored
+// 13, not 12); `<= 12.78` becomes `<= 12` (matches stored 12, not 13).
 func RunSearchNumericBucketRounding(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -328,6 +302,16 @@ func RunSearchStringOpsCaseSensitivityAndNonTextual(t *testing.T, fixture Backen
 		t.Fatalf("SyncSearch CONTAINS \"1\" on [INTEGER, STRING] field: %v", err)
 	}
 	assertResultIDSet(t, "code CONTAINS 1 (numeric value not stringified)", nonTextualResults, []string{lowerID.String()})
+
+	// The negative twin holds for the number: CONTAINS is false for it.
+	negatedResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_CONTAINS","value":"1"}`)
+	if err != nil {
+		t.Fatalf("SyncSearch NOT_CONTAINS \"1\" on [INTEGER, STRING] field: %v", err)
+	}
+	assertResultIDSet(t, "code NOT_CONTAINS 1 (a number contains no text)", negatedResults, []string{aliceID.String()})
+
+	// The fragment of a text operator is text.
+	assertOperandRefused(t, c, modelName, simpleCondition("$.code", "CONTAINS", `1`))
 }
 
 // RunSearchNegativeOpOnAbsentField pins spec §10's negative-op-on-absent-field
@@ -431,30 +415,15 @@ func RunSearchIsNullAbsentVsPresentNull(t *testing.T, fixture BackendFixture) {
 	}
 }
 
-// RunSearchDataFieldTemporalResolution pins spec §4's data-field temporal row
-// (subsumes the earlier standalone temporal-search-on-data-fields work): model
-// discovery content-sniffs ISO-8601 sample strings into a temporal subtype, so
-// a data field compares chronologically (with cross-subtype resolution) rather
-// than lexically. Two independent models exercise the two halves:
-//
-//  1. A LocalDate field ($.when, discovered from an ISO date sample):
-//     GREATER_OR_EQUAL "2024-09-09" is a chronological compare — it matches
-//     2024-09-09 and 2024-09-10 but not 2024-09-08. Lexical string order would
-//     agree here, so this half is the "temporal, not string-broken" guard.
-//
-//  2. A Year field ($.yr, discovered from a bare-year sample "2020"): the
-//     resolution graph downscales the LocalDate operand "2024-09-09" to Year
-//     and, because the floor loses precision, mutates GREATER_OR_EQUAL into a
-//     strict GREATER_THAN 2024 — so it matches 2025 but NOT 2024. This is the
-//     behavior only chronological subtype resolution can produce; a lexical
-//     compare of "2024" >= "2024-09-09" would (wrongly) exclude 2024 by string
-//     order but would also mis-handle the boundary, and could never yield the
-//     ">2024 matches 2025" mutation. This half is the resolution-graph guard.
-func RunSearchDataFieldTemporalResolution(t *testing.T, fixture BackendFixture) {
+// RunSearchDataFieldDates: a data field whose samples are dates has the date
+// type they are written in. A LOCAL_DATE field and a YEAR field compare
+// chronologically with an operand of their own type; an operand of another
+// date type is refused, and never moved to the field's precision.
+func RunSearchDataFieldDates(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 
-	// --- Half 1: LocalDate field, chronological >= compare ---------------
+	// --- LOCAL_DATE field -------------------------------------------------
 	const dateModel = "parity-search-data-localdate"
 	const modelVersion = 1
 	// Sample "2020-01-01" content-sniffs to LocalDate -> $.when declared
@@ -489,7 +458,7 @@ func RunSearchDataFieldTemporalResolution(t *testing.T, fixture BackendFixture) 
 	// Chronological: 09-09 (inclusive) and 09-10 match; 09-08 does not.
 	assertResultIDSet(t, "when >= 2024-09-09 (chronological)", geResults, []string{ninthID.String(), tenthID.String()})
 
-	// --- Half 2: Year field, resolution-graph op mutation ----------------
+	// --- YEAR field -------------------------------------------------------
 	const yearModel = "parity-search-data-year"
 	// Sample "2020" content-sniffs to Year -> $.yr declared [Year].
 	if err := c.ImportModel(t, yearModel, modelVersion, `{"name":"seed","yr":"2020"}`); err != nil {
@@ -510,13 +479,17 @@ func RunSearchDataFieldTemporalResolution(t *testing.T, fixture BackendFixture) 
 		t.Fatalf("CreateEntity Y2025: %v", err)
 	}
 
-	// The LocalDate operand "2024-09-09" downscales to Year; the imprecise
-	// floor mutates >= into > 2024, so only 2025 matches (2024 is excluded).
-	yrResults, err := c.SyncSearch(t, yearModel, modelVersion, `{"type":"simple","jsonPath":"$.yr","operatorType":"GREATER_OR_EQUAL","value":"2024-09-09"}`)
+	yrResults, err := c.SyncSearch(t, yearModel, modelVersion, `{"type":"simple","jsonPath":"$.yr","operatorType":"GREATER_THAN","value":"2024"}`)
 	if err != nil {
-		t.Fatalf("SyncSearch yr >= 2024-09-09: %v", err)
+		t.Fatalf("SyncSearch yr > 2024: %v", err)
 	}
-	assertResultIDSet(t, "yr >= 2024-09-09 resolves to > 2024", yrResults, []string{y2025ID.String()})
+	assertResultIDSet(t, "yr > 2024", yrResults, []string{y2025ID.String()})
+
+	// --- An operand of another date type ----------------------------------
+	assertOperandRefused(t, c, yearModel, simpleCondition("$.yr", "GREATER_OR_EQUAL", `"2024-09-09"`))
+	assertOperandRefused(t, c, dateModel,
+		simpleCondition("$.when", "GREATER_OR_EQUAL", `"2024"`),
+		simpleCondition("$.when", "GREATER_OR_EQUAL", `"2024-09-09T00:00:00Z"`))
 }
 
 // RunSearchTextOperatorOnNonTextField400 pins that a string or pattern

@@ -18,9 +18,10 @@ import (
 
 // search_boundary.go holds the searches whose operand or stored value sits at
 // the edge of what a SQL backend can represent: numbers beyond binary64 or
-// beyond a decimal column, numbers that binary64 rounds, quoted numbers and
-// booleans, unquoted operands on text fields, coarse dates on metadata, an
-// empty suffix, and grouped statistics over values of mixed kinds. The kernel
+// beyond a decimal column, numbers that binary64 rounds, dates a fraction of a
+// millisecond apart, operands whose type the field does not declare, fields
+// that hold several types, an empty suffix, and grouped statistics over values
+// of mixed kinds. The kernel
 // (cyoda-go-spi EvalLeaf) defines every answer, and every backend must return
 // the rows the kernel selects: a pushed SQL predicate may select more rows
 // than the kernel, never fewer.
@@ -223,9 +224,25 @@ func RunSearchLargeAndLongNumbers(t *testing.T, fixture BackendFixture) {
 	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.bigmin", "LESS_THAN", "1e400"), "bigmin")
 }
 
-// RunSearchQuotedNumber: a quoted number on a number field, and a quoted
-// boolean on a boolean field, select what the unquoted operand selects.
-func RunSearchQuotedNumber(t *testing.T, fixture BackendFixture) {
+// assertOperandRefused asserts that each condition answers 400
+// CONDITION_TYPE_MISMATCH.
+func assertOperandRefused(t *testing.T, c *client.Client, modelName string, conditions ...string) {
+	t.Helper()
+	for _, cond := range conditions {
+		status, body, err := c.SyncSearchRaw(t, modelName, 1, cond)
+		if err != nil {
+			t.Fatalf("search %s: %v", cond, err)
+		}
+		if status != http.StatusBadRequest || !containsErrorCode(body, "CONDITION_TYPE_MISMATCH") {
+			t.Errorf("search %s: status %d, want 400 CONDITION_TYPE_MISMATCH; body: %s", cond, status, body)
+		}
+	}
+}
+
+// RunSearchQuotedNumberRefused: a quoted number is text and a quoted boolean is
+// text, so neither has a type on a number or a boolean field. The unquoted
+// operand selects by value.
+func RunSearchQuotedNumberRefused(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 	const modelName = "parity-search-quoted-number"
@@ -236,27 +253,24 @@ func RunSearchQuotedNumber(t *testing.T, fixture BackendFixture) {
 		{"true", `{"b":true}`},
 		{"false", `{"b":false}`},
 	})
-	for _, tc := range []struct {
-		op, quoted, unquoted string
-		want                 []string
-	}{
-		{"EQUALS", `"42"`, `42`, []string{"42", "42.0"}},
-		{"EQUALS", `"42.0"`, `42.0`, []string{"42", "42.0"}},
-		// As text, "100" is below "42".
-		{"GREATER_THAN", `"42"`, `42`, []string{"100"}},
-		// As text, "100" is below "9".
-		{"BETWEEN", `["9", "101"]`, `[9, 101]`, []string{"42", "42.0", "100"}},
-	} {
-		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", tc.op, tc.quoted), tc.want...)
-		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", tc.op, tc.unquoted), tc.want...)
-	}
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.b", "EQUALS", `"true"`), "true")
+	assertOperandRefused(t, c, modelName,
+		simpleCondition("$.i", "EQUALS", `"42"`),
+		simpleCondition("$.i", "NOT_EQUAL", `"42"`),
+		simpleCondition("$.i", "GREATER_THAN", `"42"`),
+		simpleCondition("$.i", "BETWEEN", `["9", "101"]`),
+		simpleCondition("$.i", "BETWEEN", `[9, "101"]`),
+		simpleCondition("$.b", "EQUALS", `"true"`))
+
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", "EQUALS", `42`), "42", "42.0")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", "EQUALS", `42.0`), "42", "42.0")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", "GREATER_THAN", `42`), "100")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.i", "BETWEEN", `[9, 101]`), "42", "42.0", "100")
 	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.b", "EQUALS", `true`), "true")
 }
 
 // RunSearchQuotedNumberOnMixedField: on a field declared [INTEGER, STRING] a
-// quoted number is a number for the stored numbers and text for the stored
-// text.
+// number operand sees only the stored numbers and a quoted one only the stored
+// text. A negative operator holds for every value of the other type.
 func RunSearchQuotedNumberOnMixedField(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -266,15 +280,22 @@ func RunSearchQuotedNumberOnMixedField(t *testing.T, fixture BackendFixture) {
 		{"42.0", `{"m":42.0}`},
 		{"text-42", `{"m":"42"}`},
 		{"100", `{"m":100}`},
+		{"text-100", `{"m":"100"}`},
 	})
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42"`), "42", "42.0", "text-42")
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42.0"`), "42", "42.0")
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "GREATER_THAN", `"42"`), "100")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `42`), "42", "42.0")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42"`), "text-42")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "EQUALS", `"42.0"`))
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "GREATER_THAN", `42`), "100")
+	// As text, "100" is below "42".
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "LESS_THAN", `"42"`), "text-100")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "NOT_EQUAL", `42`), "text-42", "100", "text-100")
+	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.m", "NOT_EQUAL", `"42"`), "42", "42.0", "100", "text-100")
 }
 
-// RunSearchUnquotedOperandOnTextField: on a text field an unquoted boolean or
-// number operand is its text, and selects what the quoted operand selects.
-// Text compares byte by byte: "-1" < "0" < "1" < "10" < "3" < "5" < "a".
+// RunSearchUnquotedOperandOnTextField: a boolean or a number operand has no
+// type on a text field, under a text operator, an ordering and a range alike.
+// The quoted operand compares as text, byte by byte:
+// "-1" < "0" < "1" < "10" < "3" < "5" < "a".
 func RunSearchUnquotedOperandOnTextField(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -293,6 +314,7 @@ func RunSearchUnquotedOperandOnTextField(t *testing.T, fixture BackendFixture) {
 		path, op, quoted, unquoted string
 		want                       []string
 	}{
+		{"$.word", "EQUALS", `"true"`, `true`, []string{"true"}},
 		{"$.word", "CONTAINS", `"true"`, `true`, []string{"true", "untrue", "trueish"}},
 		{"$.word", "STARTS_WITH", `"true"`, `true`, []string{"true", "trueish"}},
 		{"$.word", "ENDS_WITH", `"true"`, `true`, []string{"true", "untrue"}},
@@ -301,54 +323,54 @@ func RunSearchUnquotedOperandOnTextField(t *testing.T, fixture BackendFixture) {
 		{"$.code", "BETWEEN", `["1", "5"]`, `[1, 5]`, []string{"10", "3"}},
 	} {
 		assertBoundarySearch(t, c, modelName, ids, simpleCondition(tc.path, tc.op, tc.quoted), tc.want...)
-		assertBoundarySearch(t, c, modelName, ids, simpleCondition(tc.path, tc.op, tc.unquoted), tc.want...)
+		assertOperandRefused(t, c, modelName, simpleCondition(tc.path, tc.op, tc.unquoted))
 	}
 }
 
-// RunSearchCoarseDateOnMeta: a date or a year compared with creationDate is
-// the first instant of that period.
+// RunSearchCoarseDateOnMeta: creationDate is a date-time with an offset. A
+// year, a date and a date-time without an offset are other types, so they are
+// refused and never read as the start of a period.
 func RunSearchCoarseDateOnMeta(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 	const modelName = "parity-search-coarse-date"
-	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{{"a", `{"n":1}`}})
-	// b is created at a later instant than a.
-	time.Sleep(50 * time.Millisecond)
-	b, err := c.CreateEntity(t, modelName, 1, `{"n":2}`)
-	if err != nil {
-		t.Fatalf("CreateEntity b: %v", err)
-	}
-	ids["b"] = b.String()
-	created := map[string]time.Time{}
-	for label, id := range ids {
-		e, err := c.GetEntity(t, mustUUID(t, id))
-		if err != nil {
-			t.Fatalf("GetEntity %s: %v", label, err)
-		}
-		created[label] = e.Meta.CreationDate
-	}
-	day := created["a"].UTC().Format("2006-01-02")
-	between := MidpointBetween(t, created["a"], created["b"]).UTC().Format(time.RFC3339Nano)
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{{"a", `{"n":1}`}, {"b", `{"n":2}`}})
 
-	for _, tc := range []struct {
-		op    string
-		value any
-		want  []string
-	}{
-		{"LESS_THAN", "2099-01-01", []string{"a", "b"}},
-		{"BETWEEN", []string{"2001", "2099"}, []string{"a", "b"}},
-		{"GREATER_THAN", "2001", []string{"a", "b"}},
-		{"LESS_THAN", "2001-01-01", nil},
-		{"GREATER_THAN", "2099", nil},
-		{"BETWEEN", []string{"2090", "2099"}, nil},
-		// The day a was created on starts before a.
-		{"LESS_THAN", day, nil},
-		{"GREATER_OR_EQUAL", day, []string{"a", "b"}},
-		{"LESS_THAN", between, []string{"a"}},
-		{"GREATER_THAN", between, []string{"b"}},
-	} {
-		assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", tc.op, tc.value), tc.want...)
+	for _, field := range []string{"creationDate", "lastUpdateTime"} {
+		assertOperandRefused(t, c, modelName,
+			lifecycleTemporalCond(t, field, "LESS_THAN", "2099"),
+			lifecycleTemporalCond(t, field, "LESS_THAN", "2099-01"),
+			lifecycleTemporalCond(t, field, "LESS_THAN", "2099-01-01"),
+			lifecycleTemporalCond(t, field, "LESS_THAN", "2099-01-01T00:00:00"),
+			lifecycleTemporalCond(t, field, "BETWEEN", []string{"2001", "2099"}),
+			lifecycleTemporalCond(t, field, "BETWEEN", []string{"2001-01-01T00:00:00Z", "2099"}))
+		assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, field, "LESS_THAN", "2099-01-01T00:00:00Z"), "a", "b")
+		assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, field, "BETWEEN", []string{"2001-01-01T00:00:00Z", "2099-01-01T00:00:00+05:30"}), "a", "b")
+		assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, field, "GREATER_THAN", "2099-01-01T00:00:00Z"))
 	}
+}
+
+// RunSearchEmptyTransactionId: every saved entity carries the id of its
+// transaction, so transactionId is never null. The empty text is not a
+// transaction id and is refused as an operand; a well-formed id that names no
+// transaction equals none and differs from all.
+func RunSearchEmptyTransactionId(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-empty-transaction-id"
+	const noTransaction = "00000000-0000-0000-0000-000000000000"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{{"a", `{"n":1}`}, {"b", `{"n":2}`}})
+
+	presence := func(op string) string {
+		return fmt.Sprintf(`{"type":"lifecycle","field":"transactionId","operatorType":%q,"value":null}`, op)
+	}
+	assertBoundarySearch(t, c, modelName, ids, presence("IS_NULL"))
+	assertBoundarySearch(t, c, modelName, ids, presence("NOT_NULL"), "a", "b")
+	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "transactionId", "EQUALS", noTransaction))
+	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "transactionId", "NOT_EQUAL", noTransaction), "a", "b")
+	assertOperandRefused(t, c, modelName,
+		lifecycleTemporalCond(t, "transactionId", "EQUALS", ""),
+		lifecycleTemporalCond(t, "transactionId", "NOT_EQUAL", ""))
 }
 
 // RunSearchEndsWithEmpty: every text ends with "", and a number is not text.
@@ -407,23 +429,119 @@ func RunSearchLimitOnNumericCondition(t *testing.T, fixture BackendFixture) {
 	}
 }
 
+// mixedDateDocs are stored on a field declared [ZONED_DATE_TIME, STRING]: three
+// date-times, two of them one instant, and three texts.
+var mixedDateDocs = []boundaryDoc{
+	{"utc", `{"d":"2024-01-01T00:00:00Z"}`},
+	{"offset", `{"d":"2024-01-01T01:00:00+01:00"}`},
+	{"next-day", `{"d":"2024-01-02T00:00:00Z"}`},
+	{"text-0", `{"d":"0-text"}`},
+	{"text-2024", `{"d":"x2024"}`},
+	{"text-abc", `{"d":"abc"}`},
+}
+
 // RunSearchDateOperandOnMixedField: on a field declared [ZONED_DATE_TIME,
-// STRING] a date operand is an instant for the stored instants and text for
-// the stored text. "2024-01" is the first instant of January, which two stored
-// values name; 01:00+01:00 is before 00:30Z, though not as text.
+// STRING] an operand written as a date-time is an instant and sees only the
+// stored date-times; 01:00+01:00 is before 00:30Z, though not as text. An
+// operand written as a month has the format of no declared date type, so it is
+// text.
 func RunSearchDateOperandOnMixedField(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 	const modelName = "parity-search-date-mixed"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, mixedDateDocs)
+	search := func(op, value string, want ...string) {
+		t.Helper()
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", op, value), want...)
+	}
+	search("LESS_THAN", `"2024-01-01T00:30:00Z"`, "utc", "offset")
+	search("GREATER_OR_EQUAL", `"2024-01-01T00:30:00Z"`, "next-day")
+	search("BETWEEN_INCLUSIVE", `["2024-01-01T00:00:00Z", "2024-01-02T01:00:00+01:00"]`, "utc", "offset", "next-day")
+	search("EQUALS", `"2024-01"`)
+	search("LESS_THAN", `"2024-01"`, "text-0")
+	assertOperandRefused(t, c, modelName, simpleCondition("$.d", "BETWEEN", `["2024-01-01T00:00:00Z", "zzz"]`))
+}
+
+// RunSearchMixedTextAndDates: on a field declared [ZONED_DATE_TIME, STRING] a
+// text operand, and every text operator, sees only the stored text. A stored
+// date-time is never text: it contains nothing and is above nothing, and it
+// matches a negative operator because the positive one is false.
+func RunSearchMixedTextAndDates(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-mixed-text-dates"
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, mixedDateDocs)
+	for _, tc := range []struct {
+		op, value string
+		want      []string
+	}{
+		{"EQUALS", `"abc"`, []string{"text-abc"}},
+		{"EQUALS", `"2024-01-01T00:30:00+00:30"`, []string{"utc", "offset"}},
+		{"NOT_EQUAL", `"abc"`, []string{"utc", "offset", "next-day", "text-0", "text-2024"}},
+		{"CONTAINS", `"2024"`, []string{"text-2024"}},
+		{"NOT_CONTAINS", `"2024"`, []string{"utc", "offset", "next-day", "text-0", "text-abc"}},
+		{"GREATER_THAN", `"b"`, []string{"text-2024"}},
+		// As text every stored date-time is above "1".
+		{"GREATER_THAN", `"1"`, []string{"text-2024", "text-abc"}},
+		{"GREATER_THAN", `"2024-01-01T00:30:00Z"`, []string{"next-day"}},
+	} {
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", tc.op, tc.value), tc.want...)
+	}
+}
+
+// RunSearchSubMillisecondDates: dates in entity data compare and sort at full
+// precision, a date-time with an offset by its instant. Two spellings of one
+// instant are equal, and the entity id breaks their tie.
+func RunSearchSubMillisecondDates(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-search-sub-ms-dates"
+	// In chronological order; as text "one-plus2" is the greatest z.
 	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
-		{"utc", `{"d":"2024-01-01T00:00:00Z"}`},
-		{"offset", `{"d":"2024-01-01T01:00:00+01:00"}`},
-		{"next-day", `{"d":"2024-01-02T00:00:00Z"}`},
-		{"text-0", `{"d":"0-text"}`},
-		{"text-abc", `{"d":"abc"}`},
+		{"zero", `{"z":"2024-01-01T00:00:00Z","l":"2024-01-01T00:00:00"}`},
+		{"one", `{"z":"2024-01-01T00:00:00.0000001Z","l":"2024-01-01T00:00:00.0000001"}`},
+		{"one-plus2", `{"z":"2024-01-01T02:00:00.0000001+02:00","l":"2024-01-01T00:00:00.00000015"}`},
+		{"two", `{"z":"2024-01-01T00:00:00.0000002Z","l":"2024-01-01T00:00:00.0000002"}`},
+		{"micros", `{"z":"2024-01-01T00:00:00.000001Z","l":"2024-01-01T00:00:00.000001"}`},
 	})
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "EQUALS", `"2024-01"`), "utc", "offset")
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "LESS_THAN", `"2024-01-01T00:30:00Z"`), "utc", "offset", "text-0")
+	for _, tc := range []struct {
+		path, op, value string
+		want            []string
+	}{
+		{"$.z", "EQUALS", `"2024-01-01T00:00:00Z"`, []string{"zero"}},
+		{"$.z", "EQUALS", `"2024-01-01T00:00:00.0000001Z"`, []string{"one", "one-plus2"}},
+		{"$.z", "NOT_EQUAL", `"2024-01-01T01:00:00.0000001+01:00"`, []string{"zero", "two", "micros"}},
+		{"$.z", "GREATER_THAN", `"2024-01-01T00:00:00.0000001Z"`, []string{"two", "micros"}},
+		{"$.z", "LESS_OR_EQUAL", `"2024-01-01T00:00:00.0000001Z"`, []string{"zero", "one", "one-plus2"}},
+		{"$.z", "BETWEEN", `["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000001Z"]`, []string{"one", "one-plus2", "two"}},
+		{"$.l", "EQUALS", `"2024-01-01T00:00:00.0000001"`, []string{"one"}},
+		{"$.l", "GREATER_THAN", `"2024-01-01T00:00:00.0000001"`, []string{"one-plus2", "two", "micros"}},
+	} {
+		assertBoundarySearch(t, c, modelName, ids, simpleCondition(tc.path, tc.op, tc.value), tc.want...)
+	}
+
+	// The two spellings of one instant, in entity id order.
+	tie := []string{"one", "one-plus2"}
+	sort.Slice(tie, func(i, j int) bool { return ids[tie[i]] < ids[tie[j]] })
+	for _, tc := range []struct {
+		key  string
+		want []string
+	}{
+		{"z:asc", []string{"zero", tie[0], tie[1], "two", "micros"}},
+		{"z:desc", []string{"micros", "two", tie[0], tie[1], "zero"}},
+		{"l:asc", []string{"zero", "one", "one-plus2", "two", "micros"}},
+		{"l:desc", []string{"micros", "two", "one-plus2", "one", "zero"}},
+	} {
+		results, err := c.SyncSearchSorted(t, modelName, 1, sortMatchAll, []string{tc.key})
+		if err != nil {
+			t.Fatalf("sort %s: %v", tc.key, err)
+		}
+		want := make([]string, len(tc.want))
+		for i, l := range tc.want {
+			want[i] = ids[l]
+		}
+		assertSortedIDs(t, tc.key, results, want)
+	}
 }
 
 // assertBucket asserts one bucket's count and its sum, avg, min and max; a nil
@@ -517,11 +635,10 @@ func RunParityGroupedStats_NumericCondition(t *testing.T, fixture BackendFixture
 	assertBucket(t, buckets, []client.GroupKeyEntry{{Path: "state", Value: "SHIPPED"}}, 2, fp(50), fp(25), fp(20), fp(30))
 }
 
-// RunParityGroupedStats_MixedValues: a bucket key is the JSON text of a scalar
-// — true, the number as stored, a string's content — and null for anything
-// else, so 5 and "5" share a bucket; only finite JSON numbers are aggregated.
-// The same holds with a condition on state, which every backend can answer in
-// SQL.
+// RunParityGroupedStats_MixedValues: a bucket key is the scalar with its type —
+// true, the number 5, the text "5" — and null for anything else, so 5 and "5"
+// are two buckets; only finite JSON numbers are aggregated. The same holds with
+// a condition on state, which every backend can answer in SQL.
 func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -551,12 +668,13 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 		if err != nil {
 			t.Fatalf("QueryGroupedStats: %v", err)
 		}
-		if len(buckets) != 4 {
-			t.Errorf("want 4 buckets, got %d: %+v", len(buckets), buckets)
+		if len(buckets) != 5 {
+			t.Errorf("want 5 buckets, got %d: %+v", len(buckets), buckets)
 		}
-		assertBucket(t, buckets, key("true"), 2, fp(50), fp(25), fp(10), fp(40))
-		assertBucket(t, buckets, key("false"), 1, fp(20), fp(20), fp(20), fp(20))
-		assertBucket(t, buckets, key("5"), 2, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key(true), 2, fp(50), fp(25), fp(10), fp(40))
+		assertBucket(t, buckets, key(false), 1, fp(20), fp(20), fp(20), fp(20))
+		assertBucket(t, buckets, key(float64(5)), 1, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key("5"), 1, nil, nil, nil, nil)
 		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
 	})
 
@@ -569,12 +687,13 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 		if err != nil {
 			t.Fatalf("QueryGroupedStats: %v", err)
 		}
-		if len(buckets) != 4 {
-			t.Errorf("want 4 buckets, got %d: %+v", len(buckets), buckets)
+		if len(buckets) != 5 {
+			t.Errorf("want 5 buckets, got %d: %+v", len(buckets), buckets)
 		}
-		assertBucket(t, buckets, key("true"), 1, fp(10), fp(10), fp(10), fp(10))
-		assertBucket(t, buckets, key("false"), 1, fp(20), fp(20), fp(20), fp(20))
-		assertBucket(t, buckets, key("5"), 2, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key(true), 1, fp(10), fp(10), fp(10), fp(10))
+		assertBucket(t, buckets, key(false), 1, fp(20), fp(20), fp(20), fp(20))
+		assertBucket(t, buckets, key(float64(5)), 1, fp(30), fp(30), fp(30), fp(30))
+		assertBucket(t, buckets, key("5"), 1, nil, nil, nil, nil)
 		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
 	})
 }
