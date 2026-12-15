@@ -1246,10 +1246,15 @@ func TestSqliteGroupedAggregate_ExtremeValuesTrueOrNonFinite(t *testing.T) {
 			{spi.AggSum, "x", math.Inf(1)},
 		} {
 			got := aggregate(tc.op, tc.field, pit)
-			if math.IsInf(got, 0) || math.IsNaN(got) {
-				continue
-			}
-			if math.Abs(got-tc.want) > 1e-12*tc.want {
+			switch {
+			case math.IsInf(tc.want, 0):
+				// A result beyond float64 is infinite, with its sign.
+				if !math.IsInf(got, int(math.Copysign(1, tc.want))) {
+					t.Errorf("%s of %s (at %v) = %v, want %v", tc.op, tc.field, pit, got, tc.want)
+				}
+			case math.IsInf(got, 0) || math.IsNaN(got):
+				// The service answers this through its tally.
+			case math.Abs(got-tc.want) > 1e-12*math.Abs(tc.want):
 				t.Errorf("%s of %s (at %v) = %v, want %v or a number that is not finite", tc.op, tc.field, pit, got, tc.want)
 			}
 		}
