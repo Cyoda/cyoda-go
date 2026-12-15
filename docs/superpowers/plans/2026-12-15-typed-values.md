@@ -172,9 +172,8 @@ Produces:
 - `func (tv TemporalValue) At() time.Time`: full precision. A zone-less type is read on the UTC wall clock; ZONED_DATE_TIME keeps its instant. It replaces `Millis()`, which is deleted.
 - `type TemporalSubCondition struct { Type DataType; At time.Time; Op FilterOp }`
 - `type TemporalRange struct { Type DataType; Lo, Hi time.Time }`
-- `func CompareTemporal(op FilterOp, stored time.Time, storedOK bool, cmp time.Time, cmpOK bool) bool`
-- `func ParseZonedInstant(s string) (time.Time, bool)`: replaces `ParseTemporalMillis`, which is deleted. It is RFC3339 with a mandatory offset, at full precision.
-- In `order_compare.go`, the meta-date sort key compares `time.Time` at full precision. `orderTimeResult` no longer floors.
+- `func CompareTemporal(op FilterOp, stored, cmp time.Time) bool`. `ParseTemporalMillis` is deleted.
+- In `order_compare.go`, meta dates and data-field dates under `OrderTemporal` order at full precision (spec §4.7).
 
 - [ ] **Step 1: Failing test.** `TestTemporal_FullPrecision`. Rows:
   - `EQUALS "2024-01-01T00:00:00Z"` vs stored `"2024-01-01T00:00:00.0009Z"`: false.
@@ -318,7 +317,8 @@ Produces:
   - temporal leaves render at full precision where the column or expression holds it;
   - otherwise the leaf is `LeafSuperset`, and Go re-checks;
   - a `TextAmongDates` leaf is `LeafSuperset` unless the SQL excludes date-typed text;
-  - SQL `ORDER BY` on meta dates no longer floors to milliseconds.
+  - SQL `ORDER BY` on meta dates no longer floors to milliseconds;
+  - `sortKindForData` (`internal/domain/search/orderclass.go`) folds date types to text only for a field with several string-kind types; a single-type date field sorts as `OrderTemporal`. A backend that cannot render that order exactly in SQL leaves the sort to the engine.
 - [ ] **Step 5: Parity.** Rewrite the coercion scenarios to the typed rule:
   - `SearchQuotedNumber` → `SearchQuotedNumberRefused`;
   - `SearchQuotedNumberOnMixedField` → each kind sees only its stored kind;
@@ -331,7 +331,7 @@ Produces:
 
   Add:
   - `SearchMixedTextAndDates`, on `[ZONED_DATE_TIME, STRING]` with EQUALS, CONTAINS, GREATER_THAN and NOT_CONTAINS;
-  - `SearchSubMillisecondDates`, filter and `orderBy`;
+  - `SearchSubMillisecondDates`, filter and `orderBy` on a data date, including two offsets of one instant;
   - `SearchEmptyTransactionId`.
 
   Update the search-sort scenario and `TestSortEntities_SubMillisecondTemporalTie` to full precision. Register the new scenarios in `registry.go` and bump `registry_count_test.go`.
