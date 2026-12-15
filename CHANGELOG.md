@@ -61,6 +61,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
   or convert the value with a type switch.
 
+- **Grouped statistics aggregate JSON numbers only, with every operator.**
+  `sum`, `avg`, `min`, `max` and `stdev` read a field's JSON numbers and skip
+  every other value, text that reads as a number, such as `"7"`, included, on
+  every backend, inside and outside a transaction. Outside a transaction,
+  PostgreSQL and SQLite aggregated such text as its number, on PostgreSQL as
+  `cyoda help crud` documented, and the help described `min` and `max` as
+  comparing text. Migration: store a value to aggregate as a JSON number
+  (`7`, not `"7"`).
+
 ### Added
 
 - **The change history records the transition each version's request named.**
@@ -109,13 +118,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
-- **Grouped statistics aggregate JSON numbers only, with every operator.**
-  Outside a transaction, PostgreSQL and SQLite aggregated numeric-looking text
-  such as `"7"` as its number (on PostgreSQL as `cyoda help crud`
-  documented), and the help described `min` and `max` as comparing text.
-  Every backend now skips text, also text that reads as a number, for `sum`,
-  `avg`, `min`, `max` and `stdev`. Store the value as a JSON number to
-  aggregate it.
 
 ### Fixed
 
