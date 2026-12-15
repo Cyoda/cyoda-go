@@ -245,7 +245,33 @@ widening made on another node by a lost broadcast, up to the cache lease
 
 ### 4.7 Time precision
 
-**Open, for Paul** — see the decision in the session.
+Dates and times compare at full precision: a value is compared exactly as
+written, to the nanosecond, never cut to milliseconds. The kernel's
+millisecond floor (`TemporalValue.Millis`, `TemporalSubCondition.Millis`,
+`ParseTemporalMillis`, `TemporalRange.LoMillis`, `cyoda_epoch_millis`) is
+replaced by a full-precision value and comparison; an operand and a stored
+value that differ below a millisecond are different.
+
+The built-in dates have the precision the store stamps them with: microseconds
+on PostgreSQL and SQLite, whole milliseconds on Cassandra (its hybrid logical
+clock). Each backend compares the stamp as it reports it; the contract is that
+the value reported is the value compared.
+
+Search `orderBy` on a date or time follows the same rule: it orders at full
+precision, and the entity id breaks a tie. The millisecond floor in
+`order_compare.go` (`orderTimeResult`) and in the SQL `ORDER BY` renderings
+is removed, and the sort parity scenario and
+`TestSortEntities_SubMillisecondTemporalTie` change with it.
+
+A SQL backend that cannot render a comparison at full precision (for example a
+date in entity data compared through a millisecond or microsecond expression)
+marks the leaf superset and the Go re-check decides.
+
+Why the floor existed: the sort design floored to milliseconds so every
+backend would order the built-in dates alike, because Cassandra stamps them
+in whole milliseconds; the date-filter design reused that resolution for every
+date. Comparing each stamp as reported keeps the backends consistent without
+discarding precision the other backends store.
 
 ## 5. Grouped statistics
 
@@ -366,6 +392,7 @@ the builder's call, measured.
 | negative operators over other-type values; `NOT_CONTAINS` over date-times | kernel + corpus | — | — | scenario |
 | built-in fields typed; empty `transactionId` IS_NULL | kernel table | `state EQUALS 5`, `id STARTS_WITH`, `creationDate < "2024"` refused; `transactionId IS_NULL` | — | scenario on every backend |
 | gRPC keeps number spelling and >2^53 integers | — | — | test | — |
+| full precision: operands and stored values differing below a millisecond, in filters, group keys and `orderBy` | kernel + order unit tests | — | — | filter + sort scenario on data-field dates |
 | stale schema: admission refresh; untyped stored value refreshes then fails closed | modelcache + service tests | — | — | — |
 | async job refused at run time | service test | — | — | — |
 | group keys typed, numbers by value, dates by instant, round trip, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
@@ -375,7 +402,7 @@ the builder's call, measured.
 
 - Help: `predicates.md` (operand typing, negative-operator polarity with the
   `NOT_CONTAINS` example, `NOT_EQUAL` against `NOT`), `search.md` (type-directed
-  comparison, built-in fields, time precision), `crud.md` (group keys, order,
+  comparison, built-in fields, time precision, `orderBy` on dates), `crud.md` (group keys, order,
   aggregation fields), `workflows.md` (a criterion that cannot be admitted
   fails the transition), `errors/CONDITION_TYPE_MISMATCH.md`,
   `errors/INVALID_AGGREGATION_FIELD.md`, `errors/INVALID_GROUP_BY_PATH.md`,
@@ -407,6 +434,7 @@ Paul decided:
 - Operands fit a declared type or the request is refused.
 - Nothing is converted between JSON types.
 - Date and time operands are strict.
+- Dates and times compare at full precision, never cut to milliseconds.
 - Group keys are typed, numbers group by value, and dates and UUIDs group by
   meaning with a canonical key.
 - The fix is a bug fix.
@@ -425,3 +453,5 @@ Calls made by the designer, open to correction:
   closed.
 - §5.1: objects and arrays keep the `null` key.
 - §5.2: the order across key kinds.
+- §4.7: search `orderBy` on dates moves to full precision with the filters,
+  so a sort and a filter on the same field agree.
