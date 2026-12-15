@@ -1,11 +1,13 @@
 package postgres_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/plugins/postgres"
@@ -16,20 +18,60 @@ import (
 // pushed WHERE selects each of them, and that an exact plan selects no other.
 func assertSearchIsTheKernels(t *testing.T, docs map[string]string, filters map[string]spi.Filter) {
 	t.Helper()
+	e := newEngineFixture(t)
+	for id, doc := range docs {
+		e.save(t, id, doc)
+	}
+	e.assertSearchIsTheKernels(t, nil, filters)
+}
+
+// engineFixture is a store on a model of its own.
+type engineFixture struct {
+	factory *postgres.StoreFactory
+	store   spi.EntityStore
+	ctx     context.Context
+	model   spi.ModelRef
+}
+
+const engineTenant spi.TenantID = "engine-tenant"
+
+func newEngineFixture(t *testing.T) engineFixture {
+	t.Helper()
 	factory := setupEntityTest(t)
-	const tenant spi.TenantID = "engine-tenant"
-	ctx := ctxWithTenant(tenant)
+	ctx := ctxWithTenant(engineTenant)
 	model := spi.ModelRef{EntityName: "engine", ModelVersion: "1"}
 	lockModels(t, factory, ctx, model)
 	store, err := factory.EntityStore(ctx)
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
 	}
-	for id, doc := range docs {
-		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: id, ModelRef: model, State: "s"}, Data: []byte(doc)}); err != nil {
-			t.Fatalf("Save(%s): %v", doc, err)
-		}
+	return engineFixture{factory: factory, store: store, ctx: ctx, model: model}
+}
+
+func (e engineFixture) save(t *testing.T, id, doc string) {
+	t.Helper()
+	if _, err := e.store.Save(e.ctx, &spi.Entity{Meta: spi.EntityMeta{ID: id, ModelRef: e.model, State: "s"}, Data: []byte(doc)}); err != nil {
+		t.Fatalf("Save(%s): %v", doc, err)
 	}
+}
+
+// assertSearchIsTheKernels compares every filter, as of *at when at is set,
+// with the kernel's match over each entity as the store holds it then, its
+// metadata included.
+func (e engineFixture) assertSearchIsTheKernels(t *testing.T, at *time.Time, filters map[string]spi.Filter) {
+	t.Helper()
+	it, err := e.store.Iterate(e.ctx, e.model, spi.Filter{}, spi.IterateOptions{PointInTime: at})
+	if err != nil {
+		t.Fatalf("Iterate: %v", err)
+	}
+	var entities []*spi.Entity
+	for it.Next() {
+		entities = append(entities, it.Entity())
+	}
+	if err := it.Err(); err != nil {
+		t.Fatalf("Iterate: %v", err)
+	}
+	it.Close()
 	for name, f := range filters {
 		t.Run(name, func(t *testing.T) {
 			kernel, err := spi.Prepare(f)
@@ -37,27 +79,27 @@ func assertSearchIsTheKernels(t *testing.T, docs map[string]string, filters map[
 				t.Fatalf("Prepare: %v", err)
 			}
 			want := []string{}
-			for id, doc := range docs {
-				if kernel.Match([]byte(doc), spi.EntityMeta{ID: id, ModelRef: model, State: "s"}) {
-					want = append(want, id)
+			for _, entity := range entities {
+				if kernel.Match(entity.Data, entity.Meta) {
+					want = append(want, entity.Meta.ID)
 				}
 			}
 			slices.Sort(want)
 
-			found, err := store.Search(ctx, f, spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion, Limit: 1000})
+			found, err := e.store.Search(e.ctx, f, spi.SearchOptions{ModelName: e.model.EntityName, ModelVersion: e.model.ModelVersion, PointInTime: at, Limit: 1000})
 			if err != nil {
 				t.Fatalf("Search: %v", err)
 			}
 			got := []string{}
-			for _, e := range found {
-				got = append(got, e.Meta.ID)
+			for _, entity := range found {
+				got = append(got, entity.Meta.ID)
 			}
 			slices.Sort(got)
 			if !slices.Equal(got, want) {
 				t.Errorf("Search returns %q, the kernel matches %q", got, want)
 			}
 
-			candidates, exact, err := postgres.SearchCandidateIDsForTest(factory, ctx, tenant, model, f, nil)
+			candidates, exact, err := postgres.SearchCandidateIDsForTest(e.factory, e.ctx, engineTenant, e.model, f, at)
 			if err != nil {
 				t.Fatalf("SearchCandidateIDsForTest: %v", err)
 			}
@@ -182,4 +224,41 @@ func TestPushdown_LikePattern(t *testing.T) {
 		filters[pattern] = spi.Filter{Op: spi.FilterLike, Source: spi.SourceData, Path: "v", Value: pattern}
 	}
 	assertSearchIsTheKernels(t, docs, filters)
+}
+
+// The instants at the ends of the operand range: years 0000 and 9999 with the
+// largest offsets, which put the instant outside both years. Each compares as
+// the kernel compares it, current and at an instant.
+func TestPushdown_InstantAtTheEndsOfTheRange(t *testing.T) {
+	e := newEngineFixture(t)
+	for i := range 3 {
+		e.save(t, fmt.Sprintf("e-%d", i), `{"v":1}`)
+	}
+	at := dbNow(t, e.ctx, postgres.PoolForTest(e.factory))
+	e.save(t, "e-0", `{"v":2}`) // a later lastUpdateTime than at the instant
+	e.save(t, "e-later", `{"v":1}`)
+
+	instants := []string{
+		"0000-01-01T00:00:00+23:59", "0000-01-01T00:00:00-23:59",
+		"9999-12-31T23:59:59.999+23:59", "9999-12-31T23:59:59.999-23:59",
+	}
+	filters := map[string]spi.Filter{}
+	for _, field := range []string{"creationDate", "lastUpdateTime"} {
+		leaf := func(op spi.FilterOp, value any, values []any) spi.Filter {
+			return spi.Filter{Op: op, Source: spi.SourceMeta, Path: field, Value: value, Values: values,
+				Declared: []spi.DataType{spi.ZonedDateTime}, Coercion: spi.CoerceTemporal}
+		}
+		for _, v := range instants {
+			for _, op := range []spi.FilterOp{spi.FilterEq, spi.FilterGt, spi.FilterGte, spi.FilterLt, spi.FilterLte} {
+				filters[fmt.Sprintf("%s %s %s", field, op, v)] = leaf(op, v, nil)
+			}
+			for _, w := range instants {
+				for _, op := range []spi.FilterOp{spi.FilterBetween, spi.FilterBetweenInclusive} {
+					filters[fmt.Sprintf("%s %s %s %s", field, op, v, w)] = leaf(op, nil, []any{v, w})
+				}
+			}
+		}
+	}
+	t.Run("current", func(t *testing.T) { e.assertSearchIsTheKernels(t, nil, filters) })
+	t.Run("at an instant", func(t *testing.T) { e.assertSearchIsTheKernels(t, &at, filters) })
 }

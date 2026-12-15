@@ -214,3 +214,28 @@ func TestPostgresGroupedAggregate_DeclinesOnAggregateOverflow(t *testing.T) {
 		}
 	}
 }
+
+// In the caller's transaction a failed statement aborts the transaction, and
+// the tally could read nothing more in it: the statement's error is returned,
+// not a decline. At an instant the statement runs outside the transaction and
+// declines as without one.
+func TestPostgresGroupedAggregate_OverflowInTransactionIsAnError(t *testing.T) {
+	factory, tm, _ := setupSearchTx(t, map[string]string{"a": `{"x":1e200}`, "b": `{"x":2e200}`})
+	_, txCtx := beginGuarded(t, tm, ctxWithTenant("searchtx-tenant"))
+	store, err := factory.EntityStore(txCtx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+	aggregate := func(at *time.Time) error {
+		_, err := store.(spi.GroupedAggregator).GroupedAggregate(txCtx, searchTxModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: at, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: spi.AggAvg, Field: "x", Alias: "avg"}}})
+		return err
+	}
+	now := time.Now().Add(time.Hour) // realtime: an instant after every seeded commit
+	if err := aggregate(&now); !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+		t.Errorf("at an instant: %v, want ErrAggregationNotPushdownable", err)
+	}
+	if err := aggregate(nil); err == nil || errors.Is(err, spi.ErrAggregationNotPushdownable) {
+		t.Errorf("in the transaction: %v, want the statement's error", err)
+	}
+}

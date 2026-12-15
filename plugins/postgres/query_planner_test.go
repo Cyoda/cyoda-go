@@ -153,6 +153,9 @@ func TestLeafSQL(t *testing.T) {
 		{"state STARTS_WITH the empty text", metaFilter(spi.FilterStartsWith, "state", ""), `TRUE`, nil},
 		{"state ENDS_WITH", metaFilter(spi.FilterEndsWith, "state", "s"), `right(state COLLATE "C", char_length($1)) = $1`, []any{"s"}},
 		{"state IS_NULL", metaFilter(spi.FilterIsNull, "state", nil), `state IS NULL`, nil},
+		{"creationDate IS_NULL", metaFilter(spi.FilterIsNull, "creationDate", nil), `creation_date IS NULL`, nil},
+		{"lastUpdateTime NOT_NULL", metaFilter(spi.FilterNotNull, "lastUpdateTime", nil), `last_modified IS NOT NULL`, nil},
+		{"creationDate NOT_NULL", metaFilter(spi.FilterNotNull, "creationDate", nil), `creation_date IS NOT NULL`, nil},
 
 		// Metadata instants: the millisecond m is [m, m+1) of the column.
 		{"creationDate LESS_THAN", metaFilter(spi.FilterLt, "creationDate", noon), `creation_date < $1`, []any{at(m)}},

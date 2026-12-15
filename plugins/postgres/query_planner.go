@@ -198,8 +198,12 @@ func leafSQL(l spi.LeafView, counter *int) (string, []any, error) {
 	return sql, b.args, nil
 }
 
-// errNoSQL is a leaf the planner has no SQL for. classifyLeaf keeps every such
-// leaf with the kernel.
+// errNoSQL is a leaf the planner has no SQL for, which fails the plan.
+// classifyLeaf keeps a data leaf that parses the stored text with the kernel.
+// The other such leaves are a metadata field declared other than its column is
+// typed (creationDate as String, state as a temporal type) and a path that
+// addresses no single value; spi.ConditionToFilter builds neither, and
+// spi.PlanPushdown pushes no wildcard path.
 func errNoSQL(l spi.LeafView, what string) error {
 	return fmt.Errorf("no SQL for %s on field %q", what, l.Path)
 }

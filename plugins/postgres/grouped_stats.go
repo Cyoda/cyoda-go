@@ -30,7 +30,8 @@ import (
 //   - The filter has a residual: a GROUP BY over rows that still have to be
 //     matched counts rows the filter does not match.
 //   - An aggregate overflows float8 on the way to its result
-//     (isAggregateOverflow).
+//     (isAggregateOverflow), and the statement did not run in the caller's
+//     transaction, which its failure aborts.
 //
 // Cardinality detection: LIMIT MaxBuckets+1 and surface
 // ErrGroupCardinalityExceeded the moment we observe MaxBuckets+1 rows.
@@ -402,9 +403,13 @@ func (s *entityStore) GroupedAggregate(
 	if opts.PointInTime != nil {
 		qr = s.committedQuerier()
 	}
+	// A statement in the caller's transaction that fails aborts it, and the
+	// tally could read nothing more there, so an overflow is declined only
+	// outside one.
+	declineOverflow := opts.PointInTime != nil || spi.GetTransaction(ctx) == nil
 
 	rows, err := qr.Query(ctx, q, args...)
-	if isAggregateOverflow(err) {
+	if declineOverflow && isAggregateOverflow(err) {
 		return nil, spi.ErrAggregationNotPushdownable
 	}
 	if err != nil {
@@ -470,7 +475,7 @@ func (s *entityStore) GroupedAggregate(
 		}
 		out = append(out, bucket)
 	}
-	if err := rows.Err(); isAggregateOverflow(err) {
+	if err := rows.Err(); declineOverflow && isAggregateOverflow(err) {
 		return nil, spi.ErrAggregationNotPushdownable
 	} else if err != nil {
 		return nil, fmt.Errorf("iterate grouped rows: %w", err)
