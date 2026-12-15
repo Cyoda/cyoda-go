@@ -3,7 +3,7 @@ module github.com/cyoda/cyoda-go/plugins/memory
 go 1.27.4
 
 require (
-	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215034429-a80217ec7c3e
+	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215040244-fc3b7c4a25e6
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.12.1
 )

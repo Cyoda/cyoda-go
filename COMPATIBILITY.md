@@ -76,7 +76,7 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261215034429-a80217ec7c3e`**, a pseudo-version of the
+`v0.9.2-0.20261215040244-fc3b7c4a25e6`**, a pseudo-version of the
 `cyoda-go-spi` branch `feat/pushdown-plan` for the `v0.10.0` milestone. On top
 of `main` that branch adds the pushdown split `PlanPushdown` (with `LeafView`
 and the leaf classes), `NumericAdmissionOf`, `LimitNumericCondition`,
