@@ -3,7 +3,6 @@ package sqlite
 import (
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -297,29 +296,10 @@ const longLiteralLength = 1000
 // For a v beyond binary64 range they are infinite, or the outermost finite
 // values next to it, and never NaN, which would bind as NULL.
 func numericBounds(v spi.Decimal) (lo, hi float64) {
-	lo = nearestBinary64(v)
+	lo = spi.JSONNumberFloat64(v.ExponentString())
 	hi = lo
 	for range numericMarginSteps {
 		lo, hi = math.Nextafter(lo, math.Inf(-1)), math.Nextafter(hi, math.Inf(1))
 	}
 	return lo, hi
-}
-
-// nearestBinary64 is v correctly rounded, and infinite when v is beyond
-// binary64 range.
-//
-// v is written with one digit before the point, so that the exponent is the
-// magnitude of the value. strconv.ParseFloat does not read all digits of an
-// exponent of 100,000 or more. That is harmless for an exponent that puts the
-// value out of range by itself, and wrong for one that a long coefficient
-// cancels, as in 1.<99,999 zeros>1 written as a whole number and e-100000.
-func nearestBinary64(v spi.Decimal) float64 {
-	sign, digits := "", v.Unscaled().String()
-	if digits[0] == '-' {
-		sign, digits = "-", digits[1:]
-	}
-	exponent := int64(len(digits)) - 1 - int64(v.Scale())
-	// The only error is a value out of range, which comes with ±Inf.
-	x, _ := strconv.ParseFloat(sign+digits[:1]+"."+digits[1:]+"e"+strconv.FormatInt(exponent, 10), 64)
-	return x
 }

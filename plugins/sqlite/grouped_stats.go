@@ -434,10 +434,9 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 // number literal differently from a correctly rounded conversion.
 // sqlite3AtoF keeps the first 19 or 20 significant digits and drops the rest
 // (numericMarginSteps), so a literal of 19 digits or fewer is read from all of
-// them, and that conversion matched Go's correctly rounded strconv.ParseFloat
-// on 399,790 near-halfway literals. Next to float64's limit one step decides
-// whether the value is left out, and elsewhere the last digit of a minimum or
-// a maximum.
+// them, and that conversion matched spi.JSONNumberFloat64 on 399,790
+// near-halfway literals. Next to float64's limit one step decides whether the
+// value is left out, and elsewhere the last digit of a minimum or a maximum.
 const tallyReadDigits = 20
 
 // ErrInvalidAggregate signals a malformed AggregateExpr reaching the plugin.
