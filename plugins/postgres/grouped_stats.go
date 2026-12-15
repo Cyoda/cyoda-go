@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,6 +30,8 @@ import (
 // Decline case (return spi.ErrAggregationNotPushdownable):
 //   - The filter has a residual: a GROUP BY over rows that still have to be
 //     matched counts rows the filter does not match.
+//   - Two SQL groups have one key, and the request asks for an aggregate or
+//     reaches its bound (mergeGroups).
 //   - An aggregate overflows float8 on the way to its result
 //     (isAggregateOverflow), and the statement did not run in the caller's
 //     transaction, which its failure aborts.
@@ -417,9 +420,9 @@ func (s *entityStore) GroupedAggregate(
 	}
 	defer rows.Close()
 
-	// Build scan destinations once. Each group-key column is a nullable
-	// string (a JSONB-extracted scalar text or NULL), the count is int64,
-	// each aggregate is a nullable float64.
+	// Build scan destinations once. Each group-key column is a text or NULL
+	// (groupExprToSQL), the count is int64, each aggregate is a nullable
+	// float64.
 	nGroups := len(groupBy)
 	nAggs := len(opts.Aggregations)
 	groupVals := make([]*string, nGroups)
@@ -443,20 +446,14 @@ func (s *entityStore) GroupedAggregate(
 		if err := rows.Scan(scanDest...); err != nil {
 			return nil, fmt.Errorf("scan grouped row: %w", err)
 		}
-		// If we ever see MaxBuckets+1 rows, surface the cap-exceeded signal.
-		if opts.MaxBuckets > 0 && len(out) >= opts.MaxBuckets {
-			return nil, spi.ErrGroupCardinalityExceeded
-		}
-
 		bucket := spi.GroupedAggregateBucket{
 			GroupKey: make([]spi.GroupKeyEntry, nGroups),
 			Count:    countVal,
 		}
 		for i, gv := range groupVals {
-			var v any
-			// The empty state is the null key, as a missing value is.
-			if gv != nil && !(groupBy[i].Kind == spi.GroupExprState && *gv == "") {
-				v = *gv
+			v, err := groupKeyOf(gv, groupBy[i])
+			if err != nil {
+				return nil, fmt.Errorf("GroupedAggregate: %w", err)
 			}
 			bucket.GroupKey[i] = spi.GroupKeyEntry{
 				Path:  groupPaths[i],
@@ -481,7 +478,72 @@ func (s *entityStore) GroupedAggregate(
 		return nil, fmt.Errorf("iterate grouped rows: %w", err)
 	}
 
-	return out, nil
+	return mergeGroups(out, opts)
+}
+
+// groupKeyOf is the kernel's key (spi.GroupKeyValue) in the dimension g of an
+// SQL group, whose column groupExprToSQL renders.
+func groupKeyOf(column *string, g spi.GroupExpr) (any, error) {
+	if column == nil {
+		return nil, nil
+	}
+	if g.Kind == spi.GroupExprState {
+		return spi.GroupKeyValue(g, &spi.Entity{Meta: spi.EntityMeta{State: *column}})
+	}
+	// The kernel reads the value at g.Path of a document. The path has passed
+	// validateGroupAndAggregatePaths: it has no subscript, and its names need no
+	// escaping in JSON.
+	names := strings.Split(g.Path, ".")
+	doc := `{"` + strings.Join(names, `":{"`) + `":` + *column + strings.Repeat("}", len(names))
+	return spi.GroupKeyValue(g, &spi.Entity{Data: []byte(doc)})
+}
+
+// mergeGroups turns SQL's groups into the kernel's. SQL tells apart every two
+// values with different keys, but also two spellings of one date, which have
+// one key; their groups become one.
+//
+// That needs every group and a count alone: the aggregates of two groups are
+// not added up here, and beyond the bound the statement stops before the last
+// group. Such a request is declined, and the streaming tally answers it. More
+// merged groups than the bound exceed it, whatever else there is.
+func mergeGroups(groups []spi.GroupedAggregateBucket, opts spi.GroupedAggregationsOptions) ([]spi.GroupedAggregateBucket, error) {
+	merged := make([]spi.GroupedAggregateBucket, 0, len(groups))
+	at := make(map[string]int, len(groups))
+	for _, g := range groups {
+		key, err := encodeGroupKey(g.GroupKey)
+		if err != nil {
+			return nil, err
+		}
+		if i, ok := at[key]; ok {
+			merged[i].Count += g.Count
+			continue
+		}
+		at[key] = len(merged)
+		merged = append(merged, g)
+	}
+	switch {
+	case opts.MaxBuckets > 0 && len(merged) > opts.MaxBuckets:
+		return nil, spi.ErrGroupCardinalityExceeded
+	case len(merged) == len(groups):
+		return merged, nil
+	case len(opts.Aggregations) > 0, opts.MaxBuckets > 0 && len(groups) > opts.MaxBuckets:
+		return nil, spi.ErrAggregationNotPushdownable
+	}
+	return merged, nil
+}
+
+// encodeGroupKey is a group key as JSON, the key of mergeGroups' map. JSON
+// keeps the type of each value: the number 5 and the text "5" are two keys.
+func encodeGroupKey(key []spi.GroupKeyEntry) (string, error) {
+	values := make([]any, len(key))
+	for i, e := range key {
+		values[i] = e.Value
+	}
+	b, err := json.Marshal(values)
+	if err != nil {
+		return "", fmt.Errorf("encode group key: %w", err)
+	}
+	return string(b), nil
 }
 
 // isAggregateOverflow reports whether err is PostgreSQL finding a value of an
@@ -604,7 +666,7 @@ func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, pla
 	keys := make([]string, 0, len(groupExprs))
 	for i, expr := range groupExprs {
 		inner = append(inner, fmt.Sprintf("%s AS gk_%d", expr, i))
-		outer = append(outer, fmt.Sprintf("gk_%d", i))
+		outer = append(outer, fmt.Sprintf("gk_%d::text", i))
 		keys = append(keys, fmt.Sprintf("gk_%d", i))
 	}
 	outer = append(outer, "COUNT(*) AS gs_count")
@@ -631,6 +693,11 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 // validateJSONPath before interpolation. We re-validate at the SQL boundary
 // as defence-in-depth — a malformed path surfaces as a validation error
 // rather than malformed SQL.
+//
+// A data path groups by the jsonb value. jsonb equality is the kernel's
+// equality of keys but for dates: it compares numbers by value (5, 5.0), texts
+// by their characters, and never two kinds. An object, an array and a JSON null
+// are NULL, as an absent value is.
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
@@ -640,20 +707,8 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
 		}
-		// A runtime object/array at a scalar JSONPath MUST coerce to
-		// null so it merges with explicit-null/missing buckets, matching
-		// the streaming-tally path (an object or array is nil in
-		// spi.GroupKeyValue). Without this guard, postgres's
-		// doc->>'tag' returns the JSON text of an object/array verbatim
-		// and produces distinct buckets per object content.
-		//
-		// The same wrapped expression goes into both the SELECT (with
-		// `AS gk_N`) and the GROUP BY clause — caller relies on that
-		// identity, see groupExprs reuse in GroupedAggregate.
-		textExpr := jsonbExtractText("doc", g.Path)
-		typeExpr := jsonbExtractJSONB("doc", g.Path)
-		expr := fmt.Sprintf("CASE WHEN jsonb_typeof(%s) IN ('object','array') THEN NULL ELSE %s END", typeExpr, textExpr)
-		return expr, g.Path, nil
+		value := jsonbExtractJSONB("doc", g.Path)
+		return fmt.Sprintf("CASE WHEN jsonb_typeof(%[1]s) IN ('string','number','boolean') THEN %[1]s END", value), g.Path, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown kind %d", ErrInvalidGroupExpr, g.Kind)
 	}

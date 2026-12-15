@@ -320,53 +320,47 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 // boundary, so the error is a planning failure, never a fallback.
 // SourceData → JSONB extraction on doc.
 //
-// Kind wraps the base expression:
-//   - OrderNumeric  → cyoda_try_float8(base): NULL-safe coercion (not a raw
+// A metadata column sorts as it is stored, whatever Kind: an instant at its
+// full precision, a text in byte order, an empty text as the absent value it
+// stands for. entity_id is never empty and stays bare, for its index.
+//
+// For a data field Kind selects the expression:
+//   - OrderNumeric  → cyoda_try_float8(text): NULL-safe coercion (not a raw
 //     ::double precision cast which would error on non-numeric text).
-//   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005) for
-//     RFC3339 text, or a plain epoch extraction for a TIMESTAMPTZ meta
-//     column: epoch-milliseconds either way (canonical resolution for
-//     cross-backend parity), at which a temporal condition compares too.
-//   - OrderBool     → (base)::boolean
-//   - OrderText     → (base) COLLATE "C" (byte-order comparison)
+//   - OrderTemporal → cyoda_date_order(value, type, direction): the dates of
+//     the field's type at full precision, every other value after them.
+//   - OrderBool     → (text)::boolean
+//   - OrderText     → (text) COLLATE "C" (byte-order comparison)
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
 func orderByFieldExpr(spec spi.OrderSpec) (string, error) {
-	var base string
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
-		if err != nil {
+		switch {
+		case err != nil:
 			return "", err
+		case metaColumnIsTimestamp(col):
+			return col, nil
+		case col == "entity_id":
+			return col + ` COLLATE "C"`, nil
 		}
-		base = col
-	} else {
-		base = jsonbExtractText("doc", spec.Path)
+		return "NULLIF(" + col + `, '') COLLATE "C"`, nil
 	}
+	text := jsonbExtractText("doc", spec.Path)
 	switch spec.Kind {
 	case spi.OrderNumeric:
 		// cyoda_try_float8 returns NULL on non-numeric text (→ NULLS LAST),
 		// matching sqlite's lenient CAST; a raw ::double precision cast would
 		// error the whole query on non-numeric stored values.
-		return "cyoda_try_float8(" + base + ")", nil
+		return "cyoda_try_float8(" + text + ")", nil
 	case spi.OrderTemporal:
-		// temporalEpochMillisExpr floors the instant to epoch-milliseconds
-		// (the canonical cross-backend resolution) so all backends agree,
-		// whether base is JSONB RFC3339 text (cyoda_epoch_millis) or a native
-		// TIMESTAMPTZ column (a plain epoch extraction — see that function's
-		// doc comment, query_planner.go).
-		return temporalEpochMillisExpr(spec.Source, base), nil
+		// The type's name is one of spi.DataType's own.
+		return fmt.Sprintf(`cyoda_date_order(%s, '%s', %t) COLLATE "C"`,
+			jsonbExtractJSONB("doc", spec.Path), spec.Type, spec.Desc), nil
 	case spi.OrderBool:
-		return "(" + base + ")::boolean", nil
+		return "(" + text + ")::boolean", nil
 	default: // OrderText (zero value)
-		if spec.Source == spi.SourceMeta && metaColumnIsTimestamp(base) {
-			// base is a TIMESTAMPTZ column, not text: COLLATE does not apply
-			// to it. Every canonical caller sorts these two paths with
-			// Kind=OrderTemporal; a caller that left Kind at its zero-value
-			// default still gets a temporally-correct order rather than SQL
-			// that fails to typecheck.
-			return temporalEpochMillisExpr(spec.Source, base), nil
-		}
-		return "(" + base + `) COLLATE "C"`, nil
+		return "(" + text + `) COLLATE "C"`, nil
 	}
 }

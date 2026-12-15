@@ -195,7 +195,7 @@ func TestPGSearcher_ResidualRegex(t *testing.T) {
 	// Pattern.matcher(x).matches() semantics), so "A.*" (not the prefix "^A")
 	// expresses "name starts with A".
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*", Declared: []spi.DataType{spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -213,7 +213,7 @@ func TestPGSearcher_MixedPushAndResidual(t *testing.T) {
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
 			// Anchored whole-string match: "C.*" expresses "name starts with C".
-			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*"},
+			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*", Declared: []spi.DataType{spi.String}},
 		},
 	}, baseOpts())
 	if err != nil {
@@ -731,7 +731,7 @@ func TestPGSearcher_ContainsNumericValue(t *testing.T) {
 	// A string op tests stored text only and never a number's digits. doc->>'age'
 	// is the number's text, so the SQL tests the kind of the stored value too.
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: float64(3)},
+		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: "3", Declared: []spi.DataType{spi.Integer, spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -1006,7 +1006,7 @@ var boundedPushdownFilter = spi.Filter{Op: spi.FilterNotNull, Path: "tag", Sourc
 // boundedResidualFilter is a regex, which is never pushed, so it drives
 // Search's early raise over the matches in Go. ".+" matches every seeded row's
 // non-empty "tag" value.
-var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+"}
+var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+", Declared: []spi.DataType{spi.String}}
 
 // TestPGSearcher_PushdownOverLimitFails exercises the no-residual branch: SQL
 // is asked for limit+1 rows, and the extra row proves the matched set (3)

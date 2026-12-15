@@ -221,7 +221,7 @@ func TestPushdown_LikePattern(t *testing.T) {
 	}
 	filters := map[string]spi.Filter{}
 	for _, pattern := range []string{"foo%baz", "foo_baz", `foo\%baz`, "%", "Widget", "Wid", "5"} {
-		filters[pattern] = spi.Filter{Op: spi.FilterLike, Source: spi.SourceData, Path: "v", Value: pattern}
+		filters[pattern] = spi.Filter{Op: spi.FilterLike, Source: spi.SourceData, Path: "v", Value: pattern, Declared: []spi.DataType{spi.String}}
 	}
 	assertSearchIsTheKernels(t, docs, filters)
 }
@@ -241,12 +241,13 @@ func TestPushdown_InstantAtTheEndsOfTheRange(t *testing.T) {
 	instants := []string{
 		"0000-01-01T00:00:00+23:59", "0000-01-01T00:00:00-23:59",
 		"9999-12-31T23:59:59.999+23:59", "9999-12-31T23:59:59.999-23:59",
+		"0000-01-01T00:00:00+24:60", "9999-12-31T23:59:59.999999999-24:60",
 	}
 	filters := map[string]spi.Filter{}
 	for _, field := range []string{"creationDate", "lastUpdateTime"} {
 		leaf := func(op spi.FilterOp, value any, values []any) spi.Filter {
 			return spi.Filter{Op: op, Source: spi.SourceMeta, Path: field, Value: value, Values: values,
-				Declared: []spi.DataType{spi.ZonedDateTime}, Coercion: spi.CoerceTemporal}
+				Declared: []spi.DataType{spi.ZonedDateTime}}
 		}
 		for _, v := range instants {
 			for _, op := range []spi.FilterOp{spi.FilterEq, spi.FilterGt, spi.FilterGte, spi.FilterLt, spi.FilterLte} {

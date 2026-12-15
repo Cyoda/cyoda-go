@@ -22,10 +22,8 @@ func dataRange(op spi.FilterOp, path string, lo, hi any, declared ...spi.DataTyp
 
 // metaDeclared is how spi.ConditionToFilter declares a metadata field.
 func metaDeclared(path string) []spi.DataType {
-	if path == "creationDate" || path == "lastUpdateTime" {
-		return []spi.DataType{spi.ZonedDateTime}
-	}
-	return []spi.DataType{spi.String}
+	mf, _ := spi.ResolveMetaField(path)
+	return []spi.DataType{mf.Type}
 }
 
 func metaFilter(op spi.FilterOp, path string, value any) spi.Filter {
@@ -65,10 +63,12 @@ func TestLeafSQL(t *testing.T) {
 		gs = `jsonb_typeof(doc->'v') = 'string' AND `
 	)
 	admits := func(d spi.DataType) string { return admissionSQL(n, d) }
-	at := func(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
-	// 2024-01-15T10:00:00Z
-	const noon = "2024-01-15T10:00:00Z"
-	const m int64 = 1705312800000
+	const ten, later = "2024-01-15T10:00:00Z", "2024-01-15T10:00:01.000002Z"
+	// Half a microsecond after ten.
+	const between = "2024-01-15T10:00:00.0000005Z"
+	atTen := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	atLater := atTen.Add(time.Second + 2*time.Microsecond)
+	const uuidUpper, uuidText = "6BA7B810-9DAD-11D1-80B4-00C04FD430C8", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 
 	for _, tc := range []struct {
 		name string
@@ -112,7 +112,7 @@ func TestLeafSQL(t *testing.T) {
 		{"string GREATER_OR_EQUAL", dataFilter(spi.FilterGte, "v", "x", spi.String), gs + s + ` >= $1`, []any{"x"}},
 		{"string BETWEEN", dataRange(spi.FilterBetween, "v", "a", "f", spi.String), gs + s + ` > $1 AND ` + s + ` < $2`, []any{"a", "f"}},
 		{"string BETWEEN_INCLUSIVE", dataRange(spi.FilterBetweenInclusive, "v", "a", "f", spi.String), gs + s + ` >= $1 AND ` + s + ` <= $2`, []any{"a", "f"}},
-		{"character EQUALS", dataFilter(spi.FilterEq, "v", "x", spi.Character), gs + s + ` = $1 AND char_length(` + s + `) = 1`, []any{"x"}},
+		{"text EQUALS on a date-or-text field", dataFilter(spi.FilterEq, "v", "x", spi.LocalDate, spi.String), gs + s + ` = $1`, []any{"x"}},
 		{"CONTAINS", dataFilter(spi.FilterContains, "v", "50%", spi.String), gs + `strpos(` + s + `, $1) > 0`, []any{"50%"}},
 		{"ENDS_WITH", dataFilter(spi.FilterEndsWith, "v", "ab", spi.String), gs + `right(` + s + `, char_length($1)) = $1`, []any{"ab"}},
 		{"STARTS_WITH", dataFilter(spi.FilterStartsWith, "v", "ab", spi.String), gs + s + ` ^@ $1 AND ` + s + ` >= $1 AND ` + s + ` < $2`, []any{"ab", "ac"}},
@@ -122,11 +122,10 @@ func TestLeafSQL(t *testing.T) {
 		// Booleans.
 		{"boolean EQUALS true", dataFilter(spi.FilterEq, "v", true, spi.Boolean), `doc->'v' = 'true'::jsonb`, nil},
 		{"boolean EQUALS false", dataFilter(spi.FilterEq, "v", false, spi.Boolean), `doc->'v' = 'false'::jsonb`, nil},
-		{"boolean has no order", dataFilter(spi.FilterGt, "v", true, spi.Boolean), `FALSE`, nil},
 
-		// Two families of one leaf.
-		{"a number or its text", dataFilter(spi.FilterEq, "v", "42", spi.Integer, spi.String),
-			`(` + n + ` = $1::numeric AND ` + admits(spi.Integer) + `) OR (` + gs + s + ` = $2)`, []any{"42", "42"}},
+		// The operand's JSON kind decides which values it is compared with.
+		{"a number on a number-or-text field", dataFilter(spi.FilterEq, "v", num("42"), spi.Integer, spi.String), n + ` = $1::numeric AND ` + admits(spi.Integer), []any{"42"}},
+		{"a text on a number-or-text field", dataFilter(spi.FilterEq, "v", "42", spi.Integer, spi.String), gs + s + ` = $1`, []any{"42"}},
 
 		// Paths.
 		{"nested path", dataFilter(spi.FilterEq, "a.b", "x", spi.String),
@@ -139,32 +138,53 @@ func TestLeafSQL(t *testing.T) {
 		{"IS_NULL of a position", dataFilter(spi.FilterIsNull, "tags[0]", nil),
 			`jsonb_typeof(doc->'tags') <> 'array' OR doc->'tags'->>0 IS NULL`, nil},
 		{"a name below a position", dataFilter(spi.FilterIsNull, "items[2].sku", nil), `doc->'items'->2->>'sku' IS NULL`, nil},
-		{"position with no condition", dataFilter(spi.FilterGt, "tags[0]", true, spi.Boolean), `FALSE`, nil},
+		{"position with no condition", dataFilter(spi.FilterGt, "tags[0]", num("1e131072"), spi.UnboundDecimal), `FALSE`, nil},
 
-		// Metadata text.
-		{"id EQUALS", metaFilter(spi.FilterEq, "id", "x"), `entity_id COLLATE "C" = $1`, []any{"x"}},
+		// Metadata text. A UUID column holds the canonical spelling.
+		{"id EQUALS", metaFilter(spi.FilterEq, "id", uuidUpper), `entity_id COLLATE "C" = $1`, []any{uuidText}},
+		{"transactionId EQUALS", metaFilter(spi.FilterEq, "transactionId", uuidUpper), `transaction_id = $1`, []any{uuidText}},
 		{"state EQUALS", metaFilter(spi.FilterEq, "state", "s"), `state = $1`, []any{"s"}},
 		{"transitionForLatestSave EQUALS", metaFilter(spi.FilterEq, "transitionForLatestSave", "t"), `transition = $1`, []any{"t"}},
-		{"transactionId EQUALS", metaFilter(spi.FilterEq, "transactionId", "t"), `transaction_id = $1`, []any{"t"}},
 		{"state GREATER_THAN", metaFilter(spi.FilterGt, "state", "s"), `state COLLATE "C" > $1`, []any{"s"}},
 		{"state BETWEEN", metaRange(spi.FilterBetween, "state", "a", "f"), `state COLLATE "C" > $1 AND state COLLATE "C" < $2`, []any{"a", "f"}},
+		{"state BETWEEN_INCLUSIVE", metaRange(spi.FilterBetweenInclusive, "state", "a", "f"), `state COLLATE "C" >= $1 AND state COLLATE "C" <= $2`, []any{"a", "f"}},
 		{"state CONTAINS", metaFilter(spi.FilterContains, "state", "s"), `strpos(state COLLATE "C", $1) > 0`, []any{"s"}},
 		{"state STARTS_WITH", metaFilter(spi.FilterStartsWith, "state", "s"), `state COLLATE "C" ^@ $1 AND state COLLATE "C" >= $1 AND state COLLATE "C" < $2`, []any{"s", "t"}},
-		{"state STARTS_WITH the empty text", metaFilter(spi.FilterStartsWith, "state", ""), `TRUE`, nil},
 		{"state ENDS_WITH", metaFilter(spi.FilterEndsWith, "state", "s"), `right(state COLLATE "C", char_length($1)) = $1`, []any{"s"}},
-		{"state IS_NULL", metaFilter(spi.FilterIsNull, "state", nil), `state IS NULL`, nil},
+
+		// An empty text column is an absent value: a comparison that the empty
+		// text satisfies leaves it out.
+		{"state IS_NULL", metaFilter(spi.FilterIsNull, "state", nil), `state = ''`, nil},
+		{"transactionId NOT_NULL", metaFilter(spi.FilterNotNull, "transactionId", nil), `transaction_id <> ''`, nil},
+		{"state EQUALS the empty text", metaFilter(spi.FilterEq, "state", ""), `FALSE`, nil},
+		{"state GREATER_THAN the empty text", metaFilter(spi.FilterGt, "state", ""), `state COLLATE "C" > $1`, []any{""}},
+		{"state GREATER_OR_EQUAL the empty text", metaFilter(spi.FilterGte, "state", ""), `state <> '' AND state COLLATE "C" >= $1`, []any{""}},
+		{"state LESS_THAN", metaFilter(spi.FilterLt, "state", "s"), `state <> '' AND state COLLATE "C" < $1`, []any{"s"}},
+		{"transitionForLatestSave LESS_OR_EQUAL", metaFilter(spi.FilterLte, "transitionForLatestSave", "s"), `transition <> '' AND transition COLLATE "C" <= $1`, []any{"s"}},
+		{"state BETWEEN_INCLUSIVE from the empty text", metaRange(spi.FilterBetweenInclusive, "state", "", "f"), `state <> '' AND state COLLATE "C" >= $1 AND state COLLATE "C" <= $2`, []any{"", "f"}},
+		{"state CONTAINS the empty text", metaFilter(spi.FilterContains, "state", ""), `state <> ''`, nil},
+		{"state STARTS_WITH the empty text", metaFilter(spi.FilterStartsWith, "state", ""), `state <> ''`, nil},
+		{"state ENDS_WITH the empty text", metaFilter(spi.FilterEndsWith, "state", ""), `state <> ''`, nil},
+
+		// Metadata instants, at the column's microseconds.
 		{"creationDate IS_NULL", metaFilter(spi.FilterIsNull, "creationDate", nil), `creation_date IS NULL`, nil},
 		{"lastUpdateTime NOT_NULL", metaFilter(spi.FilterNotNull, "lastUpdateTime", nil), `last_modified IS NOT NULL`, nil},
-		{"creationDate NOT_NULL", metaFilter(spi.FilterNotNull, "creationDate", nil), `creation_date IS NOT NULL`, nil},
+		{"creationDate LESS_THAN", metaFilter(spi.FilterLt, "creationDate", ten), `creation_date < $1`, []any{atTen}},
+		{"creationDate LESS_OR_EQUAL", metaFilter(spi.FilterLte, "creationDate", ten), `creation_date <= $1`, []any{atTen}},
+		{"creationDate GREATER_OR_EQUAL", metaFilter(spi.FilterGte, "creationDate", ten), `creation_date >= $1`, []any{atTen}},
+		{"creationDate GREATER_THAN", metaFilter(spi.FilterGt, "creationDate", later), `creation_date > $1`, []any{atLater}},
+		{"lastUpdateTime EQUALS", metaFilter(spi.FilterEq, "lastUpdateTime", later), `last_modified = $1`, []any{atLater}},
+		{"creationDate BETWEEN", metaRange(spi.FilterBetween, "creationDate", ten, later), `creation_date > $1 AND creation_date < $2`, []any{atTen, atLater}},
+		{"creationDate BETWEEN_INCLUSIVE", metaRange(spi.FilterBetweenInclusive, "creationDate", ten, later), `creation_date >= $1 AND creation_date <= $2`, []any{atTen, atLater}},
 
-		// Metadata instants: the millisecond m is [m, m+1) of the column.
-		{"creationDate LESS_THAN", metaFilter(spi.FilterLt, "creationDate", noon), `creation_date < $1`, []any{at(m)}},
-		{"creationDate LESS_OR_EQUAL", metaFilter(spi.FilterLte, "creationDate", noon), `creation_date < $1`, []any{at(m + 1)}},
-		{"creationDate GREATER_OR_EQUAL", metaFilter(spi.FilterGte, "creationDate", noon), `creation_date >= $1`, []any{at(m)}},
-		{"creationDate GREATER_THAN", metaFilter(spi.FilterGt, "creationDate", noon), `creation_date >= $1`, []any{at(m + 1)}},
-		{"lastUpdateTime EQUALS", metaFilter(spi.FilterEq, "lastUpdateTime", noon), `last_modified >= $1 AND last_modified < $2`, []any{at(m), at(m + 1)}},
-		{"creationDate BETWEEN", metaRange(spi.FilterBetween, "creationDate", noon, "2024-01-15T10:00:01Z"), `creation_date >= $1 AND creation_date < $2`, []any{at(m + 1), at(m + 1000)}},
-		{"creationDate BETWEEN_INCLUSIVE", metaRange(spi.FilterBetweenInclusive, "creationDate", noon, "2024-01-15T10:00:01Z"), `creation_date >= $1 AND creation_date < $2`, []any{at(m), at(m + 1001)}},
+		// An operand between two microseconds equals no stamp, and every stamp
+		// is on one side of it.
+		{"finer than the column, EQUALS", metaFilter(spi.FilterEq, "creationDate", between), `FALSE`, nil},
+		{"finer than the column, LESS_THAN", metaFilter(spi.FilterLt, "creationDate", between), `creation_date <= $1`, []any{atTen}},
+		{"finer than the column, LESS_OR_EQUAL", metaFilter(spi.FilterLte, "creationDate", between), `creation_date <= $1`, []any{atTen}},
+		{"finer than the column, GREATER_THAN", metaFilter(spi.FilterGt, "creationDate", between), `creation_date > $1`, []any{atTen}},
+		{"finer than the column, GREATER_OR_EQUAL", metaFilter(spi.FilterGte, "creationDate", between), `creation_date > $1`, []any{atTen}},
+		{"finer than the column, before 1970", metaFilter(spi.FilterGte, "creationDate", "1969-12-31T23:59:59.9999995Z"), `creation_date > $1`, []any{time.Unix(0, -1000).UTC()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			view := leafViewOf(t, tc.leaf)
@@ -200,7 +220,7 @@ func TestClassifyLeaf_Residual(t *testing.T) {
 		"U+0000 in EQUALS":            dataFilter(spi.FilterEq, "v", nul, spi.String),
 		"U+0000 in BETWEEN, lower":    dataRange(spi.FilterBetween, "v", nul, "b", spi.String),
 		"U+0000 in BETWEEN, upper":    dataRange(spi.FilterBetween, "v", "a", nul, spi.String),
-		"U+0000 as a character":       dataFilter(spi.FilterEq, "v", "\x00", spi.Character),
+		"U+0000 among dates":          dataFilter(spi.FilterContains, "v", nul, spi.LocalDate, spi.String),
 		"U+0000 in CONTAINS":          dataFilter(spi.FilterContains, "v", nul, spi.String),
 		"U+0000 in STARTS_WITH":       dataFilter(spi.FilterStartsWith, "v", nul, spi.String),
 		"U+0000 in a metadata EQUALS": metaFilter(spi.FilterEq, "state", nul),
@@ -221,15 +241,39 @@ func TestClassifyLeaf_Residual(t *testing.T) {
 	}
 }
 
+// TestClassifyLeaf_Superset: a text test on a field that also declares a date
+// type selects the stored dates too, which the kernel reads as no text. The
+// plan keeps the re-check that drops them.
+func TestClassifyLeaf_Superset(t *testing.T) {
+	for name, leaf := range map[string]spi.Filter{
+		"LESS_THAN":   dataFilter(spi.FilterLt, "v", "x", spi.LocalDate, spi.String),
+		"BETWEEN":     dataRange(spi.FilterBetween, "v", "a", "x", spi.ZonedDateTime, spi.String),
+		"CONTAINS":    dataFilter(spi.FilterContains, "v", "2024", spi.Year, spi.String),
+		"STARTS_WITH": dataFilter(spi.FilterStartsWith, "v", "", spi.LocalTime, spi.String),
+	} {
+		if got := classifyLeaf(leafViewOf(t, leaf)); got != spi.LeafSuperset {
+			t.Errorf("%s: classifyLeaf = %v, want LeafSuperset", name, got)
+		}
+		plan, err := planFor(leaf)
+		if err != nil || plan.where == "" || plan.residual == nil {
+			t.Errorf("%s: plan = %q, residual %t, %v; want SQL and a residual", name, plan.where, plan.residual != nil, err)
+		}
+	}
+}
+
 // TestLeafSQL_RefusesWhatItCannotRender: a leaf with no SQL fails the plan. It
 // is never rendered as some other reading of the field.
 func TestLeafSQL_RefusesWhatItCannotRender(t *testing.T) {
+	const ten = "2024-01-15T10:00:00Z"
 	counter := 0
 	for name, view := range map[string]spi.LeafView{
-		"data temporal":         leafViewOf(t, dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate)),
-		"data temporal BETWEEN": leafViewOf(t, dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate)),
-		"data UUID":             leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
-		"wildcard path":         {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
+		"data temporal":                  leafViewOf(t, dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate)),
+		"data temporal BETWEEN":          leafViewOf(t, dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate)),
+		"data UUID":                      leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
+		"text test of an instant column": leafViewOf(t, spi.Filter{Op: spi.FilterContains, Source: spi.SourceMeta, Path: "creationDate", Value: "17", Declared: []spi.DataType{spi.String}}),
+		"number on a text column":        leafViewOf(t, spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: num("5"), Declared: []spi.DataType{spi.Integer}}),
+		"instant on a text column":       leafViewOf(t, spi.Filter{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "state", Value: ten, Declared: []spi.DataType{spi.ZonedDateTime}}),
+		"wildcard path":                  {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
 		"path outside the grammar": {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData,
 			Path: "a'b"},
 	} {
@@ -317,8 +361,8 @@ func TestPlanFor_RefusesAnUnevaluableFilter(t *testing.T) {
 	bad := map[string]spi.Filter{
 		"range with one bound":          {Op: spi.FilterBetween, Source: spi.SourceData, Path: "v", Values: []any{"a"}, Declared: []spi.DataType{spi.String}},
 		"range without bounds":          {Op: spi.FilterBetween, Source: spi.SourceData, Path: "v", Declared: []spi.DataType{spi.String}},
-		"temporal range with one bound": {Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Values: []any{"2024-01-15T10:00:00Z"}, Declared: []spi.DataType{spi.ZonedDateTime}, Coercion: spi.CoerceTemporal},
-		"temporal range, no bounds":     {Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Declared: []spi.DataType{spi.ZonedDateTime}, Coercion: spi.CoerceTemporal},
+		"temporal range with one bound": {Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Values: []any{"2024-01-15T10:00:00Z"}, Declared: []spi.DataType{spi.ZonedDateTime}},
+		"temporal range, no bounds":     {Op: spi.FilterBetween, Source: spi.SourceMeta, Path: "creationDate", Declared: []spi.DataType{spi.ZonedDateTime}},
 		"no declared type":              dataFilter(spi.FilterEq, "v", "x"),
 		"path outside the grammar":      dataFilter(spi.FilterIsNull, "a..b", nil),
 	}
@@ -342,7 +386,7 @@ func TestPlanFor_RefusesAnUnevaluableFilter(t *testing.T) {
 // metadata.
 func TestPlanFor_MetaFieldWithoutAColumn(t *testing.T) {
 	for _, path := range []string{"entity_id", "version", "change_type", "created_at"} {
-		leaf := metaFilter(spi.FilterEq, path, "abc-123")
+		leaf := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: path, Value: "abc-123", Declared: []spi.DataType{spi.String}}
 		for shape, f := range map[string]spi.Filter{
 			"alone":  leaf,
 			"in AND": {Op: spi.FilterAnd, Children: []spi.Filter{{Op: spi.FilterIsNull, Path: "state", Source: spi.SourceMeta}, leaf}},

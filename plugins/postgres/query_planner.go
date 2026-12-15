@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
@@ -61,12 +63,18 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 //   - A leaf with a text operand PostgreSQL's text cannot hold is left to the
 //     kernel: bound as a parameter it fails the statement, and it is an
 //     operand like any other, with an answer.
+//   - A text leaf on a field that also declares a date or time type selects
+//     stored dates too, which are no text to the kernel. An equality does not:
+//     text equal to the operand has the operand's type.
 //   - Every other leaf is exact. Numbers compare as numeric, which holds every
 //     stored number and, through spi.LimitNumericCondition, every operand;
 //     text compares in byte order.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
-	if l.ParsesStoredText() || !textOperandsBindable(l) {
+	switch {
+	case l.ParsesStoredText() || !textOperandsBindable(l):
 		return spi.LeafResidual
+	case l.TextAmongDates() && l.Op != spi.FilterEq:
+		return spi.LeafSuperset
 	}
 	return spi.LeafExact
 }
@@ -76,11 +84,8 @@ func classifyLeaf(l spi.LeafView) spi.LeafClass {
 func textOperandsBindable(l spi.LeafView) bool {
 	operands := []string{l.Operand}
 	for _, c := range l.Others {
-		switch v := c.Value.(type) {
-		case string:
+		if v, ok := c.Value.(string); ok {
 			operands = append(operands, v)
-		case rune:
-			operands = append(operands, string(v))
 		}
 	}
 	if r := l.StringRange; r != nil {
@@ -200,8 +205,8 @@ func leafSQL(l spi.LeafView, counter *int) (string, []any, error) {
 
 // errNoSQL is a leaf the planner has no SQL for, which fails the plan.
 // classifyLeaf keeps a data leaf that parses the stored text with the kernel.
-// The other such leaves are a metadata field declared other than its column is
-// typed (creationDate as String, state as a temporal type) and a path that
+// The other such leaves are a metadata field declared as a type its column does
+// not hold (creationDate as String, state as a number) and a path that
 // addresses no single value; spi.ConditionToFilter builds neither, and
 // spi.PlanPushdown pushes no wildcard path.
 func errNoSQL(l spi.LeafView, what string) error {
@@ -278,12 +283,8 @@ func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
 		switch v := c.Value.(type) {
 		case string:
 			parts = append(parts, stored.compare(l.Op, v, b))
-		case rune:
-			parts = append(parts, stored.compare(l.Op, string(v), b)+" AND char_length("+stored.ordering+") = 1")
-		case bool:
-			if l.Op == spi.FilterEq { // booleans have no order
-				parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", value, v))
-			}
+		case bool: // equality only
+			parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", value, v))
 		default:
 			return "", errNoSQL(l, fmt.Sprintf("a %s condition", c.Type))
 		}
@@ -315,60 +316,62 @@ func arrayUnderLastSubscript(hops []spi.PathHop) string {
 	return "doc->" + strings.Join(steps[:len(steps)-1], "->")
 }
 
-// metaLeafSQL renders a leaf over a metadata column. spi.ConditionToFilter
-// declares a metadata field as its column is typed, so a text column has text
-// conditions only and an instant column temporal ones only. The columns are
-// NOT NULL, and need no test of the kind.
+// metaLeafSQL renders a leaf over a metadata column. An instant column has
+// temporal conditions only and a text column text and UUID conditions only; a
+// field declared otherwise has no SQL. The columns are NOT NULL and need no
+// test of the kind, but a text column holds an absent value as the empty text.
 func metaLeafSQL(l spi.LeafView, b *binder) (string, error) {
 	col, err := metaColumnFor(l.Path)
 	if err != nil {
 		return "", err
 	}
-	var parts []string
+	if metaColumnIsTimestamp(col) {
+		return instantLeafSQL(l, col, b)
+	}
+	stored := storedText{equals: col, ordering: col + ` COLLATE "C"`, emptyAbsent: true}
+	if indexCollatedC[col] {
+		stored.equals = stored.ordering
+	}
+	switch l.Kind {
+	case spi.LeafUnary:
+		if l.Op == spi.FilterIsNull {
+			return stored.equals + " = ''", nil
+		}
+		return stored.present(), nil
+	case spi.LeafStringOp:
+		return stored.contains(l.Op, l.Operand, b), nil
+	case spi.LeafBetween:
+		if r := l.StringRange; r != nil {
+			return stored.between(l.Op, *r, b), nil
+		}
+	case spi.LeafCompare:
+		if len(l.Others) == 1 {
+			switch v := l.Others[0].Value.(type) {
+			case string:
+				return stored.compare(l.Op, v, b), nil
+			case uuid.UUID: // the column holds the canonical spelling
+				return stored.compare(l.Op, v.String(), b), nil
+			}
+		}
+	}
+	return "", errNoSQL(l, fmt.Sprintf("a %s condition", l.OperandType))
+}
+
+// instantLeafSQL renders a leaf over an instant column.
+func instantLeafSQL(l spi.LeafView, col string, b *binder) (string, error) {
 	switch {
 	case l.Kind == spi.LeafUnary && l.Op == spi.FilterIsNull:
 		return col + " IS NULL", nil
 	case l.Kind == spi.LeafUnary:
 		return col + " IS NOT NULL", nil
-
-	case metaColumnIsTimestamp(col):
-		if len(l.Others) > 0 || l.StringRange != nil || l.Kind == spi.LeafStringOp {
-			return "", errNoSQL(l, "a text condition")
-		}
-		for _, c := range l.Temporal {
-			parts = append(parts, instantConditionSQL(col, c.Op, c.Millis, b))
-		}
+	case len(l.Temporal) == 1:
+		return instantConditionSQL(col, l.Temporal[0].Op, l.Temporal[0].At, b), nil
+	case len(l.TemporalRanges) == 1:
 		lower, upper := rangeOps(l.Op)
-		for _, r := range l.TemporalRanges {
-			parts = append(parts, instantConditionSQL(col, lower, r.LoMillis, b)+" AND "+instantConditionSQL(col, upper, r.HiMillis, b))
-		}
-
-	default:
-		if len(l.Temporal) > 0 || len(l.TemporalRanges) > 0 {
-			return "", errNoSQL(l, "a temporal condition")
-		}
-		stored := storedText{equals: col, ordering: col + ` COLLATE "C"`}
-		if indexCollatedC[col] {
-			stored.equals = stored.ordering
-		}
-		for _, c := range l.Others {
-			v, ok := c.Value.(string)
-			if !ok {
-				return "", errNoSQL(l, fmt.Sprintf("a %s condition", c.Type))
-			}
-			parts = append(parts, stored.compare(l.Op, v, b))
-		}
-		if r := l.StringRange; r != nil {
-			parts = append(parts, stored.between(l.Op, *r, b))
-		}
-		if l.Kind == spi.LeafStringOp {
-			parts = append(parts, stored.contains(l.Op, l.Operand, b))
-		}
+		r := l.TemporalRanges[0]
+		return instantConditionSQL(col, lower, r.Lo, b) + " AND " + instantConditionSQL(col, upper, r.Hi, b), nil
 	}
-	if len(parts) == 0 {
-		return "FALSE", nil
-	}
-	return joinConditions(parts, " OR "), nil
+	return "", errNoSQL(l, fmt.Sprintf("a %s condition", l.OperandType))
 }
 
 // indexCollatedC names the text metadata columns whose index is COLLATE "C"
@@ -400,27 +403,45 @@ type storedText struct {
 	gate     string // the test that the value is text; "" for a text column
 	equals   string // the value under EQUALS
 	ordering string // the value under every other operator
+	// emptyAbsent is set for a metadata column, which holds an absent value as
+	// the empty text.
+	emptyAbsent bool
 }
 
-// gated restricts cond to stored text.
-func (s storedText) gated(cond string) string {
-	if s.gate == "" {
-		return cond
+// present is the test that a metadata column holds a value.
+func (s storedText) present() string { return s.equals + " <> ''" }
+
+// gated restricts cond to stored text. In a metadata column that is every
+// value but the empty one, which is excluded where cond would select it
+// (selectsEmpty); elsewhere cond stands alone.
+func (s storedText) gated(cond string, selectsEmpty bool) string {
+	switch {
+	case !s.emptyAbsent:
+		return s.gate + " AND " + cond
+	case selectsEmpty:
+		return s.present() + " AND " + cond
 	}
-	return s.gate + " AND " + cond
+	return cond
 }
 
 func (s storedText) compare(op spi.FilterOp, operand string, b *binder) string {
 	value := s.ordering
 	if op == spi.FilterEq {
+		if operand == "" && s.emptyAbsent {
+			return "FALSE"
+		}
 		value = s.equals
 	}
-	return s.gated(value + compareSQL[op] + b.bind(operand))
+	selectsEmpty := op == spi.FilterLte || op == spi.FilterLt && operand != "" || op == spi.FilterGte && operand == ""
+	return s.gated(value+compareSQL[op]+b.bind(operand), selectsEmpty)
 }
 
 func (s storedText) between(op spi.FilterOp, r spi.StringRange, b *binder) string {
 	lower, upper := rangeOps(op)
-	return s.gated(s.ordering + compareSQL[lower] + b.bind(r.Lo) + " AND " + s.ordering + compareSQL[upper] + b.bind(r.Hi))
+	// The lower bound leaves the empty text out, unless it is the empty text
+	// itself and inclusive.
+	return s.gated(s.ordering+compareSQL[lower]+b.bind(r.Lo)+" AND "+s.ordering+compareSQL[upper]+b.bind(r.Hi),
+		lower == spi.FilterGte && r.Lo == "")
 }
 
 // contains renders CONTAINS, STARTS_WITH and ENDS_WITH, which test stored text
@@ -431,22 +452,23 @@ func (s storedText) between(op spi.FilterOp, r spi.StringRange, b *binder) strin
 // generic plan, and an index serves the range only.
 func (s storedText) contains(op spi.FilterOp, operand string, b *binder) string {
 	switch {
-	case op == spi.FilterContains:
-		return s.gated("strpos(" + s.ordering + ", " + b.bind(operand) + ") > 0")
-	case op == spi.FilterEndsWith:
-		p := b.bind(operand)
-		return s.gated("right(" + s.ordering + ", char_length(" + p + ")) = " + p)
-	case operand == "" && s.gate == "":
-		return "TRUE"
+	case operand == "" && s.emptyAbsent:
+		return s.present()
 	case operand == "":
 		return s.gate
 	}
 	p := b.bind(operand)
+	switch op {
+	case spi.FilterContains:
+		return s.gated("strpos("+s.ordering+", "+p+") > 0", false)
+	case spi.FilterEndsWith:
+		return s.gated("right("+s.ordering+", char_length("+p+")) = "+p, false)
+	}
 	cond := s.ordering + " ^@ " + p + " AND " + s.ordering + " >= " + p
 	if next, ok := prefixSuccessor(operand); ok {
 		cond += " AND " + s.ordering + " < " + b.bind(next)
 	}
-	return s.gated(cond)
+	return s.gated(cond, false)
 }
 
 // numericLimits are the digits PostgreSQL's numeric holds. A stored number is
@@ -494,34 +516,25 @@ func numericRangeSQL(number string, op spi.FilterOp, r spi.NumericRange, b *bind
 		" AND (" + strings.Join(admitted, " OR ") + ")", true
 }
 
-// instantConditionSQL renders a comparison of an instant column with a
-// millisecond. The column holds microseconds and the kernel compares whole
-// milliseconds, so the millisecond m is the half-open range from its start to
-// the start of m+1. The column is compared as it is stored.
-func instantConditionSQL(col string, op spi.FilterOp, m int64, b *binder) string {
-	start := func(ms int64) string { return b.bind(time.UnixMilli(ms).UTC()) }
-	switch op {
-	case spi.FilterLt:
-		return col + " < " + start(m)
-	case spi.FilterLte:
-		return col + " < " + start(m+1)
-	case spi.FilterGt:
-		return col + " >= " + start(m+1)
-	case spi.FilterGte:
-		return col + " >= " + start(m)
+// instantConditionSQL renders a comparison of an instant column with at. The
+// column holds whole microseconds. An instant between two of them equals
+// neither, is after the lower one and before the upper one, so the comparison
+// with the lower one is exact once it includes or excludes that one as at does.
+// UnixMicro is the lower one, before 1970 too, and every operand the kernel
+// reads is in the column's range.
+func instantConditionSQL(col string, op spi.FilterOp, at time.Time, b *binder) string {
+	lower := time.UnixMicro(at.UnixMicro()).UTC()
+	if !at.Equal(lower) {
+		switch op {
+		case spi.FilterEq:
+			return "FALSE"
+		case spi.FilterGte:
+			op = spi.FilterGt
+		case spi.FilterLt:
+			op = spi.FilterLte
+		}
 	}
-	return col + " >= " + start(m) + " AND " + col + " < " + start(m+1)
-}
-
-// temporalEpochMillisExpr is the epoch millisecond of a field, for a temporal
-// sort key (orderByFieldExpr). A metadata instant is a TIMESTAMPTZ column and
-// needs no parse; its millisecond is floored, as cyoda_epoch_millis floors the
-// RFC 3339 text of a data field.
-func temporalEpochMillisExpr(source spi.FieldSource, resolved string) string {
-	if source == spi.SourceMeta && metaColumnIsTimestamp(resolved) {
-		return "floor(extract(epoch from " + resolved + ") * 1000)::bigint"
-	}
-	return "cyoda_epoch_millis(" + resolved + ")"
+	return col + compareSQL[op] + b.bind(lower)
 }
 
 // jsonbExtractText returns a SQL expression that extracts the filter path as

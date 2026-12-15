@@ -155,7 +155,7 @@ func TestPostgresIterate_ResidualApplied(t *testing.T) {
 		Op: spi.FilterAnd,
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Source: spi.SourceData, Path: "city", Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		},
 	}
 	iter, err := it.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
@@ -433,7 +433,7 @@ func TestPostgresGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	// MatchesRegex is not pushable → residual exists.
 	_, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
@@ -948,7 +948,7 @@ func TestPostgresGroupedStats_DeclinesInvalidGroupPath(t *testing.T) {
 // streamed, and the streaming tally resolves the malformed path to nothing and
 // puts every entity in the null bucket.
 func TestPostgresGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t *testing.T) {
-	residual := spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"}
+	residual := spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}}
 
 	cases := []struct {
 		name  string

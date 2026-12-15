@@ -25,12 +25,22 @@ type tallyBucket struct {
 	aggs  map[string]any
 }
 
+// typedKey spells a group key with the type of each value, which %#v leaves out
+// of a json.Number.
+func typedKey(key []any) string {
+	k := ""
+	for _, v := range key {
+		k += fmt.Sprintf("%T(%q) ", v, fmt.Sprint(v))
+	}
+	return k
+}
+
 // tallyOf is what the engine's streaming tally answers for the entities
 // Iterate yields (spi.GroupKeyValue, spi.AggregateSample and
 // spi.AggregateAccumulator), written out here independently of them. A group
-// key is the text of a scalar, and null for anything else and for the empty
-// state. An aggregate takes JSON numbers only, as binary64, and skips the
-// ones beyond its range.
+// key is a scalar with its type, a number by its value, and null for anything
+// else and for the empty state. An aggregate takes JSON numbers only, as
+// binary64, and skips the ones beyond its range.
 func tallyOf(t *testing.T, it spi.Iterator, groupBy []spi.GroupExpr) map[string]tallyBucket {
 	t.Helper()
 	defer it.Close()
@@ -59,11 +69,20 @@ func tallyOf(t *testing.T, it spi.Iterator, groupBy []spi.GroupExpr) map[string]
 				}
 				continue
 			}
-			if kind, text, _ := value(e.Data, g.Path); kind != "Null" && kind != "JSON" {
+			switch kind, text, _ := value(e.Data, g.Path); kind {
+			case "String":
 				key[i] = text
+			case "True", "False":
+				key[i] = kind == "True"
+			case "Number":
+				n, err := spi.CanonicalNumberKey(text)
+				if err != nil {
+					t.Fatalf("number %q: %v", text, err)
+				}
+				key[i] = n
 			}
 		}
-		k := fmt.Sprintf("%#v", key)
+		k := typedKey(key)
 		counts[k]++
 		if kind, _, x := value(e.Data, "x"); kind == "Number" && !math.IsInf(x, 0) {
 			samples[k] = append(samples[k], x)
@@ -156,7 +175,7 @@ func TestPostgresGroupedAggregate_AnswersAsTheTally(t *testing.T) {
 						for i, k := range b.GroupKey {
 							key[i] = k.Value
 						}
-						k := fmt.Sprintf("%#v", key)
+						k := typedKey(key)
 						w, ok := want[k]
 						if !ok {
 							t.Errorf("bucket %s (%d entities) is not in the tally", k, b.Count)
