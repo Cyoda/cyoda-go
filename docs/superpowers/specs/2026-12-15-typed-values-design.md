@@ -90,8 +90,8 @@ Anti-goals:
 - **Type of a string**, stored or operand, on a field: the date or time type
   `ClassifyTemporalString(s)` returns, if the field declares it (the exact
   rule ingestion uses, `admit.go` `holdsScalar`); otherwise STRING, if the
-  field declares STRING; otherwise none. On UUID: a string `uuid.Parse`
-  accepts, compared by value. So on `[LOCAL_DATE_TIME]`,
+  field declares STRING; otherwise none. On UUID: the
+  36-character hyphenated form, in either case, compared by value. So on `[LOCAL_DATE_TIME]`,
   `"2024-01-01T10:00:00+02:00"` has no type (it classifies as
   ZONED_DATE_TIME), and on `[LOCAL_DATE, STRING]` `"2024-06-01"` is a
   LOCAL_DATE and `"hello"` is a STRING.
