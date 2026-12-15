@@ -244,7 +244,9 @@ newest schema gives.
 - **Numbers depend on the declared numeric type.** A field widened from
   INTEGER to DOUBLE evaluates `EQUALS 7.5` and `GREATER_THAN 7` by INTEGER's
   rules on a stale node, and silently misses a stored 7.5 or 7.6. Admission
-  cannot see this. **Open: see §11.**
+  cannot see this. It is the window `cyoda help models` (SCHEMA EXTENSION)
+  documents: until the invalidation broadcast arrives, another node can
+  silently miss a widened type. This design keeps that contract.
 - **Group keys:** a number, a boolean, and a string that is not date-shaped
   have the same key under every schema. A date-shaped string whose date or
   time type the group-by path does not declare is keyed STRING if STRING is
@@ -478,13 +480,3 @@ Calls made by the designer, open to correction:
 - §4.7: search `orderBy` on a single-type date field moves to chronological
   full precision, so a sort and a filter on the same field agree; a field
   with several string-kind types keeps ordering by its text.
-
-## 11. Open decision
-
-A node's cached schema lags an extension made on another node until the
-invalidation broadcast arrives (normally milliseconds), or until
-`CYODA_MODEL_CACHE_LEASE` ends if the broadcast is lost; `cyoda help models`
-documents that window. Since an extension commits before the write that
-brought it, a schema read from storage at the start of a request is never
-older than any write that returned before the request. How a typed read gets
-such a schema on every node is open.
