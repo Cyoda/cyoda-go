@@ -4,7 +4,8 @@
 
 A value keeps its JSON type everywhere a condition or a grouped statistic reads
 it. A condition operand is accepted only when it fits a type the field
-declares, and it is compared only with stored values of that type. A grouped
+declares. A positive operator compares it only with stored values of that
+type; a negative operator is its complement over present values. A grouped
 statistic keys each group by the value's meaning under its type. One concept,
 applied by the shared filter kernel and every surface and backend that uses
 it, replaces the conversions between types that grew case by case.
@@ -49,24 +50,27 @@ Goals:
 Non-goals:
 - Workflow import does not check data-field operand types (the model may not
   exist yet); a mismatched criterion fails when it runs, as any faulty
-  criterion does.
+  criterion does. Built-in field operands are checked at import, as today.
 - Numeric value rules inside the number family stay as they are (ruling (b)
   of the exact-pushdown design): `7.5` on INTEGER is admitted; EQUALS matches
   nothing, an ordering operator rounds, an operand beyond a type's range
   becomes the per-type rewrite.
-- How model discovery types data (for example a 4-digit text discovered as
-  YEAR) is unchanged.
+- How model discovery types data is unchanged.
 
 Anti-goals:
 - No conversion from one JSON type to another, in either direction, anywhere.
 - No silent empty answer for a condition that cannot be meaningful: it is a
   400.
 - No backend-specific typing: a backend that cannot group or compare a type
-  exactly declines to the tally, never approximates.
+  exactly declines to the tally or marks the leaf superset, never
+  approximates.
+- No answer computed from a schema older than the data it reads (§4.6).
 
 ## 3. Terms
 
 - **JSON kind** of a value: number, string, boolean, null, object, array.
+  An in-process operand maps by Go type: `json.Number` and the Go integer and
+  float types are number, `string` is string, `bool` is boolean.
 - **Declared types** of a field: the `TypeSet` of its schema node
   (`FieldDescriptor.Types`). Each declared type has one JSON kind:
 
@@ -74,53 +78,59 @@ Anti-goals:
   |---|---|
   | INTEGER, LONG, BIG_INTEGER, UNBOUND_INTEGER, DOUBLE, BIG_DECIMAL, UNBOUND_DECIMAL | number |
   | BOOLEAN | boolean |
-  | STRING, CHARACTER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH, UUID, TIME_UUID | string |
-  | BYTE_ARRAY | string (not comparable; see §5) |
+  | STRING, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH | string |
+  | UUID (built-in fields only) | string |
   | NULL | null |
 
-- **String-kind types** are the rows of kind string. A string is **written in**
-  a string-kind type when it parses as exactly that type:
-  `ParseTemporalSubtype(s, t)` for the six date and time types (ZONED_DATE_TIME
-  requires an offset), the hyphenated 8-4-4-4-12 form in either case for UUID
-  (TIME_UUID additionally version 1), exactly one character for CHARACTER, and
-  any string for STRING.
-- **Type of a stored string** on a field: the most specific declared
-  string-kind type it is written in, in this order: the date and time types
-  (by `ClassifyTemporalString`, the rule model discovery uses), UUID,
-  TIME_UUID, CHARACTER, STRING. A stored string written in no declared type is
-  STRING if STRING is declared; otherwise it has no type and no comparison
-  operator matches it (it can only be selected by IS_NULL / NOT_NULL and the
-  negative operators' polarity, §4.3).
-- **Type family** of a declared type: number (all numeric types), boolean,
-  text (STRING, CHARACTER), each date and time type on its own, UUID with
-  TIME_UUID.
+  Model discovery and the sample-data import declare no other type on a data
+  field: a JSON string is discovered as one of the six date and time types or
+  STRING (`inferDataType`, `holdsScalar`). CHARACTER, TIME_UUID and
+  BYTE_ARRAY are never declared on a data field and get no rules here; UUID
+  is declared only on the built-in fields `id` and `transactionId`.
+- **Type of a string**, stored or operand, on a field: the date or time type
+  `ClassifyTemporalString(s)` returns, if the field declares it (the exact
+  rule ingestion uses, `admit.go` `holdsScalar`); otherwise STRING, if the
+  field declares STRING; otherwise none. On UUID: a string `uuid.Parse`
+  accepts, compared by value. So on `[LOCAL_DATE_TIME]`,
+  `"2024-01-01T10:00:00+02:00"` has no type (it classifies as
+  ZONED_DATE_TIME), and on `[LOCAL_DATE, STRING]` `"2024-06-01"` is a
+  LOCAL_DATE and `"hello"` is a STRING.
+- **Type family**: number (all numeric types), boolean, text (STRING), each
+  date and time type on its own, UUID.
 
 ## 4. Conditions
 
 ### 4.1 Admission (when a leaf is accepted)
 
-A leaf with an operand is accepted when its operand fits at least one declared
-type of the field, and its operator applies to at least one of those fitting
-types (§4.2). Otherwise the request is refused with 400
-`CONDITION_TYPE_MISMATCH`.
+A leaf with an operand is accepted when its operand has a type on the field
+and its operator applies to that type (§4.2). Otherwise the request is refused
+with 400 `CONDITION_TYPE_MISMATCH`.
 
-- A **JSON number** operand fits every declared numeric type.
-- A **JSON boolean** fits BOOLEAN.
-- A **JSON string** fits each declared string-kind type it is written in
-  (§3). Date and time operands are strict: an operand is written in the format
-  of the declared type itself; there is no conversion between precisions, no
-  coarse form moved to the start of a period, and no offset-less date-time
-  read as UTC on a zoned field.
+- A **JSON number** operand has every declared numeric type.
+- A **JSON boolean** has BOOLEAN, if declared.
+- A **JSON string** has its type under §3. Date and time operands are strict:
+  an operand is written in the format of the declared type itself; there is
+  no conversion between precisions, no coarse form moved to the start of a
+  period, and no offset-less date-time read as UTC on a zoned field.
+- **Text operators** take a fragment or a pattern, not a value: their operand
+  is any JSON string, admitted when the field declares STRING.
 - A **null, object or array** operand is refused as today
   (`spi.ValidateOperand`), except the two-element range operand.
-- A **range operand** (`BETWEEN`, `BETWEEN_INCLUSIVE`): both bounds fit the
-  same declared type.
-- A field with **no declared scalar type** (absent from the schema, only
-  object or array, only NULL) refuses every operator except IS_NULL and
-  NOT_NULL. An absent path stays 400 `INVALID_FIELD_PATH`.
+- A **range operand** (`BETWEEN`, `BETWEEN_INCLUSIVE`): both bounds have the
+  same type on the field. On `[LOCAL_DATE, STRING]`,
+  `["2024-01-01", "2024-12-31"]` is a date range and `["2024-01-01", "zzz"]`
+  is refused.
 
 The 400 detail names the path, the operator, the operand's JSON kind and the
 field's declared types.
+
+Paths that hold no comparable value:
+
+| Path | Any operator with an operand | IS_NULL, NOT_NULL |
+|---|---|---|
+| not in the schema | 400 `INVALID_FIELD_PATH` (unchanged) | 400 `INVALID_FIELD_PATH` (unchanged) |
+| object or array only (a container) | 400 `INVALID_FIELD_PATH` (unchanged) | accepted (unchanged) |
+| NULL only | 400 `CONDITION_TYPE_MISMATCH` | accepted |
 
 ### 4.2 Operators per type family
 
@@ -128,37 +138,47 @@ field's declared types.
 |---|---|
 | EQUALS, NOT_EQUAL | every family |
 | GREATER_THAN, GREATER_OR_EQUAL, LESS_THAN, LESS_OR_EQUAL, BETWEEN, BETWEEN_INCLUSIVE | number, text, each date and time type |
-| CONTAINS, STARTS_WITH, ENDS_WITH, their NOT_ forms, LIKE, MATCHES_PATTERN, IEQUALS, INOT_EQUAL, ICONTAINS, ISTARTS_WITH, IENDS_WITH and their INOT_ forms | text only, with a string operand |
+| CONTAINS, STARTS_WITH, ENDS_WITH, their NOT_ forms, LIKE, MATCHES_PATTERN, IEQUALS, INOT_EQUAL, ICONTAINS, ISTARTS_WITH, IENDS_WITH and their INOT_ forms | text, with a string operand |
 | IS_NULL, NOT_NULL | every field, no operand |
 
-An operator applied to a field none of whose fitting types it applies to is
-400 `CONDITION_TYPE_MISMATCH` (for example GREATER_THAN on BOOLEAN or UUID,
-CONTAINS on a date or a number field, a pattern on a UUID).
+An operator that applies to none of the operand's types on the field is 400
+`CONDITION_TYPE_MISMATCH`: for example GREATER_THAN on BOOLEAN or on `id`,
+CONTAINS on a date or a number field.
 
 ### 4.3 Matching (what a leaf compares)
 
-A positive operator compares the operand only with stored values of a type the
-operand fits, each under its own type's comparison:
+A positive operator compares the operand only with stored values of the
+operand's type, each under its own type's comparison:
 
 - number with stored JSON numbers, by value, under each declared numeric
   type's admission (unchanged);
 - boolean with stored booleans;
-- text with stored strings whose type (§3) is STRING or CHARACTER, by bytes;
+- text, and text operators, with stored strings of type STRING, by bytes;
 - a date and time type with stored strings of exactly that type, by value
-  (ZONED_DATE_TIME by instant);
-- UUID with stored strings of type UUID or TIME_UUID, by value.
+  (ZONED_DATE_TIME by instant), at the precision of §4.7;
+- UUID with stored UUIDs, by value.
 
 On `[INTEGER, STRING]`, `EQUALS 42` sees only stored numbers and `EQUALS "42"`
 only stored text. On `[ZONED_DATE_TIME, STRING]`, `CONTAINS "x"` sees only
-stored strings that are not date-times, and
-`EQUALS "2024-01-01T00:00:00Z"` compares stored date-times by instant and
-stored text by bytes (a stored text equal to that operand is a date-time, so
-only instants can match).
+stored strings that are not date-times; `EQUALS "2024-01-01T00:00:00Z"`
+compares stored date-times by instant; `GREATER_THAN "b"` compares stored
+text by bytes and never sees a date-time.
 
-Negative operators (NOT_EQUAL, the NOT_ and INOT_ forms) are the negation of
-their positive operator for every present value, including present values of
-another type; a null or absent value matches no binary operator, positive or
-negative. This is the kernel's current polarity rule, kept and stated.
+A **negative operator** (NOT_EQUAL, the NOT_ forms, the INOT_ forms) is true
+for a present value exactly when its positive operator is false, including a
+present value of another type; a null or absent value matches no binary
+operator, positive or negative. So `NOT_CONTAINS "2024"` on
+`[ZONED_DATE_TIME, STRING]` returns every stored date-time, including one
+whose text contains `2024`, because a date-time is not text. This is the
+kernel's polarity today; the help states it with that example. The branch that
+answers false for both EQUALS and NOT_EQUAL on an unreadable stored number
+(`eval_leaf.go:463-471`) is unreachable, since admission parses stored numbers
+with the same function, and is deleted.
+
+`NOT_EQUAL x` and `NOT(EQUALS x)` differ, unchanged, and the help says how:
+on a null or absent value (false and true), on an array path where some
+element differs and another equals (true and false), and on an empty array
+(false and true).
 
 ### 4.4 Built-in fields
 
@@ -171,78 +191,118 @@ negative. This is the kernel's current polarity rule, kept and stated.
 They follow §4.1–§4.3. So `state EQUALS 5`, `id STARTS_WITH "ab"` and
 `creationDate LESS_THAN "2024"` are 400.
 
+An empty built-in value is absent, not an empty string: `transactionId` of a
+write outside a transaction, and an empty `transitionForLatestSave` or
+`state`. `transactionId IS_NULL` selects writes outside a transaction. The
+SQL backends render the same (`''` in the metadata columns reads as absent).
+
 ### 4.5 Where it applies
 
 The kernel decides admission and matching (`spi.Prepare` with the operand's
 JSON kind; `ExpandLeaf` takes a typed operand; `OperandString` leaves the
-evaluation path). cyoda-go's validator (`ValidateConditionValueTypes`) and the
-criterion evaluator (`internal/match`) call the kernel's admission instead of
-their own stringifying oracle, so every surface refuses the same leaves with
-the same detail:
+evaluation path and is used only for text-operator fragments and patterns).
+cyoda-go's validator (`ValidateConditionValueTypes`), its lifecycle branch,
+and the criterion evaluator (`internal/match`) call the kernel's admission
+instead of their own stringifying oracle, so every surface refuses the same
+leaves with the same detail:
 
 - HTTP search sync and async (`search/service.go`), gRPC direct and snapshot
   search (`internal/grpc/search.go`), conditional delete
   (`entity/service.go`), the grouped-statistics condition;
 - workflow criteria when they run (selection, manual, automated cascade,
-  scheduled, the transitions query), refused as 400 `WORKFLOW_FAILED` with the
-  mismatch in its detail.
-
-An async search is checked at submit; the schema only widens after locking,
-so a leaf admitted at submit stays admitted when the job runs.
+  scheduled, the transitions query, and the local units of a function
+  criterion), refused as 400 `WORKFLOW_FAILED` with the mismatch in its
+  detail.
 
 gRPC decodes the condition with numbers preserved (`json.Number`), so an
 integer above 2^53 and the spelling `42.0` reach the kernel unchanged.
+
+**Pushdown.** `LeafView` carries the leaf's operand type and the field's
+declared string-kind types. A text leaf, or a leaf typed STRING, on a field
+that also declares a date or time type is at most `LeafSuperset` unless the
+backend renders the classification in SQL; the Go re-check then drops stored
+strings of another type. The `LeafView` sentence "A String condition or range
+applies to all stored text, also text that reads as a date" is replaced by
+this rule.
+
+### 4.6 Schema freshness
+
+Typed matching reads the field's declared types, so the schema a node uses
+must not be older than the data it reads. A node's cached schema can lag a
+widening made on another node by a lost broadcast, up to the cache lease
+(`modelcache/cache.go`).
+
+- **Admission:** a leaf refused for a type mismatch refreshes the schema once,
+  as a missing path does today, and is decided on the fresh schema.
+- **Evaluation:** a stored value with no type on the field (§3), or a JSON
+  kind the field does not declare, means the schema is stale. The evaluation
+  refreshes the schema once and runs again; if the value is still untyped, the
+  operation fails closed (500 with a ticket). Such a value is never keyed
+  `null`, never matched by a negative operator, never skipped.
+- **Async search:** the job runs on its node's current schema. A leaf that
+  the job's schema refuses after a refresh fails the job with
+  `CONDITION_TYPE_MISMATCH` as its reason, never an empty result.
+
+### 4.7 Time precision
+
+**Open, for Paul** — see the decision in the session.
 
 ## 5. Grouped statistics
 
 ### 5.1 Group keys
 
-A group key is the stored value under its type's meaning, returned in one
-canonical form:
+A group key is the stored value under its type's meaning (§3, on the
+group-by path's declared types), returned in one canonical form:
 
-| Stored value (by its type, §3) | Groups by | Key returned |
+| Stored value | Groups by | Key returned |
 |---|---|---|
-| number | numeric value (`5`, `5.0`, `5e0`, `-0` and `0` are one group each) | a JSON number in one canonical spelling of that value |
+| number | numeric value: `5`, `5.0` and `5e0` are one group; `-0` and `0` are one group | a JSON number in the one canonical spelling of that value |
 | boolean | value | `true` / `false` |
-| STRING, CHARACTER | exact text | the string |
-| ZONED_DATE_TIME | instant | ISO-8601 in UTC with `Z`, fractional seconds only as needed |
-| other date and time types | value of that type | the type's ISO-8601 form, fractional seconds only as needed |
-| UUID, TIME_UUID | value | lowercase 8-4-4-4-12 |
-| null, object, array, absent; a string with no type (§3) | — | `null` |
-| `state` | text | the state name; empty state is `null` |
+| STRING | exact text | the string |
+| ZONED_DATE_TIME | instant, at the precision of §4.7 | ISO-8601 in UTC with `Z`, seconds always present, fractional seconds only as needed |
+| other date and time types | value of that type, at the precision of §4.7 | the type's ISO-8601 form, seconds always present where the type has them, fractional seconds only as needed |
+| UUID (`id`, `transactionId`) | value | lowercase 8-4-4-4-12 |
+| null, absent, or an empty built-in value | — | `null` |
+| object or array, on a path that also declares a scalar | — | `null` (unchanged) |
+| `state` | text | the state name |
 
-So `5` and `"5"` are two groups, `{"value": 5}` and `{"value": "5"}`; and a
-client that searches `EQUALS <key>` on the group-by path finds exactly the
-entities its group counted (for `null`, IS_NULL finds them).
+Round trip: for every key except `null`, `EQUALS <key>` on the group-by path
+finds exactly the entities its group counted. For `null`, IS_NULL finds the
+null, absent and empty-built-in members, not the objects and arrays.
 
 ### 5.2 Order
 
 Groups are ordered by count descending, then by key element by element:
 `null`, then `false`, `true`, then numbers by value, then string-kind keys by
-the bytes of the canonical key.
+the bytes of the canonical key. Within one field a string-kind key belongs to
+one type, so this orders dates of one type chronologically. This is the
+grouped-statistics order; search `orderBy` keeps its own order.
 
 ### 5.3 Aggregations and group-by paths
 
-- An aggregation `field` must declare a numeric type; otherwise 400
-  `INVALID_AGGREGATION_FIELD`. A field that also declares other types
-  aggregates its stored numbers only (unchanged).
-- A `groupBy` path must declare a scalar type; a path declared only as an
-  object or array is 400 `INVALID_GROUP_BY_PATH`. A path that also declares a
-  scalar keys its objects and arrays as `null` (unchanged).
-- The OpenAPI default alias text is corrected to what the server answers,
-  `<op>_<field>` without `$.` (`sum_amount`).
+| Path | `groupBy` | aggregation `field` |
+|---|---|---|
+| not in the schema | 400 `INVALID_FIELD_PATH` (unchanged) | 400 `INVALID_FIELD_PATH` (unchanged) |
+| object or array only, or NULL only | 400 `INVALID_GROUP_BY_PATH` | 400 `INVALID_AGGREGATION_FIELD` |
+| declares no numeric type | accepted | 400 `INVALID_AGGREGATION_FIELD` |
+| declares a numeric type and others | accepted | accepted; aggregates its stored numbers only (unchanged) |
+
+The OpenAPI default alias text is corrected to what the server answers,
+`<op>_<field>` without `$.` (`sum_amount`). The OpenAPI `GroupKeyEntry.value`
+says a number key is exact and that a client must decode it without float
+rounding to search with it.
 
 ### 5.4 Backends
 
 The tally (`spi.GroupKeyValue`, the accumulator key encoding, the sort) is the
-definition. A native `GROUP BY` produces the same groups and keys or declines
-to the tally (`ErrAggregationNotPushdownable`), never approximates. Numbers
-must be grouped by exact value: a backend that cannot prove two stored numbers
-equal or different exactly (for example SQLite's REAL beyond 15 significant
-digits) declines. A backend that cannot classify a stored string's type in its
-query language (a group-by field with a date, time or UUID type, or with more
-than one string-kind type) declines. Which shapes each backend groups natively
-is the builder's call, measured.
+definition. It takes the group-by path's declared types. A native `GROUP BY`
+produces the same groups and keys or declines to the tally
+(`ErrAggregationNotPushdownable`), never approximates. Numbers are grouped by
+exact value: a backend that cannot prove two stored numbers equal or different
+exactly (for example SQLite's REAL beyond 15 significant digits) declines. A
+backend that cannot render a stored string's type in SQL (a group-by path with
+a date or time type) declines. Which shapes each backend groups natively is
+the builder's call, measured.
 
 ## 6. SPI surface
 
@@ -250,60 +310,77 @@ is the builder's call, measured.
   failures are a sentinel (`ErrOperandTypeMismatch`, matchable with
   `errors.Is`) carrying path, operator, operand kind and declared types; the
   type-mismatch text wrapped with `%v` today becomes this sentinel.
-- `OperandString` is used only where text is meant (text operators and
-  patterns), never to compare.
+- A stored value with no type is a distinct sentinel (`ErrStaleSchema`) that
+  the caller answers by §4.6.
+- `LeafView` carries the operand type and the field's declared string-kind
+  types; its contract sentence on text is rewritten (§4.5).
+- `OperandString` is used only for text-operator fragments and patterns.
 - `FilterCoercion` / `Filter.Coercion` (read by no one) is deleted.
-- `GroupKeyValue` returns a typed key (`json.Number`, `bool`, `string`, `nil`)
-  under §5.1; `GroupKeyEntry.Value` is documented accordingly; a helper for
-  the key order and the canonical number spelling is exported for in-process
-  backends.
+- `GroupKeyValue` takes the declared types and returns a typed key
+  (`json.Number`, `bool`, `string`, `nil`) under §5.1; `GroupKeyEntry.Value`
+  is documented accordingly; the key order and the canonical number and date
+  spellings are exported for in-process backends.
+- The meta bridge reports an empty built-in value as absent (§4.4).
 - The conformance corpus: cases that encode a conversion between types
   (QuotedNumberEquals, QuotedNumberOrders, QuotedBoolean,
   QuotedNumberOnMixedField, CoarseTemporalMeta, BooleanOperandOfStringOp,
   NumberOperandOnTextField, DateOperandOnYearField, DateOperandOnMixedField,
   StringOpOnDateField) are rewritten to the typed rule: refused shapes leave
   the Search corpus and become admission cases (`Prepare` refuses them);
-  mixed fields are tested with each operand kind against each stored kind.
-  The generators produce only admissible operands. The SPI change is
-  breaking and is announced on cyoda/cyoda-go-cassandra#126.
+  mixed fields are tested with each operand type against each stored type,
+  under operators a backend may push exactly. The generators produce only
+  admissible operands. The SPI change is breaking and is announced on
+  cyoda/cyoda-go-cassandra#126.
 
 ## 7. Errors and coverage
 
 ### 7.1 Error table
 
-| Surface | Condition shape | Status / code |
+| Surface | Shape | Status / code |
 |---|---|---|
-| `POST /search/direct/{name}/{version}` | operand does not fit; operator does not apply; field without scalar type | 400 `CONDITION_TYPE_MISMATCH` |
-| same | path not in the schema | 400 `INVALID_FIELD_PATH` (unchanged) |
+| `POST /search/direct/{name}/{version}` | operand has no type on the field; operator does not apply; NULL-only field with an operand | 400 `CONDITION_TYPE_MISMATCH` |
+| same | path not in the schema; container path with an operand | 400 `INVALID_FIELD_PATH` (unchanged) |
 | `POST /search/async/{name}/{version}` | as direct, at submit | 400 `CONDITION_TYPE_MISMATCH` / `INVALID_FIELD_PATH` |
-| gRPC direct and snapshot search | as direct | error envelope, `Success=false`, `Error.Code=CONDITION_TYPE_MISMATCH` |
+| async job | leaf refused by the job's schema after refresh | job fails, reason `CONDITION_TYPE_MISMATCH` |
+| gRPC direct search, gRPC snapshot search | as direct | envelope `Success=false`, `Error.Code=CONDITION_TYPE_MISMATCH` |
 | `DELETE /entity/{name}/{version}` with a condition | as direct | 400 `CONDITION_TYPE_MISMATCH` |
 | `POST /entity/stats/{name}/{version}/query` | condition as direct | 400 `CONDITION_TYPE_MISMATCH` |
+| same | groupBy container-only or NULL-only | 400 `INVALID_GROUP_BY_PATH` |
 | same | aggregation field without numeric type | 400 `INVALID_AGGREGATION_FIELD` |
-| same | groupBy path only object or array | 400 `INVALID_GROUP_BY_PATH` |
-| transitions (entity create, update, manual transition, transitions query; automated and scheduled runs) | criterion mismatch | 400 `WORKFLOW_FAILED` (scheduled: the task fails with its existing failure reason) |
+| entity create, entity update, manual transition, transitions query (HTTP) | criterion mismatch | 400 `WORKFLOW_FAILED` |
+| gRPC entity create, gRPC transition | criterion mismatch | envelope `Error.Code=WORKFLOW_FAILED` |
+| automated cascade, scheduled run | criterion mismatch | the cascade fails the write (400 `WORKFLOW_FAILED`); the scheduled task fails with its existing failure reason |
+| any surface | stored value still untyped after refresh | 500 with ticket |
 
 ### 7.2 Coverage matrix
 
 | Scenario | Unit (SPI + cyoda-go) | e2e HTTP | gRPC | Parity |
 |---|---|---|---|---|
-| number / string / boolean operand on each type family: admitted or refused | kernel admission table, every operator × declared type × operand kind | one test per surface for a refused leaf (search sync, async, delete, stats condition, criterion) | one refused leaf | — |
-| strict dates: coarse, finer, offset-less on zoned, valid | kernel table | search refused + accepted | — | accepted leaf returns the same rows on every backend |
-| operators not applying (ordering on BOOLEAN/UUID, text ops on non-text) | kernel table | one per family | — | — |
-| mixed field `[INTEGER, STRING]`, `[ZONED_DATE_TIME, STRING]`: each operand kind sees only its stored kind | kernel + corpus | — | — | scenario |
-| negative operators over other-kind values | kernel + corpus | — | — | scenario |
-| built-in fields typed | kernel table | `state EQUALS 5`, `id STARTS_WITH`, `creationDate < "2024"` refused | — | — |
+| operand of each kind on each type family: admitted or refused | kernel admission table, every operator × declared type × operand kind | one refused leaf per surface: search sync, async, delete, stats condition | one refused leaf on direct and one on snapshot | — |
+| criterion mismatch | match tests | create, update, manual transition, transitions query, automated cascade | create, transition | — |
+| scheduled run with a mismatched criterion | engine test: the task fails with its reason | — | — | — |
+| strict dates: coarse, finer, offset on LOCAL_DATE_TIME, offset-less on zoned, valid | kernel table | search refused + accepted | — | accepted leaf returns the same rows on every backend |
+| operators not applying (ordering on BOOLEAN or `id`, text operators on non-text) | kernel table | one per family | — | — |
+| NULL-only and container paths | validator tests | one per row of §4.1's path table | — | — |
+| mixed `[INTEGER, STRING]`, `[ZONED_DATE_TIME, STRING]`, `[LOCAL_DATE, STRING]`: each operand type sees only its stored type, including text ops and ordering over date-shaped text | kernel + corpus | — | — | scenario, with an exact-pushable operator |
+| negative operators over other-type values; `NOT_CONTAINS` over date-times | kernel + corpus | — | — | scenario |
+| built-in fields typed; empty `transactionId` IS_NULL | kernel table | `state EQUALS 5`, `id STARTS_WITH`, `creationDate < "2024"` refused; `transactionId IS_NULL` | — | scenario on every backend |
 | gRPC keeps number spelling and >2^53 integers | — | — | test | — |
-| group keys typed, numbers by value, dates by instant, UUID canonical, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
-| aggregation on non-numeric field, groupBy object-only | validation unit tests | one test each | — | — |
+| stale schema: admission refresh; untyped stored value refreshes then fails closed | modelcache + service tests | — | — | — |
+| async job refused at run time | service test | — | — | — |
+| group keys typed, numbers by value, dates by instant, round trip, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
+| aggregation and groupBy path rows of §5.3 | validation unit tests | one test per row | — | — |
 
 ## 8. Documents to change
 
-- Help: `predicates.md` (operand typing), `search.md` (type-directed
-  comparison, coarse meta dates), `crud.md` (group keys, order, aggregation
-  fields), `errors/CONDITION_TYPE_MISMATCH.md`, `errors/INVALID_AGGREGATION_FIELD.md`,
-  `errors/INVALID_GROUP_BY_PATH.md`, `errors/INVALID_CONDITION.md` (fields with
-  no declared type), `workflows.md` if it restates search rules.
+- Help: `predicates.md` (operand typing, negative-operator polarity with the
+  `NOT_CONTAINS` example, `NOT_EQUAL` against `NOT`), `search.md` (type-directed
+  comparison, built-in fields, time precision), `crud.md` (group keys, order,
+  aggregation fields), `workflows.md` (a criterion that cannot be admitted
+  fails the transition), `errors/CONDITION_TYPE_MISMATCH.md`,
+  `errors/INVALID_AGGREGATION_FIELD.md`, `errors/INVALID_GROUP_BY_PATH.md`,
+  `errors/INVALID_FIELD_PATH.md` (grouped statistics does check paths against
+  the schema), `errors/INVALID_CONDITION.md` (fields with no declared type).
 - `internal/common/error_codes.go` comments.
 - `docs/cloud-parity/operator-semantics.md`, `grouped-statistics.md`,
   `README.md` rows; a Cloud ticket ([CaaS], component CaaS) for operand typing
@@ -317,11 +394,10 @@ is the builder's call, measured.
 ## 9. Left to the builder
 
 - The canonical number spelling (one exact spelling per value, a valid JSON
-  number; for example plain digits for exponents within a small range, else
-  `d.ddd…e±n`).
-- The sentinel's name and fields, and the detail wording.
-- Which group-by shapes each SQL backend computes natively (§5.4), measured on
-  the benchmark profile.
+  number).
+- The sentinels' names and fields, and the detail wording.
+- Which group-by shapes and which mixed-field leaves each SQL backend
+  computes exactly (§4.5, §5.4), measured on the benchmark profile.
 - The order in which the work lands inside this branch; the kernel change and
   its conformance cases come first.
 
@@ -336,11 +412,16 @@ Paul decided:
 - The fix is a bug fix.
 
 Calls made by the designer, open to correction:
-- §3: how a stored string is typed on a field with several string-kind types,
-  and the precedence order.
-- §3: a UUID operand may be written in either case.
+- §3: an operand string has a type by the same rule as a stored string (the
+  ingestion rule), so a date-shaped operand on `[LOCAL_DATE, STRING]` is a
+  date, never also text.
+- §4.1: text operators take any string on a field that declares STRING.
+- §4.1, §5.3: error codes for absent, container-only and NULL-only paths.
 - §4.3: negative operators keep the kernel's polarity over values of another
   type.
-- §4.4: `id` and `transactionId` are typed as UUIDs.
+- §4.4: `id` and `transactionId` are UUIDs; an empty built-in value is
+  absent.
+- §4.6: refresh once on a type mismatch or an untyped stored value, then fail
+  closed.
+- §5.1: objects and arrays keep the `null` key.
 - §5.2: the order across key kinds.
-- §5.3: aggregation and group-by path checks against declared types.
