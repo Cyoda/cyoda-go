@@ -57,6 +57,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   conformance run. Migration: split the filter with the new `PlanPushdown`
   and render its `LeafView`s.
 
+- **SPI.** `NumericFloat` is removed. Migration: read a stored JSON number
+  with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
+  or convert the value with a type switch.
+
 ### Added
 
 - **The change history records the transition each version's request named.**
@@ -152,7 +156,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   under an ordering operator on a text field, a date operand on a field that
   is both date and text, and a string operator on a date field. Each now
   returns what the memory backend returns.
-- **SQLite grouped statistics key and aggregate as the other backends do.**
+- **SQLite grouped statistics key buckets and select the values they
+  aggregate as the other backends do.**
   Outside a transaction, a boolean was keyed `"1"` or `"0"` instead of
   `"true"` or `"false"` and aggregated as `1` or `0`, the number `5` and the
   string `"5"` were two buckets, text that does not read as a number was

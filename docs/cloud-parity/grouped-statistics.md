@@ -7,7 +7,10 @@ cyoda-go defines the contract; Cloud mirrors it.
 `POST /api/entity/stats/{entityName}/{modelVersion}/query` answers one way on
 every backend and every execution path: a native `GROUP BY`, the streamed
 tally, inside a transaction and at a point in time. The one difference allowed
-is rounding: `avg` and `stdev` may differ in their last digits between paths.
+is rounding. `sum`, `avg` and `stdev` are float64 results whose rounding
+depends on the path that computes them (native SQL or the streamed tally) and
+on the order the rows are read in. Where values cancel, the difference can
+exceed the last digit: `1e16`, `1` and `-1e16` can sum to `1` or to `0`.
 
 **Bucket keys.** A `groupBy` path's key is the JSON text of the scalar it
 resolves to:
@@ -25,9 +28,9 @@ So the number `5` and the string `"5"` share the bucket `"5"`.
 aggregates JSON numbers only. Text (numeric-looking text such as `"7"`
 included), booleans, objects, arrays, `null` and absent values are skipped,
 not read as zero; so is a number beyond the float64 range. A number is read as
-the nearest float64, so one closer to zero than the smallest float64 (`1e-400`)
-is aggregated as `0`, and a subnormal (`1e-320`) as itself. `min` and `max` are
-numeric; they never compare text. An aggregate over no numbers is `null`, and
+the nearest float64, so one nearer to `0` than to the smallest float64
+(`1e-400`) is aggregated as `0`, and a subnormal (`1e-320`) as itself. `min`
+and `max` are numeric; they never compare text. An aggregate over no numbers is `null`, and
 `stdev` (the sample standard deviation) over fewer than two numbers is `null`.
 
 **Results.** An aggregate is answered whenever its true result is a finite
@@ -49,6 +52,10 @@ the numbers are read in.
 3. An aggregate whose true result is a finite number is answered; one whose
    result is beyond float64 fails the request with a `5xx` and a ticket.
 4. The answer does not depend on the path that computes it, apart from the
-   last digits of `avg` and `stdev`.
-5. A stored number is read as the nearest float64: below the smallest one it
-   is aggregated as `0`, and a zero result is answered as `0`, never `-0`.
+   rounding of `sum`, `avg` and `stdev`. These are float64 results whose
+   rounding depends on the path (native SQL or the streamed tally) and on the
+   order the rows are read in; where values cancel, the difference can exceed
+   the last digit (`1e16`, `1` and `-1e16` sum to `1` or to `0`).
+5. A stored number is read as the nearest float64: one nearer to `0` than to
+   the smallest float64 is aggregated as `0`, and a zero result is answered
+   as `0`, never `-0`.
