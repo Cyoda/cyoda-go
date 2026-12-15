@@ -28,12 +28,11 @@ import (
 //   - D14: the read lock is held only for the snapshot build (one append per
 //     matching entity). Filter evaluation and bucket tally happen lock-free.
 //
-//   - D18: encodeGroupKey produces the spec-mandated collision-free encoding
-//     (sentinel byte 0x00=null / 0x01=string + 8-byte big-endian length +
-//     raw bytes). This MUST stay bit-for-bit identical with
-//     internal/domain/entity/grouped_stats_accumulator.go::buildGroupKey —
-//     the two encoders feed independent code paths but represent the same
-//     contract.
+//   - D18: encodeGroupKey produces a collision-free encoding of a group-key
+//     tuple (sentinel byte 0x00=null / 0x01=string + 8-byte big-endian
+//     length + raw bytes). It only keys this function's own bucket map and
+//     never leaves it; a bucket's response key is its spi.GroupKeyEntry
+//     values.
 //
 //   - D4: a group-key value is spi.GroupKeyValue's and an aggregate's sample
 //     spi.AggregateSample's, the rules the engine's tally applies too.
@@ -532,11 +531,10 @@ func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]any, []spi.GroupKeyEnt
 	return values, keys
 }
 
-// encodeGroupKey produces the collision-free encoding of a group-key
-// tuple as a Go string. MUST stay bit-for-bit identical to
-// internal/domain/entity/grouped_stats_accumulator.go::buildGroupKey
-// (spec D18): sentinel byte 0x00=null / 0x01=string + 8-byte big-endian
-// length prefix + raw bytes.
+// encodeGroupKey produces a collision-free encoding of a group-key tuple as
+// a Go string, the key of GroupedAggregate's bucket map: sentinel byte
+// 0x00=null / 0x01=string + 8-byte big-endian length prefix + raw bytes. It
+// never leaves the map, so no other encoder has to agree with it.
 func encodeGroupKey(values []any) string {
 	var size int
 	for _, v := range values {
