@@ -163,6 +163,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `0`, and PostgreSQL failed the average of `1e200` and `2e200`. An aggregate
   that is not a finite number was answered `200` with an empty body; a result
   beyond the double range now fails with `500` and a ticket.
+- **On PostgreSQL a position over a value that is no array is absent.**
+  For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
+  `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
 
 ## [0.9.1] — 2026-11-25
 
