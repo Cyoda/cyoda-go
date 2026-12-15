@@ -29,12 +29,12 @@ func rangeOn(path string, op spi.FilterOp, lo, hi any, declared ...spi.DataType)
 // metaOn is a leaf on a metadata field, declared as [spi.ConditionToFilter]
 // declares it.
 func metaOn(field string, op spi.FilterOp, operand any) spi.Filter {
-	f := spi.Filter{Op: op, Source: spi.SourceMeta, Path: field, Value: operand, Declared: []spi.DataType{spi.String}}
+	f := spi.Filter{Op: op, Source: spi.SourceMeta, Path: field, Value: operand}
 	if pair, ok := operand.([]any); ok {
 		f.Value, f.Values = nil, pair
 	}
-	if spi.IsTemporalMetaField(field) {
-		f.Coercion, f.Declared = spi.CoerceTemporal, []spi.DataType{spi.ZonedDateTime}
+	if mf, ok := spi.ResolveMetaField(field); ok {
+		f.Declared = []spi.DataType{mf.Type}
 	}
 	return f
 }
@@ -62,9 +62,9 @@ func TestLeafSQL(t *testing.T) {
 	)
 	num := func(s string) json.Number { return json.Number(s) }
 	inf := math.Inf(1)
-	// 2024-01-01T00:00:00Z and 2025-01-01T00:00:00Z in microseconds; one
-	// millisecond is 1000 of them.
+	// 2024-01-01T00:00:00Z and 2025-01-01T00:00:00Z in microseconds.
 	const y2024, y2025 = int64(1704067200000000), int64(1735689600000000)
+	const uuidUpper, uuidText = "550E8400-E29B-41D4-A716-446655440000", "550e8400-e29b-41d4-a716-446655440000"
 	// 100,001 digits behind an exponent of -100,000, for a value next to 1.
 	nextToOne := "1." + strings.Repeat("0", 99_999) + "1"
 	// As many digits and a larger exponent, for a value next to 0.00001.
@@ -88,9 +88,8 @@ func TestLeafSQL(t *testing.T) {
 		{"number <=", compareOn("f", spi.FilterLte, num("25"), spi.Double), spi.LeafSuperset, atMost, []any{stepsFrom(25, 2)}},
 		{"number =", compareOn("f", spi.FilterEq, num("3.14"), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(3.14, -2), stepsFrom(3.14, 2)}},
 		{"number = with a Go float operand", compareOn("f", spi.FilterEq, float64(25), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(25, -2), stepsFrom(25, 2)}},
-		{"quoted number on a number field", compareOn("f", spi.FilterEq, "42.0", spi.Integer), spi.LeafSuperset, within, []any{stepsFrom(42, -2), stepsFrom(42, 2)}},
 		{"number BETWEEN", rangeOn("f", spi.FilterBetween, num("10"), num("20.5"), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(10, -2), stepsFrom(20.5, 2)}},
-		{"number BETWEEN_INCLUSIVE", rangeOn("f", spi.FilterBetweenInclusive, num("10"), "20.5", spi.Double), spi.LeafSuperset, within, []any{stepsFrom(10, -2), stepsFrom(20.5, 2)}},
+		{"number BETWEEN_INCLUSIVE", rangeOn("f", spi.FilterBetweenInclusive, num("10"), num("20.5"), spi.Double), spi.LeafSuperset, within, []any{stepsFrom(10, -2), stepsFrom(20.5, 2)}},
 		{"fraction on a whole-number field is folded", compareOn("f", spi.FilterGt, num("12.5"), spi.Integer), spi.LeafSuperset, atLeast, []any{stepsFrom(12, -2)}},
 		{"operand above the type's range is a presence test", compareOn("f", spi.FilterLt, num("1e400"), spi.Integer), spi.LeafSuperset, "{T} IN ('integer','real')", nil},
 		{"operand no DOUBLE can equal", compareOn("f", spi.FilterEq, num("0.12345678901234567"), spi.Double), spi.LeafExact, "0", nil},
@@ -110,64 +109,78 @@ func TestLeafSQL(t *testing.T) {
 		{"text <=", compareOn("f", spi.FilterLte, "b", spi.String), spi.LeafExact, "{T} = 'text' AND {J} <= ?", []any{"b"}},
 		{"text BETWEEN", rangeOn("f", spi.FilterBetween, "a", "c", spi.String), spi.LeafExact, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"a", "c"}},
 		{"text BETWEEN_INCLUSIVE", rangeOn("f", spi.FilterBetweenInclusive, "a", "c", spi.String), spi.LeafExact, "{T} = 'text' AND {J} >= ? AND {J} <= ?", []any{"a", "c"}},
-		{"number on a text field is its text", compareOn("f", spi.FilterEq, num("30"), spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"30"}},
-		{"character =", compareOn("f", spi.FilterEq, "п", spi.Character), spi.LeafExact, "{T} = 'text' AND {J} = ? AND length({J}) = 1", []any{"п"}},
-		{"character <", compareOn("f", spi.FilterLt, "п", spi.Character), spi.LeafExact, "{T} = 'text' AND {J} < ? AND length({J}) = 1", []any{"п"}},
-		{"plain text on a date-or-text field", compareOn("f", spi.FilterLt, "abc", spi.ZonedDateTime, spi.String), spi.LeafExact, "{T} = 'text' AND {J} < ?", []any{"abc"}},
+		{"plain text = on a date-or-text field", compareOn("f", spi.FilterEq, "abc", spi.ZonedDateTime, spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"abc"}},
+		{"a date of no declared type = on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01", spi.ZonedDateTime, spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"2024-01"}},
+		{"plain text < on a date-or-text field", compareOn("f", spi.FilterLt, "abc", spi.ZonedDateTime, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} < ?", []any{"abc"}},
+		{"plain text BETWEEN on a date-or-text field", rangeOn("f", spi.FilterBetween, "a", "c", spi.LocalDate, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"a", "c"}},
 
 		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
 		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{T} = 'false'", nil},
-		{"quoted boolean", compareOn("f", spi.FilterEq, "true", spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
-		{"a boolean has no order", compareOn("f", spi.FilterGt, true, spi.Boolean), spi.LeafExact, "0", nil},
 
 		{"CONTAINS", compareOn("f", spi.FilterContains, "a%b", spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"a%b"}},
 		{"STARTS_WITH", compareOn("f", spi.FilterStartsWith, "Al", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"Al", "Al"}},
 		{"ENDS_WITH", compareOn("f", spi.FilterEndsWith, ".com", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, -length(?)) = ?", []any{".com", ".com"}},
-		{"CONTAINS a boolean is its text", compareOn("f", spi.FilterContains, true, spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"true"}},
-		{"CONTAINS a number is its text", compareOn("f", spi.FilterContains, num("4.20"), spi.Integer), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"4.20"}},
-		{"STARTS_WITH on a date", compareOn("f", spi.FilterStartsWith, "2024-", spi.LocalDate), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"2024-", "2024-"}},
+		{"STARTS_WITH on a date-or-text field", compareOn("f", spi.FilterStartsWith, "2024-", spi.LocalDate, spi.String), spi.LeafSuperset, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"2024-", "2024-"}},
 		{"CONTAINS nothing", compareOn("f", spi.FilterContains, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
 		{"STARTS_WITH nothing", compareOn("f", spi.FilterStartsWith, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
 		{"ENDS_WITH nothing", compareOn("f", spi.FilterEndsWith, "", spi.String), spi.LeafExact, "{T} = 'text'", nil},
 
-		{"number and text", compareOn("f", spi.FilterEq, "42", spi.Integer, spi.String), spi.LeafSuperset,
-			"(" + within + ") OR ({T} = 'text' AND {J} = ?)", []any{stepsFrom(42, -2), stepsFrom(42, 2), "42"}},
-		{"BETWEEN on number and text", rangeOn("f", spi.FilterBetween, "10", "30", spi.Integer, spi.String), spi.LeafSuperset,
-			"(" + within + ") OR ({T} = 'text' AND {J} > ? AND {J} < ?)", []any{stepsFrom(10, -2), stepsFrom(30, 2), "10", "30"}},
+		{"number on a number-or-text field", compareOn("f", spi.FilterEq, num("42"), spi.Integer, spi.String), spi.LeafSuperset, within, []any{stepsFrom(42, -2), stepsFrom(42, 2)}},
+		{"text on a number-or-text field", compareOn("f", spi.FilterEq, "42", spi.Integer, spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"42"}},
+		{"text BETWEEN on a number-or-text field", rangeOn("f", spi.FilterBetween, "10", "30", spi.Integer, spi.String), spi.LeafExact, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"10", "30"}},
 
 		{"nested path", compareOn("a.b", spi.FilterEq, "x", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"x"}},
 		{"digit key", compareOn("obj.0", spi.FilterNotNull, nil), spi.LeafExact, "{J} IS NOT NULL", nil},
 		{"positional path", compareOn("tags[0]", spi.FilterEq, "x", spi.String), spi.LeafExact, "{T} = 'text' AND {J} = ?", []any{"x"}},
 		{"positional path, number", compareOn("items[2].n", spi.FilterGt, num("1"), spi.Long), spi.LeafSuperset, atLeast, []any{stepsFrom(1, -2)}},
 
-		{"UUID", compareOn("f", spi.FilterEq, "550e8400-e29b-41d4-a716-446655440000", spi.UUIDType), spi.LeafResidual, "", nil},
-		{"time-based UUID", compareOn("f", spi.FilterEq, "c232ab00-9414-11ec-b3c8-9f6bdeced846", spi.TimeUUIDType), spi.LeafResidual, "", nil},
+		{"UUID", compareOn("f", spi.FilterEq, uuidText, spi.UUIDType), spi.LeafResidual, "", nil},
 		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafResidual, "", nil},
-		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01", spi.ZonedDateTime, spi.String), spi.LeafResidual, "", nil},
+		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01-01T00:00:00Z", spi.ZonedDateTime, spi.String), spi.LeafResidual, "", nil},
 		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafResidual, "", nil},
 
-		{"id", metaOn("id", spi.FilterEq, "x"), spi.LeafExact, "entity_id = ?", []any{"x"}},
+		// A UUID column holds the canonical spelling, whatever the operand's.
+		{"id", metaOn("id", spi.FilterEq, uuidUpper), spi.LeafExact, "entity_id = ?", []any{uuidText}},
+		{"transactionId", metaOn("transactionId", spi.FilterEq, uuidUpper), spi.LeafExact, "transaction_id = ?", []any{uuidText}},
 		{"state", metaOn("state", spi.FilterEq, "ACTIVE"), spi.LeafExact, "state = ?", []any{"ACTIVE"}},
-		{"transitionForLatestSave", metaOn("transitionForLatestSave", spi.FilterLte, "x"), spi.LeafExact, "transition <= ?", []any{"x"}},
-		{"transactionId", metaOn("transactionId", spi.FilterGt, "tx-1"), spi.LeafExact, "transaction_id > ?", []any{"tx-1"}},
-		{"state IS_NULL", metaOn("state", spi.FilterIsNull, nil), spi.LeafExact, "state IS NULL", nil},
 		{"state BETWEEN", metaOn("state", spi.FilterBetween, []any{"a", "c"}), spi.LeafExact, "state > ? AND state < ?", []any{"a", "c"}},
 		{"state CONTAINS", metaOn("state", spi.FilterContains, "vail"), spi.LeafExact, "instr(state, ?) > 0", []any{"vail"}},
 		{"state STARTS_WITH", metaOn("state", spi.FilterStartsWith, "av"), spi.LeafExact, "substr(state, 1, length(?)) = ?", []any{"av", "av"}},
 		{"state ENDS_WITH", metaOn("state", spi.FilterEndsWith, "le"), spi.LeafExact, "substr(state, -length(?)) = ?", []any{"le", "le"}},
-		{"state ENDS_WITH nothing", metaOn("state", spi.FilterEndsWith, ""), spi.LeafExact, "1", nil},
+
+		// An empty text column is an absent value: a comparison that the empty
+		// text satisfies leaves it out.
+		{"state IS_NULL", metaOn("state", spi.FilterIsNull, nil), spi.LeafExact, "state = ''", nil},
+		{"transactionId NOT_NULL", metaOn("transactionId", spi.FilterNotNull, nil), spi.LeafExact, "transaction_id <> ''", nil},
+		{"state = empty", metaOn("state", spi.FilterEq, ""), spi.LeafExact, "0", nil},
+		{"state > empty", metaOn("state", spi.FilterGt, ""), spi.LeafExact, "state > ?", []any{""}},
+		{"state >= empty", metaOn("state", spi.FilterGte, ""), spi.LeafExact, "state <> '' AND state >= ?", []any{""}},
+		{"state <", metaOn("state", spi.FilterLt, "b"), spi.LeafExact, "state <> '' AND state < ?", []any{"b"}},
+		{"transitionForLatestSave <=", metaOn("transitionForLatestSave", spi.FilterLte, "x"), spi.LeafExact, "transition <> '' AND transition <= ?", []any{"x"}},
+		{"state BETWEEN_INCLUSIVE", metaOn("state", spi.FilterBetweenInclusive, []any{"a", "c"}), spi.LeafExact, "state >= ? AND state <= ?", []any{"a", "c"}},
+		{"state BETWEEN_INCLUSIVE from empty", metaOn("state", spi.FilterBetweenInclusive, []any{"", "c"}), spi.LeafExact, "state <> '' AND state >= ? AND state <= ?", []any{"", "c"}},
+		{"state ENDS_WITH nothing", metaOn("state", spi.FilterEndsWith, ""), spi.LeafExact, "state <> ''", nil},
 
 		{"creationDate IS_NULL", metaOn("creationDate", spi.FilterIsNull, nil), spi.LeafExact, "created_at IS NULL", nil},
 		{"creationDate NOT_NULL", metaOn("creationDate", spi.FilterNotNull, nil), spi.LeafExact, "created_at IS NOT NULL", nil},
-		{"creationDate =", metaOn("creationDate", spi.FilterEq, "2024-01-01T00:00:00Z"), spi.LeafExact, "created_at >= ? AND created_at < ?", []any{y2024, y2024 + 1000}},
-		{"creationDate >", metaOn("creationDate", spi.FilterGt, "2024-01-01T01:00:00+01:00"), spi.LeafExact, "created_at >= ?", []any{y2024 + 1000}},
-		{"creationDate >=", metaOn("creationDate", spi.FilterGte, "2024-01-01T00:00:00.0009Z"), spi.LeafExact, "created_at >= ?", []any{y2024}},
-		{"creationDate < a day", metaOn("creationDate", spi.FilterLt, "2024-01-01"), spi.LeafExact, "created_at < ?", []any{y2024}},
-		{"lastUpdateTime <=", metaOn("lastUpdateTime", spi.FilterLte, "2024-01-01T00:00:00Z"), spi.LeafExact, "updated_at < ?", []any{y2024 + 1000}},
-		{"creationDate BETWEEN years", metaOn("creationDate", spi.FilterBetween, []any{"2024", "2025"}), spi.LeafExact,
-			"created_at >= ? AND created_at < ?", []any{y2024 + 1000, y2025}},
-		{"lastUpdateTime BETWEEN_INCLUSIVE", metaOn("lastUpdateTime", spi.FilterBetweenInclusive, []any{"2024", "2025"}), spi.LeafExact,
-			"updated_at >= ? AND updated_at < ?", []any{y2024, y2025 + 1000}},
+		{"creationDate =", metaOn("creationDate", spi.FilterEq, "2024-01-01T00:00:00.000001Z"), spi.LeafExact, "created_at = ?", []any{y2024 + 1}},
+		{"creationDate >", metaOn("creationDate", spi.FilterGt, "2024-01-01T01:00:00+01:00"), spi.LeafExact, "created_at > ?", []any{y2024}},
+		{"creationDate >=", metaOn("creationDate", spi.FilterGte, "2024-01-01T00:00:00.0009Z"), spi.LeafExact, "created_at >= ?", []any{y2024 + 900}},
+		{"creationDate <", metaOn("creationDate", spi.FilterLt, "2024-01-01T00:00:00Z"), spi.LeafExact, "created_at < ?", []any{y2024}},
+		{"lastUpdateTime <=", metaOn("lastUpdateTime", spi.FilterLte, "2024-01-01T00:00:00Z"), spi.LeafExact, "updated_at <= ?", []any{y2024}},
+		{"creationDate BETWEEN", metaOn("creationDate", spi.FilterBetween, []any{"2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"}), spi.LeafExact,
+			"created_at > ? AND created_at < ?", []any{y2024, y2025}},
+		{"lastUpdateTime BETWEEN_INCLUSIVE", metaOn("lastUpdateTime", spi.FilterBetweenInclusive, []any{"2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"}), spi.LeafExact,
+			"updated_at >= ? AND updated_at <= ?", []any{y2024, y2025}},
+
+		// An operand between two microseconds equals no stamp, and every
+		// stamp is on one side of it.
+		{"finer than the column, =", metaOn("creationDate", spi.FilterEq, "2024-01-01T00:00:00.0000005Z"), spi.LeafExact, "0", nil},
+		{"finer than the column, >", metaOn("creationDate", spi.FilterGt, "2024-01-01T00:00:00.0000005Z"), spi.LeafExact, "created_at > ?", []any{y2024}},
+		{"finer than the column, >=", metaOn("creationDate", spi.FilterGte, "2024-01-01T00:00:00.0000005Z"), spi.LeafExact, "created_at > ?", []any{y2024}},
+		{"finer than the column, <", metaOn("creationDate", spi.FilterLt, "2024-01-01T00:00:00.0000005Z"), spi.LeafExact, "created_at <= ?", []any{y2024}},
+		{"finer than the column, <=", metaOn("creationDate", spi.FilterLte, "2024-01-01T00:00:00.0000005Z"), spi.LeafExact, "created_at <= ?", []any{y2024}},
+		{"finer than the column, before 1970", metaOn("creationDate", spi.FilterGte, "1969-12-31T23:59:59.9999995Z"), spi.LeafExact, "created_at > ?", []any{int64(-1)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,10 +226,11 @@ func TestPlanFor_Groups(t *testing.T) {
 		return spi.Filter{Op: op, Children: children}
 	}
 	state := metaOn("state", spi.FilterEq, "S")
-	id := metaOn("id", spi.FilterEq, "x")
-	creation := metaOn("creationDate", spi.FilterBetweenInclusive, []any{"1970-01-01", "1970-01-01"})
+	const uuidText = "550e8400-e29b-41d4-a716-446655440000"
+	id := metaOn("id", spi.FilterEq, uuidText)
+	creation := metaOn("creationDate", spi.FilterBetweenInclusive, []any{"1970-01-01T00:00:00Z", "1970-01-01T00:00:00.001Z"})
 	number := compareOn("n", spi.FilterLt, json.Number("1e400"), spi.Integer)
-	regex := compareOn("name", spi.FilterMatchesRegex, ".*")
+	regex := compareOn("name", spi.FilterMatchesRegex, ".*", spi.String)
 
 	cases := []struct {
 		name     string
@@ -229,10 +243,10 @@ func TestPlanFor_Groups(t *testing.T) {
 		{"empty AND", group(spi.FilterAnd), "", nil, false},
 		{"empty OR", group(spi.FilterOr), "", nil, true},
 		{"one leaf", state, "state = ?", []any{"S"}, false},
-		{"AND", group(spi.FilterAnd, state, id), "(state = ?) AND (entity_id = ?)", []any{"S", "x"}, false},
-		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) OR (state = ?)", []any{"x", "S"}, false},
+		{"AND", group(spi.FilterAnd, state, id), "(state = ?) AND (entity_id = ?)", []any{"S", uuidText}, false},
+		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) OR (state = ?)", []any{uuidText, "S"}, false},
 		{"OR inside AND", group(spi.FilterAnd, group(spi.FilterOr, id, creation), state),
-			"((entity_id = ?) OR (created_at >= ? AND created_at < ?)) AND (state = ?)", []any{"x", int64(0), int64(1000), "S"}, false},
+			"((entity_id = ?) OR (created_at >= ? AND created_at <= ?)) AND (state = ?)", []any{uuidText, int64(0), int64(1000), "S"}, false},
 		{"superset leaf", group(spi.FilterAnd, number, state), "(json_type(data, '$.n') IN ('integer','real')) AND (state = ?)", []any{"S"}, true},
 		{"unpushable leaf beside a pushed one", group(spi.FilterAnd, regex, state), "state = ?", []any{"S"}, true},
 		{"unpushable leaf", regex, "", nil, true},
@@ -261,9 +275,11 @@ func TestPlanFor_Groups(t *testing.T) {
 // outside the vocabulary (a storage column's name among them) reads nothing.
 func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 	refused := map[string]spi.Filter{
-		"one bound of BETWEEN":    {Op: spi.FilterBetween, Source: spi.SourceData, Path: "val", Values: []any{float64(10)}, Declared: []spi.DataType{spi.Double}},
-		"beside a presence test":  {Op: spi.FilterAnd, Children: []spi.Filter{compareOn("name", spi.FilterIsNull, nil), metaOn("bogus", spi.FilterIsNull, nil)}},
-		"operand of no such type": compareOn("n", spi.FilterEq, "abc", spi.Integer),
+		"one bound of BETWEEN":   {Op: spi.FilterBetween, Source: spi.SourceData, Path: "val", Values: []any{float64(10)}, Declared: []spi.DataType{spi.Double}},
+		"beside a presence test": {Op: spi.FilterAnd, Children: []spi.Filter{compareOn("name", spi.FilterIsNull, nil), metaOn("bogus", spi.FilterIsNull, nil)}},
+		"text on a number field": compareOn("n", spi.FilterEq, "42", spi.Integer),
+		"number on a text field": compareOn("n", spi.FilterEq, json.Number("42"), spi.String),
+		"no UUID as an id":       metaOn("id", spi.FilterEq, "x"),
 	}
 	for _, path := range []string{"", "a[", "a]", "a[-1]", "a[?(@.x)]", "a'b"} {
 		refused["data path "+strconv.Quote(path)] = compareOn(path, spi.FilterIsNull, nil)
@@ -281,6 +297,20 @@ func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 				t.Errorf("planFor = %+v, %v; want ErrUnevaluableLeaf", plan, err)
 			}
 		})
+	}
+}
+
+// A metadata leaf declared as another type than its column holds has no SQL,
+// and fails the plan: a text test of an instant column would compare digits.
+func TestPlanFor_MetadataOfAnotherType(t *testing.T) {
+	for _, f := range []spi.Filter{
+		{Op: spi.FilterContains, Source: spi.SourceMeta, Path: "creationDate", Value: "17", Declared: []spi.DataType{spi.String}},
+		{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: json.Number("5"), Declared: []spi.DataType{spi.Integer}},
+		{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "state", Value: "2024-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}},
+	} {
+		if plan, err := planFor(f); err == nil {
+			t.Errorf("planFor(%s %s as %v) = %+v, want an error", f.Path, f.Op, f.Declared, plan)
+		}
 	}
 }
 

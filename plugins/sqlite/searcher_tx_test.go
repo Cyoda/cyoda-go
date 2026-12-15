@@ -464,7 +464,7 @@ func TestSearchTx_MixedFilterOverLargeModel(t *testing.T) {
 	// regex on name then post-filters those 2.
 	mixed := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
 		cityBerlin,
-		{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*"},
+		{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*", Declared: []spi.DataType{spi.String}},
 	}}
 	got, err := searcher.Search(txCtx, mixed, spi.SearchOptions{ModelName: "person", ModelVersion: "1", Limit: 10})
 	if err != nil {
@@ -475,7 +475,7 @@ func TestSearchTx_MixedFilterOverLargeModel(t *testing.T) {
 	}
 
 	// Broad residual over the whole model: unmetered, so all 50 come back.
-	broad := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*"}
+	broad := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*", Declared: []spi.DataType{spi.String}}
 	all, err := searcher.Search(txCtx, broad, spi.SearchOptions{ModelName: "person", ModelVersion: "1", Limit: 50})
 	if err != nil {
 		t.Fatalf("broad in-tx residual must not be metered: %v", err)
@@ -645,7 +645,7 @@ func TestSearchTxPIT_MixedFilterOverLargeModel(t *testing.T) {
 	// regex on name then post-filters those 2.
 	mixed := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
 		cityBerlin,
-		{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*"},
+		{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*", Declared: []spi.DataType{spi.String}},
 	}}
 	got, err := searcher.Search(txCtx, mixed, spi.SearchOptions{
 		ModelName: "person", ModelVersion: "1", PointInTime: &pit, Limit: 10,
@@ -658,7 +658,7 @@ func TestSearchTxPIT_MixedFilterOverLargeModel(t *testing.T) {
 	}
 
 	// Broad residual over the whole model: unmetered, so all 50 come back.
-	broad := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*"}
+	broad := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*", Declared: []spi.DataType{spi.String}}
 	all, err := searcher.Search(txCtx, broad, spi.SearchOptions{
 		ModelName: "person", ModelVersion: "1", PointInTime: &pit, Limit: 50,
 	})

@@ -497,9 +497,14 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
 // column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
 // boundary, so the error is a planning failure, never a fallback.
-// SourceData → json_extract on the data BLOB.
-// Kind wraps the expression: Numeric → CAST AS REAL, Temporal → /1000 (µs→ms
-// floor), Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
+// A metadata column sorts as it is stored, whatever Kind: an instant in whole
+// microseconds, a text in byte order, an empty text as the absent value it
+// stands for. entity_id is never empty, and descending the empty text is last
+// by itself: there the column stays bare, so that an index can serve it.
+//
+// SourceData → json_extract on the data BLOB, wrapped by Kind: Numeric → CAST
+// AS REAL, Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
+// Temporal → the kernel's own order of the field's dates (dateOrderSQL).
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
@@ -512,23 +517,24 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 		}
 		return col
 	}
-	var base string
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
-		if err != nil {
+		switch {
+		case err != nil:
 			return "", err
+		case spi.IsTemporalMetaField(spec.Path):
+			return qualify(col), nil
+		case spec.Path == "id" || spec.Desc:
+			return qualify(col) + " COLLATE BINARY", nil
 		}
-		base = qualify(col)
-	} else {
-		base = fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
+		return "NULLIF(" + qualify(col) + ", '') COLLATE BINARY", nil
 	}
+	base := fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
 	switch spec.Kind {
 	case spi.OrderNumeric:
 		return "CAST(" + base + " AS REAL)", nil
 	case spi.OrderTemporal:
-		// Instants are stored as microseconds; floor to ms via integer
-		// division for cross-backend parity (Cassandra HLC precision floor).
-		return "(" + base + ") / 1000", nil
+		return dateOrderSQL(fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path), spec.Type, spec.Desc), nil
 	case spi.OrderBool:
 		return base, nil // json_extract yields 0/1 natively
 	default: // OrderText (zero value)

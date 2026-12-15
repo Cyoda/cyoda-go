@@ -166,7 +166,7 @@ func TestSqliteIterate_ResidualApplied(t *testing.T) {
 		Op: spi.FilterAnd,
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Source: spi.SourceData, Path: "city", Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		},
 	}
 	iter, err := it.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
@@ -629,7 +629,7 @@ func TestSqliteGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	// MatchesRegex is not pushable → residual exists.
 	_, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
@@ -673,7 +673,7 @@ func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
 	text := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "tag", Value: "5", Declared: []spi.DataType{spi.String}}
 	on := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "on", Value: true, Declared: []spi.DataType{spi.Boolean}}
 	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "available", Declared: []spi.DataType{spi.String}}
-	before := spi.Filter{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "creationDate", Value: "2999", Coercion: spi.CoerceTemporal, Declared: []spi.DataType{spi.ZonedDateTime}}
+	before := spi.Filter{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "creationDate", Value: "2999-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}}
 	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
 	for _, tc := range []struct {
 		name   string
@@ -704,9 +704,9 @@ func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
 }
 
 // The native GROUP BY answers as the Go tally the service falls back to, which
-// defines the result. A value's key is its text, so the number 5 and the text
-// "5" share a bucket and 5.0 has its own; null, an object, an array, a missing
-// field and the empty state have the key null. Only a JSON number within
+// defines the result. A value's key has its type, so the numbers 5 and 5.0
+// share a bucket and the text "5" has its own; null, an object, an array, a
+// missing field and the empty state have the key null. Only a JSON number within
 // binary64 counts towards an aggregate, and a bucket without one has null.
 //
 // GroupedAggregate has no other path: where it does not aggregate in SQL it
@@ -740,8 +740,8 @@ func TestSqliteGroupedAggregate_AnswersAsTheTally(t *testing.T) {
 		want map[any]bucket
 	}{
 		{"by value", spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "v"}, map[any]bucket{
-			nil: none(4), "true": none(2), "false": none(1), "5": one(2, 5), "5.0": one(1, 5), "2": one(1, 2),
-			"abc": none(1), "7": none(2), "1e400": none(1), "-1e400": none(1), "-9223372036854775808": one(1, minLong),
+			nil: none(4), true: none(2), false: none(1), json.Number("5"): {2, 10.0, 5.0, 5.0, 5.0}, "5": none(1), json.Number("2"): one(1, 2),
+			"abc": none(1), "7": none(2), json.Number("1e400"): none(1), json.Number("-1e400"): none(1), json.Number("-9223372036854775808"): one(1, minLong),
 		}},
 		{"by state", spi.GroupExpr{Kind: spi.GroupExprState}, map[any]bucket{
 			"open": {14, 12.0, 4.0, 2.0, 5.0}, nil: none(2), "low": one(1, minLong),

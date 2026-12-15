@@ -288,9 +288,8 @@ func (s *entityStore) GroupedAggregate(
 	}
 	defer rows.Close()
 
-	// Build scan destinations once. Each group-key column is sql.NullString
-	// (a JSON-extracted scalar text or NULL), the count is int64, each
-	// aggregate is sql.NullFloat64.
+	// Build scan destinations once. Each group-key column is a text or NULL
+	// (groupExprToSQL), the count is int64, each aggregate is sql.NullFloat64.
 	nGroups := len(groupExprs)
 	nAggs := len(opts.Aggregations)
 	groupVals := make([]sql.NullString, nGroups)
@@ -328,7 +327,11 @@ func (s *entityStore) GroupedAggregate(
 		for i, gv := range groupVals {
 			var v any
 			if gv.Valid {
-				v = gv.String
+				if v = gv.String; groupBy[i].Kind == spi.GroupExprDataPath {
+					if v, err = groupKeyOf([]byte(gv.String), groupBy[i]); err != nil {
+						return nil, fmt.Errorf("GroupedAggregate: %w", err)
+					}
+				}
 			}
 			bucket.GroupKey[i] = spi.GroupKeyEntry{
 				Path:  groupPaths[i],
@@ -404,10 +407,10 @@ func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, sele
 // groupExprToSQL translates a spi.GroupExpr into a SQL expression and the
 // canonical path string that ends up in the response GroupKeyEntry.Path.
 //
-// The key is the one the service's Go tally builds, which answers the same
-// request when GroupedAggregate declines it: a string is its content, a number
-// its JSON text as stored and a boolean "true" or "false", all of them text.
-// Null, an object, an array, an absent field and an empty state are NULL.
+// The key is spi.GroupKeyValue's, which the service's Go tally uses too when
+// GroupedAggregate declines a request. Null, an object, an array, an absent
+// field and an empty state are NULL. A state is its text; any other key is the
+// JSON text of the typed key (groupKeySQL), read back with groupKeyOf.
 //
 // Safety invariant: g.Path (for GroupExprDataPath) MUST have been validated
 // via validateJSONPath; the validator's grammar permits only characters that
@@ -420,11 +423,7 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
 		}
-		// json_type reads the type from the document (the two-argument form):
-		// on an extracted text the one-argument form raises "malformed JSON".
-		// The caller repeats the expression in SELECT and GROUP BY.
-		return fmt.Sprintf("CASE WHEN json_type(data, '$.%[1]s') = 'text' THEN json_extract(data, '$.%[1]s') "+
-			"WHEN json_type(data, '$.%[1]s') IN ('integer','real','true','false') THEN data -> '$.%[1]s' END", g.Path), g.Path, nil
+		return groupKeySQL(fmt.Sprintf("data -> '$.%s'", g.Path), g.Declared), g.Path, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown kind %d", ErrInvalidGroupExpr, g.Kind)
 	}

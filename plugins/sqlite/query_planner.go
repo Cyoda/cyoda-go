@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -51,12 +54,17 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 //   - A leaf that tests numbers selects too many rows: the operand has a
 //     margin (numericMarginSteps), and which numbers the declared type admits
 //     is the re-check's to decide.
+//   - A text leaf on a field that also declares a date or time type selects
+//     stored dates too, which are no text to the kernel. An equality does not:
+//     text equal to the operand has the operand's type.
 //   - Every other leaf is exact. Text compares in byte order on both sides.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
 	case l.ParsesStoredText():
 		return spi.LeafResidual
 	case len(l.Numeric) > 0 || l.NumericRange != nil:
+		return spi.LeafSuperset
+	case l.TextAmongDates() && l.Op != spi.FilterEq:
 		return spi.LeafSuperset
 	}
 	return spi.LeafExact
@@ -99,11 +107,9 @@ func joinConditions(parts []string, sep string) string {
 // kind, so each condition carries a test of the kind and they are joined with
 // OR; a leaf with no condition matches no row.
 //
-// A metadata leaf is declared as spi.ConditionToFilter declares it: String on
-// a text column, ZonedDateTime on an instant column.
-//
-// The error is a metadata field with no column: it fails the plan rather than
-// falling back to some other reading of the field.
+// The error is a metadata field with no column, or one declared as a type its
+// column does not hold: it fails the plan rather than falling back to some
+// other reading of the field.
 //
 // Safety invariant: l.Path is interpolated into a JSON-path literal, so it has
 // to satisfy the filter-path grammar, which admits no character that could end
@@ -123,9 +129,9 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 	switch l.Kind {
 	case spi.LeafUnary:
 		if l.Op == spi.FilterIsNull {
-			add(field.value+" IS NULL", nil)
+			add(field.absent(), nil)
 		} else {
-			add(field.value+" IS NOT NULL", nil)
+			add(field.present(), nil)
 		}
 
 	case spi.LeafStringOp:
@@ -136,18 +142,16 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.number(c))
 		}
 		for _, c := range l.Temporal {
-			add(field.instant(c.Op, c.Millis))
+			add(field.instant(c.Op, c.At))
 		}
 		for _, c := range l.Others {
 			switch v := c.Value.(type) {
 			case string:
-				add(field.text(field.value+compareSQL[l.Op]), []any{v})
-			case rune:
-				add(field.text(field.value+compareSQL[l.Op]+" AND length("+field.value+") = 1"), []any{string(v)})
-			case bool:
-				if l.Op == spi.FilterEq { // booleans have no order
-					add(fmt.Sprintf("%s = '%t'", field.kind, v), nil)
-				}
+				add(field.compare(l.Op, v))
+			case uuid.UUID: // an id column, which holds the canonical spelling
+				add(field.compare(l.Op, v.String()))
+			case bool: // equality only
+				add(fmt.Sprintf("%s = '%t'", field.kind, v), nil)
 			}
 		}
 
@@ -162,12 +166,15 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.numberWithin(" BETWEEN ? AND ?"), []any{lo, hi})
 		}
 		for _, r := range l.TemporalRanges {
-			from, start := field.instant(lower, r.LoMillis)
-			to, end := field.instant(upper, r.HiMillis)
+			from, start := field.instant(lower, r.Lo)
+			to, end := field.instant(upper, r.Hi)
 			add(from+" AND "+to, append(start, end...))
 		}
 		if r := l.StringRange; r != nil {
-			add(field.text(field.value+compareSQL[lower]+" AND "+field.value+compareSQL[upper]), []any{r.Lo, r.Hi})
+			cond := field.value + compareSQL[lower] + " AND " + field.value + compareSQL[upper]
+			// The lower bound leaves the empty text out, unless it is the
+			// empty text itself and inclusive.
+			add(field.text(cond, lower == spi.FilterGte && r.Lo == ""), []any{r.Lo, r.Hi})
 		}
 	}
 	if len(parts) == 0 {
@@ -186,12 +193,26 @@ type storedField struct {
 	value string // the value
 	kind  string // its JSON type, NULL when absent; "" for a metadata column, whose type is fixed
 	raw   string // a data field's JSON text, a number as it was written
+	// emptyAbsent is set for a metadata text column: it is never NULL, and an
+	// absent value is stored as the empty text.
+	emptyAbsent bool
 }
 
 func storedFieldOf(l spi.LeafView) (storedField, error) {
 	if l.Source == spi.SourceMeta {
 		col, err := metaColumnFor(l.Path)
-		return storedField{value: col}, err
+		if err != nil {
+			return storedField{}, err
+		}
+		text := !spi.IsTemporalMetaField(l.Path)
+		holds := l.OperandType == spi.ZonedDateTime
+		if text {
+			holds = l.OperandType == spi.String || l.OperandType == spi.UUIDType
+		}
+		if l.Kind != spi.LeafUnary && !holds {
+			return storedField{}, fmt.Errorf("%w: meta field %q holds no %s", ErrInvalidFilterPath, l.Path, l.OperandType)
+		}
+		return storedField{value: col, emptyAbsent: text}, nil
 	}
 	return storedField{
 		value: fmt.Sprintf("json_extract(data, '$.%s')", l.Path),
@@ -200,48 +221,78 @@ func storedFieldOf(l spi.LeafView) (storedField, error) {
 	}, nil
 }
 
-// text restricts cond to stored text. The columns of the text metadata fields
-// hold nothing else and are never NULL, so there cond stands alone.
-func (f storedField) text(cond string) string {
-	if f.kind == "" {
-		return cond
+func (f storedField) absent() string {
+	if f.emptyAbsent {
+		return f.value + " = ''"
 	}
-	return f.kind + " = 'text' AND " + cond
+	return f.value + " IS NULL"
+}
+
+func (f storedField) present() string {
+	if f.emptyAbsent {
+		return f.value + " <> ''"
+	}
+	return f.value + " IS NOT NULL"
+}
+
+// text restricts cond to stored text. In a data field that is a value of the
+// JSON type text. In a metadata text column it is every value but the empty
+// one, which is excluded where cond would select it (selectsEmpty); elsewhere
+// cond stands alone.
+func (f storedField) text(cond string, selectsEmpty bool) string {
+	switch {
+	case !f.emptyAbsent:
+		return f.kind + " = 'text' AND " + cond
+	case selectsEmpty:
+		return f.present() + " AND " + cond
+	}
+	return cond
+}
+
+// compare renders a comparison with a text.
+func (f storedField) compare(op spi.FilterOp, operand string) (string, []any) {
+	if op == spi.FilterEq && operand == "" && f.emptyAbsent {
+		return "0", nil
+	}
+	selectsEmpty := op == spi.FilterLte || op == spi.FilterLt && operand != "" || op == spi.FilterGte && operand == ""
+	return f.text(f.value+compareSQL[op], selectsEmpty), []any{operand}
 }
 
 // contains renders CONTAINS, STARTS_WITH and ENDS_WITH, which test stored text
 // only. Every text contains, starts with and ends with the empty operand.
 func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
 	switch {
-	case operand == "" && f.kind == "":
-		return "1", nil
+	case operand == "" && f.emptyAbsent:
+		return f.present(), nil
 	case operand == "":
 		return f.kind + " = 'text'", nil
 	case op == spi.FilterContains:
-		return f.text("instr(" + f.value + ", ?) > 0"), []any{operand}
+		return f.text("instr("+f.value+", ?) > 0", false), []any{operand}
 	case op == spi.FilterStartsWith:
-		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
+		return f.text("substr("+f.value+", 1, length(?)) = ?", false), []any{operand, operand}
 	}
-	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
+	return f.text("substr("+f.value+", -length(?)) = ?", false), []any{operand, operand}
 }
 
-// instant renders a comparison of an instant column with a millisecond. The
-// column holds microseconds and the kernel compares whole milliseconds, so the
-// millisecond m is the half-open range [1000*m, 1000*(m+1)) of the column,
-// which is compared as it is stored.
-func (f storedField) instant(op spi.FilterOp, m int64) (string, []any) {
-	start, next := 1000*m, 1000*(m+1)
-	switch op {
-	case spi.FilterLt:
-		return f.value + " < ?", []any{start}
-	case spi.FilterLte:
-		return f.value + " < ?", []any{next}
-	case spi.FilterGt:
-		return f.value + " >= ?", []any{next}
-	case spi.FilterGte:
-		return f.value + " >= ?", []any{start}
+// instant renders a comparison of an instant column with at. The column holds
+// whole microseconds. An instant between two of them equals neither, is after
+// the lower one and before the upper one, so the comparison with the lower one
+// is exact once it includes or excludes that one as at does. UnixMicro is the
+// lower one, before 1970 too, and every operand the kernel reads is in its
+// range.
+func (f storedField) instant(op spi.FilterOp, at time.Time) (string, []any) {
+	lower := timeToMicro(at)
+	if !at.Equal(microToTime(lower)) {
+		switch op {
+		case spi.FilterEq:
+			return "0", nil
+		case spi.FilterGte:
+			op = spi.FilterGt
+		case spi.FilterLt:
+			op = spi.FilterLte
+		}
 	}
-	return f.value + " >= ? AND " + f.value + " < ?", []any{start, next}
+	return f.value + compareSQL[op], []any{lower}
 }
 
 // number renders one numeric condition as a range that no number the kernel
