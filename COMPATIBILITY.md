@@ -80,8 +80,9 @@ real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
 `cyoda-go-spi` branch `feat/pushdown-plan` for the `v0.10.0` milestone. On top
 of `main` that branch adds the pushdown split `PlanPushdown` (with `LeafView`
 and the leaf classes), `NumericAdmissionOf`, `LimitNumericCondition`,
-`Decimal.ExponentString`, `AggregateAccumulator`, `JSONNumberFloat64`, the
-`Searcher/Boundary` conformance cases, and `spitest.PushdownSoundness`,
+`Decimal.ExponentString`, `AggregateAccumulator`, `GroupKeyValue`,
+`AggregateSample`, `JSONNumberFloat64`, the `Searcher/Boundary` conformance
+cases, and `spitest.PushdownSoundness`,
 `spitest.FuzzPushdown` and `spitest.PushdownStoredNumbers`, and removes
 `NumericFloat`. `main` adds `EntityVersionMeta.Transition`,
 the conformance cases for a `_meta` field in entity data and an as-at read
