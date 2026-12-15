@@ -63,25 +63,34 @@ type bucketState struct {
 	aggs     []*spi.AggregateAccumulator
 }
 
-// observe records one entity's contribution to this bucket.
-// numerics[i] is the value for aggregation i; the accumulator does not
-// observe NaN or ±Inf, the value a missing or non-numeric field yields.
-func (b *bucketState) observe(numerics []float64) {
+// observe records one entity's contribution to this bucket: its count,
+// and for aggregation i the sample spi.AggregateSample reads at fields[i],
+// if there is one.
+func (b *bucketState) observe(fields []string, data []byte) {
 	b.count++
-	for i, x := range numerics {
-		b.aggs[i].Observe(x)
+	for i, f := range fields {
+		if x, ok := spi.AggregateSample(data, f); ok {
+			b.aggs[i].Observe(x)
+		}
 	}
 }
 
 // accumulators holds all buckets keyed by the encoded group key.
 type accumulators struct {
-	req     *ValidatedGroupedStatsRequest
+	req *ValidatedGroupedStatsRequest
+	// fields are the aggregation fields without their "$." prefix.
+	fields  []string
 	buckets map[string]*bucketState
 }
 
 func newAccumulators(req *ValidatedGroupedStatsRequest) *accumulators {
+	fields := make([]string, len(req.Aggregations))
+	for i, a := range req.Aggregations {
+		fields[i] = stripJSONPathPrefix(a.Field)
+	}
 	return &accumulators{
 		req:     req,
+		fields:  fields,
 		buckets: make(map[string]*bucketState),
 	}
 }
@@ -99,7 +108,7 @@ func (a *accumulators) len() int { return len(a.buckets) }
 
 // observe records one entity in the bucket for k, creating the bucket
 // on first sight.
-func (a *accumulators) observe(k string, groupKey []GroupKeyEntryWire, numerics []float64) {
+func (a *accumulators) observe(k string, groupKey []GroupKeyEntryWire, data []byte) {
 	b, ok := a.buckets[k]
 	if !ok {
 		b = &bucketState{
@@ -111,7 +120,7 @@ func (a *accumulators) observe(k string, groupKey []GroupKeyEntryWire, numerics 
 		}
 		a.buckets[k] = b
 	}
-	b.observe(numerics)
+	b.observe(a.fields, data)
 }
 
 // materialize converts the bucket map to a sorted []GroupedStatsBucket

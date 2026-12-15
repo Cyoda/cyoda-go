@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"sort"
 
-	"github.com/tidwall/gjson"
-
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/consistency"
@@ -269,6 +267,7 @@ func (s *GroupedStatsService) tallyStreaming(
 	}
 
 	acc := newAccumulators(req)
+	exprs := translateGroupBy(req.GroupBy)
 	// bucketErr (a definitive business-logic stop, not a scan fault) takes
 	// priority over scanErr when both are set: exceeding the bucket cap
 	// answers ErrGroupCardinalityExceeded whatever the scan reports.
@@ -289,14 +288,13 @@ func (s *GroupedStatsService) tallyStreaming(
 		}()
 		for iter.Next() {
 			e := iter.Entity()
-			keyValues, groupKey := buildGroupKeyFromEntity(req.GroupBy, e)
+			keyValues, groupKey := groupKeyOf(req.GroupBy, exprs, e)
 			k := buildGroupKey(keyValues)
 			if !acc.has(k) && acc.len() >= s.maxBuckets {
 				bucketErr = spi.ErrGroupCardinalityExceeded
 				return
 			}
-			numerics := extractNumerics(req.Aggregations, e.Data)
-			acc.observe(k, groupKey, numerics)
+			acc.observe(k, groupKey, e.Data)
 		}
 	}()
 	if bucketErr != nil {
@@ -308,96 +306,21 @@ func (s *GroupedStatsService) tallyStreaming(
 	return acc.materialize(), nil
 }
 
-// buildGroupKeyFromEntity extracts the per-entry values for both the map
-// key (raw any slice) and the response groupKey ([]GroupKeyEntryWire).
-//
-// Per spec D4, only object/array runtime values (non-scalar) coerce to
-// null; scalar strings, numbers, and booleans become real key values.
-// Numbers and booleans use their JSON text representation (res.Raw),
-// matching the postgres equivalent `doc->>'field'` which returns the
-// canonical text form ("1", "true"). Missing fields and explicit JSON
-// null also coerce to nil.
-func buildGroupKeyFromEntity(groups []GroupExprValidated, e *spi.Entity) ([]any, []GroupKeyEntryWire) {
-	rawVals := make([]any, len(groups))
+// groupKeyOf returns e's group-key values, for buildGroupKey, and its
+// response group-key entries. exprs is translateGroupBy(groups); every value
+// is spi.GroupKeyValue's, the rule the memory plugin keys its buckets by too.
+func groupKeyOf(groups []GroupExprValidated, exprs []spi.GroupExpr, e *spi.Entity) ([]any, []GroupKeyEntryWire) {
+	values := make([]any, len(groups))
 	keys := make([]GroupKeyEntryWire, len(groups))
 	for i, g := range groups {
-		var path string
-		var val any
+		path := g.Path
 		if g.IsState {
 			path = "state"
-			if e.Meta.State != "" {
-				val = e.Meta.State
-			}
-		} else {
-			path = g.Path
-			res := resolveScalarPath(e.Data, g.Path)
-			switch {
-			case !res.Exists():
-				val = nil
-			case res.Type == gjson.String:
-				val = res.String()
-			case res.Type == gjson.Number:
-				// Canonical text form of the JSON number — matches
-				// postgres's `doc->>'field'` behaviour for cross-backend
-				// consistency.
-				val = res.Raw
-			case res.Type == gjson.True || res.Type == gjson.False:
-				// "true" / "false" verbatim.
-				val = res.Raw
-			default:
-				// gjson.Null, gjson.JSON (object/array) — coerce to nil
-				// per spec D4 (non-scalar runtime values).
-				val = nil
-			}
 		}
-		rawVals[i] = val
-		keys[i] = GroupKeyEntryWire{Path: path, Value: val}
+		values[i] = spi.GroupKeyValue(exprs[i], e)
+		keys[i] = GroupKeyEntryWire{Path: path, Value: values[i]}
 	}
-	return rawVals, keys
-}
-
-// extractNumerics returns one float64 per aggregation. NaN signals
-// "skip" (non-numeric, missing, null) — observe() in the accumulator
-// drops NaN/Inf samples per D4.
-func extractNumerics(aggs []AggregationExprValidated, data []byte) []float64 {
-	out := make([]float64, len(aggs))
-	for i, a := range aggs {
-		res := resolveScalarPath(data, a.Field)
-		if !res.Exists() || res.Type != gjson.Number {
-			out[i] = math.NaN()
-			continue
-		}
-		out[i] = spi.JSONNumberFloat64(res.Raw)
-	}
-	return out
-}
-
-// resolveScalarPath resolves a normalized groupBy/aggregation JSONPath
-// ("$.foo.bar" or "foo.bar") against data through [spi.ParseFilterPath] and
-// [spi.ResolvePath] — the same addressing rule every other resolver in the
-// stack applies — rather than gjson's own path syntax, which resolves an
-// all-digit segment against an ARRAY receiver as a positional index. That
-// divergence let "$.obj.0" over {"obj":["X","Y"]} return "X" here while
-// spi.ResolvePath, and both SQL backends, correctly report it absent (a
-// field literally named "0" is not the same address as element 0).
-//
-// ValidateScalarJSONPath has already rejected any subscript on this surface,
-// so this is always a 0-or-1-value resolution: absent, or the single value
-// the path names. The reserved token "state" is handled by callers via
-// IsState and never reaches here.
-func resolveScalarPath(data []byte, p string) gjson.Result {
-	if len(p) >= 2 && p[0] == '$' && p[1] == '.' {
-		p = p[2:]
-	}
-	hops, err := spi.ParseFilterPath(p)
-	if err != nil {
-		return gjson.Result{}
-	}
-	results := spi.ResolvePath(data, hops)
-	if len(results) != 1 {
-		return gjson.Result{}
-	}
-	return results[0]
+	return values, keys
 }
 
 // translateGroupBy maps the validation-layer types to the SPI types used
@@ -405,8 +328,7 @@ func resolveScalarPath(data []byte, p string) gjson.Result {
 // for the wire-shape group-key Path) is stripped here because every
 // plugin's validateJSONPath rejects "$" as a disallowed character — the
 // SPI contract is a bare dotted-identifier path ("foo.bar"), and the
-// "$." prefix lives only at the public surface (response GroupKeyEntry.Path
-// and the in-process resolveScalarPath call, which strips it the same way).
+// "$." prefix lives only at the public surface (response GroupKeyEntry.Path).
 func translateGroupBy(groups []GroupExprValidated) []spi.GroupExpr {
 	out := make([]spi.GroupExpr, len(groups))
 	for i, g := range groups {
@@ -435,15 +357,10 @@ func translateAggregations(aggs []AggregationExprValidated) []spi.AggregateExpr 
 }
 
 // stripJSONPathPrefix removes the leading "$." that normalizeScalarPath
-// preserves for the wire-shape group-key. Plugins (memory's own
-// resolveScalarPath helper in plugins/memory/grouped_stats.go, sqlite/
-// postgres's validateJSONPath) all expect bare dotted-identifier paths —
-// plugins/memory is a separate Go module with no dependency on the root
-// module, so it cannot import internal/match at all; its group-by path
-// handling is entirely local (built on spi.ParseFilterPath/spi.ResolvePath,
-// the same SPI both this package and plugins/memory already depend on). A
-// path without the prefix is returned unchanged so the helper is idempotent
-// — re-applying it is safe.
+// preserves for the wire-shape group-key. The plugins' validateJSONPath,
+// spi.GroupKeyValue and spi.AggregateSample all take bare dotted-identifier
+// paths. A path without the prefix is returned unchanged so the helper is
+// idempotent — re-applying it is safe.
 func stripJSONPathPrefix(p string) string {
 	if len(p) >= 2 && p[0] == '$' && p[1] == '.' {
 		return p[2:]

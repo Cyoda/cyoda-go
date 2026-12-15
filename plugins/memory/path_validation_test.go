@@ -85,9 +85,7 @@ func runAllFilterEntryPoints(t *testing.T, store spi.EntityStore, ref spi.ModelR
 // strips the "$." prefix via stripDollarDot before a filter ever reaches a
 // plugin, and the match kernel
 // (prepared_filter.go: gjson.GetBytes(data, n.path)) does no stripping of its
-// own, so "$.v" never matched anything on memory either. Memory's gjsonPath
-// "$." strip applies to GroupExpr.Path / AggregateExpr.Field only, never to
-// filter paths.
+// own, so "$.v" matches nothing on memory either.
 func TestFilterPathValidation_RejectsMalformedPath(t *testing.T) {
 	store, ref, ctx := filterPathStore(t, "tenant-filterpath-bad", "m-filterpath-bad")
 
@@ -446,19 +444,16 @@ var groupPathRejects = []string{
 
 // TestGroupExprPathValidation_RejectsMalformedPath: sqlite (grouped_stats.go
 // groupExprToSQL) and postgres (same function) both run validateJSONPath on
-// GroupExpr.Path and surface ErrInvalidFilterPath from GroupedAggregate.
-// Memory handed the path to gjson via gjsonPath instead, where a malformed
-// path simply does not resolve — every entity fell into the nil bucket and the
-// caller got a plausible-looking answer to a question it never asked. That is
-// a wrong-but-available result (correctness-over-availability) and the same
-// input answered differently per backend.
+// GroupExpr.Path and surface ErrInvalidFilterPath from GroupedAggregate, and
+// so does memory. A malformed path that was resolved instead would put every
+// entity in the nil bucket: a wrong-but-available answer, and the same input
+// answered differently per backend.
 //
 // "$.v" is in the reject set on purpose: the service layer strips the "$."
 // (grouped_stats_service.go translateGroupBy) before any plugin is called, and
 // re-decorates the wire path from the request afterwards
 // (restoreJSONPathPrefix), so a "$."-prefixed path is a shape production never
-// sends. Memory's gjsonPath tolerance for it was dead weight that only served
-// to hide this divergence.
+// sends.
 func TestGroupExprPathValidation_RejectsMalformedPath(t *testing.T) {
 	store, ref, ctx := filterPathStore(t, "tenant-grouppath-bad", "m-grouppath-bad")
 	ga := store.(spi.GroupedAggregator)
@@ -477,9 +472,8 @@ func TestGroupExprPathValidation_RejectsMalformedPath(t *testing.T) {
 
 // TestAggregateExprFieldValidation_RejectsMalformedField: the aggregation
 // field goes through the same validator on sqlite and postgres
-// (aggregateExprToSQL). Memory read it with gjson in memBucket.observe, where
-// a malformed field never resolves — the aggregation silently reported the
-// zero/nil result for every bucket.
+// (aggregateExprToSQL) and on memory, which refuses a malformed field rather
+// than reading it as absent in every bucket.
 func TestAggregateExprFieldValidation_RejectsMalformedField(t *testing.T) {
 	store, ref, ctx := filterPathStore(t, "tenant-aggfield-bad", "m-aggfield-bad")
 	ga := store.(spi.GroupedAggregator)

@@ -715,9 +715,9 @@ func RunParityGroupedStats_NonNumericSkipped(t *testing.T, fixture BackendFixtur
 //  1. Missing-path: an absent $.meta resolves to a single null bucket.
 //  2. Runtime-object: when $.meta is present but holds an object/array,
 //     the group-key MUST still resolve to null so it merges with the
-//     missing-path bucket. The streaming-tally path achieves this via
-//     gjson.JSON → nil in buildGroupKeyFromEntity; the native pushdown
-//     path achieves it via the CASE WHEN jsonb_typeof / json_type
+//     missing-path bucket. The streaming-tally path achieves this in
+//     spi.GroupKeyValue, which keys an object or array as nil; the native
+//     pushdown path achieves it via the CASE WHEN jsonb_typeof / json_type
 //     wrapper in each plugin's groupExprToSQL.
 //
 // Mixed corpus design constraint: the model schema infers a single

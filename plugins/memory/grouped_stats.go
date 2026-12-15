@@ -8,7 +8,6 @@ import (
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
-	"github.com/tidwall/gjson"
 )
 
 // This file implements spi.EntityStore.Iterate and spi.GroupedAggregator on
@@ -36,10 +35,8 @@ import (
 //     the two encoders feed independent code paths but represent the same
 //     contract.
 //
-//   - D4: scalar group-key extraction uses res.Raw for numbers and booleans
-//     so the canonical JSON text (e.g. "1", "true") is the bucket key,
-//     matching the service-layer's buildGroupKeyFromEntity. Object/array/
-//     missing values coerce to nil.
+//   - D4: a group-key value is spi.GroupKeyValue's and an aggregate's sample
+//     spi.AggregateSample's, the rules the engine's tally applies too.
 //
 //   - Filter evaluation delegates to the shared spi.Prepare/PreparedFilter
 //     kernel — the same evaluator plugins/sqlite/post_filter.go and
@@ -448,7 +445,7 @@ func (s *EntityStore) GroupedAggregate(
 		if !pf.Match(e.Data, e.Meta) {
 			continue
 		}
-		rawVals, keys := extractGroupKey(groupBy, e)
+		rawVals, keys := groupKeyOf(groupBy, e)
 		k := encodeGroupKey(rawVals)
 		b, ok := buckets[k]
 		if !ok {
@@ -490,13 +487,11 @@ func (b *memBucket) observe(data []byte) {
 	b.count++
 	for _, a := range b.aggs {
 		// a.field passed validateJSONPath at the GroupedAggregate boundary, so
-		// it is already the bare dotted-identifier form spi.ParseFilterPath
+		// it is already the bare dotted-identifier form spi.AggregateSample
 		// expects.
-		res := resolveScalarPath(data, a.field)
-		if !res.Exists() || res.Type != gjson.Number {
-			continue
+		if x, ok := spi.AggregateSample(data, a.field); ok {
+			a.acc.Observe(x)
 		}
-		a.acc.Observe(spi.JSONNumberFloat64(res.Raw))
 	}
 }
 
@@ -520,74 +515,21 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 	}
 }
 
-// resolveScalarPath resolves a bare dotted-identifier groupBy/aggregation
-// field (the plugin-facing form validateJSONPath admits — no "$." leader,
-// no subscript) against data through [spi.ParseFilterPath] and
-// [spi.ResolvePath] — the same addressing rule every other resolver in the
-// stack applies — rather than gjson.GetBytes's own path syntax, which
-// resolves an all-digit segment against an ARRAY receiver as a positional
-// index. That divergence let "obj.0" over {"obj":["X","Y"]} return "X" here
-// while spi.ResolvePath, and both SQL backends, correctly report it absent (a
-// field literally named "0" is not the same address as element 0).
-//
-// The GroupedAggregate boundary has already rejected any subscript on this
-// surface, so this is always a 0-or-1-value resolution: absent, or the
-// single value the path names.
-func resolveScalarPath(data []byte, path string) gjson.Result {
-	hops, err := spi.ParseFilterPath(path)
-	if err != nil {
-		return gjson.Result{}
-	}
-	results := spi.ResolvePath(data, hops)
-	if len(results) != 1 {
-		return gjson.Result{}
-	}
-	return results[0]
-}
-
-// extractGroupKey returns the raw key values (for map-key encoding) and
-// the response group-key entries. D4 coercion: scalar values become
-// strings (using res.Raw for numbers/booleans so the canonical JSON text
-// is preserved); objects/arrays/missing/null coerce to nil.
-//
-// Parity with internal/domain/entity/grouped_stats_service.go::
-// buildGroupKeyFromEntity is required — group-key identity must match
-// across pushdown and streaming paths.
-func extractGroupKey(groups []spi.GroupExpr, e *spi.Entity) ([]any, []spi.GroupKeyEntry) {
-	rawVals := make([]any, len(groups))
+// groupKeyOf returns e's group-key values, for encodeGroupKey, and its
+// group-key entries. Every value is spi.GroupKeyValue's; each g.Path passed
+// validateJSONPath at the GroupedAggregate boundary.
+func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]any, []spi.GroupKeyEntry) {
+	values := make([]any, len(groups))
 	keys := make([]spi.GroupKeyEntry, len(groups))
 	for i, g := range groups {
-		var path string
-		var val any
+		path := g.Path
 		if g.Kind == spi.GroupExprState {
 			path = "state"
-			if e.Meta.State != "" {
-				val = e.Meta.State
-			}
-		} else {
-			path = g.Path
-			// g.Path passed validateJSONPath at the GroupedAggregate boundary.
-			res := resolveScalarPath(e.Data, g.Path)
-			switch {
-			case !res.Exists():
-				val = nil
-			case res.Type == gjson.String:
-				val = res.String()
-			case res.Type == gjson.Number:
-				// Canonical JSON-text representation, matching the postgres
-				// `doc->>'field'` cast and the service-layer extractor.
-				val = res.Raw
-			case res.Type == gjson.True || res.Type == gjson.False:
-				val = res.Raw
-			default:
-				// gjson.Null, gjson.JSON (object/array): null per D4.
-				val = nil
-			}
 		}
-		rawVals[i] = val
-		keys[i] = spi.GroupKeyEntry{Path: path, Value: val}
+		values[i] = spi.GroupKeyValue(g, e)
+		keys[i] = spi.GroupKeyEntry{Path: path, Value: values[i]}
 	}
-	return rawVals, keys
+	return values, keys
 }
 
 // encodeGroupKey produces the collision-free encoding of a group-key

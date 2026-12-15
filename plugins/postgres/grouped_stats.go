@@ -642,8 +642,8 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 		}
 		// A runtime object/array at a scalar JSONPath MUST coerce to
 		// null so it merges with explicit-null/missing buckets, matching
-		// the streaming-tally path (gjson.JSON → nil in
-		// buildGroupKeyFromEntity). Without this guard, postgres's
+		// the streaming-tally path (an object or array is nil in
+		// spi.GroupKeyValue). Without this guard, postgres's
 		// doc->>'tag' returns the JSON text of an object/array verbatim
 		// and produces distinct buckets per object content.
 		//

@@ -25,11 +25,12 @@ type tallyBucket struct {
 	aggs  map[string]any
 }
 
-// tallyOf is the engine's streaming tally of the entities Iterate yields
-// (internal/domain/entity: buildGroupKeyFromEntity, extractNumerics and the
-// accumulator). A group key is the text of a scalar, and null for anything
-// else and for the empty state. An aggregate takes JSON numbers only, as
-// binary64, and skips the ones beyond its range.
+// tallyOf is what the engine's streaming tally answers for the entities
+// Iterate yields (spi.GroupKeyValue, spi.AggregateSample and
+// spi.AggregateAccumulator), written out here independently of them. A group
+// key is the text of a scalar, and null for anything else and for the empty
+// state. An aggregate takes JSON numbers only, as binary64, and skips the
+// ones beyond its range.
 func tallyOf(t *testing.T, it spi.Iterator, groupBy []spi.GroupExpr) map[string]tallyBucket {
 	t.Helper()
 	defer it.Close()
