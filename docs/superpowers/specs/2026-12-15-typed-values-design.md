@@ -443,6 +443,8 @@ Calls made by the designer, open to correction:
 - §3: an operand string has a type by the same rule as a stored string (the
   ingestion rule), so a date-shaped operand on `[LOCAL_DATE, STRING]` is a
   date, never also text.
+  A leaf that names the declared type it targets, which removes this
+  ambiguity, is a separate enhancement (cyoda/cyoda-go#762).
 - §4.1: text operators take any string on a field that declares STRING.
 - §4.1, §5.3: error codes for absent, container-only and NULL-only paths.
 - §4.3: negative operators keep the kernel's polarity over values of another
