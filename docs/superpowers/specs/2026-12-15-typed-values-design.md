@@ -301,7 +301,7 @@ group-by path's declared types), returned in one canonical form:
 | number | numeric value: `5`, `5.0` and `5e0` are one group; `-0` and `0` are one group | a JSON number in the one canonical spelling of that value |
 | boolean | value | `true` / `false` |
 | STRING | exact text | the string |
-| ZONED_DATE_TIME | instant, at the precision of §4.7 | ISO-8601 in UTC with `Z`, seconds always present, fractional seconds only as needed |
+| ZONED_DATE_TIME | instant, at the precision of §4.7 | ISO-8601 in UTC with `Z`, seconds always present, fractional seconds only as needed; an instant whose UTC year falls outside 0000–9999 is spelled with one fixed whole-hour offset, so the key still reads back |
 | other date and time types | value of that type, at the precision of §4.7 | the type's ISO-8601 form, seconds always present where the type has them, fractional seconds only as needed |
 | null or absent | — | `null` |
 | object or array, on a path that also declares a scalar | — | `null` (unchanged) |
