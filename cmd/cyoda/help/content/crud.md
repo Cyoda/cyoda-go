@@ -537,19 +537,11 @@ This is the same grammar every storage backend enforces on its own query paths, 
 
 The reserved token `"state"` is accepted in `groupBy` only; it is a token, not a path, so it has no leading `$.` and refers to lifecycle state. There is no defined aggregate over lifecycle state, so `"state"` as an aggregation `field` is just an identifier missing its leader and is rejected.
 
-**Aggregation operators.** Five operators: `sum`, `avg`, `min`, `max`, `stdev`. `stdev` is the sample standard deviation (divisor `n − 1`); when `n < 2`, the value is `null` on both the pushdown and streaming paths. `sum`, `avg`, and `stdev` treat non-numeric and absent field values as NULL (the value is skipped, not zero). `min` and `max` are lexicographic over text values and numeric over numeric values; the comparison ordering matches the underlying backend's collation for the pushed-down path.
+**Aggregation operators.** Five operators: `sum`, `avg`, `min`, `max`, `stdev`. `stdev` is the sample standard deviation (divisor `n − 1`). Every operator, `min` and `max` included, aggregates JSON numbers only. A field value that is text — numeric-looking text such as `"7"` included — a boolean, an object, an array, `null` or absent is skipped, not read as zero; so is a number beyond the float64 range. An aggregate over no numbers is `null`, and so is `stdev` over fewer than two. The same values are aggregated on every backend, inside a transaction and at a point in time.
 
-**Numeric coercion on postgres.** The postgres backend wraps every numeric aggregation argument in the `cyoda_try_float8(text)` SQL function (shipped as a built-in migration). The behavior is exhaustive:
+**Aggregate results.** An aggregate is answered whenever its true result is a finite number, also when a running value on the way to it is not (the average of `1e308` and `1e308` is `1e308`). A result beyond the float64 range, such as the sum of `1e308` and `1e308`, has no JSON form: the request fails with `500` and a ticket UUID, and no bucket is returned.
 
-- Empty string → NULL.
-- Strict-numeric string matching `-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?` and within `float8` range → parsed `float8`.
-- Strict-numeric string that overflows `float8` (for example `1e500`) → NULL (the value would be `Infinity`; stripped by an outer `NULLIF`).
-- `NaN`, `Infinity`, `-Infinity`, `inf` → NULL (not strict-numeric per the regex above).
-- Any other non-numeric string (`"n/a"`, `"unknown"`, etc.) → NULL.
-
-The function is `IMMUTABLE PARALLEL SAFE` (the planner inlines and parallelizes). NULL values are skipped by `SUM`/`AVG`/`STDDEV_SAMP` per standard SQL semantics. A single dirty value does not abort the query.
-
-**Non-scalar runtime values.** When a `groupBy` JSONPath resolves to a JSON object or array at runtime, the bucket key for that dimension is `null`. Numbers and booleans group by their canonical text representation (for example the integer `42` and the string `"42"` both bucket under `"42"`).
+**Bucket keys.** A `groupBy` path's key is the JSON text of the value it resolves to: `"true"` or `"false"` for a boolean, the number as the entity's data returns it, and a string's content. So the number `5` and the string `"5"` share the bucket `"5"`. The key is `null` when the value is `null`, an object, an array or absent. The `"state"` token's key is the entity's lifecycle state.
 
 **In-transaction behavior.** Calls made under an active transaction (the request carried a transaction context) route through the streaming-tally path via `EntityStore.Iterate`. The native `GroupedAggregator` pushdown is skipped in this case to preserve read-your-writes semantics. Per backend:
 
@@ -571,11 +563,20 @@ The function is `IMMUTABLE PARALLEL SAFE` (the planner inlines and parallelizes)
   WHERE NOT deleted;
   ```
 
-**Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. For hot grouping dimensions, add expression indexes on the JSON path:
+**Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. An expression index on a data field lets an `EQUALS` or range `condition` on that field use it. The expression depends on the field's type. For a text field:
 
 ```sql
 CREATE INDEX entities_variantid_idx
 ON entities (json_extract(data, '$.variantId'));
+```
+
+For a number field, create both of these indexes. A number condition reads both expressions, and an index serves it only when both are indexed:
+
+```sql
+CREATE INDEX entities_amount_idx
+ON entities (CAST(json_extract(data, '$.amount') AS REAL));
+CREATE INDEX entities_amount_len_idx
+ON entities (length(data -> '$.amount'));
 ```
 
 **Memory backend cost.** The snapshot walk is `O(tenant entities)`, not `O(model entities)` — the underlying map is keyed `tenantID → entityID → versions` and is not partitioned by model. A tenant with many models pays a constant per-request walk cost proportional to all their entities, even when querying one model. Relevant for operators running memory-backed deployments with many models per tenant.

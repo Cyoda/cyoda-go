@@ -218,17 +218,30 @@ an optimisation.
 - Each pushed leaf is **exact** — the backend predicate matches the evaluator
   exactly — or a **sound superset**, which may over-select and requires the
   re-check. The fast path, which skips the re-check and pushes paging and
-  grouping into the backend, runs only when every pushed leaf is exact. One
-  non-exact leaf drops the whole plan to a full re-check, with paging applied
+  grouping into the backend, runs only when every leaf is pushed and exact. One
+  leaf that is not drops the whole plan to a full re-check, with paging applied
   after it and, for grouped stats, the streaming tally.
 - A backend predicate must never under-select. A row a query drops is never
   re-examined, so over-selection is recoverable and under-selection is not.
 - `LIKE` and `NOT_EQUAL` are evaluated by the evaluator only; no backend
   predicate is pushed for them.
-- Numeric and temporal leaves push as sound supersets on both SQL backends.
-  Neither compares with the evaluator's precision: SQLite's comparison is decided
-  by storage class, and PostgreSQL binds the operand as a double. Neither is a
-  defect to close — the re-check is what makes the answer exact.
+- A backend renders the operand as the evaluator reads it against the field's
+  declared types, never as it was sent: a quoted number on a numeric field is
+  that number, a quoted boolean on a boolean field is that boolean, a coarse
+  temporal operand is the range it denotes (section 3), and an operand beyond
+  the range of a backend's own numeric type keeps the evaluator's meaning.
+- On PostgreSQL every pushed leaf is exact. Numbers compare as decimals under
+  the admission rule of each declared type, for every stored number and every
+  operand; text compares in byte order; the metadata instants `creationDate`
+  and `lastUpdateTime` compare as millisecond ranges. Not pushed: a comparison
+  on a data field that parses the stored text (a date, a UUID, a TimeUUID),
+  whose spellings differ, and a text operand holding U+0000, which PostgreSQL
+  text cannot hold.
+- On SQLite, text, boolean, string-operator and metadata leaves are exact. A
+  numeric leaf is a sound superset: SQLite's conversion of a long stored number
+  to a double can be one binary64 step away from the correctly rounded value,
+  so the pushed range carries a margin and the re-check decides. A comparison
+  on a data field that parses the stored text is not pushed.
 - The memory backend pushes nothing. It has no narrowing step, so it is sound
   with nothing to re-check.
 

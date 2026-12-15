@@ -50,6 +50,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (`GetAsAt` at an instant after the delete returns `ErrNotFound`). A storage
   plugin that does not meet them fails its conformance run.
 
+- **SPI.** `Search` returns every entity the filter kernel matches, also at
+  the limits of the types. New conformance group `Searcher/Boundary`: operands
+  and stored numbers beyond binary64, long numbers, quoted numbers and
+  booleans, unquoted operands on text, coarse dates on `creationDate`, string
+  operators on date fields, an empty suffix, other spellings of a UUID, and a
+  position on a value that is no array. A storage plugin whose pushed
+  predicate loses such an entity fails its conformance run. Migration: split
+  the filter with the new `PlanPushdown` and render its `LeafView`s.
+
 ### Added
 
 - **The change history records the transition each version's request named.**
@@ -98,6 +107,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
+- **Grouped statistics aggregate JSON numbers only, with every operator.**
+  PostgreSQL aggregated numeric-looking text such as `"7"` outside a
+  transaction, as `cyoda help crud` documented, and the help described `min`
+  and `max` as comparing text. Every backend now skips text, also text that
+  reads as a number, for `sum`, `avg`, `min`, `max` and `stdev`. Store the
+  value as a JSON number to aggregate it.
 
 ### Fixed
 
@@ -125,6 +140,29 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   its example showed `"UPDATE"`, which reads as a change type rather than a
   transition name; `search` listed the field among the meta dates (it is a
   string).
+- **A search on PostgreSQL or SQLite returns every matching entity.** Some
+  conditions returned too few or none, in direct and async search, conditional
+  delete and grouped statistics: a number beyond the double range, as operand
+  (`amount < 1e400`) or, on PostgreSQL, as stored value; on SQLite a large
+  whole number under a fractional operand, `9007199254740993.0` stored on an
+  integer field, and numbers of 20 or more digits; a quoted number on a number
+  field (`EQUALS "42.0"`, `GREATER_THAN "42"`), and on SQLite a quoted boolean
+  (`EQUALS "true"`); a coarse date on `creationDate` or `lastUpdateTime`
+  (`LESS_THAN "2024-01-01"`, also in `BETWEEN`); on SQLite `ENDS_WITH ""` and
+  an unquoted `true` under a string operator; on PostgreSQL an unquoted number
+  under an ordering operator on a text field, a date operand on a field that
+  is both date and text, and a string operator on a date field. Each now
+  returns what the memory backend returns.
+- **SQLite grouped statistics key and aggregate as the other backends do.**
+  Without a transaction, a boolean was keyed `"1"` or `"0"` instead of
+  `"true"` or `"false"`, the number `5` and the string `"5"` were two buckets,
+  text was aggregated as `0`, and a stored `1e400` made an aggregate infinite.
+- **A grouped-statistics aggregate whose result is finite is answered.** A
+  standard deviation or average of very large or very small values (of
+  `1e300` and `2e300`; of `1e308` and `1e308`) came out infinite, `NaN` or
+  `0`, and PostgreSQL failed the average of `1e200` and `2e200`. An aggregate
+  that is not a finite number was answered `200` with an empty body; a result
+  beyond the double range now fails with `500` and a ticket.
 
 ## [0.9.1] — 2026-11-25
 

@@ -1,0 +1,46 @@
+# Grouped statistics: bucket keys, aggregated values, results
+
+cyoda-go defines the contract; Cloud mirrors it.
+
+## Behaviour
+
+`POST /api/entity/stats/{entityName}/{modelVersion}/query` answers one way on
+every backend and every execution path: a native `GROUP BY`, the streamed
+tally, inside a transaction and at a point in time.
+
+**Bucket keys.** A `groupBy` path's key is the JSON text of the scalar it
+resolves to:
+
+| stored value | key |
+|---|---|
+| `true`, `false` | `"true"`, `"false"` |
+| a number | the number as the entity's data returns it |
+| a string | its content |
+| `null`, an object, an array, absent | `null` |
+
+So the number `5` and the string `"5"` share the bucket `"5"`.
+
+**Aggregated values.** Every operator — `sum`, `avg`, `min`, `max`, `stdev` —
+aggregates JSON numbers only. Text (numeric-looking text such as `"7"`
+included), booleans, objects, arrays, `null` and absent values are skipped,
+not read as zero; so is a number beyond the float64 range. `min` and `max` are
+numeric; they never compare text. An aggregate over no numbers is `null`, and
+`stdev` (the sample standard deviation) over fewer than two numbers is `null`.
+
+**Results.** An aggregate is answered whenever its true result is a finite
+number, also when a running value on the way to it is not: the average of
+`1e308` and `1e308` is `1e308`, and the standard deviation of `1e300` and
+`2e300` is finite. A result beyond the float64 range — the sum of `1e308` and
+`1e308` — has no JSON form; the request fails with `500` and a ticket, and no
+bucket is returned. A value that stands in for the result (`0`, `null`, a
+clamped maximum) is never answered.
+
+## Invariant Cloud must mirror
+
+1. A bucket key is the JSON text of a scalar, and `null` for everything else;
+   a number and a string with the same text share a bucket.
+2. Only JSON numbers are aggregated, by every operator. Text is never
+   aggregated, also when it reads as a number.
+3. An aggregate whose true result is a finite number is answered; one whose
+   result is beyond float64 fails the request with a `5xx` and a ticket.
+4. The answer does not depend on the path that computes it.
