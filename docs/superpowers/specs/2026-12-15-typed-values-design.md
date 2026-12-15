@@ -227,18 +227,28 @@ this rule.
 
 ### 4.6 Schema freshness
 
-Typed matching reads the field's declared types, so the schema a node uses
-must not be older than the data it reads. A node's cached schema can lag a
-widening made on another node by a lost broadcast, up to the cache lease
-(`modelcache/cache.go`).
+Typed matching reads the field's declared types. A node's cached schema can
+lag a widening made on another node by a lost broadcast, up to the cache lease
+(`modelcache/cache.go`). A locked schema only widens, and a stored value
+always fits the newest schema. The rules below make every answer the one the
+newest schema gives.
 
 - **Admission:** a leaf refused for a type mismatch refreshes the schema once,
   as a missing path does today, and is decided on the fresh schema.
-- **Evaluation:** a stored value with no type on the field (§3), or a JSON
-  kind the field does not declare, means the schema is stale. The evaluation
-  refreshes the schema once and runs again; if the value is still untyped, the
-  operation fails closed (500 with a ticket). Such a value is never keyed
-  `null`, never matched by a negative operator, never skipped.
+- **Matching needs nothing more.** Once a leaf is admitted, its operand's
+  type is the same on the stale and the newest schema. Widening never adds a
+  date or time type beside STRING, and §3 puts date types first. A stored
+  value the stale schema cannot type is, under the newest schema, a present
+  value of another type than the operand's. So a positive operator does not
+  match it, and a negative operator does (§4.3). The kernel treats an untyped
+  present value exactly that way, so it answers as the newest schema would.
+- **Group keys:** a number, a boolean, and a string that is not date-shaped
+  have the same key under every schema. A date-shaped string whose date or
+  time type the group-by path does not declare is keyed STRING if STRING is
+  declared. If neither is declared, the schema is stale: `GroupKeyValue`
+  returns `ErrStaleSchema`, the service refreshes the schema once and runs
+  again, and if the value is still untyped the request fails closed (500 with
+  a ticket). Such a value is never keyed `null`.
 - **Async search:** the job runs on its node's current schema. A leaf that
   the job's schema refuses after a refresh fails the job with
   `CONDITION_TYPE_MISMATCH` as its reason, never an empty result.
@@ -336,8 +346,8 @@ the builder's call, measured.
   failures are a sentinel (`ErrOperandTypeMismatch`, matchable with
   `errors.Is`) carrying path, operator, operand kind and declared types; the
   type-mismatch text wrapped with `%v` today becomes this sentinel.
-- A stored value with no type is a distinct sentinel (`ErrStaleSchema`) that
-  the caller answers by §4.6.
+- `GroupKeyValue` reports an untypable date-shaped string with a sentinel
+  (`ErrStaleSchema`) that the caller answers by §4.6.
 - `LeafView` carries the operand type and the field's declared string-kind
   types; its contract sentence on text is rewritten (§4.5).
 - `OperandString` is used only for text-operator fragments and patterns.
@@ -376,7 +386,7 @@ the builder's call, measured.
 | entity create, entity update, manual transition, transitions query (HTTP) | criterion mismatch | 400 `WORKFLOW_FAILED` |
 | gRPC entity create, gRPC transition | criterion mismatch | envelope `Error.Code=WORKFLOW_FAILED` |
 | automated cascade, scheduled run | criterion mismatch | the cascade fails the write (400 `WORKFLOW_FAILED`); the scheduled task fails with its existing failure reason |
-| any surface | stored value still untyped after refresh | 500 with ticket |
+| `POST /entity/stats/{name}/{version}/query` | group-by value still untyped after refresh | 500 with ticket |
 
 ### 7.2 Coverage matrix
 
@@ -393,7 +403,7 @@ the builder's call, measured.
 | built-in fields typed; empty `transactionId` IS_NULL | kernel table | `state EQUALS 5`, `id STARTS_WITH`, `creationDate < "2024"` refused; `transactionId IS_NULL` | — | scenario on every backend |
 | gRPC keeps number spelling and >2^53 integers | — | — | test | — |
 | full precision: operands and stored values differing below a millisecond, in filters, group keys and `orderBy` | kernel + order unit tests | — | — | filter + sort scenario on data-field dates |
-| stale schema: admission refresh; untyped stored value refreshes then fails closed | modelcache + service tests | — | — | — |
+| stale schema: admission refresh; untyped stored value matched as another type; untypable group key refreshes then fails closed | kernel + service tests | — | — | — |
 | async job refused at run time | service test | — | — | — |
 | group keys typed, numbers by value, dates by instant, round trip, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
 | aggregation and groupBy path rows of §5.3 | validation unit tests | one test per row | — | — |
@@ -451,7 +461,8 @@ Calls made by the designer, open to correction:
   type.
 - §4.4: `id` and `transactionId` are UUIDs; an empty built-in value is
   absent.
-- §4.6: refresh once on a type mismatch or an untyped stored value, then fail
+- §4.6: refresh once on a type mismatch; an untyped stored value matches as a
+  value of another type; an untypable group key refreshes once, then fails
   closed.
 - §5.1: objects and arrays keep the `null` key.
 - §5.2: the order across key kinds.
