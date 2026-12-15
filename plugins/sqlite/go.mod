@@ -3,7 +3,7 @@ module github.com/cyoda/cyoda-go/plugins/sqlite
 go 1.27.4
 
 require (
-	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215015220-3cbe9716b2ae
+	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261215025959-c5563f6ef653
 	github.com/gofrs/flock v0.13.2
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/google/uuid v1.6.0
