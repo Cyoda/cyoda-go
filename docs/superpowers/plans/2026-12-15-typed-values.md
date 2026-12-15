@@ -423,6 +423,25 @@ Steps:
   Update the `COMPATIBILITY.md` row for the SPI pin.
 - [ ] **Step 5: Commit** as `docs: typed values`.
 
+### Task 10: PostgreSQL 18 as the baseline
+
+`cyoda_try_float8`, and `cyoda_number_text` which calls it, catch an exception
+and are `PARALLEL SAFE`. PostgreSQL allows that from version 17 on; on 14 to 16
+a parallel plan over them can fail. PostgreSQL 18 is the version cyoda-go is
+built and tested on.
+
+**Files**
+- Modify:
+  - every `postgres:17-alpine` and `postgres:16-alpine` image: `.github/workflows/ci.yml`, `.github/workflows/helm-chart-ci.yml`, `cmd/cyoda/migrate_test.go`, `e2e/parity/postgres/fixture.go`, `e2e/parity/postgres/multinode_fixture.go`, `e2e/parity/txsearchryw/main_test.go`, `internal/e2e/e2e_test.go`, `internal/testpg/testpg_test.go`, `plugins/postgres/main_test.go`, `scripts/preflight-docker.sh`, and the compose files in `scripts/` and `examples/`;
+  - the stated versions: `docs/plugins/POSTGRES.md`, `docs/plugins/README.md`, `docs/PRD.md`, `docs/ARCHITECTURE.md`, `scripts/multi-node-docker/README.md`.
+
+Steps:
+- [ ] **Step 1: List the places.** `git grep -n -i -E 'postgres:1[0-9]|postgres(ql)? ?1[0-9]'`, without `docs/superpowers`. Save the list.
+- [ ] **Step 2: Move the images to `postgres:18-alpine`.** The 18 image keeps its data under `/var/lib/postgresql`, not `/var/lib/postgresql/data`: change the volume mounts of the compose files accordingly.
+- [ ] **Step 3: State the version.** "PostgreSQL 18" is the baseline; 17 is the oldest version the functions allow. Remove the advice that applies only to 14.
+- [ ] **Step 4: Verify.** Run `plugins/postgres`, then `make test`. Expected: PASS. The Step 1 search shows no older version outside measurements that name the version they were made on.
+- [ ] **Step 5: Commit** as `chore(postgres): PostgreSQL 18 is the baseline`.
+
 ---
 
 ## After the tasks (controller)
