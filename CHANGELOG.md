@@ -51,13 +51,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   plugin that does not meet them fails its conformance run.
 
 - **SPI.** `Search` returns every entity the filter kernel matches, also at
-  the limits of the types. New conformance group `Searcher/Boundary`: operands
-  and stored numbers beyond binary64, long numbers, quoted numbers and
-  booleans, unquoted operands on text, coarse dates on `creationDate`, string
-  operators on date fields, an empty suffix, other spellings of a UUID, and a
-  position on a value that is no array. A storage plugin whose pushed
-  predicate loses such an entity fails its conformance run. Migration: split
-  the filter with the new `PlanPushdown` and render its `LeafView`s.
+  the limits of the types. The new conformance group `Searcher/Boundary`
+  compares `Search` with the kernel on such operands and stored values. A
+  storage plugin whose pushed predicate loses an entity fails its
+  conformance run. Migration: split the filter with the new `PlanPushdown`
+  and render its `LeafView`s.
 
 ### Added
 
@@ -108,11 +106,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
 - **Grouped statistics aggregate JSON numbers only, with every operator.**
-  PostgreSQL aggregated numeric-looking text such as `"7"` outside a
-  transaction, as `cyoda help crud` documented, and the help described `min`
-  and `max` as comparing text. Every backend now skips text, also text that
-  reads as a number, for `sum`, `avg`, `min`, `max` and `stdev`. Store the
-  value as a JSON number to aggregate it.
+  Outside a transaction, PostgreSQL and SQLite aggregated numeric-looking text
+  such as `"7"` as its number (on PostgreSQL as `cyoda help crud`
+  documented), and the help described `min` and `max` as comparing text.
+  Every backend now skips text, also text that reads as a number, for `sum`,
+  `avg`, `min`, `max` and `stdev`. Store the value as a JSON number to
+  aggregate it.
 
 ### Fixed
 
@@ -154,9 +153,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   is both date and text, and a string operator on a date field. Each now
   returns what the memory backend returns.
 - **SQLite grouped statistics key and aggregate as the other backends do.**
-  Without a transaction, a boolean was keyed `"1"` or `"0"` instead of
-  `"true"` or `"false"`, the number `5` and the string `"5"` were two buckets,
-  text was aggregated as `0`, and a stored `1e400` made an aggregate infinite.
+  Outside a transaction, a boolean was keyed `"1"` or `"0"` instead of
+  `"true"` or `"false"` and aggregated as `1` or `0`, the number `5` and the
+  string `"5"` were two buckets, text that does not read as a number was
+  aggregated as `0`, and a stored `1e400` was keyed `"+Inf"` and made an
+  aggregate infinite.
 - **A grouped-statistics aggregate whose result is finite is answered.** A
   standard deviation or average of very large or very small values (of
   `1e300` and `2e300`; of `1e308` and `1e308`) came out infinite, `NaN` or
@@ -166,6 +167,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **On PostgreSQL a position over a value that is no array is absent.**
   For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
   `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
+- **A PostgreSQL search whose text operand holds U+0000 is answered.** It
+  failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
+  holding `"ab"` now returns that entity.
 
 ## [0.9.1] — 2026-11-25
 

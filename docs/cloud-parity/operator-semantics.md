@@ -203,15 +203,16 @@ reconciled. `cyoda help predicates` states it for the caller.
 `LIKE` is a glob dialect, not a regular expression. `like-glob-grammar.md` defines
 it.
 
-## 7. Pushdown narrows; it does not decide
+## 7. Pushdown never changes a result
 
 A backend may translate part of a condition into its own query language. That is
 an optimisation.
 
-- The evaluator is the sole authority for match and non-match. Results do not
-  differ across backends however tightly or loosely a backend narrows.
-- A backend that narrows re-checks the candidates it selected, and its answer is
-  final for that request — the engine does not re-check them again. So the
+- The evaluator's rules define match and non-match. Results do not differ
+  across backends however tightly or loosely a backend narrows.
+- A backend whose plan is not exact re-checks the candidates it selected, and
+  its answer is final for that request — the engine does not re-check them
+  again. So the
   re-check inside a backend and the evaluator the engine runs when nothing was
   pushed must be the same resolver. `path-grammar.md` section 10 states that
   requirement.

@@ -6,7 +6,8 @@ cyoda-go defines the contract; Cloud mirrors it.
 
 `POST /api/entity/stats/{entityName}/{modelVersion}/query` answers one way on
 every backend and every execution path: a native `GROUP BY`, the streamed
-tally, inside a transaction and at a point in time.
+tally, inside a transaction and at a point in time. The one difference allowed
+is rounding: `avg` and `stdev` may differ in their last digits between paths.
 
 **Bucket keys.** A `groupBy` path's key is the JSON text of the scalar it
 resolves to:
@@ -43,4 +44,5 @@ clamped maximum) is never answered.
    aggregated, also when it reads as a number.
 3. An aggregate whose true result is a finite number is answered; one whose
    result is beyond float64 fails the request with a `5xx` and a ticket.
-4. The answer does not depend on the path that computes it.
+4. The answer does not depend on the path that computes it, apart from the
+   last digits of `avg` and `stdev`.

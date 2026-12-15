@@ -25,7 +25,7 @@ Raised by `POST /api/entity/stats/{entityName}/{modelVersion}/query`. An aggrega
 
 The reserved token `state` is groupBy-only. There is no defined aggregate over lifecycle state, so `state` as an aggregation `field` is just an identifier missing its `$.` leader and is rejected here.
 
-A well-formed path whose value is absent or non-numeric at runtime is not an error: those entities are skipped for that aggregation, and a bucket with no numeric samples reports `null`.
+A well-formed path whose value is absent or not a JSON number at runtime (text that reads as a number included) is not an error: those entities are skipped for that aggregation, and a bucket with no JSON number reports `null`.
 
 ## SEE ALSO
 

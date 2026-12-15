@@ -159,7 +159,7 @@ Over a wildcard path `NOT` is a **universal** quantifier, where the leaf underne
 
 There is no `ALL(P)` ("every element satisfies P") operator, and no sound way to build one from `NOT` over a list that may contain `null`: `NOT(some element satisfies ¬P)` reports "every element satisfies P" for `["red", null]`, which is wrong. Do not use that construction.
 
-A `NOT` anywhere in a condition makes the whole query residual: no backend pushes a `NOT` into its own query language, so a condition containing one is not bounded by a pushed SQL `LIMIT` clause. It is evaluated in memory by the kernel, streaming through the model and stopping once enough matches accumulate to satisfy the request's own `limit`, rather than narrowing in SQL first.
+No backend pushes a `NOT` into its own query language. The other conditions of an enclosing `AND` still narrow the rows the backend reads, but every row read is checked against the whole condition, and no `LIMIT` is pushed: the search stops once enough matches accumulate to satisfy the request's own `limit`.
 
 **EMPTY CONDITION**: Submitting an empty body (`{}`) or a body with no `type` field as the top-level search condition is rejected with `errors.INVALID_CONDITION` — the parser requires a valid `type` field. Submitting a valid `AND` group with an empty `conditions` array (`{"type":"group","operator":"AND","conditions":[]}`) is accepted and matches all entities — this is the correct way to retrieve all entities without filtering.
 
