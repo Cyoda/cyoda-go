@@ -235,13 +235,16 @@ newest schema gives.
 
 - **Admission:** a leaf refused for a type mismatch refreshes the schema once,
   as a missing path does today, and is decided on the fresh schema.
-- **Matching needs nothing more.** Once a leaf is admitted, its operand's
-  type is the same on the stale and the newest schema. Widening never adds a
-  date or time type beside STRING, and §3 puts date types first. A stored
-  value the stale schema cannot type is, under the newest schema, a present
-  value of another type than the operand's. So a positive operator does not
-  match it, and a negative operator does (§4.3). The kernel treats an untyped
-  present value exactly that way, so it answers as the newest schema would.
+- **Text, dates and booleans** need nothing more than admission. Widening
+  never adds a date or time type beside STRING, and §3 puts date types first,
+  so an admitted operand has the same type on the stale and the newest schema.
+  A stored value the stale schema cannot type is a present value of another
+  type under the newest schema too, so a positive operator does not match it
+  and a negative operator does (§4.3).
+- **Numbers depend on the declared numeric type.** A field widened from
+  INTEGER to DOUBLE evaluates `EQUALS 7.5` and `GREATER_THAN 7` by INTEGER's
+  rules on a stale node, and silently misses a stored 7.5 or 7.6. Admission
+  cannot see this. **Open: see §11.**
 - **Group keys:** a number, a boolean, and a string that is not date-shaped
   have the same key under every schema. A date-shaped string whose date or
   time type the group-by path does not declare is keyed STRING if STRING is
@@ -316,7 +319,8 @@ null and absent members, not the objects and arrays.
 Groups are ordered by count descending, then by key element by element:
 `null`, then `false`, `true`, then numbers by value, then string-kind keys by
 the bytes of the canonical key. Within one field a string-kind key belongs to
-one type, so this orders dates of one type chronologically. This is the
+one type, so this orders dates of one type chronologically, except between
+keys at the year limits of §5.1. This is the
 grouped-statistics order; search `orderBy` keeps its own order.
 
 ### 5.3 Aggregations and group-by paths
@@ -474,3 +478,13 @@ Calls made by the designer, open to correction:
 - §4.7: search `orderBy` on a single-type date field moves to chronological
   full precision, so a sort and a filter on the same field agree; a field
   with several string-kind types keeps ordering by its text.
+
+## 11. Open decision
+
+A node's cached schema lags an extension made on another node until the
+invalidation broadcast arrives (normally milliseconds), or until
+`CYODA_MODEL_CACHE_LEASE` ends if the broadcast is lost; `cyoda help models`
+documents that window. Since an extension commits before the write that
+brought it, a schema read from storage at the start of a request is never
+older than any write that returned before the request. How a typed read gets
+such a schema on every node is open.
