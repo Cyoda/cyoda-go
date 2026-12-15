@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -28,6 +29,9 @@ import (
 //         layer falls through to Iterate-streaming-tally with Welford).
 //       * the filter has a residual (post-aggregation residual application
 //         can't reconstruct per-bucket counts safely).
+//       * an aggregate comes back as a number that is not finite: SUM and
+//         AVG keep a running sum, which can leave binary64 on the way to a
+//         result within it.
 //     With opts.PointInTime set it aggregates the latest version of each
 //     entity at or before that instant (committed only, on the read pool),
 //     over the same group / aggregate / filter SQL as the live read.
@@ -338,6 +342,12 @@ func (s *entityStore) GroupedAggregate(
 		if nAggs > 0 {
 			bucket.Aggregations = make(map[string]any, nAggs)
 			for i, a := range opts.Aggregations {
+				if v := aggVals[i]; v.Valid && (math.IsInf(v.Float64, 0) || math.IsNaN(v.Float64)) {
+					// SUM and AVG keep a running sum, which can leave binary64
+					// on the way to a result within it. The tally scales its
+					// sums and answers.
+					return nil, spi.ErrAggregationNotPushdownable
+				}
 				if aggVals[i].Valid {
 					bucket.Aggregations[a.Alias] = aggVals[i].Float64
 				} else {

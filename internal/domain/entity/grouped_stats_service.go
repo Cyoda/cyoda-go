@@ -60,8 +60,9 @@ func (s *GroupedStatsService) QueryGroupedStats(
 }
 
 // requireFiniteAggregates fails a result holding an aggregate that is not a
-// finite number — a sum beyond float64, or a standard deviation whose squares
-// are — whichever path computed it. Such a value has no JSON form, and no other
+// finite number — a sum or a standard deviation beyond float64 — whichever
+// path computed it. Every path answers a finite number when the true result is
+// one, so such a value is the result itself; it has no JSON form, and no other
 // value may stand in for it, so the request fails as an internal error before
 // anything is written.
 func requireFiniteAggregates(buckets []GroupedStatsBucket) error {

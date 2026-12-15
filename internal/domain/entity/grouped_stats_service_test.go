@@ -786,7 +786,8 @@ func assertFailsAsInternal(t *testing.T, buckets []entity.GroupedStatsBucket, er
 }
 
 // An aggregate whose result is not a finite number has no JSON form: the
-// request fails, on the native path as on the tally.
+// request fails, on the native path as on the tally. A finite result whose
+// intermediates are not finite is answered.
 func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
@@ -824,18 +825,23 @@ func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 		assertFailsAsInternal(t, buckets, err)
 	})
 	t.Run("TallyStdevBeyondFloat64", func(t *testing.T) {
-		store := &fakeIterable{entities: []*spi.Entity{row("1e200"), row("2e200")}}
+		store := &fakeIterable{entities: []*spi.Entity{row("-1.7e308"), row("1.7e308")}}
 		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
 		assertFailsAsInternal(t, buckets, err)
 	})
+	// The standard deviation of 1e300 and 3e300 is finite, though its squares
+	// are not: it is answered.
 	t.Run("FiniteResultsAnswer", func(t *testing.T) {
-		store := &fakeIterable{entities: []*spi.Entity{row("1e150"), row("3e150")}}
+		store := &fakeIterable{entities: []*spi.Entity{row("1e300"), row("3e300")}}
 		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
 		if err != nil {
 			t.Fatalf("finite sum and stdev: %v", err)
 		}
-		if got := buckets[0].Aggregations["sum_v"]; got != 4e150 {
-			t.Errorf("sum_v = %v, want 4e150", got)
+		if got := buckets[0].Aggregations["sum_v"]; got != 4e300 {
+			t.Errorf("sum_v = %v, want 4e300", got)
+		}
+		if got, _ := buckets[0].Aggregations["stdev_v"].(float64); math.Abs(got-math.Sqrt2*1e300) > 1e-12*math.Sqrt2*1e300 {
+			t.Errorf("stdev_v = %v, want %v", buckets[0].Aggregations["stdev_v"], math.Sqrt2*1e300)
 		}
 	})
 }

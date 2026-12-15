@@ -244,10 +244,9 @@ func TestGroupedStats_NumericCondition(t *testing.T) {
 	}
 }
 
-// TestGroupedStats_NonFiniteAggregateFails: an aggregate whose result is not a
-// finite number — a sum beyond binary64, a standard deviation whose squares are
-// — fails the request with a 5xx problem document carrying a ticket, never a
-// 200 with a broken body.
+// TestGroupedStats_NonFiniteAggregateFails: an aggregate whose result is
+// beyond binary64 — a sum, a standard deviation — fails the request with a 5xx
+// problem document carrying a ticket, never a 200 with a broken body.
 func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e: requires Docker + PostgreSQL")
@@ -257,7 +256,7 @@ func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 		docs            []string
 	}{
 		{"SumBeyondFloat64", "e2e-boundary-stats-sum-overflow", "sum", []string{`{"v":1e308}`, `{"v":1e308}`}},
-		{"StdevBeyondFloat64", "e2e-boundary-stats-stdev-overflow", "stdev", []string{`{"v":1e200}`, `{"v":2e200}`}},
+		{"StdevBeyondFloat64", "e2e-boundary-stats-stdev-overflow", "stdev", []string{`{"v":-1.7e308}`, `{"v":1.7e308}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupBoundaryModel(t, tc.model, boundaryWorkflowJSON, tc.docs...)
@@ -282,6 +281,41 @@ func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 			}
 			if code := problemErrorCode(body); code != "SERVER_ERROR" {
 				t.Errorf("errorCode %q, want SERVER_ERROR; body: %s", code, body)
+			}
+		})
+	}
+}
+
+// TestGroupedStats_FiniteAggregateOfExtremeValuesAnswers: an aggregate whose
+// result is a finite number is answered, though a sum on the way to it or a
+// square inside it is beyond binary64 or below its normal numbers.
+func TestGroupedStats_FiniteAggregateOfExtremeValuesAnswers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	for _, tc := range []struct {
+		name, model, op string
+		docs            []string
+		want            float64
+	}{
+		{"StdevOfLargeValues", "e2e-boundary-stats-stdev-large", "stdev", []string{`{"v":1e300}`, `{"v":2e300}`}, 7.071067811865476e299},
+		{"StdevOfSmallValues", "e2e-boundary-stats-stdev-small", "stdev", []string{`{"v":1e-300}`, `{"v":2e-300}`}, 7.071067811865475e-301},
+		{"AvgOfLargeValues", "e2e-boundary-stats-avg-large", "avg", []string{`{"v":1e308}`, `{"v":1e308}`}, 1e308},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupBoundaryModel(t, tc.model, boundaryWorkflowJSON, tc.docs...)
+			status, body := groupedStatsRaw(t, tc.model,
+				fmt.Sprintf(`{"groupBy":["state"],"aggregations":[{"op":%q,"field":"$.v","as":"a"}]}`, tc.op))
+			if status != http.StatusOK {
+				t.Fatalf("status %d, want 200; body: %q", status, body)
+			}
+			buckets := decodeBuckets(t, body)
+			if len(buckets) != 1 {
+				t.Fatalf("want 1 bucket, got %d: %s", len(buckets), body)
+			}
+			aggs, _ := buckets[0]["aggregations"].(map[string]any)
+			if got, ok := aggs["a"].(float64); !ok || math.Abs(got-tc.want) > 1e-12*tc.want {
+				t.Errorf("%s = %v, want %v", tc.op, aggs["a"], tc.want)
 			}
 		})
 	}

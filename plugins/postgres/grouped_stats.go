@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -32,6 +33,8 @@ import (
 //   - An aggregate overflows float8 on the way to its result
 //     (isAggregateOverflow), and the statement did not run in the caller's
 //     transaction, which its failure aborts.
+//   - A standard deviation of a group of very small values, which float8
+//     cannot compute exactly (aggregateExprToSQL).
 //
 // Cardinality detection: LIMIT MaxBuckets+1 and surface
 // ErrGroupCardinalityExceeded the moment we observe MaxBuckets+1 rows.
@@ -466,6 +469,10 @@ func (s *entityStore) GroupedAggregate(
 		if nAggs > 0 {
 			bucket.Aggregations = make(map[string]any, nAggs)
 			for i, a := range opts.Aggregations {
+				if v := aggVals[i]; v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0)) {
+					// A deviation SQL cannot compute exactly (aggregateExprToSQL).
+					return nil, spi.ErrAggregationNotPushdownable
+				}
 				if aggVals[i] != nil {
 					bucket.Aggregations[a.Alias] = *aggVals[i]
 				} else {
@@ -513,11 +520,11 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 	aggFns := make([]string, len(opts.Aggregations))
 	aggArgs := make([]string, len(opts.Aggregations))
 	for i, a := range opts.Aggregations {
-		fn, arg, err := aggregateExprToSQL(a)
+		agg, arg, err := aggregateExprToSQL(a)
 		if err != nil {
 			return "", nil, nil, err
 		}
-		aggFns[i], aggArgs[i] = fn, arg
+		aggFns[i], aggArgs[i] = agg, arg
 	}
 
 	args := groupedBaseArgs(tenant, model.EntityName, model.ModelVersion, opts.PointInTime)
@@ -610,7 +617,7 @@ func groupedDocOnceQuery(groupExprs, aggFns, aggArgs []string, pit bool, plan sq
 	outer = append(outer, "COUNT(*) AS gs_count")
 	for j, arg := range aggArgs {
 		inner = append(inner, fmt.Sprintf("%s AS ag_%d", arg, j))
-		outer = append(outer, fmt.Sprintf("%s(ag_%d) AS agg_%d", aggFns[j], j, j))
+		outer = append(outer, fmt.Sprintf(aggFns[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
 	}
 	q := "SELECT " + strings.Join(outer, ", ") +
 		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, baseArgs) + " OFFSET 0) g"
@@ -663,8 +670,17 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 
 // aggregateExprToSQL translates AggSum/AggAvg/AggMin/AggMax/AggStdev into the
-// matching SQL aggregate function and its argument. Stdev is pushed natively
-// via STDDEV_SAMP, which is numerically stable on postgres.
+// matching SQL aggregate, a format whose %[1]s is the column of the argument,
+// and that argument. Stdev is pushed natively via STDDEV_SAMP, which is
+// numerically stable on postgres, except for a group of very small values.
+// STDDEV_SAMP squares the differences between the values, and when every
+// value is below 1e-120 those squares can fall below float8's normal numbers
+// and lose the answer: 1e-300 and 2e-300 give 0. Such a group's deviation is
+// 'NaN', which GroupedAggregate declines, and the tally answers. From a
+// largest magnitude M of 1e-120 up the answer holds: unless the values are all
+// equal, one differs from the value of magnitude M by at least M·2^-53, so the
+// sum of squares is at least about 1e-272, and a square too small for a normal
+// float8 is negligible beside it.
 //
 // The argument is the field as the streaming tally reads it: a JSON number as
 // float8, and NULL, which every aggregate skips, for anything else — text that
@@ -683,16 +699,15 @@ func aggregateExprToSQL(a spi.AggregateExpr) (fn, arg string, err error) {
 		value, jsonbExtractText("doc", a.Field), value)
 	switch a.Op {
 	case spi.AggSum:
-		return "SUM", arg, nil
+		return "SUM(%[1]s)", arg, nil
 	case spi.AggAvg:
-		return "AVG", arg, nil
+		return "AVG(%[1]s)", arg, nil
 	case spi.AggMin:
-		return "MIN", arg, nil
+		return "MIN(%[1]s)", arg, nil
 	case spi.AggMax:
-		return "MAX", arg, nil
+		return "MAX(%[1]s)", arg, nil
 	case spi.AggStdev:
-		// postgres STDDEV_SAMP is numerically stable; safe to push.
-		return "STDDEV_SAMP", arg, nil
+		return "CASE WHEN MAX(abs(%[1]s)) > 0 AND MAX(abs(%[1]s)) < 1e-120 THEN 'NaN'::float8 ELSE STDDEV_SAMP(%[1]s) END", arg, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown op %q", ErrInvalidAggregate, a.Op)
 	}

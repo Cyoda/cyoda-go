@@ -3,11 +3,13 @@ package parity
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -538,4 +540,87 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 		assertBucket(t, buckets, key("5"), 2, fp(30), fp(30), fp(30), fp(30))
 		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
 	})
+}
+
+// RunParityGroupedStats_AggregatesAtFloat64Limits: an aggregate is answered
+// whenever its value is a finite number, though a sum on the way to it or a
+// square inside it is beyond float64 or below its normal numbers; only a
+// result beyond float64 fails the request, with a 5xx problem document. The
+// same holds at a point in time. A condition on a text field, which every
+// backend answers in SQL, selects each case.
+func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-stats-float64-limits"
+	docs := []boundaryDoc{
+		{"large-1", `{"case":"large","x":1e300}`},
+		{"large-2", `{"case":"large","x":2e300}`},
+		{"small-1", `{"case":"small","x":1e-300}`},
+		{"small-2", `{"case":"small","x":2e-300}`},
+		{"limit-1", `{"case":"limit","x":1e308}`},
+		{"limit-2", `{"case":"limit","x":1e308}`},
+		{"cancel-1", `{"case":"cancel","x":1e308}`},
+		{"cancel-2", `{"case":"cancel","x":1e308}`},
+		{"cancel-3", `{"case":"cancel","x":-1e308}`},
+	}
+	ids := setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, docs)
+	var pit time.Time
+	for _, id := range ids {
+		if ts := LatestChangeTime(t, c, mustUUID(t, id)); ts.After(pit) {
+			pit = ts
+		}
+	}
+
+	// One aggregate per request: a backend answers a request in SQL or
+	// streams it as a whole, and stdev alone is streamed on SQLite.
+	request := func(name string, at *time.Time, op string) client.GroupedStatsRequest {
+		return client.GroupedStatsRequest{
+			GroupBy:      []string{"state"},
+			Condition:    &client.AggregationCond{"type": "simple", "jsonPath": "$.case", "operatorType": "EQUALS", "value": name},
+			Aggregations: []client.AggregationExpr{{Op: op, Field: "$.x", As: op}},
+			PointInTime:  at,
+		}
+	}
+	for _, at := range []*time.Time{nil, &pit} {
+		label := "now"
+		if at != nil {
+			label = "at a point in time"
+		}
+		for _, tc := range []struct {
+			name  string
+			count int64
+			want  map[string]float64
+		}{
+			{"large", 2, map[string]float64{"sum": 3e300, "avg": 1.5e300, "min": 1e300, "max": 2e300, "stdev": 7.071067811865476e299}},
+			{"small", 2, map[string]float64{"sum": 3e-300, "avg": 1.5e-300, "min": 1e-300, "max": 2e-300, "stdev": 7.071067811865475e-301}},
+			{"limit", 2, map[string]float64{"avg": 1e308, "min": 1e308, "max": 1e308, "stdev": 0}},
+			{"cancel", 3, map[string]float64{"sum": 1e308, "avg": 3.3333333333333335e307, "min": -1e308, "max": 1e308, "stdev": 1.1547005383792515e308}},
+		} {
+			for op, want := range tc.want {
+				buckets, err := c.QueryGroupedStats(t, modelName, 1, request(tc.name, at, op))
+				if err != nil {
+					t.Errorf("%s %s, %s: %v", op, tc.name, label, err)
+					continue
+				}
+				if len(buckets) != 1 || buckets[0].Count != tc.count {
+					t.Errorf("%s %s, %s: want one bucket of %d, got %+v", op, tc.name, label, tc.count, buckets)
+					continue
+				}
+				got := floatFromAgg(buckets[0].Aggregations[op])
+				// A relative tolerance, also for values below 1.
+				if math.IsNaN(got) || math.Abs(got-want) > avgTol*math.Abs(want) {
+					t.Errorf("%s %s, %s: got %v, want %v", op, tc.name, label, buckets[0].Aggregations[op], want)
+				}
+			}
+		}
+
+		// 1e308 + 1e308 is beyond float64.
+		status, body, err := c.QueryGroupedStatsRaw(t, modelName, 1, request("limit", at, "sum"))
+		if err != nil {
+			t.Fatalf("sum beyond float64, %s: %v", label, err)
+		}
+		if status < 500 || !containsErrorCode(body, "SERVER_ERROR") {
+			t.Errorf("sum beyond float64, %s: status %d, want 5xx SERVER_ERROR; body: %q", label, status, body)
+		}
+	}
 }

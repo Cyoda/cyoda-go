@@ -239,3 +239,33 @@ func TestPostgresGroupedAggregate_OverflowInTransactionIsAnError(t *testing.T) {
 		t.Errorf("in the transaction: %v, want the statement's error", err)
 	}
 }
+
+// STDDEV_SAMP over float8 squares the differences between the values, and for
+// values this small the squares fall below float8's normal numbers: it answers
+// 0 for 1e-300 and 2e-300. The native path declines such a group, now and at an
+// instant, and the tally answers. Values of ordinary size, and values that are
+// all zero, are answered in SQL.
+func TestPostgresGroupedAggregate_DeclinesStdevOfVerySmallValues(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	for id, d := range map[string]string{"a": `{"x":1e-300}`, "b": `{"x":2e-300}`, "c": `{"y":0}`, "d": `{"y":0}`, "e": `{"z":1}`, "f": `{"z":3}`} {
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: id, ModelRef: gsModel, State: "open"}, Data: []byte(d)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+	at := time.Now().Add(time.Hour) // realtime: an instant after every seeded commit
+	stdev := func(field string, pit *time.Time) ([]spi.GroupedAggregateBucket, error) {
+		return store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: spi.AggStdev, Field: field, Alias: "s"}}})
+	}
+	for _, pit := range []*time.Time{nil, &at} {
+		if res, err := stdev("x", pit); !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+			t.Errorf("stdev of 1e-300 and 2e-300 (at %v): %+v, %v; want ErrAggregationNotPushdownable", pit, res, err)
+		}
+		if res, err := stdev("y", pit); err != nil || len(res) != 1 || res[0].Aggregations["s"] != 0.0 {
+			t.Errorf("stdev of zeros (at %v): %+v, %v; want 0 in SQL", pit, res, err)
+		}
+		if res, err := stdev("z", pit); err != nil || len(res) != 1 || res[0].Aggregations["s"] != math.Sqrt2 {
+			t.Errorf("stdev of 1 and 3 (at %v): %+v, %v; want √2 in SQL", pit, res, err)
+		}
+	}
+}

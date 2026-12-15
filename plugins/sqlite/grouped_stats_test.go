@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -1202,5 +1203,58 @@ func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t 
 				t.Errorf("a malformed path must not be reported as a pushdown decline: %v", err)
 			}
 		})
+	}
+}
+
+// SQLite's SUM and AVG over REAL keep a running sum, which can leave the range
+// of binary64 on the way to a result within it: AVG of 1e308 and 1e308 is
+// +Inf, and so is SUM of 1e308, 1e308 and -1e308 when -1e308 comes last. A
+// native result that is not a finite number is declined, now and at an
+// instant, and the tally answers; a native answer is the true one. A finite
+// result is answered in SQL.
+func TestSqliteGroupedAggregate_DeclinesNonFiniteResult(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	for _, d := range []struct{ id, doc string }{
+		{"a", `{"x":1e308}`}, {"b", `{"x":1e308}`},
+		{"c", `{"y":1e308}`}, {"d", `{"y":1e308}`}, {"e", `{"y":-1e308}`},
+		{"f", `{"z":1e300}`}, {"g", `{"z":2e300}`},
+	} {
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: d.id, ModelRef: gsModel, State: "s"}, Data: []byte(d.doc)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	aggregate := func(op spi.AggregateOp, field string, pit *time.Time) ([]spi.GroupedAggregateBucket, error) {
+		return store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: op, Field: field, Alias: "a"}}})
+	}
+	for _, pit := range []*time.Time{nil, &at} {
+		for _, tc := range []struct {
+			op    spi.AggregateOp
+			field string
+			want  float64
+		}{
+			{spi.AggAvg, "x", 1e308},
+			{spi.AggSum, "y", 1e308},
+			{spi.AggAvg, "y", 1e308 / 3},
+		} {
+			res, err := aggregate(tc.op, tc.field, pit)
+			if errors.Is(err, spi.ErrAggregationNotPushdownable) {
+				continue
+			}
+			if err != nil || len(res) != 1 {
+				t.Errorf("%s of %s (at %v): %+v, %v", tc.op, tc.field, pit, res, err)
+				continue
+			}
+			if got, _ := res[0].Aggregations["a"].(float64); math.Abs(got-tc.want) > 1e-12*tc.want {
+				t.Errorf("%s of %s (at %v) = %v, want %v or a decline", tc.op, tc.field, pit, res[0].Aggregations["a"], tc.want)
+			}
+		}
+		if res, err := aggregate(spi.AggSum, "x", pit); !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+			t.Errorf("sum of 1e308 and 1e308 (at %v): %+v, %v; want ErrAggregationNotPushdownable", pit, res, err)
+		}
+		if res, err := aggregate(spi.AggAvg, "z", pit); err != nil || len(res) != 1 || res[0].Aggregations["a"] != 1.5e300 {
+			t.Errorf("avg of 1e300 and 2e300 (at %v): %+v, %v; want 1.5e300 in SQL", pit, res, err)
+		}
 	}
 }

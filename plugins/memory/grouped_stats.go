@@ -394,7 +394,7 @@ func (s *EntityStore) GroupedAggregate(
 	// legitimate "no field" shape the AND/OR tree operators carry (and
 	// validateFilterPaths skips it before ever reaching validateJSONPath),
 	// a group-by or aggregate path always names a real field — there is no
-	// operator-node reading for it. validateJSONPath alone now admits ""
+	// operator-node reading for it. validateJSONPath alone admits ""
 	// (it delegates to the one grammar, which is right for a filter leaf),
 	// so this catches the empty case itself rather than silently letting a
 	// meaningless "group by nothing" request through. Mirrors sqlite's and
@@ -484,18 +484,26 @@ type memBucket struct {
 // the Welford n/mean/m2 recurrence for stable sample stdev (spec D9).
 // Bit-for-bit parity with internal/domain/entity/grouped_stats_accumulator.go
 // is required.
+//
+// The running sum, mean and m2 are kept in units of 2^exp, where 2^exp is
+// above the magnitude of every sample seen, so no intermediate value leaves
+// float64 on either side; a result is infinite only when the result itself is
+// beyond float64. Scaling by a power of two is exact.
 type memAcc struct {
 	op    spi.AggregateOp
 	alias string
 	field string
 
 	n    int64
-	sum  float64
 	minV float64
 	maxV float64
-	mean float64
-	m2   float64
 	init bool
+
+	scaled bool // true once a non-zero sample has set exp
+	exp    int
+	sum    float64 // sum of the samples / 2^exp
+	mean   float64 // mean of the samples / 2^exp
+	m2     float64 // sum of squared deviations from the mean / 2^(2·exp)
 }
 
 func (b *memBucket) observe(data []byte) {
@@ -518,7 +526,6 @@ func (b *memBucket) observe(data []byte) {
 
 func (a *memAcc) observeFloat(x float64) {
 	a.n++
-	a.sum += x
 	if !a.init {
 		a.minV, a.maxV = x, x
 		a.init = true
@@ -530,10 +537,22 @@ func (a *memAcc) observeFloat(x float64) {
 			a.maxV = x
 		}
 	}
+	if x != 0 {
+		if _, e := math.Frexp(x); !a.scaled || e > a.exp {
+			// Re-express the running values in units of 2^e. Before the first
+			// non-zero sample they are all zero.
+			a.sum = math.Ldexp(a.sum, a.exp-e)
+			a.mean = math.Ldexp(a.mean, a.exp-e)
+			a.m2 = math.Ldexp(a.m2, 2*(a.exp-e))
+			a.exp, a.scaled = e, true
+		}
+	}
+	xs := math.Ldexp(x, -a.exp)
+	a.sum += xs
 	// Welford recurrence — spec §4, D9.
-	delta := x - a.mean
+	delta := xs - a.mean
 	a.mean += delta / float64(a.n)
-	delta2 := x - a.mean
+	delta2 := xs - a.mean
 	a.m2 += delta * delta2
 }
 
@@ -561,12 +580,12 @@ func (a *memAcc) result() any {
 		if a.n == 0 {
 			return nil
 		}
-		return a.sum
+		return math.Ldexp(a.sum, a.exp)
 	case spi.AggAvg:
 		if a.n == 0 {
 			return nil
 		}
-		return a.sum / float64(a.n)
+		return math.Ldexp(a.sum/float64(a.n), a.exp)
 	case spi.AggMin:
 		if a.n == 0 {
 			return nil
@@ -581,7 +600,7 @@ func (a *memAcc) result() any {
 		if a.n < 2 {
 			return nil
 		}
-		return math.Sqrt(a.m2 / float64(a.n-1))
+		return math.Ldexp(math.Sqrt(a.m2/float64(a.n-1)), a.exp)
 	}
 	return nil
 }

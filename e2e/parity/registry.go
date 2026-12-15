@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 295 scenarios in this package: the entries of its literal
+// allTests holds 296 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -504,6 +504,7 @@ var allTests = []NamedTest{
 	{"SearchDateOperandOnMixedField", RunSearchDateOperandOnMixedField},
 	{"SearchVeryLongNumber", RunSearchVeryLongNumber},
 	{"GroupedStats_MixedValues", RunParityGroupedStats_MixedValues},
+	{"GroupedStats_AggregatesAtFloat64Limits", RunParityGroupedStats_AggregatesAtFloat64Limits},
 
 	// Async-search result ordering (task E7.2, design §9 row 19): per-backend
 	// deterministic order respecting the requested sort key, with entity-ID

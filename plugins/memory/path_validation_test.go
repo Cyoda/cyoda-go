@@ -420,7 +420,7 @@ func TestOrderSpecValidation_RejectsSubscript(t *testing.T) {
 // filter leaf is illegal here — see
 // TestGroupExprAndAggregateFieldValidation_RejectsSubscript for the fuller
 // contrast against the same strings accepted as filter paths. "" IS still
-// here even though validateJSONPath alone now admits it: a group-by path or
+// here even though validateJSONPath alone admits it: a group-by path or
 // aggregate field always names a real field, so grouped_stats.go rejects ""
 // explicitly before delegating, the same reasoning
 // validateGroupAndAggregatePaths documents on sqlite/postgres.
