@@ -2,8 +2,9 @@ package entity
 
 import (
 	"encoding/binary"
-	"math"
 	"sort"
+
+	spi "github.com/cyoda/cyoda-go-spi"
 )
 
 // buildGroupKey encodes a group-key tuple as a unique Go string suitable
@@ -54,120 +55,21 @@ func buildGroupKey(values []any) string {
 	return string(buf)
 }
 
-// accumulator holds per-bucket per-aggregation state. It tracks count,
-// running sum, running min/max, and the Welford n/mean/m2 recurrence for
-// stable sample stdev (spec D9).
-//
-// The running sum, mean and m2 are kept in units of 2^exp, where 2^exp is
-// above the magnitude of every sample seen, so no intermediate value leaves
-// float64 on either side: a sum on the way to an average, or a square in m2,
-// that is beyond float64 or below its normal numbers does not decide the
-// answer. A result is infinite only when the result itself is beyond float64.
-// Scaling by a power of two is exact, so for samples whose intermediates stay
-// within float64 the result is the same as without it.
-type accumulator struct {
-	expr AggregationExprValidated
-	n    int64
-	minV float64
-	maxV float64
-	init bool // true once first sample observed (for min/max bootstrap)
-
-	scaled bool // true once a non-zero sample has set exp
-	exp    int
-	sum    float64 // sum of the samples / 2^exp
-	mean   float64 // mean of the samples / 2^exp
-	m2     float64 // sum of squared deviations from the mean / 2^(2·exp)
-}
-
-func newAccumulator(expr AggregationExprValidated) *accumulator {
-	return &accumulator{expr: expr}
-}
-
-// observeFloat updates the accumulator with a numeric sample.
-// Non-numeric values are skipped at the caller.
-func (a *accumulator) observeFloat(x float64) {
-	a.n++
-	if !a.init {
-		a.minV, a.maxV = x, x
-		a.init = true
-	} else {
-		if x < a.minV {
-			a.minV = x
-		}
-		if x > a.maxV {
-			a.maxV = x
-		}
-	}
-	if x != 0 {
-		if _, e := math.Frexp(x); !a.scaled || e > a.exp {
-			// Re-express the running values in units of 2^e. Before the first
-			// non-zero sample they are all zero.
-			a.sum = math.Ldexp(a.sum, a.exp-e)
-			a.mean = math.Ldexp(a.mean, a.exp-e)
-			a.m2 = math.Ldexp(a.m2, 2*(a.exp-e))
-			a.exp, a.scaled = e, true
-		}
-	}
-	xs := math.Ldexp(x, -a.exp)
-	a.sum += xs
-	// Welford recurrence (spec §4, D9).
-	delta := xs - a.mean
-	a.mean += delta / float64(a.n)
-	delta2 := xs - a.mean
-	a.m2 += delta * delta2
-}
-
-// result returns the aggregation's resolved value. ok=false means the
-// bucket had no numeric samples (or n<2 for stdev), in which case the
-// response value should be JSON null.
-func (a *accumulator) result() (float64, bool) {
-	switch a.expr.Op {
-	case AggSum:
-		if a.n == 0 {
-			return 0, false
-		}
-		return math.Ldexp(a.sum, a.exp), true
-	case AggAvg:
-		if a.n == 0 {
-			return 0, false
-		}
-		return math.Ldexp(a.sum/float64(a.n), a.exp), true
-	case AggMin:
-		if a.n == 0 {
-			return 0, false
-		}
-		return a.minV, true
-	case AggMax:
-		if a.n == 0 {
-			return 0, false
-		}
-		return a.maxV, true
-	case AggStdev:
-		if a.n < 2 {
-			return 0, false
-		}
-		return math.Ldexp(math.Sqrt(a.m2/float64(a.n-1)), a.exp), true
-	}
-	return 0, false
-}
-
 // bucketState is per-group-key state: the raw group-key tuple, the
 // bucket count, and per-aggregation accumulators.
 type bucketState struct {
 	groupKey []GroupKeyEntryWire
 	count    int64
-	aggs     []*accumulator
+	aggs     []*spi.AggregateAccumulator
 }
 
 // observe records one entity's contribution to this bucket.
-// numerics[i] is the value for aggregation i; NaN/Inf are skipped per
-// spec D4 (non-finite runtime values are treated as missing).
+// numerics[i] is the value for aggregation i; the accumulator does not
+// observe NaN or ±Inf, the value a missing or non-numeric field yields.
 func (b *bucketState) observe(numerics []float64) {
 	b.count++
 	for i, x := range numerics {
-		if !math.IsNaN(x) && !math.IsInf(x, 0) {
-			b.aggs[i].observeFloat(x)
-		}
+		b.aggs[i].Observe(x)
 	}
 }
 
@@ -202,10 +104,10 @@ func (a *accumulators) observe(k string, groupKey []GroupKeyEntryWire, numerics 
 	if !ok {
 		b = &bucketState{
 			groupKey: groupKey,
-			aggs:     make([]*accumulator, len(a.req.Aggregations)),
+			aggs:     make([]*spi.AggregateAccumulator, len(a.req.Aggregations)),
 		}
 		for i, expr := range a.req.Aggregations {
-			b.aggs[i] = newAccumulator(expr)
+			b.aggs[i] = spi.NewAggregateAccumulator(spi.AggregateOp(expr.Op))
 		}
 		a.buckets[k] = b
 	}
@@ -225,7 +127,7 @@ func (a *accumulators) materialize() []GroupedStatsBucket {
 		if len(a.req.Aggregations) > 0 {
 			bucket.Aggregations = make(map[string]any, len(a.req.Aggregations))
 			for i, expr := range a.req.Aggregations {
-				v, ok := b.aggs[i].result()
+				v, ok := b.aggs[i].Result()
 				if ok {
 					bucket.Aggregations[expr.Alias] = v
 				} else {

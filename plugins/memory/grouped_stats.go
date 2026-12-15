@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -456,9 +455,9 @@ func (s *EntityStore) GroupedAggregate(
 			if opts.MaxBuckets > 0 && len(buckets) >= opts.MaxBuckets {
 				return nil, spi.ErrGroupCardinalityExceeded
 			}
-			b = &memBucket{groupKey: keys, aggs: make([]*memAcc, len(opts.Aggregations))}
+			b = &memBucket{groupKey: keys, aggs: make([]memAgg, len(opts.Aggregations))}
 			for i, a := range opts.Aggregations {
-				b.aggs[i] = &memAcc{op: a.Op, alias: a.Alias, field: a.Field}
+				b.aggs[i] = memAgg{field: a.Field, acc: spi.NewAggregateAccumulator(a.Op)}
 			}
 			buckets[k] = b
 		}
@@ -477,33 +476,14 @@ func (s *EntityStore) GroupedAggregate(
 type memBucket struct {
 	groupKey []spi.GroupKeyEntry
 	count    int64
-	aggs     []*memAcc
+	aggs     []memAgg
 }
 
-// memAcc holds running per-aggregation stats: count, sum, min, max, and
-// the Welford n/mean/m2 recurrence for stable sample stdev (spec D9).
-// Bit-for-bit parity with internal/domain/entity/grouped_stats_accumulator.go
-// is required.
-//
-// The running sum, mean and m2 are kept in units of 2^exp, where 2^exp is
-// above the magnitude of every sample seen, so no intermediate value leaves
-// float64 on either side; a result is infinite only when the result itself is
-// beyond float64. Scaling by a power of two is exact.
-type memAcc struct {
-	op    spi.AggregateOp
-	alias string
+// memAgg is one requested aggregation over one field. spi.AggregateAccumulator
+// is the engine tally's accumulator too, so both answer the same value.
+type memAgg struct {
 	field string
-
-	n    int64
-	minV float64
-	maxV float64
-	init bool
-
-	scaled bool // true once a non-zero sample has set exp
-	exp    int
-	sum    float64 // sum of the samples / 2^exp
-	mean   float64 // mean of the samples / 2^exp
-	m2     float64 // sum of squared deviations from the mean / 2^(2·exp)
+	acc   *spi.AggregateAccumulator
 }
 
 func (b *memBucket) observe(data []byte) {
@@ -516,44 +496,8 @@ func (b *memBucket) observe(data []byte) {
 		if !res.Exists() || res.Type != gjson.Number {
 			continue
 		}
-		x := res.Float()
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			continue
-		}
-		a.observeFloat(x)
+		a.acc.Observe(res.Float())
 	}
-}
-
-func (a *memAcc) observeFloat(x float64) {
-	a.n++
-	if !a.init {
-		a.minV, a.maxV = x, x
-		a.init = true
-	} else {
-		if x < a.minV {
-			a.minV = x
-		}
-		if x > a.maxV {
-			a.maxV = x
-		}
-	}
-	if x != 0 {
-		if _, e := math.Frexp(x); !a.scaled || e > a.exp {
-			// Re-express the running values in units of 2^e. Before the first
-			// non-zero sample they are all zero.
-			a.sum = math.Ldexp(a.sum, a.exp-e)
-			a.mean = math.Ldexp(a.mean, a.exp-e)
-			a.m2 = math.Ldexp(a.m2, 2*(a.exp-e))
-			a.exp, a.scaled = e, true
-		}
-	}
-	xs := math.Ldexp(x, -a.exp)
-	a.sum += xs
-	// Welford recurrence — spec §4, D9.
-	delta := xs - a.mean
-	a.mean += delta / float64(a.n)
-	delta2 := xs - a.mean
-	a.m2 += delta * delta2
 }
 
 func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucket {
@@ -561,7 +505,12 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 	if len(aggs) > 0 {
 		aggMap = make(map[string]any, len(aggs))
 		for i, a := range aggs {
-			aggMap[a.Alias] = b.aggs[i].result()
+			if v, ok := b.aggs[i].acc.Result(); ok {
+				aggMap[a.Alias] = v
+			} else {
+				// No numeric samples, or fewer than two for stdev: JSON null.
+				aggMap[a.Alias] = nil
+			}
 		}
 	}
 	return spi.GroupedAggregateBucket{
@@ -569,40 +518,6 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 		Count:        b.count,
 		Aggregations: aggMap,
 	}
-}
-
-// result returns the aggregation value, or nil for "no numeric samples"
-// (or n<2 for stdev). nil here propagates to a JSON null in the response,
-// matching the service-layer accumulator.
-func (a *memAcc) result() any {
-	switch a.op {
-	case spi.AggSum:
-		if a.n == 0 {
-			return nil
-		}
-		return math.Ldexp(a.sum, a.exp)
-	case spi.AggAvg:
-		if a.n == 0 {
-			return nil
-		}
-		return math.Ldexp(a.sum/float64(a.n), a.exp)
-	case spi.AggMin:
-		if a.n == 0 {
-			return nil
-		}
-		return a.minV
-	case spi.AggMax:
-		if a.n == 0 {
-			return nil
-		}
-		return a.maxV
-	case spi.AggStdev:
-		if a.n < 2 {
-			return nil
-		}
-		return math.Ldexp(math.Sqrt(a.m2/float64(a.n-1)), a.exp)
-	}
-	return nil
 }
 
 // resolveScalarPath resolves a bare dotted-identifier groupBy/aggregation
