@@ -555,13 +555,7 @@ The reserved token `"state"` is accepted in `groupBy` only; it is a token, not a
 - **State grouping/filtering on the non-tx pushdown path is index-backed out of the box.** The shipped migration creates `entities_state_idx` on `(tenant_id, model_name, model_version, state) WHERE NOT deleted`. Queries grouping by or filtering on `state` use this index without operator action.
 - **In-tx reads without `pointInTime` can use the same index.** They read the live `entities` table with `NOT deleted`, as the non-tx path does (see In-transaction behavior above).
 - **The `pointInTime` path is not covered.** It takes the model's `entities` rows and picks each entity's version at the instant from `entity_versions`. A condition on `state` or on a data field applies to the version it picks, so no index on `state` or on a data field serves it.
-- **Hot data-field dimensions** (the dimensions that appear most often in `groupBy` and `condition`) are caller responsibility on the non-tx path. Example for `variantId`:
-
-  ```sql
-  CREATE INDEX entities_variantid_idx
-  ON entities (tenant_id, model_name, model_version, (doc->>'variantId'))
-  WHERE NOT deleted;
-  ```
+- **A `condition` on a data field is not served by an index.** It is tested on each of the model's rows that the metadata conditions select, so an index you add on an expression over the entity data does not make it faster.
 
 **Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. An expression index on a data field lets an `EQUALS` or range `condition` on that field use it. The expression depends on the field's type. For a text field:
 
