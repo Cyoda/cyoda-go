@@ -137,9 +137,49 @@ func TestSearch_CoarseDateOnMeta(t *testing.T) {
 		t.Skip("e2e: requires Docker + PostgreSQL")
 	}
 	const model = "e2e-boundary-coarse-date"
-	ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, `{"n":1}`, `{"n":2}`)
-	assertDirectSearch(t, model, lifecycleCond(t, "creationDate", "LESS_THAN", "2099-01-01"), ids...)
-	assertDirectSearch(t, model, lifecycleCond(t, "creationDate", "BETWEEN", []string{"2001", "2099"}), ids...)
+	a := setupBoundaryModel(t, model, boundaryWorkflowJSON, `{"n":1}`)[0]
+	// b is created at a later instant than a.
+	time.Sleep(50 * time.Millisecond)
+	b := createEntityE2E(t, model, 1, `{"n":2}`)
+
+	status, results := directSearchSorted(t, model, 1, matchAllCond, []string{"@creationDate:asc"})
+	if status != http.StatusOK || len(results) != 2 || resultMetaID(t, results[0]) != a {
+		t.Fatalf("creation order: status %d, results %v", status, results)
+	}
+	created := make([]time.Time, 2)
+	for i, r := range results {
+		meta, _ := r["meta"].(map[string]any)
+		cd, _ := meta["creationDate"].(string)
+		tm, err := time.Parse(time.RFC3339Nano, cd)
+		if err != nil {
+			t.Fatalf("creationDate %q: %v", cd, err)
+		}
+		created[i] = tm
+	}
+	if !created[0].Before(created[1]) {
+		t.Fatalf("creation dates not increasing: %v", created)
+	}
+	day := created[0].UTC().Format("2006-01-02")
+	between := created[0].Add(created[1].Sub(created[0]) / 2).UTC().Format(time.RFC3339Nano)
+
+	for _, tc := range []struct {
+		op    string
+		value any
+		want  []string
+	}{
+		{"LESS_THAN", "2099-01-01", []string{a, b}},
+		{"BETWEEN", []string{"2001", "2099"}, []string{a, b}},
+		{"LESS_THAN", "2001-01-01", nil},
+		{"GREATER_THAN", "2099", nil},
+		{"BETWEEN", []string{"2090", "2099"}, nil},
+		// The day a was created on starts before a.
+		{"LESS_THAN", day, nil},
+		{"GREATER_OR_EQUAL", day, []string{a, b}},
+		{"LESS_THAN", between, []string{a}},
+		{"GREATER_THAN", between, []string{b}},
+	} {
+		assertDirectSearch(t, model, lifecycleCond(t, "creationDate", tc.op, tc.value), tc.want...)
+	}
 }
 
 // TestSearch_NumericCondition_BoundedOrFail: a numeric condition with a limit
@@ -246,7 +286,8 @@ func TestGroupedStats_NumericCondition(t *testing.T) {
 
 // TestGroupedStats_NonFiniteAggregateFails: an aggregate whose result is
 // beyond binary64 — a sum, a standard deviation — fails the request with a 5xx
-// problem document carrying a ticket, never a 200 with a broken body.
+// problem document carrying a ticket, never a 200 with a broken body. The body
+// names neither the aggregation nor its value.
 func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e: requires Docker + PostgreSQL")
@@ -261,7 +302,7 @@ func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setupBoundaryModel(t, tc.model, boundaryWorkflowJSON, tc.docs...)
 			resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/entity/stats/%s/1/query", tc.model),
-				fmt.Sprintf(`{"groupBy":["state"],"aggregations":[{"op":%q,"field":"$.v","as":"a"}]}`, tc.op))
+				fmt.Sprintf(`{"groupBy":["state"],"aggregations":[{"op":%q,"field":"$.v","as":"overflowing_aggregate"}]}`, tc.op))
 			body := readBody(t, resp)
 			if resp.StatusCode < 500 {
 				t.Fatalf("status %d, want 5xx; body: %q", resp.StatusCode, body)
@@ -281,6 +322,11 @@ func TestGroupedStats_NonFiniteAggregateFails(t *testing.T) {
 			}
 			if code := problemErrorCode(body); code != "SERVER_ERROR" {
 				t.Errorf("errorCode %q, want SERVER_ERROR; body: %s", code, body)
+			}
+			for _, internal := range []string{"overflowing_aggregate", "Inf"} {
+				if strings.Contains(body, internal) {
+					t.Errorf("body names %q; want neither the aggregation nor its value: %s", internal, body)
+				}
 			}
 		})
 	}

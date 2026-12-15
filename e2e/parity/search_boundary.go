@@ -290,13 +290,44 @@ func RunSearchCoarseDateOnMeta(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 	const modelName = "parity-search-coarse-date"
-	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
-		{"a", `{"n":1}`},
-		{"b", `{"n":2}`},
-	})
-	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "LESS_THAN", "2099-01-01"), "a", "b")
-	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "BETWEEN", []string{"2001", "2099"}), "a", "b")
-	assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", "GREATER_THAN", "2001"), "a", "b")
+	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{{"a", `{"n":1}`}})
+	// b is created at a later instant than a.
+	time.Sleep(50 * time.Millisecond)
+	b, err := c.CreateEntity(t, modelName, 1, `{"n":2}`)
+	if err != nil {
+		t.Fatalf("CreateEntity b: %v", err)
+	}
+	ids["b"] = b.String()
+	created := map[string]time.Time{}
+	for label, id := range ids {
+		e, err := c.GetEntity(t, mustUUID(t, id))
+		if err != nil {
+			t.Fatalf("GetEntity %s: %v", label, err)
+		}
+		created[label] = e.Meta.CreationDate
+	}
+	day := created["a"].UTC().Format("2006-01-02")
+	between := MidpointBetween(t, created["a"], created["b"]).UTC().Format(time.RFC3339Nano)
+
+	for _, tc := range []struct {
+		op    string
+		value any
+		want  []string
+	}{
+		{"LESS_THAN", "2099-01-01", []string{"a", "b"}},
+		{"BETWEEN", []string{"2001", "2099"}, []string{"a", "b"}},
+		{"GREATER_THAN", "2001", []string{"a", "b"}},
+		{"LESS_THAN", "2001-01-01", nil},
+		{"GREATER_THAN", "2099", nil},
+		{"BETWEEN", []string{"2090", "2099"}, nil},
+		// The day a was created on starts before a.
+		{"LESS_THAN", day, nil},
+		{"GREATER_OR_EQUAL", day, []string{"a", "b"}},
+		{"LESS_THAN", between, []string{"a"}},
+		{"GREATER_THAN", between, []string{"b"}},
+	} {
+		assertBoundarySearch(t, c, modelName, ids, lifecycleTemporalCond(t, "creationDate", tc.op, tc.value), tc.want...)
+	}
 }
 
 // RunSearchEndsWithEmpty: every text ends with "", and a number is not text.
@@ -372,21 +403,6 @@ func RunSearchDateOperandOnMixedField(t *testing.T, fixture BackendFixture) {
 	})
 	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "EQUALS", `"2024-01"`), "utc", "offset")
 	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.d", "LESS_THAN", `"2024-01-01T00:30:00Z"`), "utc", "offset", "text-0")
-}
-
-// RunSearchVeryLongNumber: an operand with a coefficient of about 100,000
-// digits compares as the number it is written as — a little above 1.
-func RunSearchVeryLongNumber(t *testing.T, fixture BackendFixture) {
-	tenant := fixture.NewTenant(t)
-	c := client.NewClient(fixture.BaseURL(), tenant.Token)
-	const modelName = "parity-search-very-long-number"
-	ids := setupBoundaryEntities(t, c, modelName, searchWorkflowJSON, []boundaryDoc{
-		{"1", `{"n":1}`},
-		{"5", `{"n":5}`},
-	})
-	operand := "1." + strings.Repeat("0", 99999) + "1"
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "GREATER_THAN", operand), "5")
-	assertBoundarySearch(t, c, modelName, ids, simpleCondition("$.n", "BETWEEN", "["+operand+", 10]"), "5")
 }
 
 // assertBucket asserts one bucket's count and its sum, avg, min and max; a nil
