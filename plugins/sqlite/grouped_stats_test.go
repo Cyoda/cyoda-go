@@ -8,6 +8,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -1260,6 +1261,63 @@ func TestSqliteGroupedAggregate_ExtremeValuesTrueOrNonFinite(t *testing.T) {
 		}
 		if got := aggregate(spi.AggAvg, "z", pit); got != 1.5e300 {
 			t.Errorf("avg of 1e300 and 2e300 (at %v) = %v, want 1.5e300", pit, got)
+		}
+	}
+}
+
+// A number SQLite may read differently from the Go tally (20 or more
+// characters: a long coefficient, or a value next to the float64 limit) gives
+// the tally's aggregate or one that is not finite, which the service answers
+// through its tally. The tally reads a JSON number correctly rounded, and
+// leaves out one beyond float64.
+func TestSqliteGroupedAggregate_LongNumberIsTheTallysOrNotFinite(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	far := "0." + strings.Repeat("0", 10000) + "1e100000" // 1e89999
+	cases := []struct {
+		name, literal string
+		want          any // the tally's sum, min and max: nil when left out
+	}{
+		{"above the limit", "1.79769313486231580794e308", nil},
+		{"below the limit", "1.79769313486231580793e308", math.MaxFloat64},
+		{"beyond float64, long", far, nil},
+		{"long coefficient", "0.1234567890123456789012345", 0.1234567890123456789012345},
+	}
+	for i, c := range cases {
+		doc := fmt.Sprintf(`{"case":%q,"x":%s}`, c.name, c.literal)
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("e%d", i), ModelRef: gsModel, State: "s"}, Data: []byte(doc)}); err != nil {
+			t.Fatalf("Save %s: %v", c.name, err)
+		}
+	}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	for _, pit := range []*time.Time{nil, &at} {
+		res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel,
+			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "case"}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{
+				{Op: spi.AggSum, Field: "x", Alias: "sum"}, {Op: spi.AggMin, Field: "x", Alias: "min"}, {Op: spi.AggMax, Field: "x", Alias: "max"},
+			}})
+		if err != nil {
+			t.Fatalf("GroupedAggregate (at %v): %v", pit, err)
+		}
+		if len(res) != len(cases) {
+			t.Fatalf("GroupedAggregate (at %v): %d buckets, want %d", pit, len(res), len(cases))
+		}
+		for _, b := range res {
+			name := b.GroupKey[0].Value
+			var want any
+			for _, c := range cases {
+				if c.name == name {
+					want = c.want
+				}
+			}
+			for _, alias := range []string{"sum", "min", "max"} {
+				got := b.Aggregations[alias]
+				if f, ok := got.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+					continue // The service answers this through its tally.
+				}
+				if got != want {
+					t.Errorf("%s of %v (at %v) = %v, want %v or a number that is not finite", alias, name, pit, got, want)
+				}
+			}
 		}
 	}
 }

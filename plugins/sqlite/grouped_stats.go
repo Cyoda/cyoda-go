@@ -430,6 +430,16 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	}
 }
 
+// tallyReadDigits is the number of digits from which SQLite may read a JSON
+// number literal differently from a correctly rounded conversion.
+// sqlite3AtoF keeps the first 19 or 20 significant digits and drops the rest
+// (numericMarginSteps), so a literal of 19 digits or fewer is read from all of
+// them, and that conversion matched Go's correctly rounded strconv.ParseFloat
+// on 399,790 near-halfway literals. Next to float64's limit one step decides
+// whether the value is left out, and elsewhere the last digit of a minimum or
+// a maximum.
+const tallyReadDigits = 20
+
 // ErrInvalidAggregate signals a malformed AggregateExpr reaching the plugin.
 var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 
@@ -438,6 +448,11 @@ var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 // tally, any other value and a number beyond binary64 range are left out, and
 // the aggregate of no value is NULL. Returns an error for AggStdev (caller
 // filters it out earlier) or unknown ops.
+//
+// The tally reads a number correctly rounded, and SQLite does so only for a
+// literal of fewer than tallyReadDigits digits. A group holding a longer one
+// has the aggregate 9e999, infinity: a value that is not finite, which the
+// grouped statistics service answers through its tally.
 //
 // Safety invariant: a.Field MUST have been validated upstream — see
 // validateJSONPath grammar.
@@ -449,15 +464,26 @@ func aggregateExprToSQL(a spi.AggregateExpr) (string, error) {
 	col := fmt.Sprintf("CASE WHEN json_type(data, '$.%[1]s') IN ('integer','real') "+
 		"AND CAST(json_extract(data, '$.%[1]s') AS REAL) > -9e999 AND CAST(json_extract(data, '$.%[1]s') AS REAL) < 9e999 "+
 		"THEN CAST(json_extract(data, '$.%[1]s') AS REAL) END", a.Field)
+	// The digits of the literal r are its characters before any exponent,
+	// less a sign and a point. The length test spares a shorter literal the
+	// string work.
+	r := fmt.Sprintf("(data -> '$.%s')", a.Field)
+	digits := "length(CASE WHEN instr(lower(" + r + "), 'e') > 0 THEN substr(" + r + ", 1, instr(lower(" + r + "), 'e') - 1) ELSE " + r + " END)" +
+		" - (substr(" + r + ", 1, 1) = '-') - (instr(" + r + ", '.') > 0)"
+	long := fmt.Sprintf("MAX(json_type(data, '$.%[1]s') IN ('integer','real') AND length(%[2]s) >= %[3]d AND %[4]s >= %[3]d)",
+		a.Field, r, tallyReadDigits, digits)
+	aggregate := func(fn string) string {
+		return "CASE WHEN " + long + " THEN 9e999 ELSE " + fn + "(" + col + ") END"
+	}
 	switch a.Op {
 	case spi.AggSum:
-		return "SUM(" + col + ")", nil
+		return aggregate("SUM"), nil
 	case spi.AggAvg:
-		return "AVG(" + col + ")", nil
+		return aggregate("AVG"), nil
 	case spi.AggMin:
-		return "MIN(" + col + ")", nil
+		return aggregate("MIN"), nil
 	case spi.AggMax:
-		return "MAX(" + col + ")", nil
+		return aggregate("MAX"), nil
 	case spi.AggStdev:
 		// Caller filters stdev out before reaching us. Defence-in-depth.
 		return "", fmt.Errorf("%w: stdev not pushable", ErrInvalidAggregate)

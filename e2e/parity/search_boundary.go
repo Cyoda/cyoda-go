@@ -561,9 +561,11 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 // RunParityGroupedStats_AggregatesAtFloat64Limits: an aggregate is answered
 // whenever its value is a finite number, though a sum on the way to it or a
 // square inside it is beyond float64 or below its normal numbers; only a
-// result beyond float64 fails the request, with a 5xx problem document. The
-// same holds at a point in time. A condition on a text field, which every
-// backend answers in SQL, selects each case.
+// result beyond float64 fails the request, with a 5xx problem document. A
+// stored number is read correctly rounded: one step above float64's limit it
+// is left out, one step below it is the largest float64. The same holds at a
+// point in time. A condition on a text field, which every backend answers in
+// SQL, selects each case.
 func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -578,6 +580,8 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 		{"cancel-1", `{"case":"cancel","x":1e308}`},
 		{"cancel-2", `{"case":"cancel","x":1e308}`},
 		{"cancel-3", `{"case":"cancel","x":-1e308}`},
+		{"above-limit", `{"case":"above","x":1.79769313486231580794e308}`},
+		{"below-limit", `{"case":"below","x":1.79769313486231580793e308}`},
 	}
 	ids := setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, docs)
 	var pit time.Time
@@ -611,6 +615,7 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 			{"small", 2, map[string]float64{"sum": 3e-300, "avg": 1.5e-300, "min": 1e-300, "max": 2e-300, "stdev": 7.071067811865475e-301}},
 			{"limit", 2, map[string]float64{"avg": 1e308, "min": 1e308, "max": 1e308, "stdev": 0}},
 			{"cancel", 3, map[string]float64{"sum": 1e308, "avg": 3.3333333333333335e307, "min": -1e308, "max": 1e308, "stdev": 1.1547005383792515e308}},
+			{"below", 1, map[string]float64{"sum": math.MaxFloat64, "avg": math.MaxFloat64, "min": math.MaxFloat64, "max": math.MaxFloat64}},
 		} {
 			for op, want := range tc.want {
 				buckets, err := c.QueryGroupedStats(t, modelName, 1, request(tc.name, at, op))
@@ -627,6 +632,18 @@ func RunParityGroupedStats_AggregatesAtFloat64Limits(t *testing.T, fixture Backe
 				if math.IsNaN(got) || math.Abs(got-want) > avgTol*math.Abs(want) {
 					t.Errorf("%s %s, %s: got %v, want %v", op, tc.name, label, buckets[0].Aggregations[op], want)
 				}
+			}
+		}
+
+		// A number above float64's limit is counted, not aggregated.
+		for _, op := range []string{"sum", "avg", "min", "max"} {
+			buckets, err := c.QueryGroupedStats(t, modelName, 1, request("above", at, op))
+			if err != nil {
+				t.Errorf("%s above the limit, %s: %v", op, label, err)
+				continue
+			}
+			if len(buckets) != 1 || buckets[0].Count != 1 || buckets[0].Aggregations[op] != nil {
+				t.Errorf("%s above the limit, %s: want one bucket of 1 with %s null, got %+v", op, label, op, buckets)
 			}
 		}
 
