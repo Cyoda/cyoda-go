@@ -267,8 +267,14 @@ on PostgreSQL and SQLite, whole milliseconds on Cassandra (its hybrid logical
 clock). Each backend compares the stamp as it reports it; the contract is that
 the value reported is the value compared.
 
-Search `orderBy` on a date or time follows the same rule: it orders at full
-precision, and the entity id breaks a tie. The millisecond floor in
+Search `orderBy` on a date or time follows the same rule: a field whose
+declared non-null types are one single date or time type orders
+chronologically at full precision (a ZONED_DATE_TIME by instant), and the
+entity id breaks a tie. A field that declares several string-kind types (two
+date types, or a date and STRING) has no single chronological order; it
+orders by its stored text, as today. Backends that cannot render the
+chronological order of a data field exactly in SQL sort the matched set in
+the engine; a search never pages a partial set, so no page is wrong. The millisecond floor in
 `order_compare.go` (`orderTimeResult`) and in the SQL `ORDER BY` renderings
 is removed, and the sort parity scenario and
 `TestSortEntities_SubMillisecondTemporalTie` change with it.
@@ -466,5 +472,6 @@ Calls made by the designer, open to correction:
   closed.
 - §5.1: objects and arrays keep the `null` key.
 - §5.2: the order across key kinds.
-- §4.7: search `orderBy` on dates moves to full precision with the filters,
-  so a sort and a filter on the same field agree.
+- §4.7: search `orderBy` on a single-type date field moves to chronological
+  full precision, so a sort and a filter on the same field agree; a field
+  with several string-kind types keeps ordering by its text.
