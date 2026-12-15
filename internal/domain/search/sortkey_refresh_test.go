@@ -145,6 +145,46 @@ func TestResolveSortKeys_RefreshesOnceBeforeRefusing(t *testing.T) {
 	}
 }
 
+// TestResolveSortKeys_FieldTypedByAPeer: the cached schema has seen only null
+// at the field, which gives no order; a peer has stored a number there since.
+// The key is decided on the refreshed schema, as an added field is.
+func TestResolveSortKeys_FieldTypedByAPeer(t *testing.T) {
+	base := memory.NewStoreFactory()
+	defer base.Close()
+	ctx := tenantCtx("tenant-1")
+	ref := spi.ModelRef{EntityName: "person", ModelVersion: "1"}
+
+	desc := func(first schema.DataType, more ...schema.DataType) *spi.ModelDescriptor {
+		leaf := schema.NewLeafNode(first)
+		leaf.AddScalarTypes(more...)
+		node := schema.NewObjectNode()
+		node.SetChild("n", leaf)
+		raw, err := schema.Marshal(node)
+		if err != nil {
+			t.Fatalf("schema.Marshal: %v", err)
+		}
+		return &spi.ModelDescriptor{Ref: ref, State: spi.ModelLocked, Schema: raw}
+	}
+	ms := &refreshingModelStore{
+		getQueue:     []*spi.ModelDescriptor{desc(schema.Null)},
+		refreshQueue: []*spi.ModelDescriptor{desc(schema.Null, schema.Integer)},
+	}
+	factory := &modelStoreFactory{StoreFactory: base, modelStore: ms}
+	searchStore, _ := base.AsyncSearchStore(context.Background())
+	svc := search.NewSearchService(factory, common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, factory), platformclock.Real())
+
+	specs, err := svc.ResolveSortKeysForTest(ctx, ref, []search.OrderKey{{Path: "$.n", Source: spi.SourceData}})
+	if err != nil {
+		t.Fatalf("a field a peer has typed must sort: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Kind != spi.OrderNumeric {
+		t.Errorf("specs = %+v, want one numeric key", specs)
+	}
+	if got := ms.RefreshCount(); got != 1 {
+		t.Errorf("refreshed %d times, want 1", got)
+	}
+}
+
 // TestResolveSortKeys_TrulyMissingField_FourxxAfterOneRefresh is the
 // bound's other half: a sort key that is genuinely unknown to both the
 // cached and the authoritative schema is refused with a 4xx and triggers

@@ -7,16 +7,9 @@ import (
 	"github.com/cyoda/cyoda-go-spi/predicate"
 )
 
-// A GroupCondition's Operator was never checked by validateConditionAtDepth —
-// only its children were recursed into. An operator other than "AND"/"OR"
-// then cleared validation and the two execution paths disagreed on what to
-// do with it: spi.ConditionToFilter's groupToFilter maps anything non-"OR"
-// (case-insensitively) to FilterAnd, silently answering 200 with the wrong
-// rows, while match.Prepare requires exactly "AND"/"OR" and returns a bare
-// "unknown group operator" error that search/service.go surfaces as a 500 on
-// client-supplied input. Rejecting it here, at the boundary both paths funnel
-// through, closes the divergence the same way the FunctionCondition arm below
-// closes its own 500-on-client-input class.
+// A group's operator is one of the closed, uppercase set AND, OR, NOT. Any
+// other name is refused at the one boundary every condition passes, so it can
+// neither be read as AND nor surface as a 500.
 
 func TestValidateCondition_GroupOperatorAND_Accepted(t *testing.T) {
 	cond := &predicate.GroupCondition{
@@ -43,11 +36,7 @@ func TestValidateCondition_GroupOperatorOR_Accepted(t *testing.T) {
 }
 
 func TestValidateCondition_GroupOperatorLowercaseOr_Rejected(t *testing.T) {
-	// Lowercase "or" is part of the divergence being closed: the pushdown
-	// translator matches it case-insensitively (behaving as OR) while
-	// match.Prepare rejects it outright. Both the parser and the predicate
-	// evaluator require uppercase, so rejecting it here is correct, not
-	// merely convenient.
+	// Operator names are uppercase; the parser and the kernel require it too.
 	cond := &predicate.GroupCondition{
 		Operator: "or",
 		Conditions: []predicate.Condition{

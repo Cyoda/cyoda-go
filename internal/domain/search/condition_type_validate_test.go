@@ -1,9 +1,12 @@
 package search
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
@@ -33,8 +36,8 @@ func TestValidateConditionTypes_Between_TypeMismatch(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for string values against DOUBLE BETWEEN condition, got nil")
 	}
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("expected errConditionTypeMismatch sentinel, got: %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("expected spi.ErrOperandTypeMismatch sentinel, got: %v", err)
 	}
 }
 
@@ -55,8 +58,8 @@ func TestValidateConditionTypes_Between_ValidIntegers(t *testing.T) {
 }
 
 // TestValidateConditionTypes_Between_OneBoundMismatch verifies that a BETWEEN
-// pair is refused when only one bound fails to parse into the field's type:
-// each bound is checked, not just the first.
+// pair is refused when only one bound has a type on the field: each bound is
+// checked, not just the first.
 func TestValidateConditionTypes_Between_OneBoundMismatch(t *testing.T) {
 	model := buildDoubleModel()
 	cond := &predicate.SimpleCondition{
@@ -68,8 +71,8 @@ func TestValidateConditionTypes_Between_OneBoundMismatch(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for a non-numeric upper bound against a DOUBLE field, got nil")
 	}
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("expected errConditionTypeMismatch sentinel, got: %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("expected spi.ErrOperandTypeMismatch sentinel, got: %v", err)
 	}
 }
 
@@ -245,8 +248,8 @@ func TestValidateCondition_ObjectValue_NonBetweenOperator_Rejects(t *testing.T) 
 	if !errors.Is(err, ErrInvalidCondition) {
 		t.Errorf("expected ErrInvalidCondition sentinel for object operand on EQUALS, got: %v", err)
 	}
-	if errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("object operand on EQUALS must not be classified as errConditionTypeMismatch, got: %v", err)
+	if errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("object operand on EQUALS must not be classified as spi.ErrOperandTypeMismatch, got: %v", err)
 	}
 }
 
@@ -273,13 +276,13 @@ func TestValidateConditionTypes_ArrayCondition_TypeMismatch(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for string value against an INTEGER array element, got nil")
 	}
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("expected errConditionTypeMismatch sentinel, got: %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("expected spi.ErrOperandTypeMismatch sentinel, got: %v", err)
 	}
 }
 
 // TestValidateConditionTypes_ArrayCondition_Accepted is the positive control:
-// a value that parses into the declared element type is accepted.
+// a value of the declared element type is accepted.
 func TestValidateConditionTypes_ArrayCondition_Accepted(t *testing.T) {
 	node := schema.NewObjectNode()
 	node.SetChild("nums", schema.NewArrayNode(schema.NewLeafNode(schema.Integer)))
@@ -306,9 +309,9 @@ func TestValidateConditionTypes_ArrayCondition_Accepted(t *testing.T) {
 // evaluation — funnels through.
 func TestValidate_TemporalRejectsStringOp(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "CONTAINS", Value: "2021"}
-	err := validateLifecycleType(c)
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("CONTAINS on creationDate must be rejected as errConditionTypeMismatch, got %v", err)
+	err := ValidateLifecycleCondition(c)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("CONTAINS on creationDate must be rejected as spi.ErrOperandTypeMismatch, got %v", err)
 	}
 }
 
@@ -318,9 +321,9 @@ func TestValidate_TemporalRejectsStringOp(t *testing.T) {
 // from the temporal-field allowlist.
 func TestValidate_TemporalRejectsPatternOp(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "lastUpdateTime", OperatorType: "MATCHES_PATTERN", Value: "^2021.*"}
-	err := validateLifecycleType(c)
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("MATCHES_PATTERN on lastUpdateTime must be rejected as errConditionTypeMismatch, got %v", err)
+	err := ValidateLifecycleCondition(c)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("MATCHES_PATTERN on lastUpdateTime must be rejected as spi.ErrOperandTypeMismatch, got %v", err)
 	}
 }
 
@@ -329,27 +332,29 @@ func TestValidate_TemporalRejectsPatternOp(t *testing.T) {
 // excluded operators.
 func TestValidate_TemporalRejectsCaseInsensitiveStringOp(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "ICONTAINS", Value: "2021"}
-	err := validateLifecycleType(c)
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("ICONTAINS on creationDate must be rejected as errConditionTypeMismatch, got %v", err)
+	err := ValidateLifecycleCondition(c)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("ICONTAINS on creationDate must be rejected as spi.ErrOperandTypeMismatch, got %v", err)
 	}
 }
 
-// TestValidate_TemporalAcceptsCoarseOperand verifies that a coarse operand
-// (a bare year) on a temporal meta field is ACCEPTED: it parses as Year and
-// upscales to ZonedDateTime (spec §4), so it is not a type mismatch.
-func TestValidate_TemporalAcceptsCoarseOperand(t *testing.T) {
-	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_OR_EQUAL", Value: "2024"}
-	if err := validateLifecycleType(c); err != nil {
-		t.Errorf("coarse operand \"2024\" on creationDate should upscale and be accepted, got %v", err)
+// TestValidate_TemporalRejectsInexactOperand: creationDate is a date-time with
+// an offset, and an operand is written in that format. A year, a date and a
+// date-time without an offset have another type, and none is converted.
+func TestValidate_TemporalRejectsInexactOperand(t *testing.T) {
+	for _, v := range []any{"2024", "2024-01-01", "2024-01-01T00:00:00", 2024} {
+		c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_OR_EQUAL", Value: v}
+		if err := ValidateLifecycleCondition(c); !errors.Is(err, spi.ErrOperandTypeMismatch) {
+			t.Errorf("creationDate >= %v: got %v, want spi.ErrOperandTypeMismatch", v, err)
+		}
 	}
 }
 
 // TestValidate_TemporalRejectsBadOperand verifies that a comparison operand
-// that parses into no temporal type against a temporal meta field is rejected.
+// that is no date-time on a date-time meta field is rejected.
 func TestValidate_TemporalRejectsBadOperand(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_THAN", Value: "not-a-date"}
-	if err := validateLifecycleType(c); !errors.Is(err, errConditionTypeMismatch) {
+	if err := ValidateLifecycleCondition(c); !errors.Is(err, spi.ErrOperandTypeMismatch) {
 		t.Errorf("non-temporal operand on creationDate should be CONDITION_TYPE_MISMATCH, got %v", err)
 	}
 }
@@ -359,7 +364,7 @@ func TestValidate_TemporalRejectsBadOperand(t *testing.T) {
 // temporal meta field is accepted.
 func TestValidate_TemporalAcceptsValidComparison(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_THAN", Value: "2021-01-01T00:00:00Z"}
-	if err := validateLifecycleType(c); err != nil {
+	if err := ValidateLifecycleCondition(c); err != nil {
 		t.Errorf("valid comparison on creationDate should be accepted, got %v", err)
 	}
 }
@@ -371,7 +376,7 @@ func TestValidate_TemporalBetweenValidOperands(t *testing.T) {
 		Field: "lastUpdateTime", OperatorType: "BETWEEN",
 		Value: []any{"2021-01-01T00:00:00Z", "2021-12-31T00:00:00Z"},
 	}
-	if err := validateLifecycleType(c); err != nil {
+	if err := ValidateLifecycleCondition(c); err != nil {
 		t.Errorf("valid BETWEEN on lastUpdateTime should be accepted, got %v", err)
 	}
 }
@@ -383,7 +388,7 @@ func TestValidate_TemporalBetweenRejectsBadOperand(t *testing.T) {
 		Field: "lastUpdateTime", OperatorType: "BETWEEN",
 		Value: []any{"2021-01-01T00:00:00Z", "not-a-date"},
 	}
-	if err := validateLifecycleType(c); !errors.Is(err, errConditionTypeMismatch) {
+	if err := ValidateLifecycleCondition(c); !errors.Is(err, spi.ErrOperandTypeMismatch) {
 		t.Errorf("BETWEEN with a bad operand on lastUpdateTime should be CONDITION_TYPE_MISMATCH, got %v", err)
 	}
 }
@@ -392,18 +397,46 @@ func TestValidate_TemporalBetweenRejectsBadOperand(t *testing.T) {
 // on a temporal meta field skip operand validation (the value is unused).
 func TestValidate_TemporalIsNullSkipsOperandCheck(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "IS_NULL", Value: nil}
-	if err := validateLifecycleType(c); err != nil {
+	if err := ValidateLifecycleCondition(c); err != nil {
 		t.Errorf("IS_NULL on creationDate should be accepted regardless of operand, got %v", err)
 	}
 }
 
-// TestValidate_NonTemporalMetaFieldSkipsTemporalChecks verifies that a
-// non-temporal meta field (state) is not subject to the comparison-op /
-// RFC3339-operand constraints — any operator and operand are accepted.
-func TestValidate_NonTemporalMetaFieldSkipsTemporalChecks(t *testing.T) {
-	c := &predicate.LifecycleCondition{Field: "state", OperatorType: "CONTAINS", Value: "ACT"}
-	if err := validateLifecycleType(c); err != nil {
-		t.Errorf("CONTAINS on non-temporal meta field state should be accepted, got %v", err)
+// TestValidate_BuiltInFieldTypes: state and the latest transition are text, id
+// and transactionId are UUIDs, and an operand has to fit that one type.
+func TestValidate_BuiltInFieldTypes(t *testing.T) {
+	const id = "550e8400-e29b-41d4-a716-446655440000"
+	for _, tc := range []struct {
+		field, op string
+		value     any
+		accept    bool
+	}{
+		{"state", "EQUALS", "ACTIVE", true},
+		{"state", "CONTAINS", "ACT", true},
+		{"state", "GREATER_THAN", "A", true},
+		{"state", "EQUALS", 5, false},
+		{"state", "NOT_EQUAL", true, false},
+		{"state", "CONTAINS", 5, false},
+		{"state", "BETWEEN", []any{"A", 5}, false},
+		{"transitionForLatestSave", "EQUALS", 5, false},
+		{"previousTransition", "EQUALS", 5, false},
+		{"id", "EQUALS", id, true},
+		{"id", "NOT_EQUAL", strings.ToUpper(id), true},
+		{"id", "EQUALS", "ab", false},
+		{"id", "STARTS_WITH", "ab", false},
+		{"id", "GREATER_THAN", id, false},
+		{"transactionId", "EQUALS", id, true},
+		{"transactionId", "CONTAINS", "55", false},
+		{"transactionId", "IS_NULL", nil, true},
+	} {
+		c := &predicate.LifecycleCondition{Field: tc.field, OperatorType: tc.op, Value: tc.value}
+		err := ValidateLifecycleCondition(c)
+		if tc.accept && err != nil {
+			t.Errorf("%s %s %v: got %v, want accepted", tc.field, tc.op, tc.value, err)
+		}
+		if !tc.accept && !errors.Is(err, spi.ErrOperandTypeMismatch) {
+			t.Errorf("%s %s %v: got %v, want spi.ErrOperandTypeMismatch", tc.field, tc.op, tc.value, err)
+		}
 	}
 }
 
@@ -412,7 +445,7 @@ func TestValidate_NonTemporalMetaFieldSkipsTemporalChecks(t *testing.T) {
 // canonicalizes to transitionForLatestSave, a non-temporal field).
 func TestValidate_PreviousTransitionAliasKnown(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "previousTransition", OperatorType: "EQUALS", Value: "SUBMIT"}
-	if err := validateLifecycleType(c); err != nil {
+	if err := ValidateLifecycleCondition(c); err != nil {
 		t.Errorf("previousTransition alias should be a known field, got %v", err)
 	}
 }
@@ -422,7 +455,7 @@ func TestValidate_PreviousTransitionAliasKnown(t *testing.T) {
 // INVALID_FIELD_PATH).
 func TestValidate_UnknownMetaField(t *testing.T) {
 	c := &predicate.LifecycleCondition{Field: "bogus", OperatorType: "EQUALS", Value: "x"}
-	err := validateLifecycleType(c)
+	err := ValidateLifecycleCondition(c)
 	if err == nil {
 		t.Fatal("unknown meta field must be rejected")
 	}
@@ -432,15 +465,15 @@ func TestValidate_UnknownMetaField(t *testing.T) {
 }
 
 // TestValidate_WalkConditionTypes_LifecycleNoLongerExempt verifies that
-// walkConditionTypes (invoked via ValidateConditionValueTypes) still routes
-// LifecycleCondition through validateLifecycleType — a comparison operand that
-// parses into no temporal type is rejected end-to-end.
+// walkConditionTypes (invoked via ValidateConditionValueTypes) still checks a
+// LifecycleCondition: an operand that is no date-time on creationDate is
+// rejected.
 func TestValidate_WalkConditionTypes_LifecycleNoLongerExempt(t *testing.T) {
 	model := buildDoubleModel()
 	cond := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_THAN", Value: "not-a-date"}
 	err := ValidateConditionValueTypes(model.FieldsMap(), cond)
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("expected errConditionTypeMismatch through ValidateConditionValueTypes, got %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("expected spi.ErrOperandTypeMismatch through ValidateConditionValueTypes, got %v", err)
 	}
 }
 
@@ -458,8 +491,8 @@ func TestValidate_WalkConditionTypes_LifecycleNoLongerExempt(t *testing.T) {
 func TestValidateConditionValueTypes_NilModel_LifecycleTypeUnsound(t *testing.T) {
 	cond := &predicate.LifecycleCondition{Field: "creationDate", OperatorType: "GREATER_THAN", Value: "not-a-date"}
 	err := ValidateConditionValueTypes(nil, cond)
-	if !errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("expected errConditionTypeMismatch even with a nil fields map, got: %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("expected spi.ErrOperandTypeMismatch even with a nil fields map, got: %v", err)
 	}
 }
 
@@ -492,5 +525,55 @@ func TestValidateConditionValueTypes_NilModel_ValidDataCondition_Accepted(t *tes
 func TestValidateConditionValueTypes_NilModel_NilCondition_Accepted(t *testing.T) {
 	if err := ValidateConditionValueTypes(nil, nil); err != nil {
 		t.Fatalf("expected no error for nil condition, got: %v", err)
+	}
+}
+
+// TestValidateConditionTypes_OperandKinds: an operand keeps its JSON kind. It
+// is accepted only on a field that declares a type of that kind, and a string
+// only where the field declares the type the string is written in.
+func TestValidateConditionTypes_OperandKinds(t *testing.T) {
+	n := func(s string) any { return json.Number(s) }
+	for _, tc := range []struct {
+		types  []schema.DataType
+		op     string
+		value  any
+		accept bool
+	}{
+		// Number.
+		{[]schema.DataType{schema.Integer}, "EQUALS", n("7"), true},
+		{[]schema.DataType{schema.Integer}, "EQUALS", n("7.5"), true},
+		{[]schema.DataType{schema.String}, "EQUALS", n("7"), false},
+		{[]schema.DataType{schema.String}, "CONTAINS", n("7"), false},
+		{[]schema.DataType{schema.Boolean}, "EQUALS", n("1"), false},
+		{[]schema.DataType{schema.Year}, "EQUALS", n("2024"), false},
+		// Boolean.
+		{[]schema.DataType{schema.Boolean}, "EQUALS", true, true},
+		{[]schema.DataType{schema.String}, "EQUALS", true, false},
+		{[]schema.DataType{schema.Integer}, "EQUALS", true, false},
+		{[]schema.DataType{schema.Boolean}, "LESS_THAN", true, false},
+		// String.
+		{[]schema.DataType{schema.String}, "EQUALS", "7", true},
+		{[]schema.DataType{schema.Integer}, "EQUALS", "7", false},
+		{[]schema.DataType{schema.Boolean}, "EQUALS", "true", false},
+		{[]schema.DataType{schema.Integer, schema.String}, "EQUALS", "7", true},
+		{[]schema.DataType{schema.Integer}, "BETWEEN", []any{"1", "9"}, false},
+		// Date and time.
+		{[]schema.DataType{schema.LocalDate}, "EQUALS", "2024-06-01", true},
+		{[]schema.DataType{schema.LocalDate}, "GREATER_THAN", "2024", false},
+		{[]schema.DataType{schema.LocalDate}, "EQUALS", "2024-06-01T00:00:00", false},
+		{[]schema.DataType{schema.LocalDateTime}, "EQUALS", "2024-06-01T00:00:00Z", false},
+		{[]schema.DataType{schema.ZonedDateTime}, "EQUALS", "2024-06-01T00:00:00", false},
+		{[]schema.DataType{schema.LocalDate}, "CONTAINS", "2024", false},
+		{[]schema.DataType{schema.LocalDate, schema.String}, "BETWEEN", []any{"2024-01-01", "zzz"}, false},
+		{[]schema.DataType{schema.LocalDate, schema.String}, "BETWEEN", []any{"2024-01-01", "2024-12-31"}, true},
+	} {
+		cond := &predicate.SimpleCondition{JsonPath: "$.f", OperatorType: tc.op, Value: tc.value}
+		err := ValidateConditionValueTypes(leafModel(tc.types...).FieldsMap(), cond)
+		if tc.accept && err != nil {
+			t.Errorf("%s %v on %v: got %v, want accepted", tc.op, tc.value, tc.types, err)
+		}
+		if !tc.accept && !errors.Is(err, spi.ErrOperandTypeMismatch) {
+			t.Errorf("%s %#v on %v: got %v, want spi.ErrOperandTypeMismatch", tc.op, tc.value, tc.types, err)
+		}
 	}
 }

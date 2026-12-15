@@ -1121,8 +1121,8 @@ func TestSearch_UnknownSortField_ReturnsInvalidFieldPath(t *testing.T) {
 	// Model has "surname" but NOT "nonexistent".
 	desc := buildSearchDescriptor(t, ref, "surname")
 	ms := &refreshingModelStore{
-		// validateConditionPaths is called but returns early with nil —
-		// LifecycleCondition has no data paths, so it makes no model-store call.
+		// The condition names no data path, so validating it makes no
+		// model-store call.
 		// resolveSortKeys needs exactly one Get call.
 		getQueue: []*spi.ModelDescriptor{desc},
 	}
@@ -1145,8 +1145,8 @@ func TestSearch_UnknownSortField_ReturnsInvalidFieldPath(t *testing.T) {
 	searchStore, _ := base.AsyncSearchStore(context.Background())
 	svc := search.NewSearchService(cachedFactory(factory), uuids, searchStore, newTestConsistency(t, factory), platformclock.Real())
 
-	// LifecycleCondition: extractFieldPaths returns [] so validateConditionPaths
-	// returns early without touching the model store.
+	// A LifecycleCondition names no data path, so validating it does not touch
+	// the model store.
 	cond := &predicate.LifecycleCondition{
 		Field:        "state",
 		OperatorType: "EQUALS",
@@ -1200,8 +1200,8 @@ func TestSubmitAsync_OrderBy_InvalidField(t *testing.T) {
 	capture := newCaptureSearchStore(baseStore)
 	svc := search.NewSearchService(cachedFactory(factory), uuids, capture, newTestConsistency(t, factory), platformclock.Real())
 
-	// LifecycleCondition has no data paths — validateConditionPaths exits
-	// early without consuming from the model store queue.
+	// A LifecycleCondition names no data path, so validating it consumes
+	// nothing from the model store queue.
 	cond := &predicate.LifecycleCondition{
 		Field:        "state",
 		OperatorType: "EQUALS",

@@ -13,23 +13,11 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
-// TestQueryGroupedStats_BareLeafField_UnevaluableLeaf_MapsTo400 is the Gate-6
-// sibling fix pinned alongside Task 5's main classifier work: grouped-stats'
-// streaming-tally fallback (queryGroupedStatsInner -> tallyStreaming) drives a
-// store's Iterate with a translated pushdown Filter exactly like
-// search.Service.Search's own pushdown branch does, and a real backend's
-// Iterate can refuse that Filter with spi.ErrUnevaluableLeaf for the same
-// reason (a comparison operand against a field with zero declared types — a
-// real, spec-anticipated bare {"kind":"LEAF"} schema shape; see
-// search_test's classify_store_query_error_test.go for the full rationale).
-// classifyGroupedStatsError had no case for it before this task, so it fell
-// through to the generic 500 SERVER_ERROR — the identical defect
-// SearchService.Search's ClassifyStoreQueryError closes for the search
-// surface, just unaddressed on the grouped-stats surface. fakeIterable
-// genuinely applies the Filter via spi.Prepare(flt).Match (see its own doc
-// comment above), so this is a real (non-stubbed) propagation through the
-// same kernel a production backend uses — no aggregator capability is given,
-// so queryGroupedStatsInner has no choice but the streaming path.
+// TestQueryGroupedStats_BareLeafField_UnevaluableLeaf_MapsTo400: the streaming
+// tally hands the store a translated filter, and a store that refuses it (here
+// for an operand on a field with no declared type) answers as it does on
+// search. fakeIterable prepares the filter with spi.Prepare, so the refusal is
+// the kernel's own. In production the request boundary refuses the leaf first.
 func TestQueryGroupedStats_BareLeafField_UnevaluableLeaf_MapsTo400(t *testing.T) {
 	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
 	iter := &fakeIterable{entities: []*spi.Entity{
@@ -56,8 +44,8 @@ func TestQueryGroupedStats_BareLeafField_UnevaluableLeaf_MapsTo400(t *testing.T)
 	if !errors.As(gsErr, &appErr) {
 		t.Fatalf("want *common.AppError, got %T: %v", gsErr, gsErr)
 	}
-	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeInvalidCondition {
-		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeInvalidCondition)
+	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeConditionTypeMismatch {
+		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeConditionTypeMismatch)
 	}
 	if !errors.Is(gsErr, spi.ErrUnevaluableLeaf) {
 		t.Errorf("errors.Is(err, spi.ErrUnevaluableLeaf) = false, err = %v", gsErr)

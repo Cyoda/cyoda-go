@@ -35,8 +35,8 @@ func TestValidateSimpleConditionType_RejectsBadOperandOnPrefixlessPath(t *testin
 			if err == nil {
 				t.Fatal("expected a type mismatch; an unresolved leaf skips the check and answers 200 with an empty page")
 			}
-			if !errors.Is(err, errConditionTypeMismatch) {
-				t.Errorf("expected errConditionTypeMismatch, got %v", err)
+			if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+				t.Errorf("expected spi.ErrOperandTypeMismatch, got %v", err)
 			}
 		})
 	}

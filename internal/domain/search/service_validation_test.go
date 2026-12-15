@@ -69,11 +69,9 @@ func assertAppErrorCode(t *testing.T, err error, wantCode string) {
 
 // TestDirectSearch_LifecycleBadTemporalOperand_RejectsAtServiceBoundary
 // verifies that DirectSearch (the gRPC-facing alias for Search) rejects a
-// comparison operand that parses into no temporal type ("not-a-date") against
-// the temporal meta field creationDate with CONDITION_TYPE_MISMATCH — proving
-// condition-type validation runs at the transport-agnostic service boundary.
-// (Parse-based, spec §6: a string operator like CONTAINS is now accepted, so
-// the boundary is exercised here with a genuinely-unparseable operand.)
+// comparison operand that is no date-time ("not-a-date") on creationDate with
+// CONDITION_TYPE_MISMATCH — proving condition-type validation runs at the
+// transport-agnostic service boundary.
 func TestDirectSearch_LifecycleBadTemporalOperand_RejectsAtServiceBoundary(t *testing.T) {
 	factory := memory.NewStoreFactory()
 	defer factory.Close()
@@ -117,10 +115,8 @@ func TestDirectSearch_UnknownMetaField_RejectsAtServiceBoundary(t *testing.T) {
 
 // TestSubmitAsyncSearch_BadTemporalOperand_RejectsAtServiceBoundary
 // verifies that SubmitAsyncSearch (the gRPC-facing alias for SubmitAsync)
-// rejects a creationDate comparison whose operand parses into no temporal type
-// with CONDITION_TYPE_MISMATCH, and that no job is created before the
-// rejection. (Parse-based, spec §4/§6: a coarse or offset-less operand now
-// upscales and is accepted, so a genuinely-unparseable operand is used here.)
+// rejects a creationDate comparison whose operand is no date-time with
+// CONDITION_TYPE_MISMATCH, and that no job is created before the rejection.
 func TestSubmitAsyncSearch_BadTemporalOperand_RejectsAtServiceBoundary(t *testing.T) {
 	factory := memory.NewStoreFactory()
 	defer factory.Close()

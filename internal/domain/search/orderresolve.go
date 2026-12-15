@@ -9,17 +9,17 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
-// errUnknownSortField is the sentinel for a DATA sort key absent from the
-// fields map passed to resolveOrderBy. resolveSortKeys checks it via
-// errors.Is to decide whether one bounded schema refresh (mirroring
-// validateConditionPaths' contract for condition paths) might resolve it —
-// a field a peer node has just added can be absent from this node's cached
-// schema without being genuinely unknown. No other resolveOrderBy failure
-// (grammar, an unknown META field, an array field, an unresolvable sort
-// kind) wraps this sentinel, because a refresh cannot fix any of those: the
-// grammar and the meta allowlist are static, and IsArray/kind come from the
-// same descriptor a refresh would only reconfirm.
-var errUnknownSortField = errors.New("unknown sort field")
+// errUnknownSortField and errUnsortableField are the two refusals of a DATA
+// sort key that depend on the schema it was resolved against: the field is
+// absent from it, or the types it declares there give no order. Another node
+// may have added the field, or its first non-null type, since this node read
+// the schema, so resolveSortKeys refreshes once before it refuses either. No
+// other refusal (grammar, an unknown META field, an array field) can change
+// with a refresh.
+var (
+	errUnknownSortField = errors.New("unknown sort field")
+	errUnsortableField  = errors.New("field cannot be sorted by")
+)
 
 // resolveOrderBy validates each OrderKey and attaches its ordering class,
 // producing the typed OrderSpecs the plugins/comparator consume. Data keys
@@ -30,7 +30,7 @@ func resolveOrderBy(keys []OrderKey, fields map[string]schema.FieldDescriptor) (
 	specs := make([]spi.OrderSpec, 0, len(keys))
 	for _, k := range keys {
 		if k.Source == spi.SourceMeta {
-			mf, ok := resolveMetaField(k.Path)
+			mf, ok := spi.ResolveMetaField(k.Path)
 			if !ok {
 				return nil, fmt.Errorf("unknown meta sort field: %q", k.Path)
 			}
@@ -84,20 +84,14 @@ func resolveOrderBy(keys []OrderKey, fields map[string]schema.FieldDescriptor) (
 		if fd.IsArray {
 			return nil, fmt.Errorf("cannot sort by array field: %q", k.Path)
 		}
-		// SORT uses sortKindForData, not spi.ClassifyType: a data-temporal
-		// field sorts lexically (OrderText) — its ISO-8601 bytes are
-		// chronological and byte-identical across backends — while the FILTER
-		// path keeps OrderTemporal via spi.ClassifyType. Decoupling here is
-		// what fixes the cross-backend ORDER BY divergence for data-temporal
-		// fields.
-		kind, err := sortKindForData(fd.Types)
+		kind, orderType, err := sortClassForData(fd.Types)
 		if err != nil {
-			return nil, fmt.Errorf("field %q: %w", k.Path, err)
+			return nil, fmt.Errorf("%w: %q: %w", errUnsortableField, k.Path, err)
 		}
 		// Emit the prefix-stripped form the plugins' path validators accept —
 		// they reject "$" as an identifier byte. HTTP already stripped before
 		// building the key; gRPC did not, so strip here for both.
-		specs = append(specs, spi.OrderSpec{Path: strings.TrimPrefix(key, "$."), Source: spi.SourceData, Desc: k.Desc, Kind: kind})
+		specs = append(specs, spi.OrderSpec{Path: strings.TrimPrefix(key, "$."), Source: spi.SourceData, Desc: k.Desc, Kind: kind, Type: orderType})
 	}
 	return specs, nil
 }

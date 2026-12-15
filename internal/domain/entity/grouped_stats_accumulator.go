@@ -2,55 +2,43 @@ package entity
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"sort"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// buildGroupKey encodes a group-key tuple as a unique Go string suitable
-// for use as a map key. Encoding per spec D18:
+// buildGroupKey encodes a group-key tuple as the Go string that keys its
+// bucket: per value a byte for its type, and for a number or a string an
+// 8-byte big-endian length and its bytes. Two tuples have one encoding exactly
+// when every value has the same type and is equal, so the number 5 and the
+// string "5" are two groups.
 //
-//	per entry: sentinel byte (0x00 = null, 0x01 = string)
-//	           + 8-byte big-endian length prefix (only when sentinel = 0x01)
-//	           + raw value bytes
-//
-// Concatenation across entries. Collision-free under arbitrary inputs.
-//
-// Callers pass either nil (null bucket — per spec D4 this covers
-// object/array runtime values, JSON null, and missing fields) or a Go
-// string (scalar value: original string, canonical number text, or
-// "true"/"false"). Any other Go type is defensively treated as null.
+// The values are those spi.GroupKeyValue returns: nil (null, missing, an
+// object or an array), a bool, a json.Number in its one canonical spelling, or
+// a string.
 func buildGroupKey(values []any) string {
-	var size int
-	for _, v := range values {
-		if v == nil {
-			size++
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			// Non-scalar coerces to null per D4.
-			size++
-			continue
-		}
-		size += 1 + 8 + len(s)
-	}
-	buf := make([]byte, 0, size)
-	var lenBuf [8]byte
-	for _, v := range values {
-		if v == nil {
-			buf = append(buf, 0x00)
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			buf = append(buf, 0x00)
-			continue
-		}
-		buf = append(buf, 0x01)
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		buf = append(buf, lenBuf[:]...)
+	buf := make([]byte, 0, 64)
+	text := func(tag byte, s string) {
+		buf = append(buf, tag)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
 		buf = append(buf, s...)
+	}
+	for _, v := range values {
+		switch x := v.(type) {
+		case nil:
+			buf = append(buf, 'n')
+		case bool:
+			if x {
+				buf = append(buf, 't')
+			} else {
+				buf = append(buf, 'f')
+			}
+		case json.Number:
+			text('#', x.String())
+		case string:
+			text('s', x)
+		}
 	}
 	return string(buf)
 }
@@ -124,7 +112,7 @@ func (a *accumulators) observe(k string, groupKey []GroupKeyEntryWire, data []by
 }
 
 // materialize converts the bucket map to a sorted []GroupedStatsBucket
-// applying the D12 total order (count desc, then group-key lex) and the
+// applying the D12 total order (count desc, then group key) and the
 // request's Limit.
 func (a *accumulators) materialize() []GroupedStatsBucket {
 	out := make([]GroupedStatsBucket, 0, len(a.buckets))
@@ -158,32 +146,13 @@ func (a *accumulators) materialize() []GroupedStatsBucket {
 	return out
 }
 
-// compareGroupKey applies the D12 total order: pairwise by entry index;
-// null < any string; strings compared byte-wise.
+// compareGroupKey orders two keys of one request dimension by dimension, each
+// by spi.CompareGroupKeyValue.
 func compareGroupKey(a, b []GroupKeyEntryWire) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		ai, bi := a[i].Value, b[i].Value
-		as, _ := ai.(string)
-		bs, _ := bi.(string)
-		switch {
-		case ai == nil && bi == nil:
-			continue
-		case ai == nil:
-			return -1
-		case bi == nil:
-			return 1
-		default:
-			if as < bs {
-				return -1
-			}
-			if as > bs {
-				return 1
-			}
+	for i := range a {
+		if c := spi.CompareGroupKeyValue(a[i].Value, b[i].Value); c != 0 {
+			return c
 		}
 	}
-	return len(a) - len(b)
+	return 0
 }

@@ -2,7 +2,7 @@ package e2e_test
 
 // search_boundary_test.go — searches whose operand or stored value sits at the
 // edge of what PostgreSQL represents, over the full HTTP stack: numbers beyond
-// binary64 and beyond PostgreSQL's numeric, coarse dates on metadata, a
+// binary64 and beyond PostgreSQL's numeric, creation dates a microsecond apart, a
 // bounded search on a numeric condition, grouped statistics under a numeric
 // condition, a quoted number on every surface that takes a condition, and a
 // text operand that holds U+0000. The kernel defines every answer; the
@@ -14,7 +14,6 @@ package e2e_test
 // only the fields of its own check.
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -130,13 +129,13 @@ func TestSearch_OperandBeyondStorableNumber(t *testing.T) {
 	assertDirectSearch(t, model, boundaryCond("$.n", "BETWEEN", "[0e2000000000, 10]"), ids[1])
 }
 
-// TestSearch_CoarseDateOnMeta: a date or a year compared with creationDate is
-// the first instant of that period.
-func TestSearch_CoarseDateOnMeta(t *testing.T) {
+// TestSearch_CreationDateInstants: creationDate compares as an instant, at full
+// precision, in any offset the operand is written in.
+func TestSearch_CreationDateInstants(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e: requires Docker + PostgreSQL")
 	}
-	const model = "e2e-boundary-coarse-date"
+	const model = "e2e-boundary-creation-date"
 	a := setupBoundaryModel(t, model, boundaryWorkflowJSON, `{"n":1}`)[0]
 	// b is created at a later instant than a.
 	time.Sleep(50 * time.Millisecond)
@@ -159,24 +158,24 @@ func TestSearch_CoarseDateOnMeta(t *testing.T) {
 	if !created[0].Before(created[1]) {
 		t.Fatalf("creation dates not increasing: %v", created)
 	}
-	day := created[0].UTC().Format("2006-01-02")
-	between := created[0].Add(created[1].Sub(created[0]) / 2).UTC().Format(time.RFC3339Nano)
+	utc := func(tm time.Time) string { return tm.UTC().Format(time.RFC3339Nano) }
+	east := created[0].In(time.FixedZone("", 5*60*60+30*60)).Format(time.RFC3339Nano)
 
 	for _, tc := range []struct {
 		op    string
 		value any
 		want  []string
 	}{
-		{"LESS_THAN", "2099-01-01", []string{a, b}},
-		{"BETWEEN", []string{"2001", "2099"}, []string{a, b}},
-		{"LESS_THAN", "2001-01-01", nil},
-		{"GREATER_THAN", "2099", nil},
-		{"BETWEEN", []string{"2090", "2099"}, nil},
-		// The day a was created on starts before a.
-		{"LESS_THAN", day, nil},
-		{"GREATER_OR_EQUAL", day, []string{a, b}},
-		{"LESS_THAN", between, []string{a}},
-		{"GREATER_THAN", between, []string{b}},
+		{"LESS_THAN", "2099-01-01T00:00:00Z", []string{a, b}},
+		{"GREATER_THAN", "2099-01-01T00:00:00Z", nil},
+		{"BETWEEN", []string{"2001-01-01T00:00:00Z", "2099-01-01T00:00:00Z"}, []string{a, b}},
+		{"EQUALS", utc(created[0]), []string{a}},
+		{"EQUALS", east, []string{a}},
+		{"NOT_EQUAL", east, []string{b}},
+		{"EQUALS", utc(created[0].Add(time.Microsecond)), nil},
+		{"LESS_THAN", utc(created[0].Add(time.Microsecond)), []string{a}},
+		{"GREATER_THAN", utc(created[0].Add(-time.Microsecond)), []string{a, b}},
+		{"GREATER_THAN", utc(created[0]), []string{b}},
 	} {
 		assertDirectSearch(t, model, lifecycleCond(t, "creationDate", tc.op, tc.value), tc.want...)
 	}
@@ -395,134 +394,128 @@ func TestGroupedStats_FiniteAggregateOfExtremeValuesAnswers(t *testing.T) {
 	}
 }
 
-// TestQuotedNumber_SameOnEverySurface: GREATER_THAN "42" selects what
-// GREATER_THAN 42 selects on every surface that takes a condition — direct
-// search, async search, grouped statistics, conditional delete and a workflow
-// criterion. As text "100" is below "42", so a text comparison would select
-// nothing.
-func TestQuotedNumber_SameOnEverySurface(t *testing.T) {
+// TestQuotedNumber_RefusedOnEverySurface: on a number field GREATER_THAN 42
+// selects the greater numbers and GREATER_THAN "42" is refused, on every
+// surface that takes a condition — direct search, async search, grouped
+// statistics, conditional delete and a workflow criterion.
+func TestQuotedNumber_RefusedOnEverySurface(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e: requires Docker + PostgreSQL")
 	}
-	operands := map[string]string{"quoted": `"42"`, "unquoted": `42`}
 	docs := []string{`{"i":42}`, `{"i":100}`}
+	number := boundaryCond("$.i", "GREATER_THAN", `42`)
+	quoted := boundaryCond("$.i", "GREATER_THAN", `"42"`)
+
+	t.Run("Quoted", func(t *testing.T) {
+		const model = "e2e-boundary-quoted-refused"
+		ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
+		assertRefusedEverywhere(t, model, quoted, "CONDITION_TYPE_MISMATCH", "$.i")
+		// The refused delete removed nothing.
+		assertDirectSearch(t, model, matchAllCond, ids...)
+	})
 
 	t.Run("DirectSearch", func(t *testing.T) {
-		const model = "e2e-boundary-quoted-direct"
+		const model = "e2e-boundary-number-direct"
 		ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
-		for form, v := range operands {
-			t.Run(form, func(t *testing.T) {
-				assertDirectSearch(t, model, boundaryCond("$.i", "GREATER_THAN", v), ids[1])
-			})
-		}
+		assertDirectSearch(t, model, number, ids[1])
 	})
 
 	t.Run("AsyncSearch", func(t *testing.T) {
-		const model = "e2e-boundary-quoted-async"
+		const model = "e2e-boundary-number-async"
 		ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
-		for form, v := range operands {
-			t.Run(form, func(t *testing.T) {
-				job := submitAsyncSearch(t, model, 1, boundaryCond("$.i", "GREATER_THAN", v))
-				if s := waitForAsyncSearch(t, job, 30*time.Second); s != "SUCCESSFUL" {
-					t.Fatalf("async search ended %q, want SUCCESSFUL", s)
-				}
-				resp := doAuth(t, http.MethodGet, "/api/search/async/"+job+"?pageSize=10&pageNumber=0", "")
-				body := readBody(t, resp)
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("async results: %d: %s", resp.StatusCode, body)
-				}
-				var page struct {
-					Content []struct {
-						Meta struct {
-							ID string `json:"id"`
-						} `json:"meta"`
-					} `json:"content"`
-				}
-				if err := json.Unmarshal([]byte(body), &page); err != nil {
-					t.Fatalf("decode async results: %v; body: %s", err, body)
-				}
-				var got []string
-				for _, c := range page.Content {
-					got = append(got, c.Meta.ID)
-				}
-				assertSameIDs(t, "async search", got, ids[1:])
-			})
+		job := submitAsyncSearch(t, model, 1, number)
+		if s := waitForAsyncSearch(t, job, 30*time.Second); s != "SUCCESSFUL" {
+			t.Fatalf("async search ended %q, want SUCCESSFUL", s)
 		}
+		resp := doAuth(t, http.MethodGet, "/api/search/async/"+job+"?pageSize=10&pageNumber=0", "")
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("async results: %d: %s", resp.StatusCode, body)
+		}
+		var page struct {
+			Content []struct {
+				Meta struct {
+					ID string `json:"id"`
+				} `json:"meta"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(body), &page); err != nil {
+			t.Fatalf("decode async results: %v; body: %s", err, body)
+		}
+		var got []string
+		for _, c := range page.Content {
+			got = append(got, c.Meta.ID)
+		}
+		assertSameIDs(t, "async search", got, ids[1:])
 	})
 
 	t.Run("GroupedStatistics", func(t *testing.T) {
-		const model = "e2e-boundary-quoted-stats"
+		const model = "e2e-boundary-number-stats"
 		setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
-		for form, v := range operands {
-			t.Run(form, func(t *testing.T) {
-				status, body := groupedStatsRaw(t, model, fmt.Sprintf(`{
-					"groupBy": ["$.i"],
-					"condition": %s,
-					"aggregations": [{"op":"sum","field":"$.i","as":"sum"}]
-				}`, boundaryCond("$.i", "GREATER_THAN", v)))
-				if status != http.StatusOK {
-					t.Fatalf("grouped statistics: status %d; body: %s", status, body)
-				}
-				buckets := decodeBuckets(t, body)
-				if len(buckets) != 1 {
-					t.Fatalf("want 1 bucket, got %d: %s", len(buckets), body)
-				}
-				b := findBucket(buckets, "$.i", "100")
-				if b == nil || b["count"] != float64(1) {
-					t.Fatalf("want bucket 100 with count 1: %s", body)
-				}
-				assertAggregate(t, b, "sum", 100)
-			})
+		status, body := groupedStatsRaw(t, model, fmt.Sprintf(`{
+			"groupBy": ["state"],
+			"condition": %s,
+			"aggregations": [{"op":"sum","field":"$.i","as":"sum"}]
+		}`, number))
+		if status != http.StatusOK {
+			t.Fatalf("grouped statistics: status %d; body: %s", status, body)
 		}
+		buckets := decodeBuckets(t, body)
+		if len(buckets) != 1 || buckets[0]["count"] != float64(1) {
+			t.Fatalf("want 1 bucket with count 1: %s", body)
+		}
+		assertAggregate(t, buckets[0], "sum", 100)
 	})
 
 	t.Run("ConditionalDelete", func(t *testing.T) {
-		for form, v := range operands {
-			t.Run(form, func(t *testing.T) {
-				model := "e2e-boundary-quoted-delete-" + form
-				ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
-				resp := doAuth(t, http.MethodDelete, fmt.Sprintf("/api/entity/%s/1?verbose=true", model), boundaryCond("$.i", "GREATER_THAN", v))
-				body := readBody(t, resp)
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("conditional delete: %d: %s", resp.StatusCode, body)
-				}
-				var out struct {
-					IDs []string `json:"ids"`
-				}
-				dec := json.NewDecoder(bytes.NewReader([]byte(body)))
-				if err := dec.Decode(&out); err != nil {
-					t.Fatalf("decode delete answer: %v; body: %s", err, body)
-				}
-				assertSameIDs(t, "deleted", out.IDs, ids[1:])
-				assertDirectSearch(t, model, `{"type":"group","operator":"AND","conditions":[]}`, ids[0])
-			})
+		const model = "e2e-boundary-number-delete"
+		ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, docs...)
+		resp := doAuth(t, http.MethodDelete, fmt.Sprintf("/api/entity/%s/1?verbose=true", model), number)
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("conditional delete: %d: %s", resp.StatusCode, body)
 		}
+		var out struct {
+			IDs []string `json:"ids"`
+		}
+		if err := json.Unmarshal([]byte(body), &out); err != nil {
+			t.Fatalf("decode delete answer: %v; body: %s", err, body)
+		}
+		assertSameIDs(t, "deleted", out.IDs, ids[1:])
+		assertDirectSearch(t, model, matchAllCond, ids[0])
 	})
 
 	t.Run("WorkflowCriterion", func(t *testing.T) {
-		for form, v := range operands {
-			t.Run(form, func(t *testing.T) {
-				model := "e2e-boundary-quoted-criterion-" + form
-				wf := fmt.Sprintf(`{
-					"importMode": "REPLACE",
-					"workflows": [{
-						"version": "1.1", "name": "quoted-criterion-wf", "initialState": "NONE", "active": true,
-						"states": {
-							"NONE": {"transitions": [{"name": "init", "next": "CREATED", "manual": false}]},
-							"CREATED": {"transitions": [{"name": "advance", "next": "ADVANCED", "manual": false,
-								"criterion": %s}]},
-							"ADVANCED": {}
-						}
-					}]
-				}`, boundaryCond("$.i", "GREATER_THAN", v))
-				ids := setupBoundaryModel(t, model, wf, docs...)
-				if s := getEntityState(t, ids[0]); s != "CREATED" {
-					t.Errorf("i = 42: state %q, want CREATED", s)
-				}
-				if s := getEntityState(t, ids[1]); s != "ADVANCED" {
-					t.Errorf("i = 100: state %q, want ADVANCED", s)
-				}
-			})
+		criterionWorkflow := func(criterion string) string {
+			return fmt.Sprintf(`{
+				"importMode": "REPLACE",
+				"workflows": [{
+					"version": "1.1", "name": "number-criterion-wf", "initialState": "NONE", "active": true,
+					"states": {
+						"NONE": {"transitions": [{"name": "init", "next": "CREATED", "manual": false}]},
+						"CREATED": {"transitions": [{"name": "advance", "next": "ADVANCED", "manual": false,
+							"criterion": %s}]},
+						"ADVANCED": {}
+					}
+				}]
+			}`, criterion)
+		}
+		const model = "e2e-boundary-number-criterion"
+		ids := setupBoundaryModel(t, model, criterionWorkflow(number), docs...)
+		if s := getEntityState(t, ids[0]); s != "CREATED" {
+			t.Errorf("i = 42: state %q, want CREATED", s)
+		}
+		if s := getEntityState(t, ids[1]); s != "ADVANCED" {
+			t.Errorf("i = 100: state %q, want ADVANCED", s)
+		}
+
+		if status, body := importWorkflowE2E(t, model, 1, criterionWorkflow(quoted)); status != http.StatusOK {
+			t.Fatalf("import workflow: %d: %s", status, body)
+		}
+		resp := doAuth(t, http.MethodPost, "/api/entity/JSON/"+model+"/1", docs[1])
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusBadRequest || problemErrorCode(body) != "WORKFLOW_FAILED" {
+			t.Errorf("quoted criterion: status %d, want 400 WORKFLOW_FAILED; body: %s", resp.StatusCode, body)
 		}
 	})
 }

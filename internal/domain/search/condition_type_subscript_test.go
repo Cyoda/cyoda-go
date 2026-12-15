@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
@@ -34,8 +35,8 @@ func TestValidateConditionTypes_PositionalSubscript_TypeMismatch(t *testing.T) {
 			err := ValidateConditionValueTypes(model.FieldsMap(), &predicate.SimpleCondition{
 				JsonPath: path, OperatorType: "EQUALS", Value: "not-a-number",
 			})
-			if !errors.Is(err, errConditionTypeMismatch) {
-				t.Errorf(`ValidateConditionValueTypes(%q EQUALS "not-a-number") = %v, want errConditionTypeMismatch`, path, err)
+			if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+				t.Errorf(`ValidateConditionValueTypes(%q EQUALS "not-a-number") = %v, want spi.ErrOperandTypeMismatch`, path, err)
 			}
 		})
 	}

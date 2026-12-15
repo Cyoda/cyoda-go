@@ -20,21 +20,8 @@ import (
 // it is handed — via spi.Prepare(flt).Match, the same kernel a real backend's
 // Iterate uses — rather than recording it and returning every row regardless.
 //
-// It used to be a pure recorder, trusting every caller to either pass a
-// zero-value Filter (which spi.Prepare/PreparedFilter.Match already treats
-// as match-everything, so genuine filtering is a no-op for those callers) or
-// not care about the returned rows' contents. That was safe only as long as
-// grouped_stats_service.go's tallyStreaming had some way to reach its
-// residual guard (pushable == false) with a real, non-trivial condition —
-// once every condition shape reachable from ValidatedGroupedStatsRequest
-// became pushable (spi.ConditionToFilter now translates a wildcard array
-// path like any other), tallyStreaming started trusting THIS double to have
-// filtered a real, non-zero pushdown Filter it was handed, and a recorder
-// that doesn't enforce it silently returned unfiltered rows — the residual
-// guard being correctly skipped is what makes not-filtering wrong, not a
-// property of the guard itself. A genuinely-filtering double is what a real
-// backend's Iterate is, so this is what fakeIterable must be to stand in for
-// one.
+// It enforces the filter it is handed, as a real backend's Iterate does: the
+// tally trusts the store to have filtered.
 type fakeIterable struct {
 	// Embedded nil: only Iterate is ever called on this double, and a
 	// panic on any other EntityStore method is the assertion that stays
@@ -387,27 +374,10 @@ func TestQueryGroupedStats_StreamingWithFilterPushdown(t *testing.T) {
 	}
 }
 
-// TestQueryGroupedStats_WildcardArrayPathConditionPushesDown proves a
-// wildcard array path condition is now filtered correctly end to end via
-// genuine pushdown, not a re-applied residual.
-//
-// This test used to be named …AppliesResidual and pin the opposite: a
-// wildcard array path was parseable and evaluable in-memory but
-// ConditionToFilter rejected the "[" as non-pushdownable, forcing the
-// service down the residual path (a zero-value Filter to Iterate, then
-// match.Prepare/(Prepared).Match re-applied per row). That premise is dead —
-// spi.ConditionToFilter now pushes a wildcard array path down like any other
-// (path-grammar.md §2/§8) — so `pushable` comes back true for this
-// condition and the residual guard never fires for it. The genuinely-
-// filtering fakeIterable (see its own doc comment) is what makes this a
-// meaningful assertion rather than a coincidence: the pushed Filter it
-// receives is what excludes the second row, and iter.lastFlt now being
-// NON-zero (the opposite of what this test used to require) is the
-// evidence of that.
-//
-// There is no residual mechanism left to cover separately: the tally applies
-// the translated filter and nothing else, and a condition that would not
-// translate is refused before it gets here.
+// TestQueryGroupedStats_WildcardArrayPathConditionPushesDown: a condition on a
+// wildcard array path translates like any other, and the store receives it as
+// its filter. fakeIterable enforces the filter it is handed, so the pushed
+// filter is what excludes the second row.
 func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 	cond := json.RawMessage(`{
 		"type": "simple",
@@ -425,8 +395,8 @@ func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	// The pushed Filter's Declared type comes from fields: an EQUALS leaf
-	// with no declared type degrades to non-match in the shared kernel.
+	// The filter's declared types come from fields; without one the kernel
+	// refuses the leaf.
 	fields := map[string]schema.FieldDescriptor{
 		"$.items[*].name": {Path: "$.items[*].name", Types: []spi.DataType{spi.String}, IsArray: true},
 	}
@@ -446,18 +416,8 @@ func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 
 // TestQueryGroupedStats_TallyTrustsTheTranslatedFilter pins that the tally
 // hands the store the filter the condition translated to and then counts what
-// comes back, without re-deciding per row.
-//
-// It used to guard the symmetry between two "!pushable" guards in
-// tallyStreaming — the one that built a residual match.Prepared and the one
-// in the per-row loop that applied it — because a loop guard firing while
-// the build guard had not left every row matched against a zero-value
-// match.Prepared, silently emptying every bucket with no error. Both guards
-// are gone: an untranslatable condition is refused now, so the tally has no
-// second opinion to keep in sync. The scenario still earns its place —
-// a real filter, a store that enforces it (fakeIterable), and mixed rows, so
-// a tally that dropped or ignored the filter produces an observably wrong
-// count rather than coincidentally passing.
+// comes back, without re-deciding per row. fakeIterable enforces the filter,
+// so a tally that dropped it would count every row.
 func TestQueryGroupedStats_TallyTrustsTheTranslatedFilter(t *testing.T) {
 	cond := json.RawMessage(`{
 		"type": "simple",
@@ -476,10 +436,8 @@ func TestQueryGroupedStats_TallyTrustsTheTranslatedFilter(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	// The pushdown Filter's Declared type comes from fields: an EQUALS leaf
-	// with no declared type degrades to non-match in the shared kernel, so
-	// fakeIterable's own spi.Prepare(flt).Match needs it too or every row —
-	// matching or not — would be excluded regardless of any residual guard.
+	// The filter's declared types come from fields; without one the kernel
+	// refuses the leaf.
 	fields := map[string]schema.FieldDescriptor{
 		"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}},
 	}
@@ -488,7 +446,7 @@ func TestQueryGroupedStats_TallyTrustsTheTranslatedFilter(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(buckets) != 1 || buckets[0].Count != 2 {
-		t.Fatalf("buckets = %+v, want one bucket count=2 (the two pushdown-filtered red rows, not silently emptied by a wrongly re-applied residual)", buckets)
+		t.Fatalf("buckets = %+v, want one bucket count=2 (the two red rows)", buckets)
 	}
 }
 
@@ -541,8 +499,7 @@ func TestQueryGroupedStats_AggregationsViaStreaming(t *testing.T) {
 }
 
 func TestQueryGroupedStats_GroupByNumberProducesMultipleBuckets(t *testing.T) {
-	// D4 regression: numeric runtime values are scalar and must be grouped
-	// by their text representation, not collapsed into a single null bucket.
+	// Each distinct number is a group, and its key is a JSON number.
 	rows := []*spi.Entity{
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"tier":1}`)},
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"tier":1}`)},
@@ -563,19 +520,16 @@ func TestQueryGroupedStats_GroupByNumberProducesMultipleBuckets(t *testing.T) {
 	if buckets[0].Count != 2 || buckets[1].Count != 1 {
 		t.Fatalf("bucket counts = [%d, %d], want [2, 1]", buckets[0].Count, buckets[1].Count)
 	}
-	// The groupKey value should be the JSON text form "1" / "2", matching
-	// postgres's `doc->>'tier'` behaviour.
-	if got := buckets[0].GroupKey[0].Value; got != "1" {
-		t.Fatalf("buckets[0] groupKey value = %v (%T), want string \"1\"", got, got)
+	if got := buckets[0].GroupKey[0].Value; got != json.Number("1") {
+		t.Fatalf("buckets[0] groupKey value = %v (%T), want the number 1", got, got)
 	}
-	if got := buckets[1].GroupKey[0].Value; got != "2" {
-		t.Fatalf("buckets[1] groupKey value = %v (%T), want string \"2\"", got, got)
+	if got := buckets[1].GroupKey[0].Value; got != json.Number("2") {
+		t.Fatalf("buckets[1] groupKey value = %v (%T), want the number 2", got, got)
 	}
 }
 
 func TestQueryGroupedStats_GroupByBoolProducesMultipleBuckets(t *testing.T) {
-	// D4 regression: boolean runtime values are scalar and must be grouped
-	// by "true"/"false", not collapsed into a single null bucket.
+	// true and false are two groups, and their keys are JSON booleans.
 	rows := []*spi.Entity{
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"premium":true}`)},
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"premium":false}`)},
@@ -591,12 +545,12 @@ func TestQueryGroupedStats_GroupByBoolProducesMultipleBuckets(t *testing.T) {
 	if len(buckets) != 2 {
 		t.Fatalf("got %d buckets, want 2 (one per distinct bool value)", len(buckets))
 	}
-	// With equal counts, D12 total order is groupKey lex; "false" < "true".
-	if got := buckets[0].GroupKey[0].Value; got != "false" {
-		t.Fatalf("buckets[0] groupKey value = %v (%T), want string \"false\"", got, got)
+	// With equal counts the key decides: false before true.
+	if got := buckets[0].GroupKey[0].Value; got != false {
+		t.Fatalf("buckets[0] groupKey value = %v (%T), want false", got, got)
 	}
-	if got := buckets[1].GroupKey[0].Value; got != "true" {
-		t.Fatalf("buckets[1] groupKey value = %v (%T), want string \"true\"", got, got)
+	if got := buckets[1].GroupKey[0].Value; got != true {
+		t.Fatalf("buckets[1] groupKey value = %v (%T), want true", got, got)
 	}
 }
 
@@ -752,7 +706,8 @@ func TestQueryGroupedStats_ValidRegexStillSucceeds(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, nil, req)
+	fields := map[string]schema.FieldDescriptor{"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}}}
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

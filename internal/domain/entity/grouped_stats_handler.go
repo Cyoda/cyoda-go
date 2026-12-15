@@ -198,7 +198,7 @@ func (h *GroupedStatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // names outside its condition — the groupBy entries and the aggregate
 // fields — as one set. It goes as extraPaths into
 // [search.ValidateConditionForModel], which checks it together with the
-// condition's own paths in one [search.ValidateKnownPaths] call.
+// condition's own paths in one pass.
 //
 // The groupBy "state" entry addresses entity metadata, not a schema field, and
 // is excluded; validateGroupedStatsRequest has already marked it IsState. Both

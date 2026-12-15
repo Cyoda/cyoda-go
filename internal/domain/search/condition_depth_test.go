@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
@@ -97,8 +98,8 @@ func TestValidateConditionValueTypes_RejectsExcessivelyDeepNotGroup(t *testing.T
 	if !strings.Contains(err.Error(), "condition depth exceeded") {
 		t.Errorf("expected error mentioning 'condition depth exceeded', got: %v", err)
 	}
-	if errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("depth-exceeded error must not satisfy errConditionTypeMismatch sentinel: %v", err)
+	if errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("depth-exceeded error must not satisfy spi.ErrOperandTypeMismatch sentinel: %v", err)
 	}
 }
 
@@ -168,8 +169,8 @@ func TestValidateConditionValueTypes_RejectsExcessivelyDeepGroup(t *testing.T) {
 	}
 	// The depth-exceeded error must not impersonate a type mismatch — that
 	// would route through the wrong error code in the handler.
-	if errors.Is(err, errConditionTypeMismatch) {
-		t.Errorf("depth-exceeded error must not satisfy errConditionTypeMismatch sentinel: %v", err)
+	if errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Errorf("depth-exceeded error must not satisfy spi.ErrOperandTypeMismatch sentinel: %v", err)
 	}
 }
 

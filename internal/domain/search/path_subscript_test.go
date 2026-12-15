@@ -43,20 +43,20 @@ func (s subscriptRefreshStore) RefreshSchemaNode(context.Context, spi.ModelRef) 
 }
 
 // unknownPaths runs the field-path check every condition surface runs —
-// ConditionFieldPaths, then ValidateKnownPaths — on cond against fields. The
+// ConditionFieldPaths, then the path step of the sequence — on cond against fields. The
 // refresh finds the same schema, so a miss stands. It returns
 // nil when every path is known, and otherwise the paths the
 // INVALID_FIELD_PATH refusal names.
 func unknownPaths(t *testing.T, cond predicate.Condition, fields map[string]schema.FieldDescriptor) []string {
 	t.Helper()
-	_, err := search.ValidateKnownPaths(context.Background(), subscriptRefreshStore{node: subscriptSchemaNode()},
+	_, err := checkPaths(context.Background(), subscriptRefreshStore{node: subscriptSchemaNode()},
 		spi.ModelRef{EntityName: "m", ModelVersion: "1"}, search.ConditionFieldPaths(cond), fields)
 	if err == nil {
 		return nil
 	}
 	var appErr *common.AppError
 	if !errors.As(err, &appErr) || appErr.Code != common.ErrCodeInvalidFieldPath {
-		t.Fatalf("ValidateKnownPaths: %v; want nil or INVALID_FIELD_PATH", err)
+		t.Fatalf("checkPaths: %v; want nil or INVALID_FIELD_PATH", err)
 	}
 	_, list, ok := strings.Cut(appErr.Message, "unknown field path(s): ")
 	if !ok {

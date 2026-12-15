@@ -7,90 +7,55 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
-func TestSortKindForData(t *testing.T) {
-	// The SORT path folds temporal onto OrderText (lexical ISO-8601 =
-	// chronological, byte-identical across backends) while non-temporal classes
-	// stay as spi.ClassifyType assigns them. A [String, temporal] mix unifies to
-	// OrderText rather than erroring, while a genuinely inconsistent mix
-	// (numeric vs temporal/text) still errors.
+// TestResolveOrderBy_DataTypes: a field of one date or time type orders
+// chronologically by that type; one of several string-kind types has no single
+// chronological order and orders by its text; every other field by its class.
+func TestResolveOrderBy_DataTypes(t *testing.T) {
+	const none = schema.DataType(0) // OrderSpec.Type left unset
 	cases := []struct {
-		name  string
-		in    []schema.DataType
-		want  spi.OrderKind
-		isErr bool
+		name     string
+		in       []schema.DataType
+		wantKind spi.OrderKind
+		wantType schema.DataType
+		isErr    bool
 	}{
-		{"localdate sorts as text", []schema.DataType{schema.LocalDate}, spi.OrderText, false},
-		{"localdatetime sorts as text", []schema.DataType{schema.LocalDateTime}, spi.OrderText, false},
-		{"year sorts as text", []schema.DataType{schema.Year}, spi.OrderText, false},
-		{"zoneddatetime sorts as text", []schema.DataType{schema.ZonedDateTime}, spi.OrderText, false},
-		{"string stays text", []schema.DataType{schema.String}, spi.OrderText, false},
-		{"integer stays numeric", []schema.DataType{schema.Integer}, spi.OrderNumeric, false},
-		{"bool stays bool", []schema.DataType{schema.Boolean}, spi.OrderBool, false},
-		{"nullable localdate sorts as text", []schema.DataType{schema.LocalDate, schema.Null}, spi.OrderText, false},
-		{"mixed string+localdate unifies to text", []schema.DataType{schema.String, schema.LocalDate}, spi.OrderText, false},
-		{"mixed localdate+string unifies to text", []schema.DataType{schema.LocalDate, schema.String}, spi.OrderText, false},
-		{"mixed numeric+temporal still errors", []schema.DataType{schema.Integer, schema.LocalDate}, 0, true},
-		{"mixed numeric+string still errors", []schema.DataType{schema.Integer, schema.String}, 0, true},
-		{"bytearray rejected", []schema.DataType{schema.ByteArray}, 0, true},
-		{"null only rejected", []schema.DataType{schema.Null}, 0, true},
-		{"empty rejected", nil, 0, true},
+		{"local date", []schema.DataType{schema.LocalDate}, spi.OrderTemporal, schema.LocalDate, false},
+		{"local date-time", []schema.DataType{schema.LocalDateTime}, spi.OrderTemporal, schema.LocalDateTime, false},
+		{"local time", []schema.DataType{schema.LocalTime}, spi.OrderTemporal, schema.LocalTime, false},
+		{"year", []schema.DataType{schema.Year}, spi.OrderTemporal, schema.Year, false},
+		{"year and month", []schema.DataType{schema.YearMonth}, spi.OrderTemporal, schema.YearMonth, false},
+		{"zoned date-time", []schema.DataType{schema.ZonedDateTime}, spi.OrderTemporal, schema.ZonedDateTime, false},
+		{"nullable local date", []schema.DataType{schema.LocalDate, schema.Null}, spi.OrderTemporal, schema.LocalDate, false},
+		{"null before local date", []schema.DataType{schema.Null, schema.LocalDate}, spi.OrderTemporal, schema.LocalDate, false},
+		{"text", []schema.DataType{schema.String}, spi.OrderText, none, false},
+		{"text and a date", []schema.DataType{schema.String, schema.LocalDate}, spi.OrderText, none, false},
+		{"a date and text", []schema.DataType{schema.LocalDate, schema.String}, spi.OrderText, none, false},
+		{"two date types", []schema.DataType{schema.LocalDate, schema.Year}, spi.OrderText, none, false},
+		{"integer", []schema.DataType{schema.Integer}, spi.OrderNumeric, none, false},
+		{"boolean", []schema.DataType{schema.Boolean}, spi.OrderBool, none, false},
+		{"number and a date", []schema.DataType{schema.Integer, schema.LocalDate}, 0, none, true},
+		{"number and text", []schema.DataType{schema.Integer, schema.String}, 0, none, true},
+		{"byte array", []schema.DataType{schema.ByteArray}, 0, none, true},
+		{"null only", []schema.DataType{schema.Null}, 0, none, true},
+		{"no type", nil, 0, none, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := sortKindForData(c.in)
+			got, err := resolveOrderBy([]OrderKey{{Path: "f", Source: spi.SourceData}},
+				map[string]schema.FieldDescriptor{"$.f": {Path: "$.f", Types: c.in}})
 			if c.isErr {
 				if err == nil {
-					t.Fatalf("want error, got Kind=%v", got)
+					t.Fatalf("want an error, got %+v", got)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != c.want {
-				t.Fatalf("Kind = %v, want %v", got, c.want)
+			want := spi.OrderSpec{Path: "f", Source: spi.SourceData, Kind: c.wantKind, Type: c.wantType}
+			if got[0] != want {
+				t.Fatalf("got %+v, want %+v", got[0], want)
 			}
 		})
-	}
-}
-
-func TestResolveMetaField(t *testing.T) {
-	// All six canonical meta sort fields must resolve with exact Source, Path, and Kind.
-	// A copy-paste error on Kind (e.g. Text vs Temporal) will fail this table.
-	cases := []struct {
-		name string
-		kind spi.OrderKind
-	}{
-		{"state", spi.OrderText},
-		{"creationDate", spi.OrderTemporal},
-		{"lastUpdateTime", spi.OrderTemporal},
-		{"transitionForLatestSave", spi.OrderText},
-		{"transactionId", spi.OrderText},
-		{"id", spi.OrderText},
-	}
-	for _, c := range cases {
-		mf, ok := resolveMetaField(c.name)
-		if !ok {
-			t.Errorf("%s: should resolve, got ok=false", c.name)
-			continue
-		}
-		if mf.Source != spi.SourceMeta {
-			t.Errorf("%s: Source = %v, want SourceMeta", c.name, mf.Source)
-		}
-		if mf.Path != c.name {
-			t.Errorf("%s: Path = %q, want %q", c.name, mf.Path, c.name)
-		}
-		if mf.Kind != c.kind {
-			t.Errorf("%s: Kind = %v, want %v", c.name, mf.Kind, c.kind)
-		}
-	}
-
-	// Negative: unknown and nested paths must not resolve.
-	if _, ok := resolveMetaField("nope"); ok {
-		t.Fatal("unknown meta field must not resolve")
-	}
-	// A dotted name is not a map key — this enforces "no nested meta paths".
-	if _, ok := resolveMetaField("label.position.x"); ok {
-		t.Fatal("nested meta path must not resolve")
 	}
 }

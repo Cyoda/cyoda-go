@@ -293,9 +293,7 @@ func TestSearch_RefreshFailure_ReportedAsInfraNot4xx(t *testing.T) {
 }
 
 // TestSearch_SortKeyRefreshFailure_ReportedAsInfraNot4xx pins the same
-// classification for resolveSortKeys' independent bounded-refresh
-// reimplementation (a THIRD "known field path" surface, alongside
-// ValidateKnownPaths and validateConditionPaths): a sort key absent from
+// classification for resolveSortKeys: a sort key absent from
 // the cached schema whose confirming RefreshSchemaNode itself fails must report
 // infrastructure, not the client-facing 400 INVALID_FIELD_PATH a genuinely
 // unknown sort field gets. The condition is lifecycle-only, so
@@ -310,7 +308,7 @@ func TestSearch_SortKeyRefreshFailure_ReportedAsInfraNot4xx(t *testing.T) {
 
 	stale := buildSearchDescriptor(t, ref, "a")
 	ms := &refreshingModelStore{
-		// Generous supply: EnsureModelRegistered, validateConditionPaths'
+		// Generous supply: EnsureModelRegistered, the condition's
 		// loadFieldsMap Get, and resolveSortKeys' loadFieldsMap Get all
 		// consume from this queue before the sort-key refresh is reached.
 		getQueue:   []*spi.ModelDescriptor{stale, stale, stale, stale, stale},

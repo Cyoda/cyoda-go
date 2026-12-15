@@ -129,7 +129,7 @@ func TestSearch_SchemaLoadFails_FailsClosedInsteadOfAnswering(t *testing.T) {
 	if !strings.Contains(appErr.Message, "for condition validation") {
 		t.Errorf("appErr.Message = %q, want the path-validation guard "+
 			"(%q); the type-validation guard firing instead means "+
-			"validateConditionPaths let the request through",
+			"the load failure was let through",
 			appErr.Message, "failed to load model schema for condition validation")
 	}
 }

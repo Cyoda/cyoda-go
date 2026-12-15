@@ -189,9 +189,8 @@ func TestGroupedStatsHandler_LifecycleTemporalTypeMismatchReturns400(t *testing.
 		return store, spi.ModelRef{EntityName: "X", ModelVersion: "1"}, nil, nil, true, nil
 	}
 	h := entity.NewGroupedStatsHandler(resolver, 10000, newFixedConsistency())
-	// Parse-based (spec §6): a comparison operand that parses into no temporal
-	// type against the temporal creationDate meta field is a
-	// CONDITION_TYPE_MISMATCH — parity with /search.
+	// An operand that is no date-time on creationDate is a
+	// CONDITION_TYPE_MISMATCH, as on /search.
 	body := strings.NewReader(`{"groupBy":["state"],"condition":{"type":"lifecycle","field":"creationDate","operatorType":"GREATER_THAN","value":"not-a-date"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/entity/stats/X/1/query", body)
 	req.SetPathValue("entityName", "X")
@@ -437,13 +436,8 @@ func TestGroupedStatsHandler_DeclaredPaths_StillAccepted(t *testing.T) {
 	}
 }
 
-// TestGroupedStatsHandler_ConditionTypeMismatch_Rejected closes the other half
-// of grouped stats' schema blindness. The service deliberately passed a nil
-// model to ValidateConditionValueTypes — commented as "grouped-stats has no
-// model-schema plumbing" — so the schema-DEPENDENT arm of that check was
-// skipped and an operand that parses into none of a declared field's types was
-// accepted. /search/direct answers 400 CONDITION_TYPE_MISMATCH for the same
-// condition. The plumbing exists now.
+// TestGroupedStatsHandler_ConditionTypeMismatch_Rejected: an operand with no
+// type on its data field is refused as on /search/direct.
 func TestGroupedStatsHandler_ConditionTypeMismatch_Rejected(t *testing.T) {
 	rec := groupedStatsPathReq(t, `{"groupBy":["state"],"condition":{"type":"simple","jsonPath":"$.age","operatorType":"GREATER_THAN","value":"not-a-number"}}`)
 	if rec.Code != http.StatusBadRequest {
