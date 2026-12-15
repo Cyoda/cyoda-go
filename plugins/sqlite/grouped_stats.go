@@ -328,7 +328,7 @@ func (s *entityStore) GroupedAggregate(
 			var v any
 			if gv.Valid {
 				if v = gv.String; groupBy[i].Kind == spi.GroupExprDataPath {
-					if v, err = groupKeyOf([]byte(gv.String), groupBy[i]); err != nil {
+					if v, err = spi.GroupKeyOfJSON(groupBy[i], []byte(gv.String)); err != nil {
 						return nil, fmt.Errorf("GroupedAggregate: %w", err)
 					}
 				}
@@ -410,7 +410,7 @@ func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, sele
 // The key is spi.GroupKeyValue's, which the service's Go tally uses too when
 // GroupedAggregate declines a request. Null, an object, an array, an absent
 // field and an empty state are NULL. A state is its text; any other key is the
-// JSON text of the typed key (groupKeySQL), read back with groupKeyOf.
+// JSON text of the typed key (groupKeySQL).
 //
 // Safety invariant: g.Path (for GroupExprDataPath) MUST have been validated
 // via validateJSONPath; the validator's grammar permits only characters that

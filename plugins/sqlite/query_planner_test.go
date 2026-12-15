@@ -152,7 +152,7 @@ func TestLeafSQL(t *testing.T) {
 		// text satisfies leaves it out.
 		{"state IS_NULL", metaOn("state", spi.FilterIsNull, nil), spi.LeafExact, "state = ''", nil},
 		{"transactionId NOT_NULL", metaOn("transactionId", spi.FilterNotNull, nil), spi.LeafExact, "transaction_id <> ''", nil},
-		{"state = empty", metaOn("state", spi.FilterEq, ""), spi.LeafExact, "0", nil},
+		{"state = empty", metaOn("state", spi.FilterEq, ""), spi.LeafExact, "state <> '' AND state = ?", []any{""}},
 		{"state > empty", metaOn("state", spi.FilterGt, ""), spi.LeafExact, "state > ?", []any{""}},
 		{"state >= empty", metaOn("state", spi.FilterGte, ""), spi.LeafExact, "state <> '' AND state >= ?", []any{""}},
 		{"state <", metaOn("state", spi.FilterLt, "b"), spi.LeafExact, "state <> '' AND state < ?", []any{"b"}},

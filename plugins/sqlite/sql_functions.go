@@ -37,7 +37,8 @@ func openDB(dsn string) (*sql.DB, error) {
 
 // groupKeySQL is the group key of the value whose JSON text value gives, on a
 // field with the declared types: JSON text, equal for two values exactly when
-// their keys are, and NULL for the key nil. groupKeyOf reads it back.
+// their keys are, and NULL for the key nil. A key as JSON text has the same key
+// (spi.GroupKeyOfJSON), which reads it back.
 func groupKeySQL(value string, declared []spi.DataType) string {
 	types := make([]string, len(declared))
 	for i, t := range declared {
@@ -48,7 +49,7 @@ func groupKeySQL(value string, declared []spi.DataType) string {
 
 // sqlGroupKey is cyoda_group_key(value, types). A value without a key under
 // these types (spi.ErrStaleSchema) is returned as it is: an SQL error would
-// lose the kernel's, which groupKeyOf raises for the same value again.
+// lose the kernel's, which reading the key back raises for the same value.
 func sqlGroupKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 	if arg[0].Type() == sqlite3.NULL {
 		return
@@ -63,7 +64,7 @@ func sqlGroupKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 		ctx.SetAuxData(1, declared)
 	}
 	raw := arg[0].RawText()
-	key, err := groupKeyOf(raw, spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "v", Declared: declared})
+	key, err := spi.GroupKeyOfJSON(spi.GroupExpr{Kind: spi.GroupExprDataPath, Declared: declared}, raw)
 	if err != nil {
 		ctx.ResultRawText(raw)
 		return
@@ -80,26 +81,6 @@ func sqlGroupKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 		}
 		ctx.ResultRawText(text)
 	}
-}
-
-// groupKeyOf is the kernel's key, in the data dimension g, of the value with
-// the JSON text raw. A key's own JSON text has the same key, so it also reads
-// a key back.
-//
-// g.Path has passed validateGroupAndAggregatePaths: it has no subscript, and its
-// names need no escaping in JSON.
-func groupKeyOf(raw []byte, g spi.GroupExpr) (any, error) {
-	doc := make([]byte, 0, len(raw)+2*len(g.Path)+8)
-	depth := 0
-	for name := range strings.SplitSeq(g.Path, ".") {
-		doc = append(append(append(doc, `{"`...), name...), `":`...)
-		depth++
-	}
-	doc = append(doc, raw...)
-	for range depth {
-		doc = append(doc, '}')
-	}
-	return spi.GroupKeyValue(g, &spi.Entity{Data: doc})
 }
 
 // dateOrderSQL is the sort key, under spi.OrderTemporal, of the value whose

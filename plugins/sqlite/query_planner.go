@@ -129,9 +129,9 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 	switch l.Kind {
 	case spi.LeafUnary:
 		if l.Op == spi.FilterIsNull {
-			add(field.absent(), nil)
+			add(field.absent, nil)
 		} else {
-			add(field.present(), nil)
+			add(field.present, nil)
 		}
 
 	case spi.LeafStringOp:
@@ -171,10 +171,7 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(from+" AND "+to, append(start, end...))
 		}
 		if r := l.StringRange; r != nil {
-			cond := field.value + compareSQL[lower] + " AND " + field.value + compareSQL[upper]
-			// The lower bound leaves the empty text out, unless it is the
-			// empty text itself and inclusive.
-			add(field.text(cond, lower == spi.FilterGte && r.Lo == ""), []any{r.Lo, r.Hi})
+			add(field.text(field.value+compareSQL[lower]+" AND "+field.value+compareSQL[upper]), []any{r.Lo, r.Hi})
 		}
 	}
 	if len(parts) == 0 {
@@ -193,9 +190,13 @@ type storedField struct {
 	value string // the value
 	kind  string // its JSON type, NULL when absent; "" for a metadata column, whose type is fixed
 	raw   string // a data field's JSON text, a number as it was written
-	// emptyAbsent is set for a metadata text column: it is never NULL, and an
-	// absent value is stored as the empty text.
-	emptyAbsent bool
+	// absent and present are the presence tests.
+	absent, present string
+	// gate is the test of the stored value that a text condition needs beside
+	// it: that it is text, or in a metadata column, where the condition selects
+	// the empty text, that it is not the empty text of an absent value. "" for
+	// none.
+	gate string
 }
 
 func storedFieldOf(l spi.LeafView) (storedField, error) {
@@ -212,87 +213,59 @@ func storedFieldOf(l spi.LeafView) (storedField, error) {
 		if l.Kind != spi.LeafUnary && !holds {
 			return storedField{}, fmt.Errorf("%w: meta field %q holds no %s", ErrInvalidFilterPath, l.Path, l.OperandType)
 		}
-		return storedField{value: col, emptyAbsent: text}, nil
+		if !text {
+			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL"}, nil
+		}
+		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''"}
+		if l.SelectsEmptyText() {
+			field.gate = field.present
+		}
+		return field, nil
 	}
+	value := fmt.Sprintf("json_extract(data, '$.%s')", l.Path)
+	kind := fmt.Sprintf("json_type(data, '$.%s')", l.Path)
 	return storedField{
-		value: fmt.Sprintf("json_extract(data, '$.%s')", l.Path),
-		kind:  fmt.Sprintf("json_type(data, '$.%s')", l.Path),
-		raw:   fmt.Sprintf("data -> '$.%s'", l.Path),
+		value: value, kind: kind, raw: fmt.Sprintf("data -> '$.%s'", l.Path),
+		absent: value + " IS NULL", present: value + " IS NOT NULL", gate: kind + " = 'text'",
 	}, nil
 }
 
-func (f storedField) absent() string {
-	if f.emptyAbsent {
-		return f.value + " = ''"
+// text adds the gate to cond, a condition on a text.
+func (f storedField) text(cond string) string {
+	if f.gate == "" {
+		return cond
 	}
-	return f.value + " IS NULL"
-}
-
-func (f storedField) present() string {
-	if f.emptyAbsent {
-		return f.value + " <> ''"
-	}
-	return f.value + " IS NOT NULL"
-}
-
-// text restricts cond to stored text. In a data field that is a value of the
-// JSON type text. In a metadata text column it is every value but the empty
-// one, which is excluded where cond would select it (selectsEmpty); elsewhere
-// cond stands alone.
-func (f storedField) text(cond string, selectsEmpty bool) string {
-	switch {
-	case !f.emptyAbsent:
-		return f.kind + " = 'text' AND " + cond
-	case selectsEmpty:
-		return f.present() + " AND " + cond
-	}
-	return cond
+	return f.gate + " AND " + cond
 }
 
 // compare renders a comparison with a text.
 func (f storedField) compare(op spi.FilterOp, operand string) (string, []any) {
-	if op == spi.FilterEq && operand == "" && f.emptyAbsent {
-		return "0", nil
-	}
-	selectsEmpty := op == spi.FilterLte || op == spi.FilterLt && operand != "" || op == spi.FilterGte && operand == ""
-	return f.text(f.value+compareSQL[op], selectsEmpty), []any{operand}
+	return f.text(f.value + compareSQL[op]), []any{operand}
 }
 
 // contains renders CONTAINS, STARTS_WITH and ENDS_WITH, which test stored text
 // only. Every text contains, starts with and ends with the empty operand.
 func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
 	switch {
-	case operand == "" && f.emptyAbsent:
-		return f.present(), nil
 	case operand == "":
-		return f.kind + " = 'text'", nil
+		return f.gate, nil
 	case op == spi.FilterContains:
-		return f.text("instr("+f.value+", ?) > 0", false), []any{operand}
+		return f.text("instr(" + f.value + ", ?) > 0"), []any{operand}
 	case op == spi.FilterStartsWith:
-		return f.text("substr("+f.value+", 1, length(?)) = ?", false), []any{operand, operand}
+		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
 	}
-	return f.text("substr("+f.value+", -length(?)) = ?", false), []any{operand, operand}
+	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
 }
 
-// instant renders a comparison of an instant column with at. The column holds
-// whole microseconds. An instant between two of them equals neither, is after
-// the lower one and before the upper one, so the comparison with the lower one
-// is exact once it includes or excludes that one as at does. UnixMicro is the
-// lower one, before 1970 too, and every operand the kernel reads is in its
+// instant renders a comparison of an instant column, which holds whole
+// microseconds, with at. Every operand the kernel reads is in the column's
 // range.
 func (f storedField) instant(op spi.FilterOp, at time.Time) (string, []any) {
-	lower := timeToMicro(at)
-	if !at.Equal(microToTime(lower)) {
-		switch op {
-		case spi.FilterEq:
-			return "0", nil
-		case spi.FilterGte:
-			op = spi.FilterGt
-		case spi.FilterLt:
-			op = spi.FilterLte
-		}
+	op, lower, ok := spi.StoredInstantCondition(op, at, time.Microsecond)
+	if !ok {
+		return "0", nil
 	}
-	return f.value + compareSQL[op], []any{lower}
+	return f.value + compareSQL[op], []any{timeToMicro(lower)}
 }
 
 // number renders one numeric condition as a range that no number the kernel
