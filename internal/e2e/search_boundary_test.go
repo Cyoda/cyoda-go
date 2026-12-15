@@ -4,10 +4,10 @@ package e2e_test
 // edge of what PostgreSQL represents, over the full HTTP stack: numbers beyond
 // binary64 and beyond PostgreSQL's numeric, coarse dates on metadata, a
 // bounded search on a numeric condition, grouped statistics under a numeric
-// condition, and a quoted number on every surface that takes a condition. The
-// kernel defines every answer; the expected rows are written by hand from its
-// rules. The cross-backend parity scenarios of the same shapes are in
-// e2e/parity/search_boundary.go.
+// condition, a quoted number on every surface that takes a condition, and a
+// text operand that holds U+0000. The kernel defines every answer; the
+// expected rows are written by hand from its rules. The cross-backend parity
+// scenarios of the same shapes are in e2e/parity/search_boundary.go.
 //
 // Each test imports every document it stores as a model sample, so each field
 // is declared with the types of the values stored in it, and a document holds
@@ -180,6 +180,34 @@ func TestSearch_CoarseDateOnMeta(t *testing.T) {
 	} {
 		assertDirectSearch(t, model, lifecycleCond(t, "creationDate", tc.op, tc.value), tc.want...)
 	}
+}
+
+// TestSearch_TextOperandHoldingNUL: a text operand may hold U+0000, which
+// PostgreSQL's text cannot. Text compares byte by byte, so "b" < "b\u0000" <
+// "ba", and no stored text equals or starts with such an operand. The search
+// answers 200 with the rows the kernel matches, on a data field and on state.
+func TestSearch_TextOperandHoldingNUL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	const model = "e2e-boundary-text-nul"
+	ids := setupBoundaryModel(t, model, boundaryWorkflowJSON, `{"t":"a"}`, `{"t":"b"}`, `{"t":"ba"}`, `{"t":"c"}`)
+	approveE2E(t, ids[2], `{"t":"ba"}`)
+
+	for _, tc := range []struct {
+		op, value string
+		want      []string
+	}{
+		{"LESS_THAN", `"b\u0000"`, []string{ids[0], ids[1]}},
+		{"GREATER_OR_EQUAL", `"b\u0000"`, []string{ids[2], ids[3]}},
+		{"BETWEEN", `["a\u0000", "b\u0000"]`, []string{ids[1]}},
+		{"NOT_EQUAL", `"b\u0000"`, ids},
+		{"STARTS_WITH", `"b\u0000"`, nil},
+	} {
+		assertDirectSearch(t, model, boundaryCond("$.t", tc.op, tc.value), tc.want...)
+	}
+	assertDirectSearch(t, model, lifecycleCond(t, "state", "LESS_THAN", "APPROVED\x00"), ids[2])
+	assertDirectSearch(t, model, lifecycleCond(t, "state", "GREATER_THAN", "APPROVED\x00"), ids[0], ids[1], ids[3])
 }
 
 // TestSearch_NumericCondition_BoundedOrFail: a numeric condition with a limit
