@@ -93,10 +93,10 @@ to each backend via `OrderSpec.Kind`:
 
 | Kind | Comparison | Schema types |
 |---|---|---|
-| `OrderText` | Byte order (BINARY / `COLLATE "C"` / `bytes.Compare`) | `string`, `uuid`, `localDate`, `localDateTime`, `localTime`, `zonedDateTime`, `year`, `yearMonth`, and derived types |
+| `OrderText` | Byte order (BINARY / `COLLATE "C"` / `bytes.Compare`) | `string`, `uuid`; and a data field that declares several string-kind types (two date or time types, or a date or time type and `string`), which has no single chronological order |
 | `OrderNumeric` | IEEE-754 double | All numeric types (`integer`, `long`, `float`, `double`, `bigDecimal`, …) |
 | `OrderBool` | `false < true` | `boolean` |
-| `OrderTemporal` | Chronological (ms-floored epoch instant) | Engine meta date fields only (`creationDate`, `lastUpdateTime`) |
+| `OrderTemporal` | Chronological at full precision, to the nanosecond, never cut to milliseconds; a `zonedDateTime` by its instant | the meta date fields (`creationDate`, `lastUpdateTime`, at the precision the store stamps and reports), and a data field whose declared types, null aside, are exactly one of `localDate`, `localDateTime`, `localTime`, `zonedDateTime`, `year`, `yearMonth`; the engine passes that type in `OrderSpec.Type` |
 
 `OrderText` is the zero value; any backend implementation must treat an absent
 `Kind` as `OrderText`.

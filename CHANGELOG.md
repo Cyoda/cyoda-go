@@ -16,7 +16,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   collection update item, an empty string; on a scheduled firing, the name the
   previous request saved. Now, for the whole run, on every door, they see the
   name of the version the request started from, as its transaction sees it
-  (its own earlier writes included); on a create, the empty string. A
+  (its own earlier writes included); on a create, none: the field is absent,
+  so `IS_NULL` matches it and no operator with an operand does. A
   `COMMIT_BEFORE_DISPATCH` boundary does not change it. So a request no
   longer chooses, through the transition it names, which workflow definition
   or which guards apply to itself. A read of the entity during the run
@@ -56,6 +57,19 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   storage plugin whose pushed predicate loses an entity fails its
   conformance run. Migration: split the filter with the new `PlanPushdown`
   and render its `LeafView`s.
+
+- **SPI.** Typed values. `ExpandLeaf` takes the operand with its JSON kind
+  and refuses an operand with no type on the field with
+  `ErrOperandTypeMismatch`; dates and times compare at full precision
+  (`TemporalValue.At`, `time.Time` bounds, no `Millis`); `id` and
+  `transactionId` are UUIDs and an empty built-in value is absent;
+  `OrderSpec.Type` names the date type a data field sorts by; `GroupKeyValue`
+  reads `GroupExpr.Declared` and returns typed keys, or `ErrStaleSchema`. New
+  conformance cases under `Searcher/Boundary`, `Searcher/Ordered`,
+  `Iterable/Ordered`, `Searcher/MetaDatePrecision` and
+  `GroupedAggregator/TypedKeys`; a storage plugin that does not meet them fails
+  its conformance run. Migration: the cyoda-go-spi changelog lists each change
+  and its migration.
 
 - **SPI.** `NumericFloat` is removed. Migration: read a stored JSON number
   with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
@@ -150,21 +164,16 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   delete and grouped statistics: a number beyond the double range, as operand
   (`amount < 1e400`) or, on PostgreSQL, as stored value; on SQLite a large
   whole number under a fractional operand, `9007199254740993.0` stored on an
-  integer field, and numbers of 20 or more digits; a quoted number on a number
-  field (`EQUALS "42.0"`, `GREATER_THAN "42"`), and on SQLite a quoted boolean
-  (`EQUALS "true"`); a coarse date on `creationDate` or `lastUpdateTime`
-  (`LESS_THAN "2024-01-01"`, also in `BETWEEN`); on SQLite `ENDS_WITH ""` and
-  an unquoted `true` under a string operator; on PostgreSQL an unquoted number
-  under an ordering operator on a text field, a date operand on a field that
-  is both date and text, and a string operator on a date field. Each now
-  returns what the memory backend returns.
+  integer field, numbers of 20 or more digits, and `ENDS_WITH ""`; on
+  PostgreSQL a date operand on a field that is both date and text. Each now
+  returns what the memory backend returns. (The quoted numbers and booleans,
+  coarse dates and mismatched string operators these backends also answered
+  wrongly are now refused; see the entry on condition operands below.)
 - **SQLite grouped statistics key buckets and select the values they
   aggregate as the other backends do.**
-  Outside a transaction, a boolean was keyed `"1"` or `"0"` instead of
-  `"true"` or `"false"` and aggregated as `1` or `0`, the number `5` and the
-  string `"5"` were two buckets, text that does not read as a number was
-  aggregated as `0`, and a stored `1e400` was keyed `"+Inf"` and made an
-  aggregate infinite.
+  Outside a transaction, a boolean was keyed `"1"` or `"0"` and aggregated as
+  `1` or `0`, text that does not read as a number was aggregated as `0`, and a
+  stored `1e400` was keyed `"+Inf"` and made an aggregate infinite.
 - **A grouped-statistics aggregate whose result is finite is answered.** A
   standard deviation or average of very large or very small values (of
   `1e300` and `2e300`; of `1e308` and `1e308`) came out infinite, `NaN` or
@@ -181,6 +190,61 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **On PostgreSQL a position over a value that is no array is absent.**
   For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
   `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
+- **A condition operand must have a type its field declares; nothing is
+  converted between types.** This holds on every surface that takes a
+  condition: direct and async search over HTTP and gRPC, conditional delete,
+  the grouped-statistics condition and workflow criteria. An operand keeps its
+  JSON type: a number has the field's numeric types, a boolean `BOOLEAN`, and
+  a string the date or time type it is written in, else `STRING`. An operand
+  with no type on its field that the operator applies to is refused with
+  `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
+  every operand was turned into text and parsed again: `EQUALS "7"` matched a
+  stored `7`, the number `2024` was read as a year, `EQUALS 7` and
+  `EQUALS true` were compared as text on a text field, and a string operator
+  ran on a number or a date. A field that declares no type but null refuses
+  every operand; before, a field with no declared type failed later, with
+  `INVALID_CONDITION`. A positive operator compares the operand only with
+  stored values of its type, and a negative operator is its complement over
+  present values: `NOT_CONTAINS "2024"` on a field of date-times and text
+  returns every date-time. A number operand is compared with every digit it is
+  written with, over gRPC as over HTTP. An async search job checks its
+  condition again when it runs, reading the model once more if its node's copy
+  refuses it, and fails with the refusal a direct search answers. Migration:
+  send each operand as the JSON type of the field (`7`, not `"7"`; `true`, not
+  `"true"`).
+- **Built-in fields are typed.** `state` and `transitionForLatestSave` are
+  text, `id` and `transactionId` are UUIDs, and `creationDate` and
+  `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
+  `id STARTS_WITH "ab"`, an ordering on `id` and
+  `creationDate LESS_THAN "2024"` are refused, in a search and at workflow
+  import (`400 VALIDATION_FAILED`). A UUID compares by value, so the same id
+  in upper case is equal. An empty built-in value is absent: while a create
+  runs, a criterion sees no `transitionForLatestSave`, so `IS_NULL` matches it
+  and `NOT_EQUAL "X"` no longer does.
+- **Dates and times are strict and compare at full precision.** A date or
+  time operand is written in the format of a type the field declares. A year,
+  a date or a date-time without an offset is no longer moved to an instant on
+  `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, and a
+  date-time with an offset is refused on a `LOCAL_DATE_TIME` field. Dates and
+  times compare to the nanosecond, in conditions and in search `orderBy`, and
+  are no longer cut to milliseconds; digits finer than a nanosecond are
+  dropped. A data field that declares one date or time type sorts
+  chronologically, a `ZONED_DATE_TIME` by its instant; it sorted by its text.
+- **Grouped-statistics keys are typed.** A key keeps its JSON type: the number
+  `5` and the string `"5"` are two buckets, `5`, `5.0` and `5e0` are one, and
+  a number key has one exact spelling; `true` and `false` are booleans; two
+  offsets of one instant are one bucket, keyed in UTC. Buckets of equal count
+  are ordered by key by meaning: numbers by value (`9` before `10`), dates and
+  times chronologically. Before, a key was the JSON text of the value, numbers
+  were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
+  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket.
+- **Grouped statistics check their paths against the model.** A `groupBy`
+  path the model declares only as an object or an array, or only as null, is
+  refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
+  aggregation `field` that declares no numeric type is refused with
+  `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
+  description now gives the default alias the server answers (`sum_amount`,
+  not `sum($.amount)`).
 - **A PostgreSQL search whose text operand holds U+0000 is answered.** It
   failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
   holding `"ab"` now returns that entity.

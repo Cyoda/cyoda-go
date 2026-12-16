@@ -134,8 +134,9 @@ const (
 	// for the operand case.
 	ErrCodeConditionTypeMismatch = "CONDITION_TYPE_MISMATCH"
 	// ErrCodeInvalidCondition is returned when a request body condition
-	// (QueryConditionDto) cannot be parsed. Non-retryable: the client
-	// must fix the malformed condition.
+	// (QueryConditionDto) cannot be parsed, fails a structural or operand
+	// shape check, or carries a number too large to read. Non-retryable:
+	// the client must fix the malformed condition.
 	ErrCodeInvalidCondition = "INVALID_CONDITION"
 	// ErrCodeSearchTimeout is returned when the client-supplied
 	// timeoutMillis expires before the search result set was collected. No
@@ -203,15 +204,18 @@ const (
 	// the reserved `state` token nor a scalar JSONPath within the wire grammar
 	// (search.ValidateScalarJSONPath): the `$.` leader is required and array
 	// subscripts/projections are rejected, because the entry must denote a
-	// single scalar. 400, non-retryable.
+	// single scalar — or when the model declares the path only as an object
+	// or an array, or only as null, so it holds no value to group by.
+	// 400, non-retryable.
 	ErrCodeInvalidGroupByPath = "INVALID_GROUP_BY_PATH"
 	// ErrCodeInvalidAggregationOp is returned when an aggregation `op` is not
 	// one of sum, avg, min, max, stdev. 400, non-retryable.
 	ErrCodeInvalidAggregationOp = "INVALID_AGGREGATION_OP"
 	// ErrCodeInvalidAggregationField is returned when an aggregation `field`
 	// is outside the same scalar JSONPath grammar ErrCodeInvalidGroupByPath
-	// enforces. The `state` token is groupBy-only, so it is rejected here as a
-	// path missing its leader. 400, non-retryable.
+	// enforces, or when the field declares no numeric type and so holds no
+	// number to aggregate. The `state` token is groupBy-only, so it is
+	// rejected here as a path missing its leader. 400, non-retryable.
 	ErrCodeInvalidAggregationField = "INVALID_AGGREGATION_FIELD"
 	// ErrCodeDuplicateAggregationAlias is returned when two aggregations over
 	// different (op, field) pairs resolve to the same response key — whether

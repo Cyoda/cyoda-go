@@ -596,23 +596,23 @@ suffix.
 **Every defect has a named regression test**, at two levels, each shown failing on the
 current planners for the defect's own reason before the fix:
 
-| defect | backend |
-|---|---|
-| operand above float8 range (`< 1e400`) binds as NULL | PostgreSQL, SQLite |
-| stored value above float8 range invisible | PostgreSQL |
-| large whole number dropped by a fractional operand | SQLite |
-| INTEGER/REAL comparison not float-rounded (`9007199254740993.0` under `[LONG]`) | SQLite |
-| 20-or-more-digit literal read one step away from Go | SQLite |
-| long literal with a huge written exponent read as `0` | SQLite |
-| coarse temporal meta operand bound as `0`, comparison and BETWEEN | PostgreSQL, SQLite |
-| `ENDS_WITH ""` matches nothing | SQLite |
-| quoted number compared as text (`EQUALS "42.0"`, `GREATER_THAN "42"`) | PostgreSQL, SQLite |
-| quoted boolean compared as text (`EQUALS "true"`) | SQLite |
-| unquoted boolean operand of a string op (`CONTAINS true`) bound as a boolean | SQLite |
-| unquoted number with an ordering op on a text field (`> 0`) compared as a number | PostgreSQL |
-| date operand on a `[ZONED_DATE_TIME, STRING]` field; string op on a date field | PostgreSQL |
-| native grouped statistics: booleans keyed `1`/`0`, `5` and `"5"` in two buckets, text aggregated as 0 (SQLite); numeric-looking text aggregated (PostgreSQL) | PostgreSQL, SQLite |
-| another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite |
+| defect | backend | under typed values (2026-12-15-typed-values-design.md) |
+|---|---|---|
+| operand above float8 range (`< 1e400`) binds as NULL | PostgreSQL, SQLite | fixed as stated |
+| stored value above float8 range invisible | PostgreSQL | fixed as stated |
+| large whole number dropped by a fractional operand | SQLite | fixed as stated |
+| INTEGER/REAL comparison not float-rounded (`9007199254740993.0` under `[LONG]`) | SQLite | fixed as stated |
+| 20-or-more-digit literal read one step away from Go | SQLite | fixed as stated |
+| long literal with a huge written exponent read as `0` | SQLite | fixed as stated |
+| coarse temporal meta operand bound as `0`, comparison and BETWEEN | PostgreSQL, SQLite | the operand is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| `ENDS_WITH ""` matches nothing | SQLite | fixed as stated |
+| quoted number compared as text (`EQUALS "42.0"`, `GREATER_THAN "42"`) | PostgreSQL, SQLite | the operand is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| quoted boolean compared as text (`EQUALS "true"`) | SQLite | the operand is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| unquoted boolean operand of a string op (`CONTAINS true`) bound as a boolean | SQLite | the operand is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| unquoted number with an ordering op on a text field (`> 0`) compared as a number | PostgreSQL | the operand is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| date operand on a `[ZONED_DATE_TIME, STRING]` field; string op on a date field | PostgreSQL | the date operand is compared with the stored dates only; a string op on a field without `STRING` is refused, 400 `CONDITION_TYPE_MISMATCH` |
+| native grouped statistics: booleans keyed `1`/`0`, `5` and `"5"` in two buckets, text aggregated as 0 (SQLite); numeric-looking text aggregated (PostgreSQL) | PostgreSQL, SQLite | booleans keyed `true`/`false` and text not aggregated, as stated; `5` and `"5"` in two buckets is the rule on every backend (typed keys) |
+| another spelling of a UUID dropped (not reachable over the API) | PostgreSQL, SQLite | the other letter case is equal; any spelling but the 36-character hyphenated form is no UUID |
 
 - unit: a planner test asserts the SQL and bound arguments of that leaf;
 - differential: a corpus case asserts the candidate set and the search result against the

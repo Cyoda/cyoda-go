@@ -76,7 +76,7 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261215041445-4d756b90bdc7`**, a pseudo-version of the
+`v0.9.2-0.20261216013618-99d6522cc5bd`**, a pseudo-version of the
 `cyoda-go-spi` branch `feat/pushdown-plan` for the `v0.10.0` milestone. On top
 of `main` that branch adds the pushdown split `PlanPushdown` (with `LeafView`
 and the leaf classes), `NumericAdmissionOf`, `LimitNumericCondition`,
@@ -84,7 +84,21 @@ and the leaf classes), `NumericAdmissionOf`, `LimitNumericCondition`,
 `AggregateSample`, `JSONNumberFloat64`, the `Searcher/Boundary` conformance
 cases, and `spitest.PushdownSoundness`,
 `spitest.FuzzPushdown` and `spitest.PushdownStoredNumbers`, and removes
-`NumericFloat`. `main` adds `EntityVersionMeta.Transition`,
+`NumericFloat`. It also makes values typed, all breaking: `ExpandLeaf` takes
+the operand with its JSON kind and refuses one with no type on the field
+(`ErrOperandTypeMismatch`, `OperandTypeMismatchError`, `StringTypeOf`), and
+`FilterCoercion` and the conversion helpers are removed; dates and times
+compare at full precision (`TemporalValue.At`, `time.Time` bounds,
+`StoredInstantCondition`, no `Millis`); `OrderSpec.Type` sorts a data field of
+one date type chronologically; `id` and `transactionId` are UUIDs, an empty
+built-in value is absent, and `LeafView` gains `OperandType`, `Declared`,
+`TextAmongDates` and `SelectsEmptyText`; group keys are typed
+(`GroupExpr.Declared`, `ErrStaleSchema`, `GroupKeyOfJSON`,
+`CanonicalNumberKey`, `TemporalValue.Canonical`, `CompareGroupKeyValue`,
+`GroupKeyOrder`, `EncodeGroupKey`); with new conformance cases under
+`Searcher/Boundary`, `Searcher/Ordered`, `Iterable/Ordered`,
+`Searcher/MetaDatePrecision`, `Searcher/PrepareRefusesMismatchedOperands` and
+`GroupedAggregator/TypedKeys`. `main` adds `EntityVersionMeta.Transition`,
 the conformance cases for a `_meta` field in entity data and an as-at read
 after a delete, and narrows the filter kernel's meta-path vocabulary to
 `MetaFieldNames()`; it contains the `v0.9.1` release.

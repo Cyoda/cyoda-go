@@ -252,10 +252,10 @@ A condition addressing no data path — one built only of `lifecycle` clauses �
 takes its types from the static meta vocabulary and is answerable without the
 schema. It is not failed when the schema cannot be loaded.
 
-Answering without the schema is a wrong answer, not an unchecked one. With no
-declared types, eight of the twenty-six operators — the comparison and ordering
-operators — collapse to a non-match while the other eighteen keep matching. The
-result set is short, and it looks complete.
+Answering without the schema is a wrong answer, not an unchecked one. A
+condition on a data field is admitted and matched by the field's declared
+types (`operator-semantics.md` section 1); with none, no operand has a type,
+and an outage would be reported as a fault of the client's condition.
 
 Every surface applies one bounded schema refresh before it refuses, so a field a
 peer node has just added is not falsely rejected by a node holding an older
@@ -497,9 +497,9 @@ the path the request actually sent.
 | Code | Meaning | Surfaces |
 |---|---|---|
 | `INVALID_FIELD_PATH` | the path is outside the grammar, or the model does not declare it, or it is a container compared to a scalar | search condition, conditional delete, grouped-stats condition |
-| `CONDITION_TYPE_MISMATCH` | the path is known; the operator applies to none of its declared types, or a comparison or range operand parses into none of the types the operator applies to | the same |
-| `INVALID_GROUP_BY_PATH` | a `groupBy` entry is outside the grammar | grouped stats |
-| `INVALID_AGGREGATION_FIELD` | an aggregation `field` is outside the grammar | grouped stats |
+| `CONDITION_TYPE_MISMATCH` | the path is known; the operand has no type on it that the operator applies to | the same |
+| `INVALID_GROUP_BY_PATH` | a `groupBy` entry is outside the grammar, or the model declares it only as an object or an array, or only as null | grouped stats |
+| `INVALID_AGGREGATION_FIELD` | an aggregation `field` is outside the grammar, or declares no numeric type | grouped stats |
 | `VALIDATION_FAILED` | a criterion path is outside the grammar | workflow import |
 | `WORKFLOW_FAILED` | a criterion names a path the model does not declare, discovered at evaluation | the transition attempt that evaluates the criterion; rolled back |
 

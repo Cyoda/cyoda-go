@@ -150,7 +150,7 @@ Unchanged and inherited, listed so the table is a complete checklist:
 | Case | Code |
 |---|---|
 | path inside a `NOT` outside the grammar, or not declared by the model | `400 INVALID_FIELD_PATH` |
-| operator inside a `NOT` that applies to none of the field's declared types, or comparison or range operand inside a `NOT` that parses into none of the types the operator applies to | `400 CONDITION_TYPE_MISMATCH` |
+| operand inside a `NOT` that has no type on its field that the operator applies to | `400 CONDITION_TYPE_MISMATCH` |
 | unrecognised group operator | `400 INVALID_CONDITION` |
 | criterion naming an undeclared path, at evaluation | `400 WORKFLOW_FAILED`, rolled back — see `unevaluable-criterion-fails-save.md` |
 
