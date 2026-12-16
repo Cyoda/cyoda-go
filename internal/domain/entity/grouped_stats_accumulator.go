@@ -1,47 +1,11 @@
 package entity
 
 import (
-	"encoding/binary"
-	"encoding/json"
-	"sort"
+	"cmp"
+	"slices"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
-
-// buildGroupKey encodes a group-key tuple as the Go string that keys its
-// bucket: per value a byte for its type, and for a number or a string an
-// 8-byte big-endian length and its bytes. Two tuples have one encoding exactly
-// when every value has the same type and is equal, so the number 5 and the
-// string "5" are two groups.
-//
-// The values are those spi.GroupKeyValue returns: nil (null, missing, an
-// object or an array), a bool, a json.Number in its one canonical spelling, or
-// a string.
-func buildGroupKey(values []any) string {
-	buf := make([]byte, 0, 64)
-	text := func(tag byte, s string) {
-		buf = append(buf, tag)
-		buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
-		buf = append(buf, s...)
-	}
-	for _, v := range values {
-		switch x := v.(type) {
-		case nil:
-			buf = append(buf, 'n')
-		case bool:
-			if x {
-				buf = append(buf, 't')
-			} else {
-				buf = append(buf, 'f')
-			}
-		case json.Number:
-			text('#', x.String())
-		case string:
-			text('s', x)
-		}
-	}
-	return string(buf)
-}
 
 // bucketState is per-group-key state: the raw group-key tuple, the
 // bucket count, and per-aggregation accumulators.
@@ -137,25 +101,43 @@ func (a *accumulators) materialize() []GroupedStatsBucket {
 		}
 		out = append(out, bucket)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		return compareGroupKey(a.dims, out[i].GroupKey, out[j].GroupKey) < 0
-	})
+	sortBuckets(a.dims, out)
 	if a.req.Limit != nil && *a.req.Limit < len(out) {
 		out = out[:*a.req.Limit]
 	}
 	return out
 }
 
-// compareGroupKey orders two keys of one request dimension by dimension, each
-// by spi.CompareGroupKeyValue on its dimension of dims.
-func compareGroupKey(dims []spi.GroupExpr, a, b []GroupKeyEntryWire) int {
-	for i := range a {
-		if c := spi.CompareGroupKeyValue(dims[i], a[i].Value, b[i].Value); c != 0 {
+// sortBuckets puts buckets in the order of a response: by count, most
+// first, then by key, dimension by dimension, each value by
+// spi.CompareGroupKeyValue on its dimension of dims. Every key is put in its
+// order once, before the sort.
+func sortBuckets(dims []spi.GroupExpr, buckets []GroupedStatsBucket) {
+	type ranked struct {
+		bucket GroupedStatsBucket
+		key    []spi.GroupKeyOrder
+	}
+	orders := make([]spi.GroupKeyOrder, len(buckets)*len(dims))
+	rs := make([]ranked, len(buckets))
+	for i, b := range buckets {
+		key := orders[i*len(dims) : (i+1)*len(dims) : (i+1)*len(dims)]
+		for d, e := range b.GroupKey {
+			key[d] = spi.NewGroupKeyOrder(dims[d], e.Value)
+		}
+		rs[i] = ranked{bucket: b, key: key}
+	}
+	slices.SortFunc(rs, func(x, y ranked) int {
+		if c := cmp.Compare(y.bucket.Count, x.bucket.Count); c != 0 {
 			return c
 		}
+		for d := range x.key {
+			if c := x.key[d].Compare(y.key[d]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+	for i, r := range rs {
+		buckets[i] = r.bucket
 	}
-	return 0
 }

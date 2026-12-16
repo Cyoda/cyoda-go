@@ -453,6 +453,13 @@ func TestGroupedStats_AggregationObjectField_Returns400(t *testing.T) {
 		`{"groupBy":["state"],"aggregations":[{"op":"sum","field":"$.obj"}]}`, "INVALID_AGGREGATION_FIELD")
 }
 
+// TestGroupedStats_AggregationArrayField_Returns400: nor does one the model
+// declares only as an array, though the array holds numbers.
+func TestGroupedStats_AggregationArrayField_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-agg-array",
+		`{"groupBy":["state"],"aggregations":[{"op":"sum","field":"$.arr"}]}`, "INVALID_AGGREGATION_FIELD")
+}
+
 // TestGroupedStats_AggregationNullOnlyField_Returns400: nor does one that
 // holds only null.
 func TestGroupedStats_AggregationNullOnlyField_Returns400(t *testing.T) {

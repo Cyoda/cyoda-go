@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
@@ -293,12 +292,12 @@ func (s *GroupedStatsService) tallyStreaming(
 		}()
 		for iter.Next() {
 			e := iter.Entity()
-			keyValues, groupKey, err := groupKeyOf(req.GroupBy, exprs, e)
+			key, groupKey, err := groupKeyOf(req.GroupBy, exprs, e)
 			if err != nil {
 				stopErr = err
 				return
 			}
-			k := buildGroupKey(keyValues)
+			k := spi.EncodeGroupKey(key)
 			if !acc.has(k) && acc.len() >= s.maxBuckets {
 				stopErr = spi.ErrGroupCardinalityExceeded
 				return
@@ -315,12 +314,12 @@ func (s *GroupedStatsService) tallyStreaming(
 	return acc.materialize(), nil
 }
 
-// groupKeyOf returns e's group-key values, for buildGroupKey, and its
+// groupKeyOf returns e's group key, for spi.EncodeGroupKey, and its
 // response group-key entries. exprs is translateGroupBy of groups; every value
 // is spi.GroupKeyValue's, the rule the memory plugin keys its buckets by too.
-func groupKeyOf(groups []GroupExprValidated, exprs []spi.GroupExpr, e *spi.Entity) ([]any, []GroupKeyEntryWire, error) {
-	values := make([]any, len(groups))
-	keys := make([]GroupKeyEntryWire, len(groups))
+func groupKeyOf(groups []GroupExprValidated, exprs []spi.GroupExpr, e *spi.Entity) ([]spi.GroupKeyEntry, []GroupKeyEntryWire, error) {
+	key := make([]spi.GroupKeyEntry, len(groups))
+	wire := make([]GroupKeyEntryWire, len(groups))
 	for i, g := range groups {
 		path := g.Path
 		if g.IsState {
@@ -330,10 +329,10 @@ func groupKeyOf(groups []GroupExprValidated, exprs []spi.GroupExpr, e *spi.Entit
 		if err != nil {
 			return nil, nil, err
 		}
-		values[i] = value
-		keys[i] = GroupKeyEntryWire{Path: path, Value: value}
+		key[i] = spi.GroupKeyEntry{Path: exprs[i].Path, Value: value}
+		wire[i] = GroupKeyEntryWire{Path: path, Value: value}
 	}
-	return values, keys, nil
+	return key, wire, nil
 }
 
 // translateGroupBy maps the validation-layer types to the SPI types used
@@ -435,12 +434,7 @@ func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGro
 		}
 		out = append(out, bucket)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		return compareGroupKey(dims, out[i].GroupKey, out[j].GroupKey) < 0
-	})
+	sortBuckets(dims, out)
 	if req.Limit != nil && *req.Limit < len(out) {
 		out = out[:*req.Limit]
 	}

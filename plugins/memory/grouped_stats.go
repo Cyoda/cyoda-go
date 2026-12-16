@@ -2,8 +2,6 @@ package memory
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -29,10 +27,9 @@ import (
 //   - D14: the read lock is held only for the snapshot build (one append per
 //     matching entity). Filter evaluation and bucket tally happen lock-free.
 //
-//   - D18: encodeGroupKey produces a collision-free encoding of a tuple of
-//     typed group keys: the number 5 and the text "5" are two keys. It only
-//     keys this function's own bucket map and never leaves it; a bucket's
-//     response key is its spi.GroupKeyEntry values.
+//   - D18: the bucket map is keyed by spi.EncodeGroupKey, the encoding the
+//     engine's tally keys its buckets by: the number 5 and the text "5" are
+//     two keys. A bucket's response key is its spi.GroupKeyEntry values.
 //
 //   - D4: a group-key value is spi.GroupKeyValue's and an aggregate's sample
 //     spi.AggregateSample's, the rules the engine's tally applies too. A
@@ -450,7 +447,7 @@ func (s *EntityStore) GroupedAggregate(
 		if err != nil {
 			return nil, fmt.Errorf("GroupedAggregate: %w", err)
 		}
-		k := encodeGroupKey(keys)
+		k := spi.EncodeGroupKey(keys)
 		b, ok := buckets[k]
 		if !ok {
 			if opts.MaxBuckets > 0 && len(buckets) >= opts.MaxBuckets {
@@ -536,38 +533,4 @@ func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]spi.GroupKeyEntry, err
 		keys[i] = spi.GroupKeyEntry{Path: path, Value: value}
 	}
 	return keys, nil
-}
-
-// encodeGroupKey encodes a group key as a Go string, the key of
-// GroupedAggregate's bucket map: per value a byte for its type, and for a
-// number or a text an 8-byte big-endian length and its bytes. Two keys have
-// one encoding exactly when every value has the same type and is equal. It
-// never leaves the map, so no other encoder has to agree with it.
-//
-// The values are those spi.GroupKeyValue returns: nil, a bool, a json.Number
-// or a string.
-func encodeGroupKey(key []spi.GroupKeyEntry) string {
-	buf := make([]byte, 0, 64)
-	text := func(tag byte, s string) {
-		buf = append(buf, tag)
-		buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
-		buf = append(buf, s...)
-	}
-	for _, e := range key {
-		switch v := e.Value.(type) {
-		case nil:
-			buf = append(buf, 'n')
-		case bool:
-			if v {
-				buf = append(buf, 't')
-			} else {
-				buf = append(buf, 'f')
-			}
-		case json.Number:
-			text('#', v.String())
-		case string:
-			text('s', v)
-		}
-	}
-	return string(buf)
 }

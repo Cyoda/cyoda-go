@@ -570,15 +570,20 @@ func TestGroupedStatsHandler_ConditionFaults_ClassifiedLikeSearch(t *testing.T) 
 // schema cannot type share one read of the model as stored.
 
 // widenedModelStore is a model store whose stored schema is fresh, newer than
-// what the node has cached. It counts the reads of the stored schema.
+// what the node has cached. It counts the reads of the stored schema, and a
+// read fails with err when err is set.
 type widenedModelStore struct {
 	spi.ModelStore
 	fresh     *schema.ModelNode
+	err       error
 	refreshes int
 }
 
 func (s *widenedModelStore) RefreshSchemaNode(context.Context, spi.ModelRef) (*schema.ModelNode, error) {
 	s.refreshes++
+	if s.err != nil {
+		return nil, s.err
+	}
 	return s.fresh, nil
 }
 
@@ -598,8 +603,15 @@ func modelOf(leaves map[string][]schema.DataType) *schema.ModelNode {
 // number of reads of the stored schema.
 func statsOnStaleNode(t *testing.T, cached, fresh *schema.ModelNode, rows []*spi.Entity, body string) (*httptest.ResponseRecorder, int) {
 	t.Helper()
+	return statsOnNode(t, cached, &widenedModelStore{fresh: fresh}, rows, body)
+}
+
+// statsOnNode sends body to a node that has cached the schema cached and
+// reads the stored one from ms, over rows, and returns the response and the
+// number of reads of the stored schema.
+func statsOnNode(t *testing.T, cached *schema.ModelNode, ms *widenedModelStore, rows []*spi.Entity, body string) (*httptest.ResponseRecorder, int) {
+	t.Helper()
 	ref := spi.ModelRef{EntityName: "X", ModelVersion: "1"}
-	ms := &widenedModelStore{fresh: fresh}
 	resolver := func(_ *http.Request, _, _ string) (spi.EntityStore, spi.ModelRef, map[string]schema.FieldDescriptor, spi.ModelStore, bool, error) {
 		return &fakeIterable{entities: rows}, ref, cached.FieldsMap(), ms, true, nil
 	}
@@ -650,6 +662,31 @@ func TestGroupedStatsHandler_StaleGroupKey_AfterConditionRefresh_500(t *testing.
 	}
 	if strings.Contains(rec.Body.String(), "LOCAL_DATE") || strings.Contains(rec.Body.String(), `\"d\"`) {
 		t.Errorf("body %s repeats the detail; it goes to the log only", rec.Body.String())
+	}
+}
+
+// TestGroupedStatsHandler_StaleGroupKey_RefreshFails_500: a stored date the
+// cached schema does not type, where the read of the stored schema fails,
+// fails the request as an internal error after that one read. Neither the
+// cause nor the stored value is answered.
+func TestGroupedStatsHandler_StaleGroupKey_RefreshFails_500(t *testing.T) {
+	cached := modelOf(map[string][]schema.DataType{"d": {schema.Integer}})
+	ms := &widenedModelStore{err: errors.New("connection refused")}
+	rec, refreshes := statsOnNode(t, cached, ms, datedRows, `{"groupBy":["$.d"]}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if refreshes != 1 {
+		t.Errorf("read the stored schema %d times, want 1", refreshes)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"ticket"`) {
+		t.Errorf("body %s carries no ticket", body)
+	}
+	for _, detail := range []string{"connection refused", "2024-06-01", "LOCAL_DATE", `\"d\"`} {
+		if strings.Contains(body, detail) {
+			t.Errorf("body %s holds %q; the detail goes to the log only", body, detail)
+		}
 	}
 }
 

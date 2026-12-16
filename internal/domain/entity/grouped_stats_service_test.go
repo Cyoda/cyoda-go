@@ -1016,6 +1016,27 @@ func TestQueryGroupedStats_StaleSchemaModelGone_500(t *testing.T) {
 	assertStale500(t, buckets, err)
 }
 
+// TestQueryGroupedStats_StaleSchemaRefreshFails: a refresh that fails fails
+// the request with its error, which the transport answers as a 5xx. No
+// buckets are answered, and none keyed on the stale schema.
+func TestQueryGroupedStats_StaleSchemaRefreshFails(t *testing.T) {
+	outage := errors.New("connection refused")
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: staleDateRows}, spi.ModelRef{}, staleFields, req,
+		func() (map[string]schema.FieldDescriptor, error) { return nil, outage })
+	if err == nil || buckets != nil {
+		t.Fatalf("got buckets %+v and error %v, want the refresh's error", buckets, err)
+	}
+	if !errors.Is(err, outage) {
+		t.Errorf("error %v does not carry the refresh's error", err)
+	}
+	var appErr *common.AppError
+	if errors.As(err, &appErr) && appErr.Status < http.StatusInternalServerError {
+		t.Errorf("error %v is a %d; a failed refresh is no client fault", err, appErr.Status)
+	}
+}
+
 // assertStale500 asserts a 500 whose answer is generic and whose cause is
 // spi.ErrStaleSchema.
 func assertStale500(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {

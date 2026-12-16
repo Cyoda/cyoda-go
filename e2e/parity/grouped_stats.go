@@ -46,7 +46,7 @@ import (
 //   7. ParityGroupedStats_StdevLowVarianceHighMean       Welford ↔ STDDEV_SAMP agreement
 //   8. ParityGroupedStats_NonNumericSkipped              text values silently dropped
 //   9. ParityGroupedStats_NonScalarCoercesToNull         object/array → null group-key
-//  10. ParityGroupedStats_TypedKeys                      typed keys, spelling, order
+//  10. ParityGroupedStats_TypedKeys                      typed keys, spelling, order, EQUALS round trip
 //  11. ParityGroupedStats_CardinalityExceeded            422 GROUP_CARDINALITY_EXCEEDED
 //
 // Each scenario uses NewTenant for full tenant isolation — there is no
@@ -764,19 +764,20 @@ func RunParityGroupedStats_NonScalarCoercesToNull(t *testing.T, fixture BackendF
 // a ZONED_DATE_TIME groups by instant, answered in UTC with Z, so two offsets
 // of one instant are one group. Groups of one count are ordered by key:
 // numbers by value (9 before 10), dates of one type by time, so a whole
-// second before the same second with a fraction.
+// second before the same second with a fraction, and text by its bytes. Each
+// key, sent as the operand of EQUALS on its path, selects exactly its group.
 func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 	const modelName = "parity-stats-typed-keys"
 	setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, []boundaryDoc{
-		{"5", `{"n":5,"at":"2024-06-01T10:00:00Z"}`},
-		{"5.0", `{"n":5.0,"at":"2024-06-01T12:00:00+02:00"}`},
-		{"5e0", `{"n":5e0,"at":"2024-06-01T09:00:00Z"}`},
-		{"9", `{"n":9,"at":"2024-06-01T07:00:00-02:00"}`},
-		{"10", `{"n":10,"at":"2024-06-01T11:00:00Z"}`},
-		{"long-0", `{"n":123456789012345678901234567890,"at":"2024-06-01T08:00:00Z"}`},
-		{"long-1", `{"n":123456789012345678901234567891,"at":"2024-06-01T08:00:00.5Z"}`},
+		{"5", `{"n":5,"at":"2024-06-01T10:00:00Z","s":"a"}`},
+		{"5.0", `{"n":5.0,"at":"2024-06-01T12:00:00+02:00","s":"a"}`},
+		{"5e0", `{"n":5e0,"at":"2024-06-01T09:00:00Z","s":"5"}`},
+		{"9", `{"n":9,"at":"2024-06-01T07:00:00-02:00","s":"5"}`},
+		{"10", `{"n":10,"at":"2024-06-01T11:00:00Z","s":"b"}`},
+		{"long-0", `{"n":123456789012345678901234567890,"at":"2024-06-01T08:00:00Z","s":"b"}`},
+		{"long-1", `{"n":123456789012345678901234567891,"at":"2024-06-01T08:00:00.5Z","s":"b"}`},
 	})
 
 	type key struct {
@@ -802,6 +803,11 @@ func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 			{"2024-06-01T08:00:00.5Z", 1},
 			{"2024-06-01T11:00:00Z", 1},
 		}},
+		{"$.s", []key{
+			{"b", 3},
+			{"5", 2},
+			{"a", 2},
+		}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			status, body, err := c.QueryGroupedStatsRaw(t, modelName, 1, client.GroupedStatsRequest{GroupBy: []string{tc.path}})
@@ -822,6 +828,23 @@ func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 			for i, w := range tc.want {
 				if got := buckets[i].GroupKey[0].Value; got != w.value || buckets[i].Count != w.count {
 					t.Errorf("bucket %d = %v (%T) count %d, want %v (%T) count %d: %s", i, got, got, buckets[i].Count, w.value, w.value, w.count, body)
+				}
+			}
+			// Each key, sent as the operand of EQUALS on the same path,
+			// selects exactly its group. A number is sent as the JSON
+			// number it was answered as, every digit kept.
+			for _, b := range buckets {
+				value := b.GroupKey[0].Value
+				cond, err := json.Marshal(map[string]any{"type": "simple", "jsonPath": tc.path, "operatorType": "EQUALS", "value": value})
+				if err != nil {
+					t.Fatalf("marshal condition: %v", err)
+				}
+				found, err := c.SyncSearch(t, modelName, 1, string(cond))
+				if err != nil {
+					t.Fatalf("SyncSearch %s: %v", cond, err)
+				}
+				if int64(len(found)) != b.Count {
+					t.Errorf("EQUALS %v on %s selects %d entities, want its group of %d", value, tc.path, len(found), b.Count)
 				}
 			}
 		})
