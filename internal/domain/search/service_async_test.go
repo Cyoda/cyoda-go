@@ -3,6 +3,9 @@ package search_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +29,13 @@ import (
 // job with the refusal's code, and a refusal it lifts lets the job run.
 
 // phasedModelStore serves the submit descriptor until Run is called. From then
-// on a cached read serves runCached and a refresh serves runFresh, and the
-// refreshes of the run are counted.
+// on a cached read serves runCached, or fails with getErr when it is set, and a
+// refresh serves fresh, or fails with refreshErr when it is set. The refreshes
+// of the run are counted.
 type phasedModelStore struct {
 	mu                       sync.Mutex
 	submit, runCached, fresh *spi.ModelDescriptor
+	getErr, refreshErr       error
 	running                  bool
 	runRefreshes             int
 }
@@ -50,29 +55,42 @@ func (s *phasedModelStore) RunRefreshes() int {
 func (s *phasedModelStore) Get(context.Context, spi.ModelRef) (*spi.ModelDescriptor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running {
-		return s.runCached, nil
+	if !s.running {
+		return s.submit, nil
 	}
-	return s.submit, nil
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.runCached, nil
 }
 
-func (s *phasedModelStore) refreshed() *spi.ModelDescriptor {
+func (s *phasedModelStore) refreshed() (*spi.ModelDescriptor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.running {
-		return s.submit
+		return s.submit, nil
 	}
 	s.runRefreshes++
-	return s.fresh
+	if s.refreshErr != nil {
+		return nil, s.refreshErr
+	}
+	return s.fresh, nil
 }
 
 func (s *phasedModelStore) SchemaNode(ctx context.Context, ref spi.ModelRef) (*schema.ModelNode, error) {
-	desc, _ := s.Get(ctx, ref)
+	desc, err := s.Get(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
 	return schema.Unmarshal(desc.Schema)
 }
 
 func (s *phasedModelStore) RefreshSchemaNode(context.Context, spi.ModelRef) (*schema.ModelNode, error) {
-	return schema.Unmarshal(s.refreshed().Schema)
+	desc, err := s.refreshed()
+	if err != nil {
+		return nil, err
+	}
+	return schema.Unmarshal(desc.Schema)
 }
 
 func (s *phasedModelStore) Save(context.Context, *spi.ModelDescriptor) error { return nil }
@@ -242,4 +260,131 @@ func TestAsyncSearchJob_RunSchemaAdmits_NoRefresh(t *testing.T) {
 	if got := ms.RunRefreshes(); got != 0 {
 		t.Errorf("the run refreshed %d times for a condition its cached schema admits, want 0", got)
 	}
+}
+
+// ticketedReasonPattern is the whole recorded reason of a server-side failure:
+// the generic text and a ticket, naming nothing else.
+var ticketedReasonPattern = regexp.MustCompile(`^` + common.ErrCodeServerError + `: internal error \[ticket: [0-9a-f-]{36}\]$`)
+
+// A model deleted between submit and run fails the job as a direct search of
+// it is refused: 404 MODEL_NOT_FOUND, before anything is scanned.
+func TestAsyncSearchJob_RunModelGone_FailsWithModelNotFound(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "asyncrungone", ModelVersion: "1"}
+	asNumber := typedDescriptor(t, ref, map[string]schema.DataType{"n": schema.Integer})
+	ms := &phasedModelStore{submit: asNumber, runCached: asNumber, fresh: asNumber, getErr: spi.ErrNotFound}
+
+	status, scans := runPhasedJob(t, ref, ms)
+
+	if status.Status != "FAILED" {
+		t.Fatalf("job %s with %d result(s), want FAILED: the model is gone", status.Status, status.Total)
+	}
+	if !strings.HasPrefix(status.FailureReason, common.ErrCodeModelNotFound+":") {
+		t.Errorf("failure reason %q, want the %s refusal", status.FailureReason, common.ErrCodeModelNotFound)
+	}
+	if scans != 0 {
+		t.Errorf("the job scanned %d times without a model, want 0", scans)
+	}
+}
+
+// A refresh that fails after the cached schema refused decides nothing: the
+// job fails as a server-side failure, with the ticketed generic text, and is
+// not reported as a fault of the client's condition.
+func TestAsyncSearchJob_RunRefreshFails_FailsAsServerError(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "asyncrunrefreshfails", ModelVersion: "1"}
+	asNumber := typedDescriptor(t, ref, map[string]schema.DataType{"n": schema.Integer})
+	ms := &phasedModelStore{
+		submit:     asNumber,
+		runCached:  typedDescriptor(t, ref, map[string]schema.DataType{"n": schema.String}),
+		fresh:      asNumber,
+		refreshErr: errors.New("model store unavailable: dial tcp db.internal:5432"),
+	}
+
+	status, scans := runPhasedJob(t, ref, ms)
+
+	if status.Status != "FAILED" {
+		t.Fatalf("job %s with %d result(s), want FAILED: the refresh failed", status.Status, status.Total)
+	}
+	if !ticketedReasonPattern.MatchString(status.FailureReason) {
+		t.Errorf("failure reason %q, want only the ticketed %s text", status.FailureReason, common.ErrCodeServerError)
+	}
+	if got := ms.RunRefreshes(); got != 1 {
+		t.Errorf("the run refreshed %d times, want 1", got)
+	}
+	if scans != 0 {
+		t.Errorf("the job scanned %d times on a schema it could not refresh, want 0", scans)
+	}
+}
+
+// blockingRunModelStore is a phasedModelStore whose cached read in the run
+// phase blocks until the job's context ends, then fails with the context's
+// error: a store reading on behalf of a job its caller has cancelled.
+type blockingRunModelStore struct {
+	*phasedModelStore
+	entered chan struct{}
+}
+
+func (s *blockingRunModelStore) SchemaNode(ctx context.Context, ref spi.ModelRef) (*schema.ModelNode, error) {
+	s.mu.Lock()
+	running := s.running
+	s.mu.Unlock()
+	if !running {
+		return s.phasedModelStore.SchemaNode(ctx, ref)
+	}
+	close(s.entered)
+	<-ctx.Done()
+	return nil, fmt.Errorf("read model: %w", ctx.Err())
+}
+
+// A job its caller cancels while the run validates its condition ends as a
+// cancelled job: one lost-claim line, and no failure logged or recorded.
+func TestAsyncSearchJob_CancelledDuringValidation_LogsNoFailure(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "asynccancelvalidate", ModelVersion: "1"}
+	asNumber := typedDescriptor(t, ref, map[string]schema.DataType{"n": schema.Integer})
+	ms := &blockingRunModelStore{
+		phasedModelStore: &phasedModelStore{submit: asNumber, runCached: asNumber, fresh: asNumber},
+		entered:          make(chan struct{}),
+	}
+
+	base := memory.NewStoreFactory()
+	t.Cleanup(func() { base.Close() })
+	ctx := tenantCtx("tenant-async-cancel-validate")
+	spitest.EnsureLockedModel(t, base, ctx, ref)
+	scans := &atomic.Int64{}
+	factory := &iterateCountingFactory{StoreFactory: base, ms: ms, scans: scans}
+	realAsync, err := base.AsyncSearchStore(context.Background())
+	if err != nil {
+		t.Fatalf("AsyncSearchStore: %v", err)
+	}
+	pool := search.NewWorkerPool(1, 4)
+	svc := search.NewSearchService(factory, common.NewTestUUIDGenerator(),
+		&runOnCreateStore{AsyncSearchStore: realAsync, ms: ms.phasedModelStore},
+		newTestConsistency(t, factory), platformclock.Real()).WithAsyncPool(pool).WithHeartbeat(time.Hour)
+	logs := captureJobLogs(t)
+
+	cond := &predicate.SimpleCondition{JsonPath: "$.n", OperatorType: "EQUALS", Value: json.Number("7")}
+	jobID, err := svc.SubmitAsync(ctx, ref, cond, search.SearchOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("SubmitAsync: %v", err)
+	}
+	select {
+	case <-ms.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run never read the schema")
+	}
+	if res, err := svc.CancelAsync(ctx, jobID); err != nil || !res.Cancelled {
+		t.Fatalf("CancelAsync = (%+v, %v), want cancelled", res, err)
+	}
+	pool.Drain(context.Background()) // the executor has finished
+
+	status, err := svc.GetAsyncStatus(ctx, jobID)
+	if err != nil {
+		t.Fatalf("GetAsyncStatus: %v", err)
+	}
+	if status.Status != "CANCELLED" || status.FailureReason != "" {
+		t.Errorf("job %s with reason %q, want CANCELLED with none", status.Status, status.FailureReason)
+	}
+	if scans.Load() != 0 {
+		t.Errorf("the cancelled job scanned %d times, want 0", scans.Load())
+	}
+	assertOneLostClaimLine(t, logs.String(), jobID)
 }
