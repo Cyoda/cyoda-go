@@ -300,20 +300,6 @@ func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 	}
 }
 
-// A metadata leaf declared as another type than its column holds has no SQL,
-// and fails the plan: a text test of an instant column would compare digits.
-func TestPlanFor_MetadataOfAnotherType(t *testing.T) {
-	for _, f := range []spi.Filter{
-		{Op: spi.FilterContains, Source: spi.SourceMeta, Path: "creationDate", Value: "17", Declared: []spi.DataType{spi.String}},
-		{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: json.Number("5"), Declared: []spi.DataType{spi.Integer}},
-		{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "state", Value: "2024-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}},
-	} {
-		if plan, err := planFor(f); err == nil {
-			t.Errorf("planFor(%s %s as %v) = %+v, want an error", f.Path, f.Op, f.Declared, plan)
-		}
-	}
-}
-
 // Search asks SQL for one row over its limit when nothing is re-checked, and
 // for every candidate when something is: a limit on candidates cuts off
 // matches.

@@ -63,9 +63,8 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 //   - A leaf with a text operand PostgreSQL's text cannot hold is left to the
 //     kernel: bound as a parameter it fails the statement, and it is an
 //     operand like any other, with an answer.
-//   - A text leaf on a field that also declares a date or time type selects
-//     stored dates too, which are no text to the kernel. An equality does not:
-//     text equal to the operand has the operand's type.
+//   - A text leaf whose test of the stored text also selects stored dates
+//     (spi.LeafView.StoredTextSelectsDates) selects too many rows.
 //   - Every other leaf is exact. Numbers compare as numeric, which holds every
 //     stored number and, through spi.LimitNumericCondition, every operand;
 //     text compares in byte order.
@@ -73,7 +72,7 @@ func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
 	case l.ParsesStoredText() || !textOperandsBindable(l):
 		return spi.LeafResidual
-	case l.TextAmongDates() && l.Op != spi.FilterEq:
+	case l.StoredTextSelectsDates():
 		return spi.LeafSuperset
 	}
 	return spi.LeafExact
@@ -205,10 +204,8 @@ func leafSQL(l spi.LeafView, counter *int) (string, []any, error) {
 
 // errNoSQL is a leaf the planner has no SQL for, which fails the plan.
 // classifyLeaf keeps a data leaf that parses the stored text with the kernel.
-// The other such leaves are a metadata field declared as a type its column does
-// not hold (creationDate as String, state as a number) and a path that
-// addresses no single value; spi.ConditionToFilter builds neither, and
-// spi.PlanPushdown pushes no wildcard path.
+// The other such leaf is a path that addresses no single value, which
+// spi.PlanPushdown does not push.
 func errNoSQL(l spi.LeafView, what string) error {
 	return fmt.Errorf("no SQL for %s on field %q", what, l.Path)
 }
@@ -316,17 +313,18 @@ func arrayUnderLastSubscript(hops []spi.PathHop) string {
 	return "doc->" + strings.Join(steps[:len(steps)-1], "->")
 }
 
-// metaLeafSQL renders a leaf over a metadata column. An instant column has
-// temporal conditions only and a text column text and UUID conditions only; a
-// field declared otherwise has no SQL. The columns are NOT NULL and need no
-// test of the kind, but a text column holds an absent value as the empty text.
+// metaLeafSQL renders a leaf over a metadata column. spi.Prepare gives a
+// built-in field its one type, the column's, so an instant column has temporal
+// conditions only and a text column text or UUID conditions only. The columns
+// are NOT NULL and need no test of the kind, but a text column holds an absent
+// value as the empty text.
 func metaLeafSQL(l spi.LeafView, b *binder) (string, error) {
 	col, err := metaColumnFor(l.Path)
 	if err != nil {
 		return "", err
 	}
 	if metaColumnIsTimestamp(col) {
-		return instantLeafSQL(l, col, b)
+		return instantLeafSQL(l, col, b), nil
 	}
 	stored := storedText{equals: col, ordering: col + ` COLLATE "C"`}
 	if indexCollatedC[col] {
@@ -345,32 +343,28 @@ func metaLeafSQL(l spi.LeafView, b *binder) (string, error) {
 		return stored.contains(l.Op, l.Operand, b), nil
 	case l.StringRange != nil:
 		return stored.between(l.Op, *l.StringRange, b), nil
-	case len(l.Others) == 1:
-		switch v := l.Others[0].Value.(type) {
-		case string:
-			return stored.compare(l.Op, v, b), nil
-		case uuid.UUID: // the column holds the canonical spelling
-			return stored.compare(l.Op, v.String(), b), nil
-		}
 	}
-	return "", errNoSQL(l, fmt.Sprintf("a %s condition", l.OperandType))
+	// A comparison, with one condition: a String, or a UUID, which the column
+	// holds in its canonical spelling.
+	if id, ok := l.Others[0].Value.(uuid.UUID); ok {
+		return stored.compare(l.Op, id.String(), b), nil
+	}
+	return stored.compare(l.Op, l.Others[0].Value.(string), b), nil
 }
 
 // instantLeafSQL renders a leaf over an instant column.
-func instantLeafSQL(l spi.LeafView, col string, b *binder) (string, error) {
+func instantLeafSQL(l spi.LeafView, col string, b *binder) string {
 	switch {
 	case l.Kind == spi.LeafUnary && l.Op == spi.FilterIsNull:
-		return col + " IS NULL", nil
+		return col + " IS NULL"
 	case l.Kind == spi.LeafUnary:
-		return col + " IS NOT NULL", nil
-	case len(l.Temporal) == 1:
-		return instantConditionSQL(col, l.Temporal[0].Op, l.Temporal[0].At, b), nil
-	case len(l.TemporalRanges) == 1:
+		return col + " IS NOT NULL"
+	case l.Kind == spi.LeafBetween:
 		lower, upper := rangeOps(l.Op)
 		r := l.TemporalRanges[0]
-		return instantConditionSQL(col, lower, r.Lo, b) + " AND " + instantConditionSQL(col, upper, r.Hi, b), nil
+		return instantConditionSQL(col, lower, r.Lo, b) + " AND " + instantConditionSQL(col, upper, r.Hi, b)
 	}
-	return "", errNoSQL(l, fmt.Sprintf("a %s condition", l.OperandType))
+	return instantConditionSQL(col, l.Temporal[0].Op, l.Temporal[0].At, b)
 }
 
 // indexCollatedC names the text metadata columns whose index is COLLATE "C"

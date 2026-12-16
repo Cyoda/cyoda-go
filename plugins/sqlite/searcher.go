@@ -519,10 +519,11 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 	}
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
+		mf, _ := spi.ResolveMetaField(spec.Path)
 		switch {
 		case err != nil:
 			return "", err
-		case spi.IsTemporalMetaField(spec.Path):
+		case mf.Type == spi.ZonedDateTime:
 			return qualify(col), nil
 		case spec.Path == "id" || spec.Desc:
 			return qualify(col) + " COLLATE BINARY", nil

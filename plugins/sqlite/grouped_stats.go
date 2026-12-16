@@ -316,6 +316,9 @@ func (s *entityStore) GroupedAggregate(
 		// D17: if we ever see MaxBuckets+1 rows, surface the cap-exceeded
 		// signal. The driver may not let us short-circuit the rows.Next
 		// loop cleanly, but we exit immediately on the overflow row.
+		// On a stale schema the scan can reach the bound before the row
+		// whose key it cannot type, and then reports the bound, not
+		// spi.ErrStaleSchema; either way the answer is never wrong data.
 		if opts.MaxBuckets > 0 && len(out) >= opts.MaxBuckets {
 			return nil, spi.ErrGroupCardinalityExceeded
 		}

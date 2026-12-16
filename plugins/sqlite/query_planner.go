@@ -54,9 +54,8 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 //   - A leaf that tests numbers selects too many rows: the operand has a
 //     margin (numericMarginSteps), and which numbers the declared type admits
 //     is the re-check's to decide.
-//   - A text leaf on a field that also declares a date or time type selects
-//     stored dates too, which are no text to the kernel. An equality does not:
-//     text equal to the operand has the operand's type.
+//   - A text leaf whose test of the stored text also selects stored dates
+//     (spi.LeafView.StoredTextSelectsDates) selects too many rows.
 //   - Every other leaf is exact. Text compares in byte order on both sides.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
@@ -64,7 +63,7 @@ func classifyLeaf(l spi.LeafView) spi.LeafClass {
 		return spi.LeafResidual
 	case len(l.Numeric) > 0 || l.NumericRange != nil:
 		return spi.LeafSuperset
-	case l.TextAmongDates() && l.Op != spi.FilterEq:
+	case l.StoredTextSelectsDates():
 		return spi.LeafSuperset
 	}
 	return spi.LeafExact
@@ -107,9 +106,8 @@ func joinConditions(parts []string, sep string) string {
 // kind, so each condition carries a test of the kind and they are joined with
 // OR; a leaf with no condition matches no row.
 //
-// The error is a metadata field with no column, or one declared as a type its
-// column does not hold: it fails the plan rather than falling back to some
-// other reading of the field.
+// The error is a metadata field with no column: it fails the plan rather than
+// falling back to some other reading of the field.
 //
 // Safety invariant: l.Path is interpolated into a JSON-path literal, so it has
 // to satisfy the filter-path grammar, which admits no character that could end
@@ -205,15 +203,8 @@ func storedFieldOf(l spi.LeafView) (storedField, error) {
 		if err != nil {
 			return storedField{}, err
 		}
-		text := !spi.IsTemporalMetaField(l.Path)
-		holds := l.OperandType == spi.ZonedDateTime
-		if text {
-			holds = l.OperandType == spi.String || l.OperandType == spi.UUIDType
-		}
-		if l.Kind != spi.LeafUnary && !holds {
-			return storedField{}, fmt.Errorf("%w: meta field %q holds no %s", ErrInvalidFilterPath, l.Path, l.OperandType)
-		}
-		if !text {
+		// spi.Prepare gives a built-in field its one type, the column's.
+		if mf, _ := spi.ResolveMetaField(l.Path); mf.Type == spi.ZonedDateTime {
 			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL"}, nil
 		}
 		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''"}

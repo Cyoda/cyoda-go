@@ -264,16 +264,12 @@ func TestClassifyLeaf_Superset(t *testing.T) {
 // TestLeafSQL_RefusesWhatItCannotRender: a leaf with no SQL fails the plan. It
 // is never rendered as some other reading of the field.
 func TestLeafSQL_RefusesWhatItCannotRender(t *testing.T) {
-	const ten = "2024-01-15T10:00:00Z"
 	counter := 0
 	for name, view := range map[string]spi.LeafView{
-		"data temporal":                  leafViewOf(t, dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate)),
-		"data temporal BETWEEN":          leafViewOf(t, dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate)),
-		"data UUID":                      leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
-		"text test of an instant column": leafViewOf(t, spi.Filter{Op: spi.FilterContains, Source: spi.SourceMeta, Path: "creationDate", Value: "17", Declared: []spi.DataType{spi.String}}),
-		"number on a text column":        leafViewOf(t, spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: num("5"), Declared: []spi.DataType{spi.Integer}}),
-		"instant on a text column":       leafViewOf(t, spi.Filter{Op: spi.FilterGt, Source: spi.SourceMeta, Path: "state", Value: ten, Declared: []spi.DataType{spi.ZonedDateTime}}),
-		"wildcard path":                  {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
+		"data temporal":         leafViewOf(t, dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate)),
+		"data temporal BETWEEN": leafViewOf(t, dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate)),
+		"data UUID":             leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
+		"wildcard path":         {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
 		"path outside the grammar": {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData,
 			Path: "a'b"},
 	} {

@@ -501,7 +501,10 @@ func groupKeyOf(column *string, g spi.GroupExpr) (any, error) {
 // That needs every group and a count alone: the aggregates of two groups are
 // not added up here, and beyond the bound the statement stops before the last
 // group. Such a request is declined, and the streaming tally answers it. More
-// merged groups than the bound exceed it, whatever else there is.
+// merged groups than the bound exceed it, whatever else there is. On a stale
+// schema the statement can stop at the bound before the group whose key it
+// cannot type, and the request then reports the bound, not spi.ErrStaleSchema;
+// either way the answer is never wrong data.
 func mergeGroups(groups []spi.GroupedAggregateBucket, opts spi.GroupedAggregationsOptions) ([]spi.GroupedAggregateBucket, error) {
 	merged := make([]spi.GroupedAggregateBucket, 0, len(groups))
 	at := make(map[string]int, len(groups))
