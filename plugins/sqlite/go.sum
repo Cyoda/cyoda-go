@@ -1,5 +1,5 @@
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261216015600-c1920493b692 h1:z2ZnAreMUq5i7Uc8woKVugSDqmT5jFWG6/1Ls4uJ/Ys=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261216015600-c1920493b692/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261216034205-cf24775cd238 h1:+TIgx4/UrokUI81jbdjJRPyLQCw3zNurfPuUaIgea3w=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261216034205-cf24775cd238/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
 github.com/dustin/go-humanize v1.0.0 h1:VSnTsYCnlFHaM2/igO1h6X3HA71jcobQuxemgkq4zYo=
 github.com/dustin/go-humanize v1.0.0/go.mod h1:HtrtbFcZ19U5GC7JDqmcUSB87Iq5E25KnS6fMYU6eOk=
 github.com/gofrs/flock v0.13.2 h1:9o62TArG4T0f8L46kSf8sLtNUGvJEfiCK9md7/ilko0=
