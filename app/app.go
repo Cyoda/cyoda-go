@@ -728,14 +728,12 @@ func New(cfg Config) *App {
 		if err != nil {
 			return nil, ref, nil, nil, false, err
 		}
-		// Load the model's declared field types so grouped-stats comparison is
-		// type-directed (temporal data fields compare temporally), consistent
-		// with the search path. A genuine store/schema-load error fails closed
-		// (correctness-over-availability): the schema is a required input for
-		// correct typing, so surface it to the 500-with-ticket path rather than
-		// silently under-match with untyped leaves. The no-schema-registered
-		// case is (nil, nil) — fields stays nil and data leaves degrade to
-		// non-type-directed comparison.
+		// Load the model's declared field types: they type the condition and
+		// the group keys, as on the search path. A genuine store/schema-load
+		// error fails closed (correctness-over-availability): the schema is a
+		// required input for correct typing, so it goes to the
+		// 500-with-ticket path. A model with no schema is (nil, nil): it
+		// declares no field, so every data path the request names is refused.
 		fields, err := search.LoadFieldsMap(ctx, modelStore, ref)
 		if err != nil {
 			return nil, ref, nil, nil, false, err

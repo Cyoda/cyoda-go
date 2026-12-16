@@ -1,20 +1,22 @@
 package e2e_test
 
-// grouped_stats_test.go — ONE in-process e2e test for
+// grouped_stats_test.go — in-process e2e tests for
 // POST /api/entity/stats/{entityName}/{modelVersion}/query. The parity suite
-// (e2e/parity/grouped_stats.go) exhaustively covers cross-backend behavioural
-// agreement via subprocess-launched fixtures; this test narrowly verifies the
-// HTTP wiring on the canonical backend (postgres testcontainer):
-// handler → service → SPI → postgres GROUP BY → JSON response. It exercises
-// the happy path, an aggregation request (sum + avg + stdev), and the
-// validation-error path (empty groupBy → 400 MISSING_GROUP_BY surfaced via
-// the common RFC 9457 problem+json shape with properties.errorCode).
+// (e2e/parity/grouped_stats.go) covers cross-backend behavioural agreement
+// via subprocess-launched fixtures; these tests verify the HTTP wiring on the
+// canonical backend (postgres testcontainer): handler → service → SPI →
+// postgres GROUP BY → JSON response. They exercise the happy path, an
+// aggregation request (sum + avg + stdev), the validation-error path (empty
+// groupBy → 400 MISSING_GROUP_BY surfaced via the common RFC 9457
+// problem+json shape with properties.errorCode), typed group keys and their
+// round trip through EQUALS, and one test per refusal of the path table.
 
 import (
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/cyoda/cyoda-go/internal/common/commontest"
@@ -262,5 +264,223 @@ func TestGroupedStats_E2E_ValidationError(t *testing.T) {
 	}
 	if code, _ := pd.Properties["errorCode"].(string); code != "MISSING_GROUP_BY" {
 		t.Errorf("properties.errorCode: got %q, want MISSING_GROUP_BY; body=%s", code, body)
+	}
+}
+
+// --- Typed group keys and the path table ---
+
+// typedStatsSamples are the sample documents of the typed-keys model, imported
+// one after the other so that each field declares all their types:
+//
+//	$.k     INTEGER and STRING
+//	$.n     numbers, among them a 30-digit integer
+//	$.at    ZONED_DATE_TIME
+//	$.s     STRING only
+//	$.nul   NULL only
+//	$.obj   an object only (one STRING child)
+//	$.arr   an array only
+var typedStatsSamples = []string{
+	`{"k":5,"n":5,"at":"2024-06-01T10:00:00Z","s":"x","nul":null,"obj":{"c":"x"},"arr":[1]}`,
+	`{"k":"5","n":5.5,"at":"2024-06-01T10:00:00Z","s":"x","nul":null,"obj":{"c":"x"},"arr":[1]}`,
+	`{"k":5,"n":123456789012345678901234567890,"at":"2024-06-01T10:00:00Z","s":"x","nul":null,"obj":{"c":"x"},"arr":[1]}`,
+}
+
+// setupTypedStatsModel imports typedStatsSamples as the model's samples, locks
+// it and imports statsWorkflowJSON.
+func setupTypedStatsModel(t *testing.T, entityName string) {
+	t.Helper()
+	for _, sample := range typedStatsSamples {
+		resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/model/import/JSON/SAMPLE_DATA/%s/1", entityName), sample)
+		if body := readBody(t, resp); resp.StatusCode != http.StatusOK {
+			t.Fatalf("import sample %s: %d %s", sample, resp.StatusCode, body)
+		}
+	}
+	lockModelE2E(t, entityName, 1)
+	if status, body := importWorkflowE2E(t, entityName, 1, statsWorkflowJSON); status != http.StatusOK {
+		t.Fatalf("import workflow: %d %s", status, body)
+	}
+}
+
+// typedBucket is a grouped-stats bucket decoded with every number kept as its
+// JSON text.
+type typedBucket struct {
+	GroupKey []struct {
+		Path  string `json:"path"`
+		Value any    `json:"value"`
+	} `json:"groupKey"`
+	Count int64 `json:"count"`
+}
+
+// typedStats posts body to the model's grouped-stats endpoint and decodes the
+// 200 answer keeping numbers as json.Number. It returns the raw body too.
+func typedStats(t *testing.T, model, body string) ([]typedBucket, string) {
+	t.Helper()
+	resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/entity/stats/%s/1/query", model), body)
+	raw := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("grouped stats %s: %d %s", body, resp.StatusCode, raw)
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var buckets []typedBucket
+	if err := dec.Decode(&buckets); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	return buckets, raw
+}
+
+// TestGroupedStats_E2E_TypedKeys: the number 5 and the text "5" are two
+// groups, answered as a JSON number and a JSON string; 5 and 5.0 are one.
+func TestGroupedStats_E2E_TypedKeys(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	const model = "e2e-grouped-stats-typed-keys"
+	setupTypedStatsModel(t, model)
+	for _, doc := range []string{`{"k":5}`, `{"k":5.0}`, `{"k":"5"}`} {
+		createEntityE2E(t, model, 1, doc)
+	}
+
+	buckets, raw := typedStats(t, model, `{"groupBy":["$.k"]}`)
+	if len(buckets) != 2 {
+		t.Fatalf("got %d buckets, want 2: %s", len(buckets), raw)
+	}
+	if v := buckets[0].GroupKey[0].Value; v != json.Number("5") || buckets[0].Count != 2 {
+		t.Errorf("first bucket %#v count %d, want the number 5 count 2: %s", v, buckets[0].Count, raw)
+	}
+	if v := buckets[1].GroupKey[0].Value; v != "5" || buckets[1].Count != 1 {
+		t.Errorf("second bucket %#v count %d, want the text \"5\" count 1: %s", v, buckets[1].Count, raw)
+	}
+	for _, s := range []string{`{"path":"$.k","value":5}`, `{"path":"$.k","value":"5"}`} {
+		if !strings.Contains(raw, s) {
+			t.Errorf("response %s does not hold %s", raw, s)
+		}
+	}
+}
+
+// TestGroupedStats_E2E_KeyRoundTrip: EQUALS with a returned key, on the
+// group-by path, finds the entities its group counted: numbers grouped by
+// value, a 30-digit number, and a ZONED_DATE_TIME stored at two offsets of
+// one instant.
+func TestGroupedStats_E2E_KeyRoundTrip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	const model = "e2e-grouped-stats-key-round-trip"
+	setupTypedStatsModel(t, model)
+	for _, doc := range []string{
+		`{"n":5,"at":"2024-06-01T10:00:00Z"}`,
+		`{"n":5.0,"at":"2024-06-01T12:00:00+02:00"}`,
+		`{"n":5e0,"at":"2024-06-01T09:00:00Z"}`,
+		`{"n":123456789012345678901234567890,"at":"2024-06-01T09:00:00Z"}`,
+		`{"n":123456789012345678901234567891,"at":"2024-06-01T10:00:00Z"}`,
+	} {
+		createEntityE2E(t, model, 1, doc)
+	}
+
+	for _, tc := range []struct {
+		path string
+		want map[string]int64 // key as JSON text -> count
+	}{
+		{"$.n", map[string]int64{"5": 3, "123456789012345678901234567890": 1, "123456789012345678901234567891": 1}},
+		{"$.at", map[string]int64{`"2024-06-01T10:00:00Z"`: 3, `"2024-06-01T09:00:00Z"`: 2}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			buckets, raw := typedStats(t, model, fmt.Sprintf(`{"groupBy":[%q]}`, tc.path))
+			if len(buckets) != len(tc.want) {
+				t.Fatalf("got %d buckets, want %d: %s", len(buckets), len(tc.want), raw)
+			}
+			for _, b := range buckets {
+				key, err := json.Marshal(b.GroupKey[0].Value)
+				if err != nil {
+					t.Fatalf("marshal key %#v: %v", b.GroupKey[0].Value, err)
+				}
+				if want, ok := tc.want[string(key)]; !ok || b.Count != want {
+					t.Errorf("group %s count %d, want one of %v: %s", key, b.Count, tc.want, raw)
+				}
+				cond := fmt.Sprintf(`{"type":"simple","jsonPath":%q,"operatorType":"EQUALS","value":%s}`, tc.path, key)
+				status, found := directSearch(t, model, 1, cond)
+				if status != http.StatusOK {
+					t.Fatalf("search %s: status %d", cond, status)
+				}
+				if int64(len(found)) != b.Count {
+					t.Errorf("EQUALS %s finds %d entities, its group counted %d", key, len(found), b.Count)
+				}
+			}
+		})
+	}
+}
+
+// statsPathRefused posts body to a fresh typed-keys model and asserts a 400
+// with code.
+func statsPathRefused(t *testing.T, model, body, code string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	setupTypedStatsModel(t, model)
+	createEntityE2E(t, model, 1, `{"k":5,"s":"x"}`)
+	resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/entity/stats/%s/1/query", model), body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	commontest.ExpectErrorCode(t, resp, code)
+}
+
+// TestGroupedStats_GroupByObjectPath_Returns400: a path the model declares
+// only as an object has no value to group by.
+func TestGroupedStats_GroupByObjectPath_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-groupby-object", `{"groupBy":["$.obj"]}`, "INVALID_GROUP_BY_PATH")
+}
+
+// TestGroupedStats_GroupByArrayPath_Returns400: nor has one the model declares
+// only as an array.
+func TestGroupedStats_GroupByArrayPath_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-groupby-array", `{"groupBy":["$.arr"]}`, "INVALID_GROUP_BY_PATH")
+}
+
+// TestGroupedStats_GroupByNullOnlyPath_Returns400: nor has one that holds only
+// null.
+func TestGroupedStats_GroupByNullOnlyPath_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-groupby-null", `{"groupBy":["$.nul"]}`, "INVALID_GROUP_BY_PATH")
+}
+
+// TestGroupedStats_AggregationObjectField_Returns400: an aggregation field the
+// model declares only as an object holds no number.
+func TestGroupedStats_AggregationObjectField_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-agg-object",
+		`{"groupBy":["state"],"aggregations":[{"op":"sum","field":"$.obj"}]}`, "INVALID_AGGREGATION_FIELD")
+}
+
+// TestGroupedStats_AggregationNullOnlyField_Returns400: nor does one that
+// holds only null.
+func TestGroupedStats_AggregationNullOnlyField_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-agg-null",
+		`{"groupBy":["state"],"aggregations":[{"op":"avg","field":"$.nul"}]}`, "INVALID_AGGREGATION_FIELD")
+}
+
+// TestGroupedStats_AggregationNonNumericField_Returns400: nor does one that
+// declares no numeric type.
+func TestGroupedStats_AggregationNonNumericField_Returns400(t *testing.T) {
+	statsPathRefused(t, "e2e-grouped-stats-agg-text",
+		`{"groupBy":["state"],"aggregations":[{"op":"sum","field":"$.s"}]}`, "INVALID_AGGREGATION_FIELD")
+}
+
+// TestGroupedStats_AggregationMixedField_Accepted: a field that declares a
+// numeric type and others aggregates its stored numbers only, and a groupBy on
+// a path without a numeric type is accepted.
+func TestGroupedStats_AggregationMixedField_Accepted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e: requires Docker + PostgreSQL")
+	}
+	const model = "e2e-grouped-stats-agg-mixed"
+	setupTypedStatsModel(t, model)
+	for _, doc := range []string{`{"k":5,"s":"x"}`, `{"k":7,"s":"x"}`, `{"k":"9","s":"x"}`} {
+		createEntityE2E(t, model, 1, doc)
+	}
+	_, raw := typedStats(t, model, `{"groupBy":["$.s"],"aggregations":[{"op":"sum","field":"$.k"}]}`)
+	if !strings.Contains(raw, `"count":3`) || !strings.Contains(raw, `"sum_k":12`) {
+		t.Errorf("response %s, want one group of 3 whose sum_k is 12", raw)
 	}
 }

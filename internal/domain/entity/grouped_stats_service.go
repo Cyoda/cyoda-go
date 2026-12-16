@@ -39,14 +39,32 @@ func NewGroupedStatsService(maxBuckets int, cons *consistency.Service) *GroupedS
 // documented status without a per-handler switch. Unknown storage/driver
 // errors are returned unchanged and surface as 500 via the transport's
 // Internal fallback.
+//
+// fields are the model's fields the request was validated on; they type the
+// condition and the group keys. refresh is the one read of the model the
+// request has left ([search.ValidateRequestForModel]), nil when it has none.
+// A stored value that fields cannot key (spi.ErrStaleSchema) was written
+// under a newer schema: the query runs again on the schema refresh reads, and
+// a value that schema cannot key either fails the request as an internal
+// error. It is never keyed null.
 func (s *GroupedStatsService) QueryGroupedStats(
 	ctx context.Context,
 	store spi.EntityStore,
 	model spi.ModelRef,
 	fields map[string]schema.FieldDescriptor,
 	req *ValidatedGroupedStatsRequest,
+	refresh search.FieldsLoader,
 ) ([]GroupedStatsBucket, error) {
 	buckets, err := s.queryGroupedStatsInner(ctx, store, model, fields, req)
+	if errors.Is(err, spi.ErrStaleSchema) && refresh != nil {
+		fresh, rErr := refresh()
+		switch {
+		case rErr != nil:
+			err = rErr
+		case fresh != nil:
+			buckets, err = s.queryGroupedStatsInner(ctx, store, model, fresh, req)
+		}
+	}
 	if err != nil {
 		return nil, classifyGroupedStatsError(err)
 	}
@@ -94,11 +112,16 @@ func requireFiniteAggregates(buckets []GroupedStatsBucket) error {
 	return nil
 }
 
-// classifyGroupedStatsError maps the known sentinels to operational
-// AppErrors (each wrapping the sentinel via WithCause so errors.Is still
-// holds); any other error is returned unchanged (surfaces as 500 at the
-// transport).
+// classifyGroupedStatsError maps the known sentinels to AppErrors, each of
+// which still matches its sentinel with errors.Is: a stored value no schema the
+// request read can key is a 500, the others are operational. Any other error
+// is returned unchanged (surfaces as 500 at the transport).
 func classifyGroupedStatsError(err error) error {
+	if errors.Is(err, spi.ErrStaleSchema) {
+		// The detail names the path and its declared types; it is logged
+		// with the ticket and not answered.
+		return common.Internal("grouped statistics could not key a stored value", err)
+	}
 	if errors.Is(err, spi.ErrGroupCardinalityExceeded) {
 		return common.Operational(http.StatusUnprocessableEntity, common.ErrCodeGroupCardinalityExceeded,
 			"group cardinality exceeds the configured maximum").WithCause(err)

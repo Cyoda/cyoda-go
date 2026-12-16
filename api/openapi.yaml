@@ -1871,12 +1871,15 @@ paths:
             (`INVALID_LIMIT`), a `groupBy` entry or aggregation `field`
             outside the JSONPath grammar (`INVALID_GROUP_BY_PATH` /
             `INVALID_AGGREGATION_FIELD` — most often a missing `$.` leader),
-            a `condition` `jsonPath` outside that grammar
-            (`INVALID_FIELD_PATH`), a `condition` operator that applies to
-            none of the field's declared types or a comparison or range operand
-            that parses into none of the types the operator applies to
-            (`CONDITION_TYPE_MISMATCH`), or an otherwise invalid Condition DSL
-            predicate (`INVALID_CONDITION`).
+            a `condition` `jsonPath` outside that grammar, or a `condition`,
+            `groupBy` or aggregation path the model does not declare
+            (`INVALID_FIELD_PATH`), a `groupBy` path the model declares only
+            as an object or an array, or only as null
+            (`INVALID_GROUP_BY_PATH`), an aggregation `field` that declares no
+            numeric type (`INVALID_AGGREGATION_FIELD`), a `condition` operand
+            that has none of the field's declared types that its operator
+            applies to (`CONDITION_TYPE_MISMATCH`), or an otherwise invalid
+            Condition DSL predicate (`INVALID_CONDITION`).
             A pointInTime later than the consistency time is refused with POINT_IN_TIME_AFTER_CONSISTENCY_TIME.
           content:
             application/problem+json:
@@ -2784,9 +2787,8 @@ paths:
           description: >-
             Invalid request. Returned for a malformed condition body
             (`INVALID_CONDITION`), a condition path the model does not declare
-            (`INVALID_FIELD_PATH`), a condition operator that applies to none
-            of the field's declared types or a comparison or range operand that
-            parses into none of the types the operator applies to
+            (`INVALID_FIELD_PATH`), a condition operand that has none of the
+            field's declared types that its operator applies to
             (`CONDITION_TYPE_MISMATCH`), or, as BAD_REQUEST, an unreadable body or an
             invalid request parameter.
             A pointInTime later than the consistency time is refused with POINT_IN_TIME_AFTER_CONSISTENCY_TIME.
@@ -11915,8 +11917,10 @@ components:
       type: string
       description: >-
         Aggregation operator. `sum`, `avg`, `min`, `max`, and `stdev` apply
-        to scalar numeric fields; non-numeric or missing values are skipped
-        per spec §3 (D4 semantics — see grouped-stats design doc).
+        to a field that declares a numeric type, and aggregate the numbers
+        stored there; an entity whose value is missing, is not a number, or
+        is a number beyond the range of a 64-bit float is counted in its
+        group and not aggregated.
       enum:
         - sum
         - avg
@@ -11928,8 +11932,9 @@ components:
       description: >-
         One requested aggregation. `field` is a JSONPath into the entity
         payload. `as` is an optional alias for the result key in the
-        bucket's `aggregations` map; when omitted, the alias defaults to
-        `op(field)` (e.g. `sum($.amount)`).
+        bucket's `aggregations` map; when omitted, the alias is the op, `_`
+        and the field without its `$.` leader (e.g. `sum_amount` for `sum`
+        of `$.amount`).
       properties:
         op:
           $ref: "#/components/schemas/AggregateOp"
@@ -11941,7 +11946,10 @@ components:
             `$.` leader; a path outside it is rejected with 400
             `INVALID_AGGREGATION_FIELD`. The `state` token is groupBy-only —
             there is no aggregate over lifecycle state — so it is rejected
-            here too.
+            here too. A field the model does not declare is rejected with
+            400 `INVALID_FIELD_PATH`, and a field that declares no numeric
+            type with 400 `INVALID_AGGREGATION_FIELD`. A field that declares
+            a numeric type and others aggregates its stored numbers only.
           example: $.amount
           minLength: 1
         as:
@@ -11971,7 +11979,11 @@ components:
             array projections, recursive descent, whitespace, quotes,
             non-ASCII — is rejected with 400 `INVALID_GROUP_BY_PATH`. Paths
             are validated, never rewritten: the response `groupKey` path
-            echoes exactly what the request sent.
+            echoes exactly what the request sent. A path the model does not
+            declare is rejected with 400 `INVALID_FIELD_PATH`; a path that the
+            model declares only as an object or an array, or only as null,
+            has no value to group by and is rejected with 400
+            `INVALID_GROUP_BY_PATH`.
           minItems: 1
           items:
             type: string
@@ -12013,8 +12025,8 @@ components:
       description: >-
         One (path, value) pair in a bucket's ordered group key. `path`
         echoes the corresponding `groupBy` dimension; `value` is the
-        observed value (any JSON scalar) or `null` when the field is
-        absent or non-scalar (D4 semantics).
+        stored value under its type, or `null` when the field is absent,
+        null, an object or an array.
       properties:
         path:
           type: string
@@ -12022,8 +12034,19 @@ components:
           example: $.country
         value:
           description: >-
-            Observed value for this dimension: a string, number or boolean, or
-            `null`. Never an object or an array.
+            The group's value for this dimension, with its JSON type: the
+            number 5 and the string "5" are two groups. A number is grouped
+            by value (`5`, `5.0` and `5e0` are one group) and returned in one
+            canonical spelling, which is exact and can have more digits than a
+            binary floating-point number holds: decode it without rounding
+            to search with it. A date or a time is grouped by its meaning and
+            returned in one canonical form; a ZONED_DATE_TIME is returned in
+            UTC with `Z`, so two offsets of one instant are one group. A text
+            value is returned as stored, and `state` as the state name.
+            `null` stands for an absent value, null, an object or an array.
+            Never an object or an array. A key other than `null`, sent as the
+            operand of EQUALS on the same path, selects the entities of its
+            group.
           not:
             type: [object, array]
           # oapi-codegen (v2) derives no Go type for a schema with no `type`;
@@ -12039,8 +12062,9 @@ components:
         One row of the grouped-stats result. `groupKey` is ordered to
         match the request's `groupBy` list. `aggregations` is omitted
         when the request specified no aggregations; otherwise each
-        requested aggregation appears keyed by its alias (or
-        `op(field)` default), with `null` for empty groups.
+        requested aggregation appears keyed by its alias (by default the
+        op, `_` and the field without its `$.` leader, e.g. `sum_amount`),
+        with `null` for empty groups.
       properties:
         groupKey:
           type: array

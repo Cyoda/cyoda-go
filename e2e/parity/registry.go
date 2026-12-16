@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 299 scenarios in this package: the entries of its literal
+// allTests holds 300 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -408,6 +408,7 @@ var allTests = []NamedTest{
 	{"GroupedStats_StdevLowVarianceHighMean", RunParityGroupedStats_StdevLowVarianceHighMean},
 	{"GroupedStats_NonNumericSkipped", RunParityGroupedStats_NonNumericSkipped},
 	{"GroupedStats_NonScalarCoercesToNull", RunParityGroupedStats_NonScalarCoercesToNull},
+	{"GroupedStats_TypedKeys", RunParityGroupedStats_TypedKeys},
 	{"GroupedStats_CardinalityExceeded", RunParityGroupedStats_CardinalityExceeded},
 
 	// Unknown-model contract — unified 404 MODEL_NOT_FOUND (stats/audit/search slice).

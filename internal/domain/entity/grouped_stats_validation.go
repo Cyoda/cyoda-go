@@ -2,12 +2,15 @@ package entity
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go-spi/strictjson"
 	"github.com/cyoda/cyoda-go/internal/common"
+	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
 )
 
@@ -195,4 +198,47 @@ func normalizeScalarPath(s string) (string, error) {
 		return "", err
 	}
 	return s, nil
+}
+
+// ValidateGroupedStatsPaths holds the groupBy paths and the aggregation fields
+// of req to the model's fields, whose paths the caller has already found
+// declared:
+//
+//   - a groupBy path must declare a type other than NULL. A path that is only
+//     an object or an array, or only null, has no value to group by: every
+//     entity would be keyed null. It is refused with INVALID_GROUP_BY_PATH;
+//   - an aggregation field must declare a numeric type. One that declares
+//     none has no number to aggregate, and is refused with
+//     INVALID_AGGREGATION_FIELD. A field that declares a numeric type and
+//     others aggregates its stored numbers.
+//
+// A path that is an object or an array and also holds a scalar is a field
+// with its scalar types, and is held to them.
+func ValidateGroupedStatsPaths(req *ValidatedGroupedStatsRequest, fields map[string]schema.FieldDescriptor) error {
+	for _, g := range req.GroupBy {
+		if g.IsState {
+			continue
+		}
+		fd, ok := fields[g.Path]
+		if !ok {
+			return &GroupedStatsValidationError{Code: common.ErrCodeInvalidGroupByPath,
+				Message: fmt.Sprintf("groupBy path %q is an object or an array in the model and holds no value to group by", g.Path)}
+		}
+		if !slices.ContainsFunc(fd.Types, func(t spi.DataType) bool { return t != spi.Null }) {
+			return &GroupedStatsValidationError{Code: common.ErrCodeInvalidGroupByPath,
+				Message: fmt.Sprintf("groupBy path %q holds only null in the model and has no value to group by", g.Path)}
+		}
+	}
+	for _, a := range req.Aggregations {
+		fd, ok := fields[a.Field]
+		if !ok {
+			return &GroupedStatsValidationError{Code: common.ErrCodeInvalidAggregationField,
+				Message: fmt.Sprintf("aggregation field %q is an object or an array in the model and holds no number", a.Field)}
+		}
+		if !slices.ContainsFunc(fd.Types, spi.IsNumeric) {
+			return &GroupedStatsValidationError{Code: common.ErrCodeInvalidAggregationField,
+				Message: fmt.Sprintf("aggregation field %q declares no numeric type (declared: %v)", a.Field, fd.Types)}
+		}
+	}
+	return nil
 }

@@ -41,7 +41,7 @@ func TestQueryGroupedStats_PushdownTypeDirectedWithFields(t *testing.T) {
 
 	// Typed: age 30 > 5 matches (e1), age 3 > 5 does not and no tag contains
 	// "zzz" (e2) → one bucket, count 1.
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, fields, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestQueryGroupedStats_PushdownTypeDirectedWithFields(t *testing.T) {
 	}
 
 	// Untyped control: the identical request with nil fields fails.
-	_, err = svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	_, err = svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err == nil {
 		t.Fatal("the untyped request must fail, got nil error")
 	}
@@ -82,7 +82,7 @@ func TestQueryGroupedStats_FieldsFeedConditionToFilter(t *testing.T) {
 
 	iter := &fakeIterable{entities: rows}
 	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
-	if _, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req); err != nil {
+	if _, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 

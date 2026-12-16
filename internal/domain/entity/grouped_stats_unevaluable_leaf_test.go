@@ -38,7 +38,7 @@ func TestQueryGroupedStats_BareLeafField_UnevaluableLeaf_MapsTo400(t *testing.T)
 		Condition: mustParseCond(t, cond),
 	}
 
-	_, gsErr := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
+	_, gsErr := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 
 	var appErr *common.AppError
 	if !errors.As(gsErr, &appErr) {

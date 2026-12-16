@@ -563,3 +563,127 @@ func TestGroupedStatsHandler_ConditionFaults_ClassifiedLikeSearch(t *testing.T) 
 		})
 	}
 }
+
+// --- One refresh per request ---
+//
+// The condition check, the path table and a group key that the request's
+// schema cannot type share one read of the model as stored.
+
+// widenedModelStore is a model store whose stored schema is fresh, newer than
+// what the node has cached. It counts the reads of the stored schema.
+type widenedModelStore struct {
+	spi.ModelStore
+	fresh     *schema.ModelNode
+	refreshes int
+}
+
+func (s *widenedModelStore) RefreshSchemaNode(context.Context, spi.ModelRef) (*schema.ModelNode, error) {
+	s.refreshes++
+	return s.fresh, nil
+}
+
+// modelOf returns a model whose fields are the named leaves with their types.
+func modelOf(leaves map[string][]schema.DataType) *schema.ModelNode {
+	root := schema.NewObjectNode()
+	for name, types := range leaves {
+		leaf := schema.NewLeafNode(types[0])
+		leaf.AddScalarTypes(types[1:]...)
+		root.SetChild(name, leaf)
+	}
+	return root
+}
+
+// statsOnStaleNode sends body to a node that has cached the schema cached
+// while the stored one is fresh, over rows, and returns the response and the
+// number of reads of the stored schema.
+func statsOnStaleNode(t *testing.T, cached, fresh *schema.ModelNode, rows []*spi.Entity, body string) (*httptest.ResponseRecorder, int) {
+	t.Helper()
+	ref := spi.ModelRef{EntityName: "X", ModelVersion: "1"}
+	ms := &widenedModelStore{fresh: fresh}
+	resolver := func(_ *http.Request, _, _ string) (spi.EntityStore, spi.ModelRef, map[string]schema.FieldDescriptor, spi.ModelStore, bool, error) {
+		return &fakeIterable{entities: rows}, ref, cached.FieldsMap(), ms, true, nil
+	}
+	h := entity.NewGroupedStatsHandler(resolver, 10000, newFixedConsistency())
+	req := httptest.NewRequest(http.MethodPost, "/api/entity/stats/X/1/query", strings.NewReader(body))
+	req.SetPathValue("entityName", "X")
+	req.SetPathValue("modelVersion", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec, ms.refreshes
+}
+
+var datedRows = []*spi.Entity{
+	{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"d":"2024-06-01","z":"a"}`)},
+	{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"d":"2024-06-01","z":"a"}`)},
+}
+
+// TestGroupedStatsHandler_StaleGroupKey_RefreshesOnce: a stored date the
+// cached schema does not type is keyed on the stored schema, read once.
+func TestGroupedStatsHandler_StaleGroupKey_RefreshesOnce(t *testing.T) {
+	cached := modelOf(map[string][]schema.DataType{"d": {schema.Integer}, "z": {schema.String}})
+	fresh := modelOf(map[string][]schema.DataType{"d": {schema.Integer, schema.LocalDate}, "z": {schema.String}})
+	rec, refreshes := statsOnStaleNode(t, cached, fresh, datedRows, `{"groupBy":["$.d"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if refreshes != 1 {
+		t.Errorf("read the stored schema %d times, want 1", refreshes)
+	}
+	if !strings.Contains(rec.Body.String(), `"value":"2024-06-01"`) {
+		t.Errorf("body %s, want the group 2024-06-01", rec.Body.String())
+	}
+}
+
+// TestGroupedStatsHandler_StaleGroupKey_AfterConditionRefresh_500: when the
+// condition has spent the request's refresh, a group key the refreshed schema
+// cannot type either fails the request at once, without a second read.
+func TestGroupedStatsHandler_StaleGroupKey_AfterConditionRefresh_500(t *testing.T) {
+	cached := modelOf(map[string][]schema.DataType{"d": {schema.Integer}})
+	fresh := modelOf(map[string][]schema.DataType{"d": {schema.Integer}, "z": {schema.String}})
+	rec, refreshes := statsOnStaleNode(t, cached, fresh, datedRows,
+		`{"groupBy":["$.d"],"condition":{"type":"simple","jsonPath":"$.z","operatorType":"EQUALS","value":"a"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if refreshes != 1 {
+		t.Errorf("read the stored schema %d times, want 1", refreshes)
+	}
+	if strings.Contains(rec.Body.String(), "LOCAL_DATE") || strings.Contains(rec.Body.String(), `\"d\"`) {
+		t.Errorf("body %s repeats the detail; it goes to the log only", rec.Body.String())
+	}
+}
+
+// TestGroupedStatsHandler_PathTable_DecidedOnStoredSchema: a groupBy path
+// that holds only null in the cached schema is decided on the stored one,
+// where another node has added a type; one that holds only null there too is
+// refused.
+func TestGroupedStatsHandler_PathTable_DecidedOnStoredSchema(t *testing.T) {
+	cached := modelOf(map[string][]schema.DataType{"d": {schema.Null}})
+	t.Run("widened", func(t *testing.T) {
+		fresh := modelOf(map[string][]schema.DataType{"d": {schema.Null, schema.LocalDate}})
+		rec, refreshes := statsOnStaleNode(t, cached, fresh, datedRows, `{"groupBy":["$.d"]}`)
+		if rec.Code != http.StatusOK || refreshes != 1 {
+			t.Fatalf("status %d after %d reads, want 200 after 1 (body: %s)", rec.Code, refreshes, rec.Body.String())
+		}
+	})
+	t.Run("still NULL only", func(t *testing.T) {
+		rec, refreshes := statsOnStaleNode(t, cached, cached, nil, `{"groupBy":["$.d"]}`)
+		if rec.Code != http.StatusBadRequest || refreshes != 1 {
+			t.Fatalf("status %d after %d reads, want 400 after 1 (body: %s)", rec.Code, refreshes, rec.Body.String())
+		}
+		if got := decodeProblemErrorCode(t, rec.Body.Bytes()); got != "INVALID_GROUP_BY_PATH" {
+			t.Fatalf("errorCode=%s, want INVALID_GROUP_BY_PATH", got)
+		}
+	})
+	t.Run("aggregation without a number", func(t *testing.T) {
+		text := modelOf(map[string][]schema.DataType{"d": {schema.String}})
+		rec, refreshes := statsOnStaleNode(t, text, text, nil,
+			`{"groupBy":["state"],"aggregations":[{"op":"sum","field":"$.d"}]}`)
+		if rec.Code != http.StatusBadRequest || refreshes != 1 {
+			t.Fatalf("status %d after %d reads, want 400 after 1 (body: %s)", rec.Code, refreshes, rec.Body.String())
+		}
+		if got := decodeProblemErrorCode(t, rec.Body.Bytes()); got != "INVALID_AGGREGATION_FIELD" {
+			t.Fatalf("errorCode=%s, want INVALID_AGGREGATION_FIELD", got)
+		}
+	})
+}

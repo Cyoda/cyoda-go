@@ -44,9 +44,8 @@ type StoreResolver func(r *http.Request, entityName, modelVersion string) (store
 // GroupedStatsHandler is the HTTP handler for
 // POST /api/entity/stats/{entityName}/{modelVersion}/query.
 //
-// Wiring is outside the OpenAPI-generated mux because the endpoint is
-// new and not yet in api/openapi.yaml (cf. existing transition routes
-// registered the same way in app/app.go).
+// It is wired outside the OpenAPI-generated mux, in app/app.go, so that its
+// resolver can hold the store factory.
 type GroupedStatsHandler struct {
 	resolve    StoreResolver
 	svc        *GroupedStatsService
@@ -159,28 +158,39 @@ func (h *GroupedStatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	// check an undeclared condition leaf would be refused as a type mismatch
 	// instead of a path fault, an undeclared groupBy would bucket every entity
 	// under "absent", and an undeclared SUM would report 0 as though it were
-	// the total.
+	// the total. The groupBy paths and aggregation fields are then held to
+	// their declared types (ValidateGroupedStatsPaths).
 	//
 	// The condition runs the one sequence every surface shares
-	// (search.ValidateConditionForModel: structure, patterns, paths, types);
-	// the groupBy and aggregate paths ride in the same path check, so one
-	// request refreshes the schema at most once.
-	refreshed, vErr := search.ValidateConditionForModel(r.Context(), modelStore, model,
-		validated.Condition, requestNonConditionPaths(validated),
+	// (structure, patterns, paths, types); the groupBy and aggregate paths and
+	// their types ride in the same checks, so a refusal is decided on the
+	// model as stored and one request reads it at most once. The read left
+	// unspent, if any, goes to the service: it is what a group key the fields
+	// cannot type is decided on.
+	checkPaths := func(fields map[string]schema.FieldDescriptor) error {
+		err := ValidateGroupedStatsPaths(validated, fields)
+		var ve *GroupedStatsValidationError
+		if errors.As(err, &ve) {
+			return common.Operational(http.StatusBadRequest, ve.Code, ve.Message)
+		}
+		return err
+	}
+	validatedOn, refresh, vErr := search.ValidateRequestForModel(r.Context(), modelStore, model,
+		validated.Condition, requestNonConditionPaths(validated), checkPaths,
 		func() (map[string]schema.FieldDescriptor, error) { return fields, nil })
 	if vErr != nil {
 		writeValidationError(w, r, vErr)
 		return
 	}
-	if refreshed != nil {
-		fields = refreshed
+	if validatedOn != nil {
+		fields = validatedOn
 	}
 
 	// Dispatch to the service layer. QueryGroupedStats already classifies
 	// the known domain/SPI sentinels into *common.AppError (transport-
 	// symmetric translation site) — forward it as-is; anything else is an
 	// unclassified storage/driver failure.
-	buckets, err := h.svc.QueryGroupedStats(r.Context(), store, model, fields, validated)
+	buckets, err := h.svc.QueryGroupedStats(r.Context(), store, model, fields, validated, refresh)
 	if err != nil {
 		var appErr *common.AppError
 		if errors.As(err, &appErr) {
@@ -197,7 +207,7 @@ func (h *GroupedStatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // requestNonConditionPaths collects the data paths a grouped-stats request
 // names outside its condition — the groupBy entries and the aggregate
 // fields — as one set. It goes as extraPaths into
-// [search.ValidateConditionForModel], which checks it together with the
+// [search.ValidateRequestForModel], which checks it together with the
 // condition's own paths in one pass.
 //
 // The groupBy "state" entry addresses entity metadata, not a schema field, and

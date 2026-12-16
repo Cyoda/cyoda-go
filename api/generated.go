@@ -787,18 +787,18 @@ func (e GetTechnicalUserTokenFormdataBodySubjectTokenType) Valid() bool {
 	}
 }
 
-// AggregateOp Aggregation operator. `sum`, `avg`, `min`, `max`, and `stdev` apply to scalar numeric fields; non-numeric or missing values are skipped per spec §3 (D4 semantics — see grouped-stats design doc).
+// AggregateOp Aggregation operator. `sum`, `avg`, `min`, `max`, and `stdev` apply to a field that declares a numeric type, and aggregate the numbers stored there; an entity whose value is missing, is not a number, or is a number beyond the range of a 64-bit float is counted in its group and not aggregated.
 type AggregateOp string
 
-// AggregationExpr One requested aggregation. `field` is a JSONPath into the entity payload. `as` is an optional alias for the result key in the bucket's `aggregations` map; when omitted, the alias defaults to `op(field)` (e.g. `sum($.amount)`).
+// AggregationExpr One requested aggregation. `field` is a JSONPath into the entity payload. `as` is an optional alias for the result key in the bucket's `aggregations` map; when omitted, the alias is the op, `_` and the field without its `$.` leader (e.g. `sum_amount` for `sum` of `$.amount`).
 type AggregationExpr struct {
 	// As Optional result alias.
 	As *string `json:"as,omitempty"`
 
-	// Field Scalar JSONPath of the field to aggregate (e.g. `$.amount`). Same grammar as a `groupBy` JSONPath, including the required `$.` leader; a path outside it is rejected with 400 `INVALID_AGGREGATION_FIELD`. The `state` token is groupBy-only — there is no aggregate over lifecycle state — so it is rejected here too.
+	// Field Scalar JSONPath of the field to aggregate (e.g. `$.amount`). Same grammar as a `groupBy` JSONPath, including the required `$.` leader; a path outside it is rejected with 400 `INVALID_AGGREGATION_FIELD`. The `state` token is groupBy-only — there is no aggregate over lifecycle state — so it is rejected here too. A field the model does not declare is rejected with 400 `INVALID_FIELD_PATH`, and a field that declares no numeric type with 400 `INVALID_AGGREGATION_FIELD`. A field that declares a numeric type and others aggregates its stored numbers only.
 	Field string `json:"field"`
 
-	// Op Aggregation operator. `sum`, `avg`, `min`, `max`, and `stdev` apply to scalar numeric fields; non-numeric or missing values are skipped per spec §3 (D4 semantics — see grouped-stats design doc).
+	// Op Aggregation operator. `sum`, `avg`, `min`, `max`, and `stdev` apply to a field that declares a numeric type, and aggregate the numbers stored there; an entity whose value is missing, is not a number, or is a number beyond the range of a 64-bit float is counted in its group and not aggregated.
 	Op AggregateOp `json:"op"`
 }
 
@@ -1291,16 +1291,16 @@ type FieldConfigDto struct {
 	IsArray       *bool             `json:"isArray,omitempty"`
 }
 
-// GroupKeyEntry One (path, value) pair in a bucket's ordered group key. `path` echoes the corresponding `groupBy` dimension; `value` is the observed value (any JSON scalar) or `null` when the field is absent or non-scalar (D4 semantics).
+// GroupKeyEntry One (path, value) pair in a bucket's ordered group key. `path` echoes the corresponding `groupBy` dimension; `value` is the stored value under its type, or `null` when the field is absent, null, an object or an array.
 type GroupKeyEntry struct {
 	// Path Group-by dimension (echoes the request entry).
 	Path string `json:"path"`
 
-	// Value Observed value for this dimension: a string, number or boolean, or `null`. Never an object or an array.
+	// Value The group's value for this dimension, with its JSON type: the number 5 and the string "5" are two groups. A number is grouped by value (`5`, `5.0` and `5e0` are one group) and returned in one canonical spelling, which is exact and can have more digits than a binary floating-point number holds: decode it without rounding to search with it. A date or a time is grouped by its meaning and returned in one canonical form; a ZONED_DATE_TIME is returned in UTC with `Z`, so two offsets of one instant are one group. A text value is returned as stored, and `state` as the state name. `null` stands for an absent value, null, an object or an array. Never an object or an array. A key other than `null`, sent as the operand of EQUALS on the same path, selects the entities of its group.
 	Value interface{} `json:"value"`
 }
 
-// GroupedStatsBucket One row of the grouped-stats result. `groupKey` is ordered to match the request's `groupBy` list. `aggregations` is omitted when the request specified no aggregations; otherwise each requested aggregation appears keyed by its alias (or `op(field)` default), with `null` for empty groups.
+// GroupedStatsBucket One row of the grouped-stats result. `groupKey` is ordered to match the request's `groupBy` list. `aggregations` is omitted when the request specified no aggregations; otherwise each requested aggregation appears keyed by its alias (by default the op, `_` and the field without its `$.` leader, e.g. `sum_amount`), with `null` for empty groups.
 type GroupedStatsBucket struct {
 	// Aggregations Per-alias aggregation results. Values are numeric or `null` (when the aggregation has no eligible inputs). Absent when the request specified no aggregations.
 	Aggregations *map[string]*float32 `json:"aggregations,omitempty"`
@@ -1320,7 +1320,7 @@ type GroupedStatsRequest struct {
 	// Condition Optional Condition DSL predicate restricting the population, as in a search body. A `function` condition, at any depth, is refused here with 400 `INVALID_CONDITION`.
 	Condition *QueryConditionDto `json:"condition,omitempty"`
 
-	// GroupBy Ordered list of group-by dimensions. Each entry is either the reserved token `state` (a token, not a path — no leader) or a scalar JSONPath. At least one entry is required. A JSONPath is a REQUIRED `$.` leader followed by dot-separated segments of ASCII letters, digits, `_` and `-`. Anything else — a missing leader (`country`), bracket-quoted property access (`$['country']`), array projections, recursive descent, whitespace, quotes, non-ASCII — is rejected with 400 `INVALID_GROUP_BY_PATH`. Paths are validated, never rewritten: the response `groupKey` path echoes exactly what the request sent.
+	// GroupBy Ordered list of group-by dimensions. Each entry is either the reserved token `state` (a token, not a path — no leader) or a scalar JSONPath. At least one entry is required. A JSONPath is a REQUIRED `$.` leader followed by dot-separated segments of ASCII letters, digits, `_` and `-`. Anything else — a missing leader (`country`), bracket-quoted property access (`$['country']`), array projections, recursive descent, whitespace, quotes, non-ASCII — is rejected with 400 `INVALID_GROUP_BY_PATH`. Paths are validated, never rewritten: the response `groupKey` path echoes exactly what the request sent. A path the model does not declare is rejected with 400 `INVALID_FIELD_PATH`; a path that the model declares only as an object or an array, or only as null, has no value to group by and is rejected with 400 `INVALID_GROUP_BY_PATH`.
 	GroupBy []string `json:"groupBy"`
 
 	// Limit Optional cap on the number of buckets returned. Must be positive and less than or equal to the server-configured `CYODA_STATS_GROUP_MAX` (default 10000); a value outside that range is rejected with 400 `INVALID_LIMIT` rather than clamped.

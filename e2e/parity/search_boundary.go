@@ -577,6 +577,21 @@ func assertBucket(t *testing.T, buckets []client.GroupedStatsBucket, key []clien
 
 func fp(f float64) *float64 { return &f }
 
+// assertKeyOrder asserts that the buckets of a one-dimension request come in
+// the order of keys.
+func assertKeyOrder(t *testing.T, buckets []client.GroupedStatsBucket, keys ...any) {
+	t.Helper()
+	if len(buckets) != len(keys) {
+		t.Errorf("got %d buckets, want %d in the order %v", len(buckets), len(keys), keys)
+		return
+	}
+	for i, k := range keys {
+		if !sameKeyValue(buckets[i].GroupKey[0].Value, k) {
+			t.Errorf("bucket %d has key %#v, want %#v; the order is %v", i, buckets[i].GroupKey[0].Value, k, keys)
+		}
+	}
+}
+
 // mustUUID parses an entity id setupBoundaryEntities returned.
 func mustUUID(t *testing.T, id string) uuid.UUID {
 	t.Helper()
@@ -636,9 +651,10 @@ func RunParityGroupedStats_NumericCondition(t *testing.T, fixture BackendFixture
 }
 
 // RunParityGroupedStats_MixedValues: a bucket key is the scalar with its type —
-// true, the number 5, the text "5" — and null for anything else, so 5 and "5"
-// are two buckets; only finite JSON numbers are aggregated. The same holds with
-// a condition on state, which every backend can answer in SQL.
+// true, false, the number 5, the text "5" — and null for anything else, so 5
+// and "5" are two buckets; only finite JSON numbers are aggregated. Buckets
+// come by count, then by key: null, false, true, numbers, then text. The same
+// holds with a condition on state, which every backend can answer in SQL.
 func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -676,6 +692,7 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 		assertBucket(t, buckets, key(float64(5)), 1, fp(30), fp(30), fp(30), fp(30))
 		assertBucket(t, buckets, key("5"), 1, nil, nil, nil, nil)
 		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
+		assertKeyOrder(t, buckets, nil, true, false, float64(5), "5")
 	})
 
 	t.Run("StateCondition", func(t *testing.T) {
@@ -695,6 +712,7 @@ func RunParityGroupedStats_MixedValues(t *testing.T, fixture BackendFixture) {
 		assertBucket(t, buckets, key(float64(5)), 1, fp(30), fp(30), fp(30), fp(30))
 		assertBucket(t, buckets, key("5"), 1, nil, nil, nil, nil)
 		assertBucket(t, buckets, key(nil), 3, nil, nil, nil, nil)
+		assertKeyOrder(t, buckets, nil, false, true, float64(5), "5")
 	})
 }
 
