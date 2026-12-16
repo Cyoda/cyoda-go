@@ -66,18 +66,21 @@ func (b *bucketState) observe(fields []string, data []byte) {
 // accumulators holds all buckets keyed by the encoded group key.
 type accumulators struct {
 	req *ValidatedGroupedStatsRequest
+	// dims are the group-by dimensions, which order the keys.
+	dims []spi.GroupExpr
 	// fields are the aggregation fields without their "$." prefix.
 	fields  []string
 	buckets map[string]*bucketState
 }
 
-func newAccumulators(req *ValidatedGroupedStatsRequest) *accumulators {
+func newAccumulators(req *ValidatedGroupedStatsRequest, dims []spi.GroupExpr) *accumulators {
 	fields := make([]string, len(req.Aggregations))
 	for i, a := range req.Aggregations {
 		fields[i] = stripJSONPathPrefix(a.Field)
 	}
 	return &accumulators{
 		req:     req,
+		dims:    dims,
 		fields:  fields,
 		buckets: make(map[string]*bucketState),
 	}
@@ -138,7 +141,7 @@ func (a *accumulators) materialize() []GroupedStatsBucket {
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
 		}
-		return compareGroupKey(out[i].GroupKey, out[j].GroupKey) < 0
+		return compareGroupKey(a.dims, out[i].GroupKey, out[j].GroupKey) < 0
 	})
 	if a.req.Limit != nil && *a.req.Limit < len(out) {
 		out = out[:*a.req.Limit]
@@ -147,10 +150,10 @@ func (a *accumulators) materialize() []GroupedStatsBucket {
 }
 
 // compareGroupKey orders two keys of one request dimension by dimension, each
-// by spi.CompareGroupKeyValue.
-func compareGroupKey(a, b []GroupKeyEntryWire) int {
+// by spi.CompareGroupKeyValue on its dimension of dims.
+func compareGroupKey(dims []spi.GroupExpr, a, b []GroupKeyEntryWire) int {
 	for i := range a {
-		if c := spi.CompareGroupKeyValue(a[i].Value, b[i].Value); c != 0 {
+		if c := spi.CompareGroupKeyValue(dims[i], a[i].Value, b[i].Value); c != 0 {
 			return c
 		}
 	}

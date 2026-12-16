@@ -223,7 +223,7 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 		})
 		switch {
 		case err == nil && !anyNonFinite(out):
-			return postProcessPushdown(out, req), nil
+			return postProcessPushdown(out, req, spiGroups), nil
 		case err == nil:
 			// A native aggregate is not a finite number; the tally answers.
 		case !errors.Is(err, spi.ErrAggregationNotPushdownable):
@@ -271,8 +271,8 @@ func (s *GroupedStatsService) tallyStreaming(
 		return nil, err
 	}
 
-	acc := newAccumulators(req)
 	exprs := translateGroupBy(req.GroupBy, fields)
+	acc := newAccumulators(req, exprs)
 	// stopErr (a definitive stop, not a scan fault: the bucket cap, or a value
 	// with no group key) takes priority over scanErr when both are set: it
 	// answers the request whatever the scan reports.
@@ -412,7 +412,7 @@ func restoreJSONPathPrefix(pluginPath string, groups []GroupExprValidated, i int
 // so that the response matches what the streaming branch produces. The
 // reserved token "state" is preserved verbatim — IsState entries never
 // carry the "$." prefix.
-func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGroupedStatsRequest) []GroupedStatsBucket {
+func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGroupedStatsRequest, dims []spi.GroupExpr) []GroupedStatsBucket {
 	out := make([]GroupedStatsBucket, 0, len(buckets))
 	for _, b := range buckets {
 		keys := make([]GroupKeyEntryWire, len(b.GroupKey))
@@ -439,7 +439,7 @@ func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGro
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
 		}
-		return compareGroupKey(out[i].GroupKey, out[j].GroupKey) < 0
+		return compareGroupKey(dims, out[i].GroupKey, out[j].GroupKey) < 0
 	})
 	if req.Limit != nil && *req.Limit < len(out) {
 		out = out[:*req.Limit]

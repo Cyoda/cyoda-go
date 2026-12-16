@@ -1031,3 +1031,43 @@ func assertStale500(t *testing.T, buckets []entity.GroupedStatsBucket, err error
 		t.Errorf("answer %q names the path; the detail goes to the log only", appErr.Message)
 	}
 }
+
+// TestQueryGroupedStats_DateKeysInTimeOrder: groups of one count are ordered
+// by key, and date keys by time: a whole second before the same second with a
+// fraction, though "08:00:00.5Z" comes first by its bytes. The order is the
+// same whether the tally or a native grouping answers.
+func TestQueryGroupedStats_DateKeysInTimeOrder(t *testing.T) {
+	wantOrder := []any{"2024-06-01T08:00:00Z", "2024-06-01T08:00:00.5Z", "2024-06-01T08:00:01Z"}
+	fields := map[string]schema.FieldDescriptor{
+		"$.at": {Path: "$.at", Types: []spi.DataType{spi.ZonedDateTime}},
+	}
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.at"}}}
+	rows := []*spi.Entity{
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T08:00:01Z"}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T08:00:00.5Z"}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T10:00:00+02:00"}`)},
+	}
+	native := &fakeAggregator{}
+	for _, k := range []any{"2024-06-01T08:00:01Z", "2024-06-01T08:00:00.5Z", "2024-06-01T08:00:00Z"} {
+		native.buckets = append(native.buckets, spi.GroupedAggregateBucket{GroupKey: []spi.GroupKeyEntry{{Path: "at", Value: k}}, Count: 1})
+	}
+	for name, store := range map[string]spi.EntityStore{
+		"tally":  &fakeIterable{entities: rows},
+		"native": dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: native},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+			buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, fields, req, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []any
+			for _, b := range buckets {
+				got = append(got, b.GroupKey[0].Value)
+			}
+			if !slices.Equal(got, wantOrder) {
+				t.Errorf("keys in the order %v, want %v", got, wantOrder)
+			}
+		})
+	}
+}

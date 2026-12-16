@@ -763,7 +763,8 @@ func RunParityGroupedStats_NonScalarCoercesToNull(t *testing.T, fixture BackendF
 // one group, answered as the number 5), a 30-digit number is kept exact, and
 // a ZONED_DATE_TIME groups by instant, answered in UTC with Z, so two offsets
 // of one instant are one group. Groups of one count are ordered by key:
-// numbers by value (9 before 10), dates of one type chronologically.
+// numbers by value (9 before 10), dates of one type by time, so a whole
+// second before the same second with a fraction.
 func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -775,7 +776,7 @@ func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 		{"9", `{"n":9,"at":"2024-06-01T07:00:00-02:00"}`},
 		{"10", `{"n":10,"at":"2024-06-01T11:00:00Z"}`},
 		{"long-0", `{"n":123456789012345678901234567890,"at":"2024-06-01T08:00:00Z"}`},
-		{"long-1", `{"n":123456789012345678901234567891,"at":"2024-06-01T08:00:00Z"}`},
+		{"long-1", `{"n":123456789012345678901234567891,"at":"2024-06-01T08:00:00.5Z"}`},
 	})
 
 	type key struct {
@@ -794,9 +795,11 @@ func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
 			{json.Number("123456789012345678901234567891"), 1},
 		}},
 		{"$.at", []key{
-			{"2024-06-01T08:00:00Z", 2},
 			{"2024-06-01T09:00:00Z", 2},
 			{"2024-06-01T10:00:00Z", 2},
+			// By time, not by bytes: "08:00:00.5Z" < "08:00:00Z" as text.
+			{"2024-06-01T08:00:00Z", 1},
+			{"2024-06-01T08:00:00.5Z", 1},
 			{"2024-06-01T11:00:00Z", 1},
 		}},
 	} {

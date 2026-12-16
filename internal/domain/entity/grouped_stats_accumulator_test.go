@@ -3,6 +3,8 @@ package entity
 import (
 	"encoding/json"
 	"testing"
+
+	spi "github.com/cyoda/cyoda-go-spi"
 )
 
 func TestBuildGroupKey_DistinguishesNullFromEmpty(t *testing.T) {
@@ -35,9 +37,14 @@ func TestBuildGroupKey_TellsTypesApart(t *testing.T) {
 	}
 }
 
-// TestCompareGroupKey_Order: null, false, true, numbers by value, then strings
-// by bytes; the first dimension that differs decides.
+// TestCompareGroupKey_Order: null, false, true, numbers by value, then
+// strings, each dimension by its own declared types; the first dimension that
+// differs decides. On a date dimension strings are ordered by time.
 func TestCompareGroupKey_Order(t *testing.T) {
+	dims := []spi.GroupExpr{
+		{Kind: spi.GroupExprDataPath, Path: "a", Declared: []spi.DataType{spi.Integer, spi.Boolean, spi.String}},
+		{Kind: spi.GroupExprDataPath, Path: "at", Declared: []spi.DataType{spi.ZonedDateTime}},
+	}
 	key := func(values ...any) []GroupKeyEntryWire {
 		out := make([]GroupKeyEntryWire, len(values))
 		for i, v := range values {
@@ -45,9 +52,10 @@ func TestCompareGroupKey_Order(t *testing.T) {
 		}
 		return out
 	}
+	const whole, fraction = "2024-06-01T08:00:00Z", "2024-06-01T08:00:00.5Z"
 	ordered := [][]GroupKeyEntryWire{
-		key(nil, "z"), key(false, "z"), key(true, "a"), key(true, "b"),
-		key(json.Number("9"), "z"), key(json.Number("10"), "a"), key("10", "z"), key("9", "a"),
+		key(nil, fraction), key(false, fraction), key(true, whole), key(true, fraction),
+		key(json.Number("9"), fraction), key(json.Number("10"), whole), key("10", fraction), key("9", whole), key("9", fraction),
 	}
 	for i, a := range ordered {
 		for j, b := range ordered {
@@ -57,7 +65,7 @@ func TestCompareGroupKey_Order(t *testing.T) {
 			} else if i > j {
 				want = 1
 			}
-			if got := compareGroupKey(a, b); got != want {
+			if got := compareGroupKey(dims, a, b); got != want {
 				t.Errorf("compareGroupKey(%v, %v) = %d, want %d", a, b, got, want)
 			}
 		}
