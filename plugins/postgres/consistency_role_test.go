@@ -118,9 +118,8 @@ func TestConsistencyTime_DocumentedGrantsSuffice(t *testing.T) {
 
 // The plugin calls cyoda_stamp and cyoda_consistency_time by unqualified name
 // on its own connection, which runs with the owner's rights. A role that may
-// create objects in the functions' schema (the default for
-// public before PostgreSQL 15) can add an overload of either function, which is legal because the
-// signature differs. Unless the plugin's call names the argument types, an
+// create objects in the functions' schema can add an overload of either
+// function, which is legal because the signature differs. Unless the plugin's call names the argument types, an
 // overload whose type PostgreSQL prefers for an untyped parameter would be
 // chosen — and run with the plugin's rights — or make the call ambiguous or
 // unencodable, failing every commit. With typed calls the real functions are

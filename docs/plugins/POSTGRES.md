@@ -8,8 +8,8 @@ multi-node architecture pins each transaction to its owning node via
 `txID → pgx.Tx` affinity, giving active-active HA without
 distributed-transaction overhead.
 
-**Works against any managed PostgreSQL platform (18 is the baseline; 17 is the oldest that works):** AWS RDS, Google
-Cloud SQL, Azure Database for PostgreSQL, Supabase, Neon, Aiven,
+**Works against any managed PostgreSQL platform (18 baseline, 17 minimum):**
+AWS RDS, Google Cloud SQL, Azure Database for PostgreSQL, Supabase, Neon, Aiven,
 Crunchy Bridge, Render, Fly.io Postgres, DigitalOcean Managed
 Databases, and self-hosted.
 
