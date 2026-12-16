@@ -91,8 +91,11 @@ the operand with its JSON kind and refuses one with no type on the field
 compare at full precision (`TemporalValue.At`, `time.Time` bounds,
 `StoredInstantCondition`, no `Millis`); `OrderSpec.Type` sorts a data field of
 one date type chronologically; `id` and `transactionId` are UUIDs, an empty
-built-in value is absent, and `LeafView` gains `OperandType`, `Declared`,
-`TextAmongDates` and `SelectsEmptyText`; group keys are typed
+built-in value is absent, `LeafView` gains `OperandType`, `Declared`,
+`StoredTextSelectsDates` and `SelectsEmptyText`, `IsTemporalMetaField` is
+removed (use `ResolveMetaField(path).Type`), and `Prepare` fixes a built-in
+field's type (an empty `Declared` takes the field's own type, any other type
+is refused); group keys are typed
 (`GroupExpr.Declared`, `ErrStaleSchema`, `GroupKeyOfJSON`,
 `CanonicalNumberKey`, `TemporalValue.Canonical`, `CompareGroupKeyValue`,
 `GroupKeyOrder`, `EncodeGroupKey`); with new conformance cases under
