@@ -235,12 +235,18 @@ newest schema gives.
 
 - **Admission:** a leaf refused for a type mismatch refreshes the schema once,
   as a missing path does today, and is decided on the fresh schema.
-- **Text, dates and booleans** need nothing more than admission. Widening
-  never adds a date or time type beside STRING, and §3 puts date types first,
-  so an admitted operand has the same type on the stale and the newest schema.
-  A stored value the stale schema cannot type is a present value of another
-  type under the newest schema too, so a positive operator does not match it
-  and a negative operator does (§4.3).
+- **Text, dates and booleans** need nothing more than admission, with one
+  exception. §3 puts date types first, so where the stale schema declares the
+  date or time type an operand is written in, the operand has the same type on
+  the stale and the newest schema. A stored value the stale schema cannot type
+  is a present value of another type under the newest schema too, so a
+  positive operator does not match it and a negative operator does (§4.3).
+  The exception is a date or time type added beside STRING. Two concurrent
+  first writes, one bringing a date and one other text, fold to
+  [LOCAL_DATE, STRING], and a node that cached the schema after the text
+  write alone holds [STRING]. There a date-shaped operand and a stored date
+  are STRING and compare as text. This is inside the window described for
+  numbers below.
 - **Numbers depend on the declared numeric type.** A field widened from
   INTEGER to DOUBLE evaluates `EQUALS 7.5` and `GREATER_THAN 7` by INTEGER's
   rules on a stale node, and silently misses a stored 7.5 or 7.6. Admission

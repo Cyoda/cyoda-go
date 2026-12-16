@@ -29,7 +29,7 @@ helm install cyoda cyoda/cyoda \
 
 ## DESCRIPTION
 
-The chart deploys cyoda-go on Kubernetes as a StatefulSet backed by an external PostgreSQL database. The chart requires Kubernetes `>=1.31.0`. It is published to the Helm repository `https://cyoda.github.io/cyoda-go` as `cyoda/cyoda`; its source is `deploy/helm/cyoda` (see CHART REPOSITORY).
+The chart deploys cyoda-go on Kubernetes as a StatefulSet backed by an external PostgreSQL database (PostgreSQL 18; 17 is the oldest version that works). The chart requires Kubernetes `>=1.31.0`. It is published to the Helm repository `https://cyoda.github.io/cyoda-go` as `cyoda/cyoda`; its source is `deploy/helm/cyoda` (see CHART REPOSITORY).
 
 Cyoda-go pods are stateless: all persistent state is in PostgreSQL. The chart renders a StatefulSet (not a Deployment) to give each pod a stable DNS identity for gossip peer discovery. Pod management policy is `Parallel` — pods start simultaneously rather than sequentially. Cluster mode is always enabled at the chart level; at `replicas=1` the binary runs as a cluster of one.
 

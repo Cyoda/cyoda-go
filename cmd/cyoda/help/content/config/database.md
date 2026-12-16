@@ -52,7 +52,8 @@ interactive read off the back of a long streaming scan.
 
 ### PostgreSQL backend (`CYODA_POSTGRES_*`)
 
-Used when `CYODA_STORAGE_BACKEND=postgres`.
+Used when `CYODA_STORAGE_BACKEND=postgres`. Requires PostgreSQL 18; 17 is the oldest
+version that works.
 
 - `CYODA_POSTGRES_URL` — PostgreSQL connection string, e.g. `postgres://user:pass@host/db`
   (required when using postgres backend)
