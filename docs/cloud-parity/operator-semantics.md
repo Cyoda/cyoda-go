@@ -56,6 +56,11 @@ A refusal is decided on the model as stored: when a node's cached schema
 refuses a leaf, the node reads the schema once more and decides on that read
 (the same one refresh a path refusal gets, `path-grammar.md` section 6).
 
+**Built-in fields.** `state` and `transitionForLatestSave` are `STRING`, `id`
+and `transactionId` are `UUID`, `creationDate` and `lastUpdateTime` are
+`ZONED_DATE_TIME`. An empty value of a built-in field is absent: `IS_NULL`
+matches it, and no operator with an operand does, negative ones included.
+
 **Matching.** A positive operator compares the operand only with stored values
 of the operand's type, each under its own comparison: a number by value,
 exactly (arbitrary precision, correct beyond 2^53, under each declared numeric
@@ -172,14 +177,12 @@ refusal.
 
 ### `NOT_EQUAL x` is not `NOT(EQUALS x)`
 
-| Value at the path | `NOT_EQUAL x` | `NOT(EQUALS x)` |
-|---|---|---|
-| null or absent | false | true |
-| `[*]` path, one element equals `x` and another differs | true | false |
-| `[*]` path over an empty array | false | true |
-
-They agree on every other value, including a present value of another type
-(both true). `negation.md` is the full `NOT` contract.
+They differ in two ways. When the path reaches no present value (absent,
+`null`, `[]`, an array of nulls, or no array under `[*]`), `NOT_EQUAL "x"` is
+false and `NOT(EQUALS "x")` is true. When a `[*]` path reaches one value equal
+to `"x"` and another that differs, `NOT_EQUAL "x"` is true and
+`NOT(EQUALS "x")` is false. On every other value they agree, also on a present
+value of another type (both true). `negation.md` is the full `NOT` contract.
 
 A condition on a data field is admitted and matched by the field's declared
 types, so it cannot be answered without the model schema. `path-grammar.md`
@@ -340,6 +343,15 @@ above:
   the built-in fields: `internal/e2e/search_operand_type_test.go`; over gRPC,
   direct and snapshot search with exact number operands:
   `internal/grpc/search_test.go`.
+- An empty built-in value is absent, section 1: a criterion on a create sees
+  no `transitionForLatestSave` (`IS_NULL` matches, `NOT_EQUAL "X"` does not),
+  on single and collection create, `internal/e2e/criterion_empty_builtin_test.go`;
+  over gRPC, `internal/grpc/criterion_empty_builtin_test.go`; on every
+  backend, `e2e/parity/transition_start_value.go`
+  (`CriterionSeesStartVersionTransition/create_sees_absent`). The operand type
+  of a `lifecycle` clause at workflow import, `400 VALIDATION_FAILED`:
+  `internal/e2e/criterion_empty_builtin_test.go`
+  (`TestCriterionLifecycleOperandType_RefusedAtImport`).
 - Matching over mixed fields and negative operators over values of another
   type, sections 1 and 3, on every backend: `e2e/parity/search_boundary.go`
   (`RunSearchMixedTextAndDates`, `RunSearchDateOperandOnMixedField`,

@@ -378,6 +378,8 @@ Both sync and async search accept one or more `sort` query parameters. Repeat th
 **Order semantics:**
 - Strings: byte (lexicographic) order.
 - Numbers: numeric order.
+- Booleans: `false` before `true`.
+- A data field whose types are of two kinds among number, boolean and string (for example `[LOCAL_DATE, INTEGER]` or `[INTEGER, STRING]`) has no order and is refused with `400 INVALID_FIELD_PATH`.
 - A data field that declares one date or time type (and possibly null): chronological, at full precision; a `ZONED_DATE_TIME` by its instant.
 - A data field that declares several string types (two date or time types, or a date and `STRING`): byte order of the stored text. Such a field has no single chronological order.
 - Meta dates (`creationDate`, `lastUpdateTime`): chronological, at the precision the entity's metadata reports.

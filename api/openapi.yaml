@@ -12050,7 +12050,8 @@ components:
             `null` stands for an absent value, null, an object or an array.
             Never an object or an array. A key other than `null`, sent as the
             operand of EQUALS on the same path, selects the entities of its
-            group.
+            group (on a node whose copy of the model is current; see `cyoda
+            help models`, SCHEMA EXTENSION).
           not:
             type: [object, array]
           # oapi-codegen (v2) derives no Go type for a schema with no `type`;

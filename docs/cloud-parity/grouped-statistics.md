@@ -28,7 +28,9 @@ canonical form with its JSON type kept:
 
 So the number `5` and the string `"5"` are two buckets, and two offsets of one
 instant are one bucket. Round trip: for every key except `null`, `EQUALS <key>`
-on the group-by path selects exactly the entities its bucket counted; for
+on the group-by path selects exactly the entities its bucket counted (on a
+node whose copy of the model is current; see `cyoda help models`, SCHEMA
+EXTENSION); for
 `null`, `IS_NULL` selects the null and absent members, not the objects and
 arrays.
 
@@ -80,19 +82,24 @@ the numbers are read in.
    and `null` for null, absent, objects and arrays. Nothing is converted
    between JSON types: `5` and `"5"` are two buckets. Numbers group by exact
    value, dates and times by value at full precision, a `ZONED_DATE_TIME` by
-   instant. `EQUALS <key>` finds exactly the bucket's entities.
+   instant. `EQUALS <key>` finds exactly the bucket's entities (on a node
+   whose copy of the model is current).
 2. Buckets are ordered by count, then by key in the order above.
 3. The path table above decides `groupBy` and aggregation paths.
-4. Only JSON numbers are aggregated, by every operator. Text is never
+4. A stored value the declared types cannot key (it was written under a newer
+   schema than the one the request read) is never keyed `null`. The query
+   reads the model once more and runs again; if it still cannot key the
+   value, the request fails with a `5xx` and a ticket.
+5. Only JSON numbers are aggregated, by every operator. Text is never
    aggregated, also when it reads as a number.
-5. An aggregate whose true result is a finite number is answered; one whose
+6. An aggregate whose true result is a finite number is answered; one whose
    result is beyond float64 fails the request with a `5xx` and a ticket.
-6. The answer does not depend on the path that computes it, apart from the
+7. The answer does not depend on the path that computes it, apart from the
    rounding of `sum`, `avg` and `stdev`. These are float64 results whose
    rounding depends on the path (native SQL or the streamed tally) and on the
    order the rows are read in; where values cancel, the difference can exceed
    the last digit (`1e16`, `1` and `-1e16` sum to `1` or to `0`).
-7. A stored number is read as the nearest float64: one nearer to `0` than to
+8. A stored number is read as the nearest float64: one nearer to `0` than to
    the smallest float64 is aggregated as `0`, and a zero result is answered
    as `0`, never `-0`.
 

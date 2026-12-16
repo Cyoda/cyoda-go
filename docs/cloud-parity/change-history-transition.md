@@ -36,7 +36,7 @@ Cloud follows.
   on every door, they see the name of the version the request started from, as
   its transaction sees it (its own earlier writes included); on a create,
   none: the field is absent, so `IS_NULL` matches it and no operator with an
-  operand does (`operator-semantics.md` section 2). A `COMMIT_BEFORE_DISPATCH` boundary does not change it. A read of the
+  operand does (`operator-semantics.md` section 1, Built-in fields). A `COMMIT_BEFORE_DISPATCH` boundary does not change it. A read of the
   entity during the run that does not join its transaction sees the committed
   version's name; a callback that joins the transaction can get either the
   start version's name or the request's own name, so do not rely on either. Workflow processors carry no criterion: this concerns workflow

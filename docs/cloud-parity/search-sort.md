@@ -46,7 +46,7 @@ are rejected with `400 INVALID_FIELD_PATH`.
 
 | Code | Condition |
 |---|---|
-| 400 Bad Request — `INVALID_FIELD_PATH` | A `sort` path is absent from the locked model schema, refers to a non-scalar or array field, names an unknown meta field, exceeds the server's key cap, or has malformed grammar |
+| 400 Bad Request — `INVALID_FIELD_PATH` | A `sort` path is absent from the locked model schema, refers to a non-scalar or array field, declares types of two kinds among number, boolean and string (for example `[LOCAL_DATE, INTEGER]` or `[INTEGER, STRING]`, which have no order), names an unknown meta field, exceeds the server's key cap, or has malformed grammar |
 
 ## 2. gRPC surface
 

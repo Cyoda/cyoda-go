@@ -27,7 +27,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   criterion `transitionForLatestSave == "X"` on an automated transition fired
   only in the cascade of a request that names X; it now fires in the cascade
   of any request that follows a version saved by X. There is no field for the
-  current request's name; route on the state instead.
+  current request's name; route on the state instead. To act on a create,
+  test `transitionForLatestSave IS_NULL`; `NOT(EQUALS "X")` also matches the
+  absent value.
 
 - **SPI.** `EntityVersionMeta.Transition`: `EntityStore.GetVersionMetadata`
   returns the transition each version was saved with, and none on a DELETED
@@ -66,7 +68,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `OrderSpec.Type` names the date type a data field sorts by; `GroupKeyValue`
   reads `GroupExpr.Declared` and returns typed keys, or `ErrStaleSchema`. New
   conformance cases under `Searcher/Boundary`, `Searcher/Ordered`,
-  `Iterable/Ordered`, `Searcher/MetaDatePrecision` and
+  `Iterable/Ordered`, `Searcher/MetaDatePrecision`,
+  `Searcher/PrepareRefusesMismatchedOperands` and
   `GroupedAggregator/TypedKeys`; a storage plugin that does not meet them fails
   its conformance run. Migration: the cyoda-go-spi changelog lists each change
   and its migration.
@@ -200,14 +203,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
   every operand was turned into text and parsed again: `EQUALS "7"` matched a
   stored `7`, the number `2024` was read as a year, `EQUALS 7` and
-  `EQUALS true` were compared as text on a text field, and a string operator
-  ran on a number or a date. A field that declares no type but null refuses
-  every operand; before, a field with no declared type failed later, with
-  `INVALID_CONDITION`. A positive operator compares the operand only with
+  `EQUALS true` were compared as text on a text field, the operand of a
+  string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
+  and a string operator matched a stored date as text. A positive operator compares the operand only with
   stored values of its type, and a negative operator is its complement over
   present values: `NOT_CONTAINS "2024"` on a field of date-times and text
-  returns every date-time. A number operand is compared with every digit it is
-  written with, over gRPC as over HTTP. An async search job checks its
+  returns every date-time. An async search job checks its
   condition again when it runs, reading the model once more if its node's copy
   refuses it, and fails with the refusal a direct search answers. Migration:
   send each operand as the JSON type of the field (`7`, not `"7"`; `true`, not
@@ -237,7 +238,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   are ordered by key by meaning: numbers by value (`9` before `10`), dates and
   times chronologically. Before, a key was the JSON text of the value, numbers
   were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
-  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket.
+  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket
+  (on a node whose copy of the model is current).
 - **Grouped statistics check their paths against the model.** A `groupBy`
   path the model declares only as an object or an array, or only as null, is
   refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
