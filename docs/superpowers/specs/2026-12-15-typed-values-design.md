@@ -319,10 +319,12 @@ null and absent members, not the objects and arrays.
 ### 5.2 Order
 
 Groups are ordered by count descending, then by key element by element:
-`null`, then `false`, `true`, then numbers by value, then string-kind keys by
-the bytes of the canonical key. Within one field a string-kind key belongs to
-one type, so this orders dates of one type chronologically, except between
-keys at the year limits of §5.1. This is the
+`null`, then `false`, `true`, then numbers by value, then string-kind keys.
+String-kind keys are ordered by their type under the dimension's declared
+types (§3), in one fixed order of types, and within a type by meaning: a date
+or time type by its value at the precision of §4.7, so chronologically, also
+across the year limits of §5.1; STRING and the state by the bytes of the text.
+This is the
 grouped-statistics order; search `orderBy` keeps its own order.
 
 ### 5.3 Aggregations and group-by paths
