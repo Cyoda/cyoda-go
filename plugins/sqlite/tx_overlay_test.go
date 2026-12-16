@@ -177,7 +177,9 @@ func TestTxIterate_RechecksCommittedRows(t *testing.T) {
 
 	for name, filter := range map[string]spi.Filter{
 		"pushed with a margin": {Op: spi.FilterGt, Path: "i", Source: spi.SourceData, Value: 1, Declared: []spi.DataType{spi.Integer}},
-		"not pushed":           {Op: spi.FilterMatchesRegex, Path: "id", Source: spi.SourceMeta, Value: "e0[23]", Declared: []spi.DataType{spi.String}},
+		"not pushed": {Op: spi.FilterNot, Children: []spi.Filter{
+			{Op: spi.FilterLt, Path: "i", Source: spi.SourceData, Value: 2, Declared: []spi.DataType{spi.Integer}},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			txID, txCtx, err := tm.Begin(ctx)

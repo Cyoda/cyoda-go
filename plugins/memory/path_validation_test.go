@@ -171,7 +171,7 @@ func TestFilterPathValidation_AcceptsContractShapes(t *testing.T) {
 	// The complete meta vocabulary the shared kernel resolves: the canonical
 	// meta field names. None of them may be rejected.
 	for _, path := range spi.MetaFieldNames() {
-		filter := spi.Filter{Op: spi.FilterEq, Path: path, Source: spi.SourceMeta, Value: "x", Declared: []spi.DataType{spi.String}}
+		filter := spi.Filter{Op: spi.FilterNotNull, Path: path, Source: spi.SourceMeta}
 		for name, err := range runAllFilterEntryPoints(t, store, ref, ctx, filter) {
 			if err != nil {
 				t.Errorf("%s with valid meta filter path %q: unexpected error %v", name, path, err)
