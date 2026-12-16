@@ -390,3 +390,51 @@ func TestSearch_OneRefreshPerRequest(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveSortKeys_MixedKinds_OneRefreshThenInvalidFieldPath: a data field
+// whose types are of two kinds among number, boolean and string has no order.
+// A sort on it is refused with INVALID_FIELD_PATH after one bounded refresh,
+// on every request: the refusal is decided on the schema as stored, not on a
+// node's cached copy alone.
+func TestResolveSortKeys_MixedKinds_OneRefreshThenInvalidFieldPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		types []schema.DataType
+	}{
+		{"date and number", []schema.DataType{schema.LocalDate, schema.Integer}},
+		{"number and text", []schema.DataType{schema.Integer, schema.String}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := spi.ModelRef{EntityName: "person", ModelVersion: "1"}
+			root := schema.NewObjectNode()
+			leaf := schema.NewLeafNode(tc.types[0])
+			leaf.AddScalarTypes(tc.types[1:]...)
+			root.SetChild("f", leaf)
+			raw, err := schema.Marshal(root)
+			if err != nil {
+				t.Fatalf("schema.Marshal: %v", err)
+			}
+			ms := &countingModelStore{descriptor: &spi.ModelDescriptor{Ref: ref, State: spi.ModelLocked, Schema: raw}}
+
+			base := memory.NewStoreFactory()
+			defer base.Close()
+			factory := &modelStoreFactory{StoreFactory: base, modelStore: ms}
+			searchStore, _ := base.AsyncSearchStore(context.Background())
+			svc := search.NewSearchService(factory, common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, factory), platformclock.Real())
+
+			ctx := tenantCtx("tenant-1")
+			keys := []search.OrderKey{{Path: "$.f", Source: spi.SourceData}}
+			const reqCount = 3
+			for i := 0; i < reqCount; i++ {
+				_, err := svc.ResolveSortKeysForTest(ctx, ref, keys)
+				var appErr *common.AppError
+				if !errors.As(err, &appErr) || appErr.Code != common.ErrCodeInvalidFieldPath || !strings.Contains(appErr.Message, "cannot be sorted") {
+					t.Fatalf("iter %d: got %v, want INVALID_FIELD_PATH saying the field cannot be sorted", i, err)
+				}
+			}
+			if got := ms.refreshCount.Load(); got != reqCount {
+				t.Errorf("RefreshSchemaNode count: want %d (one per request), got %d", reqCount, got)
+			}
+		})
+	}
+}

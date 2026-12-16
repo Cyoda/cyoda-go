@@ -27,6 +27,7 @@ var emptyBuiltinCases = []struct {
 }{
 	{"IS_NULL", transitionCriterion("IS_NULL", `null`), "CREATED"},
 	{"NOT_EQUAL", transitionCriterion("NOT_EQUAL", `"X"`), "NONE"},
+	// Pins the documented migration rule (NOT(EQUALS "X") matches on a create), not the change: it also passes on "".
 	{"NOT_EQUALS", `{"type":"group","operator":"NOT","conditions":[` + transitionCriterion("EQUALS", `"X"`) + `]}`, "CREATED"},
 }
 

@@ -211,14 +211,14 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   stored `7`, the number `2024` was read as a year, `EQUALS 7` and
   `EQUALS true` were compared as text on a text field, the operand of a
   string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
-  and a string operator matched a stored date as text. A positive operator compares the operand only with
-  stored values of its type, and a negative operator is its complement over
-  present values: `NOT_CONTAINS "2024"` on a field of date-times and text
-  returns every date-time. An async search job checks its
-  condition again when it runs, reading the model once more if its node's copy
-  refuses it, and fails with the refusal a direct search answers. Migration:
-  send each operand as the JSON type of the field (`7`, not `"7"`; `true`, not
-  `"true"`).
+  and a string operator matched a stored date as text. A positive operator
+  compares the operand only with stored values of its type, and a negative
+  operator is its complement over present values: `NOT_CONTAINS "2024"` on a
+  field of date-times and text returns every date-time. An async search job
+  checks its condition again when it runs, reading the model once more if its
+  node's copy refuses it, and fails with the refusal a direct search answers.
+  Migration: send each operand as the JSON type of the field (`7`, not `"7"`;
+  `true`, not `"true"`).
 - **Built-in fields are typed.** `state` and `transitionForLatestSave` are
   text, `id` and `transactionId` are UUIDs, and `creationDate` and
   `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
