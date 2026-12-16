@@ -8,7 +8,7 @@ multi-node architecture pins each transaction to its owning node via
 `txID → pgx.Tx` affinity, giving active-active HA without
 distributed-transaction overhead.
 
-**Works against any managed PostgreSQL 14+ platform:** AWS RDS, Google
+**Works against any managed PostgreSQL platform (18 is the baseline; 17 is the oldest that works):** AWS RDS, Google
 Cloud SQL, Azure Database for PostgreSQL, Supabase, Neon, Aiven,
 Crunchy Bridge, Render, Fly.io Postgres, DigitalOcean Managed
 Databases, and self-hosted.
@@ -196,8 +196,8 @@ needs `SELECT, UPDATE` on `cyoda_stamp_floor`, `SELECT, INSERT` on
 `consistency_tenant_keys`, `USAGE` on `consistency_tenant_key_seq`, `USAGE` on
 the schema, and `EXECUTE` on both functions (granted to `PUBLIC` by default).
 Follow standard PostgreSQL practice and give no untrusted role `CREATE` on the
-schemas in cyoda's search path: PostgreSQL 15 and later do this by default, and
-on PostgreSQL 14 run `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+schemas in cyoda's search path; PostgreSQL does this for the `public` schema by
+default.
 
 **Replicas.** With asynchronous replicas, a failover to a host whose clock is
 behind can stamp below a consistency time already returned — the same
@@ -634,7 +634,7 @@ returned an error is closed instead of going back to the pool.
 
 ## Operational notes and limits
 
-- Requires PostgreSQL 14+.
+- PostgreSQL 18 is the baseline; 17 is the oldest version that works (the `PARALLEL SAFE` functions `cyoda_try_float8` and `cyoda_number_text` catch an exception, which PostgreSQL allows from 17).
 - Recommended HA mode: primary + streaming replica with automatic
   failover.
 - Cluster-mode cyoda uses Postgres for durable storage and cyoda's

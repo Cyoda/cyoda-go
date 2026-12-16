@@ -25,7 +25,7 @@ func TestHardenedOptions_Applied(t *testing.T) {
 		tcpostgres.WithUsername("u"),
 		tcpostgres.WithPassword("p"),
 	}, testpg.HardenedOptions()...)
-	c, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	c, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		t.Fatalf("run postgres: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestHardenedOptions_OwnPassword(t *testing.T) {
 			tcpostgres.WithDatabase("isolation_test"),
 			tcpostgres.WithUsername("u"),
 		}, testpg.HardenedOptions()...)
-		c, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+		c, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 		if err != nil {
 			t.Fatalf("run postgres: %v", err)
 		}

@@ -324,7 +324,7 @@ configure. Full detail in [docs/plugins/SQLITE.md](plugins/SQLITE.md).
 Durable multi-node storage. PostgreSQL `REPEATABLE READ` provides
 snapshot isolation; an application-layer read-set validation at commit
 time provides first-committer-wins on entity-level conflicts. CI runs
-it against PostgreSQL 17. Full detail in
+it against PostgreSQL 18. Full detail in
 [docs/plugins/POSTGRES.md](plugins/POSTGRES.md).
 
 Model storage splits into two tables: `models` carries stable

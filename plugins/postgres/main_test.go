@@ -39,7 +39,7 @@ func runSuite(m *testing.M) int {
 	// ShmSize 256MB (Docker default 64MB) plus a smaller shared_buffers and
 	// no parallel query: a constrained runner otherwise OOM-kills the backend
 	// mid-test, which surfaces as an unexplained wall of connection failures.
-	c, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+	c, err := tcpostgres.Run(ctx, "postgres:18-alpine",
 		tcpostgres.WithDatabase("cyoda_plugin_test"),
 		tcpostgres.WithUsername("cyoda"),
 		tcpostgres.WithPassword("cyoda"),

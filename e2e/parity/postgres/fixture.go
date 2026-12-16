@@ -129,7 +129,7 @@ func setup() (*postgresFixture, func(), error) {
 		tcpostgres.WithDatabase("cyoda_parity_test"),
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to start postgres container: %w", err)
 	}

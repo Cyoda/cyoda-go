@@ -271,7 +271,7 @@ case "$PROFILE" in
   CYODA_POSTGRES_URL: "postgres://minicyoda:minicyoda@postgres:5432/minicyoda?sslmode=disable"
   CYODA_POSTGRES_AUTO_MIGRATE: "true"'
         BACKEND_SERVICE='  postgres:
-    image: postgres:17-alpine
+    image: postgres:18-alpine
     container_name: minicyoda-postgres
     environment:
       POSTGRES_DB: minicyoda
@@ -280,7 +280,7 @@ case "$PROFILE" in
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U minicyoda -d minicyoda"]
       interval: 2s

@@ -64,7 +64,7 @@ func TestMain(m *testing.M) {
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
 
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		// Docker not available: run memory+sqlite only (postgres sub-test skips).
 		log.Printf("txsearchryw: postgres container unavailable, running memory+sqlite only: %v", err)

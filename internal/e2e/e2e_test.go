@@ -78,7 +78,7 @@ func TestMain(m *testing.M) {
 		tcpostgres.WithDatabase("minicyoda_test"),
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		log.Fatalf("failed to start postgres container: %v", err)
 	}

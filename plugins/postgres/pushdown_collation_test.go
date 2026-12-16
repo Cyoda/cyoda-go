@@ -18,7 +18,7 @@ import (
 
 // freshICUDatabase creates a scratch database on the test server whose
 // DEFAULT collation is ICU's root ("und") collation rather than the
-// server's own default. Under the postgres:17-alpine image this suite and
+// server's own default. Under the postgres:18-alpine image this suite and
 // CI both run against, the server's own default is unavoidably "C" in
 // practice: the image's musl libc carries no real locale data, so every
 // libc-provided collation (LC_COLLATE/LOCALE) behaves as "C" regardless of

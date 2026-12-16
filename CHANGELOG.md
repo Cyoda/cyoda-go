@@ -106,6 +106,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Changed
 
+- **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
+  The functions `cyoda_try_float8` and `cyoda_number_text` catch an exception
+  and are `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
+  cyoda-go is built and tested on 18. The test, CI, example and dev images are
+  `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
+  so the compose files mount their volume there.
 - **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
   migration `000019` and SQLite migration `000015` move each entity's state,
   transition, change type, attribution and transaction id into columns, out
