@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -507,10 +506,7 @@ func mergeGroups(groups []spi.GroupedAggregateBucket, opts spi.GroupedAggregatio
 	merged := make([]spi.GroupedAggregateBucket, 0, len(groups))
 	at := make(map[string]int, len(groups))
 	for _, g := range groups {
-		key, err := encodeGroupKey(g.GroupKey)
-		if err != nil {
-			return nil, err
-		}
+		key := spi.EncodeGroupKey(g.GroupKey)
 		if i, ok := at[key]; ok {
 			merged[i].Count += g.Count
 			continue
@@ -527,20 +523,6 @@ func mergeGroups(groups []spi.GroupedAggregateBucket, opts spi.GroupedAggregatio
 		return nil, spi.ErrAggregationNotPushdownable
 	}
 	return merged, nil
-}
-
-// encodeGroupKey is a group key as JSON, the key of mergeGroups' map. JSON
-// keeps the type of each value: the number 5 and the text "5" are two keys.
-func encodeGroupKey(key []spi.GroupKeyEntry) (string, error) {
-	values := make([]any, len(key))
-	for i, e := range key {
-		values[i] = e.Value
-	}
-	b, err := json.Marshal(values)
-	if err != nil {
-		return "", fmt.Errorf("encode group key: %w", err)
-	}
-	return string(b), nil
 }
 
 // isAggregateOverflow reports whether err is PostgreSQL finding a value of an
