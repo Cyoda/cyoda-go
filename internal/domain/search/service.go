@@ -1335,30 +1335,22 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 		}
 	}()
 
-	modelStore, err := s.factory.ModelStore(jobCtx)
-	if err != nil {
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, err), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
+	// The run holds the condition to the schema it runs on, by the sequence a
+	// request runs. That schema is this node's, read now: a job reclaimed by
+	// another node, or run after a widening, can see other types than submit
+	// saw. A refusal is decided on a refreshed schema, once, as for a request,
+	// and fails the job with its code (CONDITION_TYPE_MISMATCH,
+	// INVALID_FIELD_PATH) before anything is scanned: never a successful job
+	// with no rows. A schema that cannot be read or refreshed fails the job as
+	// a server-side failure: without the fields every data leaf declares no
+	// type, and the job would report an outage as a fault of the client's
+	// condition.
+	read, vErr := s.validateConditionForModel(jobCtx, modelRef, cond)
+	if vErr != nil {
+		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, vErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
 		return
 	}
-	// Fail the job rather than answering without the schema. This load is
-	// SEPARATE from the one submit-time validation performed, so the schema
-	// can become unreadable in between. Without the fields every data leaf
-	// declares no type, so the kernel refuses it, and the job would fail
-	// with CONDITION_TYPE_MISMATCH: an outage reported as a fault of the
-	// client's condition.
-	fields, fieldsErr := loadFieldsMap(jobCtx, modelStore, modelRef)
-	if fieldsErr != nil {
-		// Classify before recording, naming the step: jobFailureMessage
-		// would classify a raw error the same way, and the explicit wrap
-		// only gives the log line its message.
-		// common.Internal always returns a non-nil *AppError; the job record
-		// gets the ticketed generic text, and its Message and Detail are logged
-		// under the ticket.
-		appErr := common.Internal("failed to load model schema for condition validation", fieldsErr)
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, appErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
-		return
-	}
-	filter, translateErr := spi.ConditionToFilter(cond, fields)
+	filter, translateErr := spi.ConditionToFilter(cond, read.fields)
 	if translateErr != nil {
 		// Ordinary error handling, not a designed branch: a condition that
 		// translated at submission translates here (schema changes after

@@ -240,11 +240,9 @@ func (s *breakOnCreateStore) CreateJob(ctx context.Context, job *spi.SearchJob) 
 	return s.AsyncSearchStore.CreateJob(ctx, job)
 }
 
-// TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails covers the executor's own
-// load. runAsyncJob discarded the fields-map error outright
-// ("fields, _ := loadFieldsMap(...) // best-effort; nil-tolerant") and
-// translated the condition against a nil map. The job must fail as a server
-// error, not report the outage as a fault of the condition.
+// TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails covers the run's own read
+// of the schema, which breaks after submit has validated. The job must fail
+// as a server error, not report the outage as a fault of the condition.
 func TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails(t *testing.T) {
 	base := memory.NewStoreFactory()
 	defer base.Close()
@@ -282,6 +280,10 @@ func TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails(t *testing.T) {
 		t.Fatalf("job status = %q with %d result(s), want FAILED: the executor could "+
 			"not load the schema its condition must be typed against, so it must not "+
 			"report a result set", status.Status, status.Total)
+	}
+	if !strings.HasPrefix(status.FailureReason, common.ErrCodeServerError+": internal error [ticket: ") {
+		t.Errorf("failure reason %q, want the ticketed server-side failure: the outage is not a fault of the condition",
+			status.FailureReason)
 	}
 }
 
