@@ -34,7 +34,7 @@ type critNode interface {
 type critLocal struct {
 	ptr      string // JSON Pointer of the condition in the criterion
 	cond     predicate.Condition
-	prepared spi.PreparedFilter // set by Engine.prepareLocalUnits; the zero value matches every entity
+	prepared *spi.PreparedFilter // set by Engine.prepareLocalUnits; nil until then, and match refuses nil
 }
 
 // critGroup is a group that holds at least one function condition.

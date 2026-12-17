@@ -111,6 +111,16 @@ func (o criterionOutcome) notMatchedReason() string {
 // eval matches the entity against the unit's prepared condition. It makes
 // no callout and adds no record.
 func (l *critLocal) eval(_ *Engine, _ *criterionContext, entity *spi.Entity, _ *[]functionRecord) (bool, error) {
+	return l.match(entity)
+}
+
+// match reports whether entity matches the unit. A unit prepareLocalUnits has
+// not prepared is refused, never matched: the zero spi.PreparedFilter matches
+// every entity, so the unit holds a pointer and nil fails closed.
+func (l *critLocal) match(entity *spi.Entity) (bool, error) {
+	if l.prepared == nil {
+		return false, fmt.Errorf("criterion condition%s was evaluated before it was prepared", atPointer(l.ptr))
+	}
 	return l.prepared.Match(entity.Data, entity.Meta), nil
 }
 
@@ -145,7 +155,11 @@ func (f *critFunction) eval(e *Engine, cc *criterionContext, entity *spi.Entity,
 	r := functionRecord{path: f.ptr, name: f.fn.Name}
 	if f.preCheck != nil {
 		r.hasPreCheck, r.preCheck = true, f.preCheckValue
-		r.preCheckMatched = f.preCheck.prepared.Match(entity.Data, entity.Meta)
+		matched, err := f.preCheck.match(entity)
+		if err != nil {
+			return false, err
+		}
+		r.preCheckMatched = matched
 		if !r.preCheckMatched {
 			*rec = append(*rec, r)
 			return false, nil
@@ -247,9 +261,11 @@ func (e *Engine) prepareLocalUnits(ctx context.Context, entity *spi.Entity, unit
 		if err != nil {
 			return err
 		}
-		if u.prepared, err = spi.Prepare(filter); err != nil {
+		prepared, err := spi.Prepare(filter)
+		if err != nil {
 			return err
 		}
+		u.prepared = &prepared
 	}
 	return nil
 }
