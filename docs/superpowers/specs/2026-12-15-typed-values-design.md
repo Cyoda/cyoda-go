@@ -300,6 +300,54 @@ in whole milliseconds; the date-filter design reused that resolution for every
 date. Comparing each stamp as reported keeps the backends consistent without
 discarding precision the other backends store.
 
+### 4.8 Async jobs on a store that runs its own jobs
+
+An async job's client-facing rules are the engine's on every backend: the
+condition is held to the tenant's current model with the one refresh of
+§4.6, translated to a filter, and a failure is classified and worded by the
+engine's one funnel (`jobFailureMessage`). A store that runs its own jobs
+(`spi.SelfExecutingSearchStore`) keeps only the scan: where its shards run
+and how they read rows.
+
+- **The runner.** At startup the engine gives the store factory an
+  `spi.AsyncSearchRunner` through the factory option
+  `spi.WithAsyncSearchRunner`, as it gives the clock and the cluster
+  broadcaster. It has two methods.
+  - `PrepareJob(ctx, tenant, model, condition)` parses the condition JSON
+    strictly, holds it to that tenant's current model (refreshing once if
+    the node's copy refuses it), and translates it. It returns the filter or
+    the refusal. It reads the model under a system context for `tenant`,
+    as the search reaper and the scheduler read a tenant's data with no
+    client request, and reads no other tenant's model.
+  - `FailureReason(ctx, jobID, err)` classifies `err` as the async run does
+    (`ClassifyStoreQueryError`, then `jobFailureMessage`), logs it once, and
+    returns the reason to record: a client error's code and message, an
+    outage's code, the search-ceiling text for an error that reports the
+    ceiling, `SEARCH_RESULT_LIMIT` for `spi.ErrSearchResultLimitExceeded`,
+    or `SERVER_ERROR` with a ticket. The text comes only from the engine's
+    own messages; a plugin error's text reaches the log, never the reason.
+- **One implementation.** `runAsyncJob` uses the same two steps for the
+  stores the engine runs, so every backend refuses, translates and words a
+  failure the same way.
+- **Startup order.** The factory is built before the search service, so the
+  runner is created first and bound to the search service once it exists.
+  A store may receive work before that (its consumer can start inside
+  `NewFactory`): `PrepareJob` waits until the runner is bound or `ctx` ends.
+  `FailureReason` needs no binding.
+- **The store's obligation.** A self-executing store takes its filter only
+  from `PrepareJob`, re-checks every candidate row with the kernel
+  (`Prepare` / `PreparedFilter.Match`), and records a failed job's reason
+  only from `FailureReason`, for every failure, including a refusal, a
+  recovered panic and its own limits (a timeout reports the search ceiling;
+  a result-count limit wraps `spi.ErrSearchResultLimitExceeded`). Given no
+  runner, it refuses to create a job. It ships no condition parser or
+  evaluator of its own.
+- **Serving.** The status read serves a failed job's recorded reason as it
+  is, for every store. The store-type check and the fixed text
+  `search failed unexpectedly` are deleted.
+- **Cassandra.** The plugin adopts this under cyoda/cyoda-go-cassandra#127,
+  with the typed kernel of #126.
+
 ## 5. Grouped statistics
 
 ### 5.1 Group keys
@@ -376,6 +424,11 @@ the builder's call, measured.
   is documented accordingly; the key order and the canonical number and date
   spellings are exported for in-process backends.
 - The meta bridge reports an empty built-in value as absent (§4.4).
+- `AsyncSearchRunner`, `WithAsyncSearchRunner` and
+  `FactoryConfig.AsyncSearchRunner` (§4.8); the obligation on
+  `SelfExecutingSearchStore` and the `SearchJob.Condition` note are rewritten
+  to it; `ErrSearchResultLimitExceeded` is documented for a self-executing
+  async job too.
 - The conformance corpus: cases that encode a conversion between types
   (QuotedNumberEquals, QuotedNumberOrders, QuotedBoolean,
   QuotedNumberOnMixedField, CoarseTemporalMeta, BooleanOperandOfStringOp,
@@ -396,7 +449,8 @@ the builder's call, measured.
 | `POST /search/direct/{name}/{version}` | operand has no type on the field; operator does not apply; NULL-only field with an operand | 400 `CONDITION_TYPE_MISMATCH` |
 | same | path not in the schema; container path with an operand | 400 `INVALID_FIELD_PATH` (unchanged) |
 | `POST /search/async/{name}/{version}` | as direct, at submit | 400 `CONDITION_TYPE_MISMATCH` / `INVALID_FIELD_PATH` |
-| async job | leaf refused by the job's schema after refresh | job fails, reason `CONDITION_TYPE_MISMATCH` |
+| async job, every store | leaf refused by the job's schema after refresh | job fails, reason `CONDITION_TYPE_MISMATCH` |
+| async job on a self-executing store | any failure | reason from `FailureReason`: client code, outage code, ceiling text, `SEARCH_RESULT_LIMIT`, or `SERVER_ERROR` with a ticket; never plugin text |
 | gRPC direct search, gRPC snapshot search | as direct | envelope `Success=false`, `Error.Code=CONDITION_TYPE_MISMATCH` |
 | `DELETE /entity/{name}/{version}` with a condition | as direct | 400 `CONDITION_TYPE_MISMATCH` |
 | `POST /entity/stats/{name}/{version}/query` | condition as direct | 400 `CONDITION_TYPE_MISMATCH` |
@@ -424,6 +478,7 @@ the builder's call, measured.
 | full precision: operands and stored values differing below a millisecond, in filters, group keys and `orderBy` | kernel + order unit tests | — | — | filter + sort scenario on data-field dates |
 | stale schema: admission refresh; untyped stored value matched as another type; untypable group key refreshes then fails closed | kernel + service tests | — | — | — |
 | async job refused at run time | service test | — | — | — |
+| self-executing store (§4.8): refusal, internal error, ceiling, result limit, panic text never served, tenant read, unbound `PrepareJob` waits | runner + service tests with a fake self-executing store | — | — | — |
 | group keys typed, numbers by value, dates by instant, round trip, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
 | aggregation and groupBy path rows of §5.3 | validation unit tests | one test per row | — | — |
 
@@ -446,6 +501,11 @@ the builder's call, measured.
 - `CHANGELOG.md` (Fixed) and the exact-pushdown design's bug table, whose
   quoted-operand rows become refusals.
 - SPI CHANGELOG (Breaking) and the cassandra#126 notice.
+- §4.8: `docs/ARCHITECTURE.md` (Failure reason; the self-executing store),
+  `cmd/cyoda/help/content/search.md` and `errors/CONDITION_TYPE_MISMATCH.md`
+  (the async failure reason now holds on every store), and every other doc
+  that names the fixed text or the store-type check; SPI CHANGELOG and
+  `COMPATIBILITY.md` SPI row; cassandra#127.
 
 ## 9. Left to the builder
 
