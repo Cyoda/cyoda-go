@@ -132,9 +132,6 @@ func (l acquireLimit) describe() string {
 	if l.fixedOwner != "" {
 		return fmt.Sprintf("the %s's fixed %s connection wait (not an operator setting)", l.fixedOwner, l.timeout)
 	}
-	if l.timeout <= 0 {
-		return "CYODA_POSTGRES_ACQUIRE_TIMEOUT"
-	}
 	return fmt.Sprintf("CYODA_POSTGRES_ACQUIRE_TIMEOUT (%s)", l.timeout)
 }
 
@@ -177,7 +174,11 @@ func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrSt
 // as a server-side outage.
 func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err error) error {
 	if callerCtx.Err() == nil && errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
-		limit, _ := acquireCtx.Value(acquireLimitKey{}).(acquireLimit)
+		// Only newLimitedAcquireContext gives an acquire context its own
+		// deadline, and it always sets the limit; a deadline without one is
+		// a programming error, and the assertion panics rather than name a
+		// limit that did not apply.
+		limit := acquireCtx.Value(acquireLimitKey{}).(acquireLimit)
 		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err, limit: limit})
 	}
 	return fmt.Errorf("%s: %w", what, classifyError(err))
