@@ -306,7 +306,7 @@ An async job's condition, order and failure reason follow the engine's rules
 on every backend: the condition is held to the tenant's current model with
 the one refresh of §4.6 and translated; the order is the engine's decoded
 `orderBy`; a failure is classified and worded by the engine's one funnel
-(`jobFailureMessage`). A store that runs its own jobs
+(`jobReason`). A store that runs its own jobs
 (`spi.SelfExecutingSearchStore`) keeps only the scan: where its shards run,
 how they read rows, and how it persists results.
 
