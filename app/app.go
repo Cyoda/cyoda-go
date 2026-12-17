@@ -189,6 +189,14 @@ func New(cfg Config) *App {
 		factoryOpts = append(factoryOpts, spi.WithClusterBroadcaster(gossipReg))
 	}
 
+	// The engine's async search runner: a store that runs its own async jobs
+	// (spi.SelfExecutingSearchStore) prepares and words each one through it.
+	// It reads models through the caching store factory, which wraps the
+	// factory built below, so it is given to the plugin now and bound once
+	// that factory exists, before Start.
+	asyncRunner := search.NewAsyncSearchRunner()
+	factoryOpts = append(factoryOpts, spi.WithAsyncSearchRunner(asyncRunner))
+
 	// clk is the platform clock: one source of business time shared by the
 	// search service, the engine, the scheduler, the domain handlers and the
 	// owner's callout loop, so all agree on "now". It is the real clock unless
@@ -253,6 +261,7 @@ func New(cfg Config) *App {
 		cfg.ModelCacheLease,
 	)
 	a.storeFactory = cachingStoreFactory
+	asyncRunner.Bind(cachingStoreFactory, a.healthLatch)
 
 	// Startable plugins (cassandra, etc.) must complete Start BEFORE the
 	// factory can serve TransactionManager: the initial takeover / shard-
