@@ -99,20 +99,56 @@ func applyCeiling(params map[string]string, name string, d time.Duration, explic
 // A zero timeout disables the deadline, matching the convention the GUC ceilings
 // use.
 func newAcquireContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout <= 0 {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout})
+}
+
+// newFixedAcquireContext is newAcquireContext for a wait that is not an
+// operator setting: the scheduler and heartbeat pools wait a fixed limit that
+// CYODA_POSTGRES_ACQUIRE_TIMEOUT does not change, and an expiry says so.
+func newFixedAcquireContext(ctx context.Context, timeout time.Duration, owner string) (context.Context, context.CancelFunc) {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout, fixedOwner: owner})
+}
+
+// acquireLimit is what bounded one acquire. It travels on the acquire context,
+// so classifyAcquireErr names the limit that applied and not one that merely
+// sounds right: the context that expired is the one that says what its limit was.
+type acquireLimit struct {
+	timeout    time.Duration
+	fixedOwner string // non-empty: not an operator setting; the pool that fixes it
+}
+
+type acquireLimitKey struct{}
+
+func newLimitedAcquireContext(ctx context.Context, l acquireLimit) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, acquireLimitKey{}, l)
+	if l.timeout <= 0 {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, timeout)
+	return context.WithTimeout(ctx, l.timeout)
+}
+
+// describe names the limit in the words an operator can act on.
+func (l acquireLimit) describe() string {
+	if l.fixedOwner != "" {
+		return fmt.Sprintf("the %s's fixed %s connection wait (not an operator setting)", l.fixedOwner, l.timeout)
+	}
+	if l.timeout <= 0 {
+		return "CYODA_POSTGRES_ACQUIRE_TIMEOUT"
+	}
+	return fmt.Sprintf("CYODA_POSTGRES_ACQUIRE_TIMEOUT (%s)", l.timeout)
 }
 
 // acquireTimeoutError marks a failure caused by this plugin's own
 // connection-acquire deadline expiring: the pool could not supply a connection
 // in time. It reports spi.ErrStorageUnavailable, which the application layer
 // matches with errors.Is.
-type acquireTimeoutError struct{ cause error }
+type acquireTimeoutError struct {
+	cause error
+	limit acquireLimit
+}
 
 func (e *acquireTimeoutError) Error() string {
-	return "could not acquire a database connection within CYODA_POSTGRES_ACQUIRE_TIMEOUT: " + e.cause.Error()
+	return "could not acquire a database connection within " + e.limit.describe() + ": " + e.cause.Error()
 }
 func (e *acquireTimeoutError) Unwrap() error        { return e.cause }
 func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
@@ -141,7 +177,8 @@ func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrSt
 // as a server-side outage.
 func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err error) error {
 	if callerCtx.Err() == nil && errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err})
+		limit, _ := acquireCtx.Value(acquireLimitKey{}).(acquireLimit)
+		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err, limit: limit})
 	}
 	return fmt.Errorf("%s: %w", what, classifyError(err))
 }

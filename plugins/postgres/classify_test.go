@@ -699,17 +699,44 @@ func TestClassifyAcquireErr_CallerCancelledStaysUnmarked(t *testing.T) {
 	}
 }
 
-// An acquire that ran out of its own deadline names the setting that bounds
-// it, so the log says which ceiling fired, as the statement and
-// idle-in-transaction ceilings do.
-func TestClassifyAcquireErr_DeadlineNamesTheSetting(t *testing.T) {
-	callerCtx := context.Background()
-	acquireCtx, cancel := context.WithTimeout(callerCtx, time.Nanosecond)
-	defer cancel()
-	<-acquireCtx.Done()
+// An acquire that ran out of its own deadline names the limit that applied,
+// so the log says which ceiling fired — and an operator is never pointed at a
+// setting that changes nothing for the pool that failed.
+func TestClassifyAcquireErr_DeadlineNamesTheLimitThatApplied(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mk   func(context.Context) (context.Context, context.CancelFunc)
+		want []string
+		not  string
+	}{
+		{"main pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newAcquireContext(c, time.Nanosecond)
+		}, []string{"CYODA_POSTGRES_ACQUIRE_TIMEOUT", "1ns"}, ""},
+		{"scheduler work pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newFixedAcquireContext(c, time.Nanosecond, schedulerQuerier{}.owner())
+		}, []string{"scheduler pool's fixed 1ns connection wait"}, "CYODA_POSTGRES_ACQUIRE_TIMEOUT"},
+		{"scheduler heartbeat pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newFixedAcquireContext(c, time.Nanosecond, schedulerQuerier{heartbeat: true}.owner())
+		}, []string{"scheduler heartbeat pool's fixed 1ns connection wait"}, "CYODA_POSTGRES_ACQUIRE_TIMEOUT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callerCtx := context.Background()
+			acquireCtx, cancel := tc.mk(callerCtx)
+			defer cancel()
+			<-acquireCtx.Done()
 
-	err := classifyAcquireErr(callerCtx, acquireCtx, "begin", context.DeadlineExceeded)
-	if !strings.Contains(err.Error(), "CYODA_POSTGRES_ACQUIRE_TIMEOUT") {
-		t.Fatalf("the acquire-deadline error does not name its setting: %v", err)
+			err := classifyAcquireErr(callerCtx, acquireCtx, "begin", context.DeadlineExceeded)
+			if !errors.Is(err, spi.ErrStorageUnavailable) {
+				t.Fatalf("not classified as an outage: %v", err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error does not contain %q: %v", w, err)
+				}
+			}
+			if tc.not != "" && strings.Contains(err.Error(), tc.not) {
+				t.Errorf("error names %q, which does not apply to this pool: %v", tc.not, err)
+			}
+		})
 	}
 }
