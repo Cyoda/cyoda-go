@@ -444,6 +444,45 @@ Steps:
 
 ---
 
+### Task 11: The engine's async search runner (spec §4.8)
+
+**Spec:** §4.8, with its rows in §6, §7.1, §7.2 and §8. The spec is the
+requirement; this task names files and order only.
+
+**Files:**
+- SPI (`../cyoda-go-spi/.worktrees/pushdown-plan`): `search_store.go`
+  (`AsyncSearchRunner`, `PreparedJob`, the replaced marker, rewritten
+  obligation and `SearchJob.Condition` note), `plugin.go`
+  (`WithAsyncSearchRunner`, `FactoryConfig.AsyncSearchRunner`), `errors.go`
+  (`ErrSearchCeilingExceeded`, `ErrRecoveredPanic`, the widened
+  `ErrSearchResultLimitExceeded` doc), `spitest/` (the self-executing
+  conformance suite with a stub runner), `CHANGELOG.md`.
+- cyoda-go: `internal/domain/search/` (the runner over the caching factory
+  and the health latch; the core shared with `runAsyncJob`;
+  `FailureReason`; `GetAsyncStatus` without the store-type check;
+  `jobFailureFallback` deleted; the ceiling sentinel in place of
+  `searchCeilingExceeded`), `plugins/postgres/ceilings.go` (wrap the
+  sentinel), `app/app.go` (build the runner before `NewFactory`, pass the
+  option, bind before `Start`), the parity registry (typed-value scenarios
+  also through async search), the docs and tests §8 lists,
+  `COMPATIBILITY.md`, `CHANGELOG.md`.
+
+**Interfaces:** as §4.8 names them.
+
+- [ ] SPI: failing tests for the new types and the conformance suite (run
+      against a stub self-executing store in the SPI's own tests), then the
+      SPI change; `go test ./...`, `go vet ./...`; commit.
+- [ ] cyoda-go: failing runner and service tests from §7.2's row (each shown
+      RED), then the runner, the shared core, the wiring and the deletions;
+      the async parity variants; the doc and test updates of §8.
+- [ ] Verify: SPI tests; the three plugin modules and the root built against
+      the SPI worktree through a scratch go.work; the touched packages; the
+      named parity scenarios; `make test` with the scratch go.work; output to
+      a file. No `make test-full`, `make race` or `-count=1` (except parity on
+      postgres).
+- [ ] Commit (SPI and cyoda-go separately); the controller pushes the SPI and
+      re-pins.
+
 ## After the tasks (controller)
 - Final whole-branch review and the `cyoda-go-security-audit` on the exact head.
 - Push. CI green on the printed check list.
