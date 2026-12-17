@@ -2,7 +2,6 @@ package parity
 
 import (
 	"encoding/json"
-	"net/http"
 	"testing"
 
 	"github.com/cyoda/cyoda-go/e2e/parity/client"
@@ -10,7 +9,8 @@ import (
 
 // search_type_directed.go: the type-directed kernel (cyoda-go-spi
 // EvalLeaf/ExpandLeaf) decides what a condition matches, and these scenarios
-// guard that memory, sqlite and postgres return the rows it selects.
+// guard that memory, sqlite and postgres return the rows it selects, through
+// direct and async search alike.
 //
 // Model discovery gives a field whose samples are dates the date type they are
 // written in, so such a field compares chronologically, as creationDate and
@@ -67,11 +67,7 @@ func RunSearchPolymorphicIntStringExpansion(t *testing.T, fixture BackendFixture
 		{"number above", "GREATER_THAN", `30`, []string{dID.String()}},
 		{"text above", "GREATER_THAN", `"30"`, []string{cID.String()}},
 	} {
-		results, err := c.SyncSearch(t, modelName, modelVersion, simpleCondition("$.code", tc.op, tc.value))
-		if err != nil {
-			t.Fatalf("SyncSearch %s %s: %v", tc.op, tc.value, err)
-		}
-		assertResultIDSet(t, "code "+tc.op+" "+tc.value+" ("+tc.label+")", results, tc.want)
+		assertSearchBothDoors(t, c, modelName, modelVersion, simpleCondition("$.code", tc.op, tc.value), "code "+tc.op+" "+tc.value+" ("+tc.label+")", tc.want)
 	}
 	assertOperandRefused(t, c, modelName, simpleCondition("$.code", "EQUALS", `true`))
 }
@@ -109,18 +105,10 @@ func RunSearchNumericBucketRounding(t *testing.T, fixture BackendFixture) {
 	}
 
 	// CEILING direction: >= 12.78 rounds up to >= 13 -> only 13 matches.
-	gteResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_OR_EQUAL","value":12.78}`)
-	if err != nil {
-		t.Fatalf("SyncSearch GREATER_OR_EQUAL 12.78: %v", err)
-	}
-	assertResultIDSet(t, "amount >= 12.78 (ceiling)", gteResults, []string{thirteenID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_OR_EQUAL","value":12.78}`, "amount >= 12.78 (ceiling)", []string{thirteenID.String()})
 
 	// FLOOR direction: <= 12.78 rounds down to <= 12 -> only 12 matches.
-	lteResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.amount","operatorType":"LESS_OR_EQUAL","value":12.78}`)
-	if err != nil {
-		t.Fatalf("SyncSearch LESS_OR_EQUAL 12.78: %v", err)
-	}
-	assertResultIDSet(t, "amount <= 12.78 (floor)", lteResults, []string{twelveID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.amount","operatorType":"LESS_OR_EQUAL","value":12.78}`, "amount <= 12.78 (floor)", []string{twelveID.String()})
 }
 
 // likeCond builds a {"type":"simple","jsonPath":...,"operatorType":"LIKE",...}
@@ -198,49 +186,29 @@ func RunSearchLikeAnchoredEscapedGlob(t *testing.T, fixture BackendFixture) {
 	}
 
 	// "foo%" -> anchored prefix match; only "foobar" qualifies.
-	prefixResults, err := c.SyncSearch(t, modelName, modelVersion, likeCond(t, "$.label", "foo%"))
-	if err != nil {
-		t.Fatalf("SyncSearch LIKE foo%%: %v", err)
-	}
-	assertResultIDSet(t, "label LIKE foo%", prefixResults, []string{fooID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, likeCond(t, "$.label", "foo%"), "label LIKE foo%", []string{fooID.String()})
 
 	// "a_c" -> exactly 3 chars, middle wildcard; "abc" qualifies, the
 	// 5-char "xabcx" control does not (whole-string anchored).
-	singleCharResults, err := c.SyncSearch(t, modelName, modelVersion, likeCond(t, "$.label", "a_c"))
-	if err != nil {
-		t.Fatalf("SyncSearch LIKE a_c: %v", err)
-	}
-	assertResultIDSet(t, "label LIKE a_c", singleCharResults, []string{abcID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, likeCond(t, "$.label", "a_c"), "label LIKE a_c", []string{abcID.String()})
 
 	// `50\%` -> escaped literal "%": matches only the literal "50%" value,
 	// not e.g. "50" followed by anything.
-	escapedResults, err := c.SyncSearch(t, modelName, modelVersion, likeCond(t, "$.label", `50\%`))
-	if err != nil {
-		t.Fatalf(`SyncSearch LIKE 50\%%: %v`, err)
-	}
-	assertResultIDSet(t, `label LIKE 50\%`, escapedResults, []string{percentID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, likeCond(t, "$.label", `50\%`), `label LIKE 50\%`, []string{percentID.String()})
 
 	// "%" reaches a newline. A regex translation emits ".*?", which does not
 	// match "\n" without the dot-all flag, so a multi-line value silently
 	// failed to match a pattern that plainly should match it. Every backend
 	// must return the multi-line row.
-	newlineResults, err := c.SyncSearch(t, modelName, modelVersion, likeCond(t, "$.label", "line1%line2"))
-	if err != nil {
-		t.Fatalf("SyncSearch LIKE line1%%line2: %v", err)
-	}
-	assertResultIDSet(t, "label LIKE line1%line2 (% spans a newline)",
-		newlineResults, []string{multilineID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, likeCond(t, "$.label", "line1%line2"),
+		"label LIKE line1%line2 (% spans a newline)", []string{multilineID.String()})
 
 	// `\d` is a LITERAL "d", not the regex digit class. A translation that
 	// passed the backslash through to the regex engine matched "7" here and
 	// missed "d" — the escape is the one place a regex metacharacter could
 	// still reach the engine. Backslash escapes ANY following character.
-	escapedLetterResults, err := c.SyncSearch(t, modelName, modelVersion, likeCond(t, "$.label", `\d`))
-	if err != nil {
-		t.Fatalf(`SyncSearch LIKE \d: %v`, err)
-	}
-	assertResultIDSet(t, `label LIKE \d (literal "d", not the digit class)`,
-		escapedLetterResults, []string{literalDID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, likeCond(t, "$.label", `\d`),
+		`label LIKE \d (literal "d", not the digit class)`, []string{literalDID.String()})
 }
 
 // RunSearchStringOpsCaseSensitivityAndNonTextual pins spec §10's string-ops
@@ -279,36 +247,20 @@ func RunSearchStringOpsCaseSensitivityAndNonTextual(t *testing.T, fixture Backen
 	}
 
 	// Case-sensitive STARTS_WITH "Alice" matches only the exact-case entity.
-	csResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.name","operatorType":"STARTS_WITH","value":"Alice"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch STARTS_WITH Alice: %v", err)
-	}
-	assertResultIDSet(t, "name STARTS_WITH Alice (case-sensitive)", csResults, []string{aliceID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.name","operatorType":"STARTS_WITH","value":"Alice"}`, "name STARTS_WITH Alice (case-sensitive)", []string{aliceID.String()})
 
 	// Case-insensitive ISTARTS_WITH "alice" matches both, regardless of
 	// stored case.
-	ciResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.name","operatorType":"ISTARTS_WITH","value":"alice"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch ISTARTS_WITH alice: %v", err)
-	}
-	assertResultIDSet(t, "name ISTARTS_WITH alice (case-insensitive)", ciResults, []string{aliceID.String(), lowerID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.name","operatorType":"ISTARTS_WITH","value":"alice"}`, "name ISTARTS_WITH alice (case-insensitive)", []string{aliceID.String(), lowerID.String()})
 
 	// CONTAINS "1" on the polymorphic $.code: the field has a text type, so
 	// the op is accepted, but the same-type gate makes it a non-match for
 	// Alice's numeric 10 — only the stored string "10" matches. A
 	// stringify-and-compare would return both.
-	nonTextualResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"CONTAINS","value":"1"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch CONTAINS \"1\" on [INTEGER, STRING] field: %v", err)
-	}
-	assertResultIDSet(t, "code CONTAINS 1 (numeric value not stringified)", nonTextualResults, []string{lowerID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"CONTAINS","value":"1"}`, "code CONTAINS 1 (numeric value not stringified)", []string{lowerID.String()})
 
 	// The negative twin holds for the number: CONTAINS is false for it.
-	negatedResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_CONTAINS","value":"1"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_CONTAINS \"1\" on [INTEGER, STRING] field: %v", err)
-	}
-	assertResultIDSet(t, "code NOT_CONTAINS 1 (a number contains no text)", negatedResults, []string{aliceID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_CONTAINS","value":"1"}`, "code NOT_CONTAINS 1 (a number contains no text)", []string{aliceID.String()})
 
 	// The fragment of a text operator is text.
 	assertOperandRefused(t, c, modelName, simpleCondition("$.code", "CONTAINS", `1`))
@@ -351,19 +303,11 @@ func RunSearchNegativeOpOnAbsentField(t *testing.T, fixture BackendFixture) {
 	// NOT_EQUAL "vip": Alice non-matches (equal), Bob non-matches (absent,
 	// null-guarded) even though naive `!positive` logic would match it,
 	// Carol matches (present and unequal).
-	neResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.tag","operatorType":"NOT_EQUAL","value":"vip"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_EQUAL vip: %v", err)
-	}
-	assertResultIDSet(t, "tag NOT_EQUAL vip (absent non-matches)", neResults, []string{carolID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.tag","operatorType":"NOT_EQUAL","value":"vip"}`, "tag NOT_EQUAL vip (absent non-matches)", []string{carolID.String()})
 
 	// NOT_CONTAINS "vi": same null-guard applies to Bob's absent field;
 	// Carol's "other" doesn't contain "vi" so it matches.
-	ncResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.tag","operatorType":"NOT_CONTAINS","value":"vi"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_CONTAINS vi: %v", err)
-	}
-	assertResultIDSet(t, "tag NOT_CONTAINS vi (absent non-matches)", ncResults, []string{carolID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.tag","operatorType":"NOT_CONTAINS","value":"vi"}`, "tag NOT_CONTAINS vi (absent non-matches)", []string{carolID.String()})
 }
 
 // RunSearchIsNullAbsentVsPresentNull pins spec §10's IS_NULL/NOT_NULL row:
@@ -385,7 +329,8 @@ func RunSearchIsNullAbsentVsPresentNull(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("ImportWorkflow: %v", err)
 	}
 
-	if _, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"A","note":"hi"}`); err != nil {
+	presentID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"A","note":"hi"}`)
+	if err != nil {
 		t.Fatalf("CreateEntity A (note present): %v", err)
 	}
 	// Explicit JSON null is compatible with any declared type
@@ -400,19 +345,10 @@ func RunSearchIsNullAbsentVsPresentNull(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity C (note absent): %v", err)
 	}
 
-	isNullResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.note","operatorType":"IS_NULL","value":null}`)
-	if err != nil {
-		t.Fatalf("SyncSearch IS_NULL: %v", err)
-	}
-	assertResultIDSet(t, "note IS_NULL (absent + present-null)", isNullResults, []string{nullID.String(), absentID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.note","operatorType":"IS_NULL","value":null}`, "note IS_NULL (absent + present-null)", []string{nullID.String(), absentID.String()})
 
-	notNullResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.note","operatorType":"NOT_NULL","value":null}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_NULL: %v", err)
-	}
-	if len(notNullResults) != 1 || notNullResults[0].Meta.ID == nullID.String() || notNullResults[0].Meta.ID == absentID.String() {
-		t.Errorf("note NOT_NULL: want exactly the present-non-null entity, got %d results: %v", len(notNullResults), notNullResults)
-	}
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.note","operatorType":"NOT_NULL","value":null}`,
+		"note NOT_NULL (present, non-null only)", []string{presentID.String()})
 }
 
 // RunSearchDataFieldDates: a data field whose samples are dates has the date
@@ -451,12 +387,9 @@ func RunSearchDataFieldDates(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity Tenth: %v", err)
 	}
 
-	geResults, err := c.SyncSearch(t, dateModel, modelVersion, `{"type":"simple","jsonPath":"$.when","operatorType":"GREATER_OR_EQUAL","value":"2024-09-09"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch when >= 2024-09-09: %v", err)
-	}
 	// Chronological: 09-09 (inclusive) and 09-10 match; 09-08 does not.
-	assertResultIDSet(t, "when >= 2024-09-09 (chronological)", geResults, []string{ninthID.String(), tenthID.String()})
+	assertSearchBothDoors(t, c, dateModel, modelVersion, `{"type":"simple","jsonPath":"$.when","operatorType":"GREATER_OR_EQUAL","value":"2024-09-09"}`,
+		"when >= 2024-09-09 (chronological)", []string{ninthID.String(), tenthID.String()})
 
 	// --- YEAR field -------------------------------------------------------
 	const yearModel = "parity-search-data-year"
@@ -479,11 +412,7 @@ func RunSearchDataFieldDates(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity Y2025: %v", err)
 	}
 
-	yrResults, err := c.SyncSearch(t, yearModel, modelVersion, `{"type":"simple","jsonPath":"$.yr","operatorType":"GREATER_THAN","value":"2024"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch yr > 2024: %v", err)
-	}
-	assertResultIDSet(t, "yr > 2024", yrResults, []string{y2025ID.String()})
+	assertSearchBothDoors(t, c, yearModel, modelVersion, `{"type":"simple","jsonPath":"$.yr","operatorType":"GREATER_THAN","value":"2024"}`, "yr > 2024", []string{y2025ID.String()})
 
 	// --- An operand of another date type ----------------------------------
 	assertOperandRefused(t, c, yearModel, simpleCondition("$.yr", "GREATER_OR_EQUAL", `"2024-09-09"`))
@@ -511,16 +440,7 @@ func RunSearchTextOperatorOnNonTextField400(t *testing.T, fixture BackendFixture
 
 	for _, op := range []string{"CONTAINS", "NOT_CONTAINS", "ISTARTS_WITH", "LIKE", "MATCHES_PATTERN"} {
 		cond := `{"type":"simple","jsonPath":"$.amount","operatorType":"` + op + `","value":"1"}`
-		status, body, err := c.SyncSearchRaw(t, modelName, modelVersion, cond)
-		if err != nil {
-			t.Fatalf("[%s] SyncSearchRaw: %v", op, err)
-		}
-		if status != http.StatusBadRequest {
-			t.Fatalf("[%s] expected 400, got %d; body=%s", op, status, body)
-		}
-		if !containsErrorCode(body, "CONDITION_TYPE_MISMATCH") {
-			t.Errorf("[%s] expected errorCode CONDITION_TYPE_MISMATCH, body=%s", op, body)
-		}
+		assertRefusedBothDoors(t, c, modelName, modelVersion, cond, "CONDITION_TYPE_MISMATCH")
 	}
 }
 
@@ -550,28 +470,11 @@ func RunSearchOrderingOperatorOnUnorderedField400(t *testing.T, fixture BackendF
 		`{"type":"simple","jsonPath":"$.active","operatorType":"BETWEEN","value":[false,true]}`,
 		`{"type":"simple","jsonPath":"$.code","operatorType":"BETWEEN","value":[5.5,"2024-01-01"]}`,
 	} {
-		status, body, err := c.SyncSearchRaw(t, modelName, modelVersion, cond)
-		if err != nil {
-			t.Fatalf("SyncSearchRaw %s: %v", cond, err)
-		}
-		if status != http.StatusBadRequest {
-			t.Fatalf("%s: expected 400, got %d; body=%s", cond, status, body)
-		}
-		if !containsErrorCode(body, "CONDITION_TYPE_MISMATCH") {
-			t.Errorf("%s: expected errorCode CONDITION_TYPE_MISMATCH, body=%s", cond, body)
-		}
+		assertRefusedBothDoors(t, c, modelName, modelVersion, cond, "CONDITION_TYPE_MISMATCH")
 	}
 
-	results, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.active","operatorType":"EQUALS","value":true}`)
-	if err != nil {
-		t.Fatalf("SyncSearch EQUALS true: %v", err)
-	}
-	assertResultIDSet(t, "active EQUALS true", results, []string{aID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.active","operatorType":"EQUALS","value":true}`, "active EQUALS true", []string{aID.String()})
 
 	// A range whose bounds share a type still answers on the polymorphic field.
-	rangeResults, err := c.SyncSearch(t, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"BETWEEN","value":[1,10]}`)
-	if err != nil {
-		t.Fatalf("SyncSearch code BETWEEN [1,10]: %v", err)
-	}
-	assertResultIDSet(t, "code BETWEEN [1,10]", rangeResults, []string{aID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"BETWEEN","value":[1,10]}`, "code BETWEEN [1,10]", []string{aID.String()})
 }

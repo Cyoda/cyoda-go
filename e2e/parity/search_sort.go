@@ -91,19 +91,11 @@ func RunSearchSortDataText(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity Bob: %v", err)
 	}
 
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"name:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "name:asc", asc, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"name:asc"}, "name:asc", []string{
 		aliceID.String(), bobID.String(), charlieID.String(),
 	})
 
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"name:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "name:desc", desc, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"name:desc"}, "name:desc", []string{
 		charlieID.String(), bobID.String(), aliceID.String(),
 	})
 }
@@ -144,19 +136,11 @@ func RunSearchSortDataDate(t *testing.T, fixture BackendFixture) {
 
 	// Ascending: 2023-12-31, 2024-01-15, 2024-09-09, 2025-06-01.
 	ascWant := []string{decID.String(), janID.String(), sepID.String(), junID.String()}
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"when:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted when:asc: %v", err)
-	}
-	assertSortedIDs(t, "when:asc", asc, ascWant)
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:asc"}, "when:asc", ascWant)
 
 	// DESC is the exact reverse.
 	descWant := []string{junID.String(), sepID.String(), janID.String(), decID.String()}
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"when:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted when:desc: %v", err)
-	}
-	assertSortedIDs(t, "when:desc", desc, descWant)
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:desc"}, "when:desc", descWant)
 
 	// LIMIT equal to the matched count (4) → the pushed LIMIT still succeeds
 	// and returns the full chronological order, on every backend.
@@ -196,11 +180,7 @@ func RunSearchSortDataNumeric(t *testing.T, fixture BackendFixture) {
 
 	// Numeric ascending: 9 < 10 < 100.
 	// Lexicographic ascending would give: "10" < "100" < "9" — wrong.
-	results, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"amount:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted: %v", err)
-	}
-	assertSortedIDs(t, "amount:asc", results, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"amount:asc"}, "amount:asc", []string{
 		id9.String(), id10.String(), id100.String(),
 	})
 }
@@ -230,18 +210,10 @@ func RunSearchSortDataBool(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Ascending: false < true.
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"active:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "active:asc", asc, []string{falseID.String(), trueID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"active:asc"}, "active:asc", []string{falseID.String(), trueID.String()})
 
 	// Descending: true > false.
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"active:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "active:desc", desc, []string{trueID.String(), falseID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"active:desc"}, "active:desc", []string{trueID.String(), falseID.String()})
 }
 
 // RunSearchSortMetaCreationDate seeds four entities (A, B, C, D) and asserts
@@ -435,18 +407,10 @@ func RunSearchSortNullsLast(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Ascending: 5 < 10 < null-last → A, C, B.
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"score:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "score:asc", asc, []string{aID.String(), cID.String(), bID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"score:asc"}, "score:asc", []string{aID.String(), cID.String(), bID.String()})
 
 	// Descending: 10 > 5 > null-last → C, A, B.
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"score:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "score:desc", desc, []string{cID.String(), aID.String(), bID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"score:desc"}, "score:desc", []string{cID.String(), aID.String(), bID.String()})
 }
 
 // RunSearchSortPointInTime creates two entities (A="Zulu", B="Alpha"), records
@@ -540,11 +504,7 @@ func RunSearchSortDataFieldNamedMeta(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Sort by data path meta.label.x ascending: alpha < beta < gamma → E2, E3, E1.
-	results, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"meta.label.x:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted: %v", err)
-	}
-	assertSortedIDs(t, "meta.label.x:asc", results, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"meta.label.x:asc"}, "meta.label.x:asc", []string{
 		e2ID.String(), e3ID.String(), e1ID.String(),
 	})
 }
