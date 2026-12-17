@@ -263,7 +263,7 @@ func MustSetupMultiNodeWithOpts(t *testing.T, n int, extraEnv []string, launch f
 		_ = pgContainer.Terminate(ctx)
 	}
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		containerCleanup()
 		t.Fatalf("failed to get postgres connection string: %v", err)

@@ -139,7 +139,7 @@ func setup() (*postgresFixture, func(), error) {
 		_ = pgContainer.Terminate(ctx)
 	}
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		containerCleanup()
 		return nil, nil, fmt.Errorf("failed to get connection string: %w", err)

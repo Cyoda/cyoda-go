@@ -87,7 +87,7 @@ func TestMain(m *testing.M) {
 		_ = pgContainer.Terminate(ctx)
 	}()
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		log.Fatalf("failed to get connection string: %v", err)
 	}

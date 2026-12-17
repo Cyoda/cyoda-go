@@ -34,7 +34,7 @@ func TestHardenedOptions_Applied(t *testing.T) {
 		_ = c.Terminate(ctx)
 	}()
 
-	connStr, err := c.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, c, "sslmode=disable")
 	if err != nil {
 		t.Fatalf("connection string: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestHardenedOptions_OwnPassword(t *testing.T) {
 			t.Fatalf("run postgres: %v", err)
 		}
 		t.Cleanup(func() { _ = c.Terminate(ctx) })
-		connStr, err := c.ConnectionString(ctx, "sslmode=disable")
+		connStr, err := testpg.ConnectionString(ctx, c, "sslmode=disable")
 		if err != nil {
 			t.Fatalf("connection string: %v", err)
 		}

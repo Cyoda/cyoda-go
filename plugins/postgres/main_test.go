@@ -60,7 +60,7 @@ func runSuite(m *testing.M) int {
 	}
 	defer func() { _ = c.Terminate(ctx) }()
 
-	dsn, err := c.ConnectionString(ctx, "sslmode=disable")
+	dsn, err := testConnectionString(ctx, c, "sslmode=disable")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "plugins/postgres: could not read the container's connection string: %v\n", err)
 		return 1

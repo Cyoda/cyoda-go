@@ -198,7 +198,7 @@ func startTestPostgres(t *testing.T) string {
 		_ = pgContainer.Terminate(ctx)
 	})
 
-	dsn, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	dsn, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		t.Fatalf("get connection string: %v", err)
 	}
