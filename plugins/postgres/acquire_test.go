@@ -9,6 +9,7 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	spi "github.com/cyoda/cyoda-go-spi"
 	"testing"
 	"time"
 )
@@ -59,8 +60,7 @@ func TestBegin_PoolSaturated_ReportsStorageUnavailable(t *testing.T) {
 	if err == nil {
 		t.Fatal("second begin succeeded on a one-connection pool")
 	}
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(err, &su) || !su.StorageUnavailable() {
+	if !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("pool exhaustion not marked storage-unavailable: %v", err)
 	}
 	if elapsed > time.Second {
@@ -83,8 +83,7 @@ func TestBegin_CallerCancelled_IsNotStorageUnavailable(t *testing.T) {
 	if err == nil {
 		t.Fatal("begin on a cancelled context succeeded")
 	}
-	var su interface{ StorageUnavailable() bool }
-	if errors.As(err, &su) && su.StorageUnavailable() {
+	if errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatal("a client-cancelled request was reported as a retryable server condition")
 	}
 }
@@ -107,8 +106,7 @@ func TestBegin_CallerDeadlineOnSaturatedPool_IsNotStorageUnavailable(t *testing.
 	if err == nil {
 		t.Fatal("second begin succeeded on a one-connection pool")
 	}
-	var su interface{ StorageUnavailable() bool }
-	if errors.As(err, &su) && su.StorageUnavailable() {
+	if errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("the caller's own deadline was reported as a server-side outage: %v", err)
 	}
 }

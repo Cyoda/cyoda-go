@@ -14,7 +14,7 @@ exactly one active plugin, selected at startup via `CYODA_STORAGE_BACKEND`.
 - **[`postgres`](POSTGRES.md)** — durable multi-node storage. PostgreSQL
   `REPEATABLE READ` plus application-layer first-committer-wins delivers
   the same SI+FCW contract as the other plugins; works against any
-  managed PostgreSQL 14+ platform.
+  managed PostgreSQL platform (version 18; 17 is the oldest that works).
 
 Paged entity listing (`GET /entity/{entityName}/{modelVersion}`) and
 entity-ID ordering are deterministic and stable within a given engine, but

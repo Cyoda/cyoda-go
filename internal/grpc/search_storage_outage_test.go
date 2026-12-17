@@ -4,9 +4,9 @@ package grpc
 // doors.
 //
 // The async-search service methods (GetAsyncStatus / GetAsyncResults /
-// CancelAsync / DirectSearch) return raw errors that carry the storage layer's
-// StorageUnavailable marker rather than a pre-classified AppError. The HTTP door
-// runs them through common.Internal, which recognises the marker and answers a
+// CancelAsync / DirectSearch) return raw errors that report the storage layer's
+// spi.ErrStorageUnavailable rather than a pre-classified AppError. The HTTP door
+// runs them through common.Internal, which recognises it and answers a
 // retryable 503 STORAGE_UNAVAILABLE. If this door only inspects *common.AppError,
 // the identical error falls through to the raw-error path and the same outage,
 // on the same service method, becomes a non-retryable SERVER_ERROR — telling one
@@ -37,8 +37,8 @@ import (
 // detail (host, user, database) that must never reach a caller.
 type storageOutageError struct{ detail string }
 
-func (e *storageOutageError) Error() string          { return e.detail }
-func (*storageOutageError) StorageUnavailable() bool { return true }
+func (e *storageOutageError) Error() string      { return e.detail }
+func (*storageOutageError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 const storageOutageDetail = "GetJob: acquire: host=db.internal user=cyoda database=cyoda: context deadline exceeded"
 

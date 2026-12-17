@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	spi "github.com/cyoda/cyoda-go-spi"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -136,7 +137,7 @@ func (c classifiedQuerier) QueryRow(ctx context.Context, sql string, args ...any
 // deadTxError marks a statement issued against a transaction the manager no
 // longer holds.
 //
-// It carries the same StorageUnavailable marker — the transaction is gone
+// It reports spi.ErrStorageUnavailable too — the transaction is gone
 // either way, so the work cannot complete and a retry on a fresh one may well
 // succeed — but it is a distinct type from idleInTxAbortError because the
 // operator-facing message never names the cause: a registry miss follows a
@@ -154,8 +155,8 @@ type deadTxError struct {
 func (e *deadTxError) Error() string {
 	return "transaction " + e.txID + " is no longer active"
 }
-func (e *deadTxError) StorageUnavailable() bool { return true }
-func (e *deadTxError) Unwrap() error            { return e.sentinel }
+func (e *deadTxError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
+func (e *deadTxError) Unwrap() error        { return e.sentinel }
 
 // deadTxQuerier is what resolveRaw hands a store whose context names a
 // transaction the manager no longer holds. Every statement fails: falling back

@@ -31,7 +31,11 @@ type GroupedStatsBucket struct {
 	Aggregations map[string]any      `json:"aggregations,omitempty"`
 }
 
-// GroupKeyEntryWire is one (path, value) pair in a bucket's key.
+// GroupKeyEntryWire is one (path, value) pair in a bucket's key. Value is the
+// key spi.GroupKeyValue gives, or the same key from a backend that groups
+// natively: a json.Number in its one canonical spelling, a bool, a string, or
+// nil. encoding/json writes a json.Number as the number literal it holds, so
+// a number key keeps every digit and is never a JSON string.
 type GroupKeyEntryWire struct {
 	Path  string `json:"path"`
 	Value any    `json:"value"`

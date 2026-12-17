@@ -129,7 +129,7 @@ func setup() (*postgresFixture, func(), error) {
 		tcpostgres.WithDatabase("cyoda_parity_test"),
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to start postgres container: %w", err)
 	}
@@ -139,7 +139,7 @@ func setup() (*postgresFixture, func(), error) {
 		_ = pgContainer.Terminate(ctx)
 	}
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		containerCleanup()
 		return nil, nil, fmt.Errorf("failed to get connection string: %w", err)

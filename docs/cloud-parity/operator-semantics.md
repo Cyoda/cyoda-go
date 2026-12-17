@@ -2,56 +2,99 @@
 
 cyoda-go leads this contract. Cloud aligns to the same evaluation rules.
 
-This document defines what an operator means once a path is resolved: how an
-operand is compared against a value, how null and absent values behave, and which
+This document defines what an operator means once a path is resolved: which
+operands a field admits, how an operand is compared against a value, how null and absent values behave, and which
 Cloud behaviours cyoda-go deliberately does not copy.
 
 `path-grammar.md` defines how a path is written and what it addresses. The two
 documents divide as follows: that one is the left side of a predicate, this one
 is the operator and the right side.
 
-## 1. Same-type, type-directed comparison
+## 1. Typed operands, same-type comparison
 
-An operand is compared against the field's **declared type or types**. A field
-may carry more than one across the entities of a model.
+An operand keeps its JSON type. No value is converted from one JSON type to
+another, in either direction, on any surface: search (sync and async, HTTP
+and gRPC), conditional delete, the grouped-statistics condition and workflow
+criteria.
 
-The operand is parsed against every declared type. A JSON number operand and a
-numeric-looking string operand are treated identically. There is no cross-type
-coincidental match: an operand that parses only as a string never matches a
-numerically stored value, and a numeric operand never matches a stored string.
+**Admission.** A leaf with an operand is accepted only when the operand has a
+type on the field and the operator applies to that type (table below). An
+operand's type on a field with declared types `D`:
 
-Numbers compare through arbitrary-precision integer and decimal types, not
-`float64`. Comparison is correct beyond 2^53.
-
-A comparison or range operand that fits none of the declared types of a known
-field that the operator applies to is `400 CONDITION_TYPE_MISMATCH`.
-
-**An operator must apply to at least one declared type**, or the condition is
-`400 CONDITION_TYPE_MISMATCH` too:
-
-| Operators | Need a declared type that is |
+| Operand | Has the type |
 |---|---|
-| the sixteen string and pattern operators (section 4) | text: `STRING` or `CHARACTER` |
-| `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN`, `LESS_OR_EQUAL` | ordered: numeric, text or temporal |
-| `BETWEEN`, `BETWEEN_INCLUSIVE` | numeric, `STRING` or temporal, with both bounds parsing into the same type |
+| JSON number | every numeric type in `D` |
+| JSON boolean | `BOOLEAN`, if in `D` |
+| JSON string | the date or time type the string is written in, if in `D`; else `STRING`, if in `D`; else `UUID`, if in `D` and the string is a UUID in the 36-character hyphenated form, either case |
+| null, object, array | none (`400 INVALID_CONDITION`, section 5), except the two bounds of a range |
 
-A comparison or range operand must parse into one of the types the operator
-applies to. A field with a matching type among several takes the operator.
+A stored string has its type by the same rule — the rule ingestion uses to
+admit it. `UUID` is declared only on the built-in fields `id` and
+`transactionId`.
 
-On a numeric or boolean field a string operator can never be satisfied, and a
-negated one is satisfied by every value — an answer that only looks like one.
-A boolean or an identifier has no order, only equality, so an ordering
-operator on one matches nothing. A temporal or identifier value is stored as a
-JSON string, and the evaluator could test it as text; it is **not** text by
-decision: it compares by its own type, so a date is queried with the ordering
-and range operators, never as a string. The rule covers the temporal meta
-fields (`creationDate`, `lastUpdateTime`) as `ZonedDateTime` fields.
+| Operators | Apply to |
+|---|---|
+| `EQUALS`, `NOT_EQUAL` | every type |
+| `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN`, `LESS_OR_EQUAL`, `BETWEEN`, `BETWEEN_INCLUSIVE` | numeric types, `STRING`, each date and time type |
+| the sixteen string and pattern operators (section 4) | a string operand on a field that declares `STRING`; the operand is a fragment or a pattern, not a value, so any string is admitted |
+| `IS_NULL`, `NOT_NULL` | every field, no operand |
 
-Cloud has no such check. A string operator on a field that is not `STRING`
-answers `400` when the operand does not parse into the field's type, `500` when
-it does (the string matcher refuses the typed value), and an empty result for
-an operand its numeric bucketing drops. An ordering operator on a `BOOLEAN`
-compares `false < true`. Cloud must refuse both with `400`, as cyoda-go does.
+The two bounds of a range have one type on the field: on `[LOCAL_DATE,
+STRING]`, `["2024-01-01", "2024-12-31"]` is a date range and `["2024-01-01",
+"zzz"]` is refused. A field that declares only `NULL` admits no operand.
+
+Every other leaf is `400 CONDITION_TYPE_MISMATCH`, decided before any entity
+is read. The detail names the field as the client spelled it, the operator,
+the operand's JSON kind, the operand (bounded in length) and the declared
+types. Examples: `EQUALS "7"` on `INTEGER`; `EQUALS 7` on `STRING`;
+`EQUALS "true"` on `BOOLEAN`; `GREATER_THAN false` on `BOOLEAN`;
+`CONTAINS "7"` on `INTEGER`; `STARTS_WITH "2024"` on `LOCAL_DATE`;
+`GREATER_THAN "2023"` on `LOCAL_DATE`; `state EQUALS 5`;
+`id STARTS_WITH "ab"`; `creationDate LESS_THAN "2024"`.
+
+A refusal is decided on the model as stored: when a node's cached schema
+refuses a leaf, the node reads the schema once more and decides on that read
+(the same one refresh a path refusal gets, `path-grammar.md` section 6).
+
+**Built-in fields.** `state` and `transitionForLatestSave` are `STRING`, `id`
+and `transactionId` are `UUID`, `creationDate` and `lastUpdateTime` are
+`ZONED_DATE_TIME`. An empty value of a built-in field is absent: `IS_NULL`
+matches it, and no operator with an operand does, negative ones included.
+
+**Matching.** A positive operator compares the operand only with stored values
+of the operand's type, each under its own comparison: a number by value,
+exactly (arbitrary precision, correct beyond 2^53, under each declared numeric
+type's admission); a boolean by value; text by its bytes; a date or time with
+stored values of exactly that type, by value at full precision (section 3); a
+UUID by value, so case does not matter. A present value of another type, or
+one the declared types do not type, is false under a positive operator.
+
+**Negative operators** (`NOT_EQUAL`, the `NOT_*` forms, the `INOT_*` forms)
+are the complement of their positive twin over **present** values, including
+a present value of another type. Null and absent match neither (section 2).
+On `[ZONED_DATE_TIME, STRING]` holding `"2024-01-01T00:00:00Z"`, `"x2024"`
+and `"abc"`:
+
+| Leaf | Matches |
+|---|---|
+| `CONTAINS "2024"` | `"x2024"` |
+| `NOT_CONTAINS "2024"` | `"2024-01-01T00:00:00Z"`, `"abc"` |
+| `GREATER_THAN "b"` | `"x2024"` |
+| `EQUALS "2024-01-01T01:00:00+01:00"` | `"2024-01-01T00:00:00Z"` |
+| `EQUALS "2024-01"` | nothing: `YEAR_MONTH` is not declared, so the operand is text |
+
+On `[INTEGER, STRING]`, `EQUALS 42` sees only stored numbers and `EQUALS "42"`
+only stored text.
+
+**What Cloud does today, and must change.** Cloud turns every operand into
+text and re-parses it against each declared type. So `"7"` matches a stored
+7, the number `2024` is read as a year, `"2024"` on a date-time field is moved
+to the start of the year, an offset-less date-time on a zoned field is read as
+UTC, and a string operator on a field that is not `STRING` answers `400` when
+the operand does not parse into the field's type, `500` when it does, and an
+empty result for an operand its numeric bucketing drops. An ordering operator
+on a `BOOLEAN` compares `false < true`. Cloud must admit and match by the
+tables above and refuse everything else with `400 CONDITION_TYPE_MISMATCH`.
 
 ## 2. Null and absent never match
 
@@ -73,100 +116,77 @@ and CouchDB Mango do. cyoda-go adopts it.
 `MATCHES_PATTERN` follows the same rule. It never matches null, and it never
 throws.
 
-## 3. Temporal comparison accepts coarse operands
+## 3. Dates and times: strict operands, full precision
 
-`creationDate` and `lastUpdateTime` operands do not have to be full
-offset-bearing RFC3339 instants. A coarser value — `"2024"`, `"2024-09"`, an
-offset-less date-time — is accepted, upscaled through the temporal-resolution
-graph, and compared as an instant.
+Six date and time types exist: `YEAR`, `YEAR_MONTH`, `LOCAL_DATE`,
+`LOCAL_DATE_TIME` (no offset), `ZONED_DATE_TIME` (an offset or `Z` required)
+and `LOCAL_TIME`. A string has exactly one of them, the most specific it
+parses as; the seconds are optional and a fraction may follow them.
 
-Data fields compare temporally through the same graph. Six subtypes carry it:
-`LocalDate`, `LocalDateTime`, `LocalTime`, `ZonedDateTime`, `Year`, `YearMonth`.
-Upscale, downscale and the imprecise-`EQUALS` drop behave identically for a data
-field and a meta field.
+**Strict operands.** An operand is written in the format of a date or time
+type the field declares. There is no conversion between precisions: `"2024"`
+is a `YEAR` and is refused on a `LOCAL_DATE` field; a coarse value is never
+moved to the start of a period; an offset-less date-time is never read as UTC
+on a `ZONED_DATE_TIME` field; a date-time with an offset is refused on a
+`LOCAL_DATE_TIME` field. On a field that also declares `STRING`, a string in
+the format of an undeclared date type is text. The built-in `creationDate` and
+`lastUpdateTime` are `ZONED_DATE_TIME`: `"2024-01-01T00:00:00Z"` is admitted,
+`"2024"`, `"2024-01-01"` and `"2024-01-01T00:00:00"` are refused.
+
+**Full precision.** A value is compared exactly as written, to the nanosecond,
+never cut to milliseconds: two values that differ below a millisecond are
+different. Digits finer than a nanosecond are dropped. A `ZONED_DATE_TIME`
+compares by its instant; a zone-less type compares by its wall-clock value
+with values of the same type only. `creationDate` and `lastUpdateTime` compare
+as the store stamps them and reports them in the entity's metadata, so an
+operand one microsecond after a reported stamp does not equal it. Each backend
+compares the stamp it reports; the contract is that the value reported is the
+value compared.
+
+**Sort.** A search `orderBy` on a data field that declares one date or time
+type (and possibly null) orders chronologically at full precision, a
+`ZONED_DATE_TIME` by instant, with the entity id breaking a tie. A field that
+declares several string-kind types (two date types, or a date and `STRING`)
+has no single chronological order and orders by its stored text.
+`search-sort.md` states the ordering classes.
 
 ## 4. The operator set
 
-Twenty-six operators exist. They split into three groups, and the split decides
-what happens when a field has no declared type.
+Twenty-six operators exist, in three groups:
 
-| Group | Operators | Needs a declared type |
+| Group | Operators | Admitted |
 |---|---|---|
-| comparison and ordering | `EQUALS`, `NOT_EQUAL`, `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN`, `LESS_OR_EQUAL`, `BETWEEN`, `BETWEEN_INCLUSIVE` | yes |
-| presence | `IS_NULL`, `NOT_NULL` | no |
-| string and pattern | `CONTAINS`, `NOT_CONTAINS`, `STARTS_WITH`, `NOT_STARTS_WITH`, `ENDS_WITH`, `NOT_ENDS_WITH`, `LIKE`, `MATCHES_PATTERN`, and the case-insensitive family `IEQUALS`, `INOT_EQUAL`, `ICONTAINS`, `INOT_CONTAINS`, `ISTARTS_WITH`, `INOT_STARTS_WITH`, `IENDS_WITH`, `INOT_ENDS_WITH` | no |
+| comparison and ordering | `EQUALS`, `NOT_EQUAL`, `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN`, `LESS_OR_EQUAL`, `BETWEEN`, `BETWEEN_INCLUSIVE` | by the operand's type (section 1) |
+| presence | `IS_NULL`, `NOT_NULL` | on every field, with no operand |
+| string and pattern | `CONTAINS`, `NOT_CONTAINS`, `STARTS_WITH`, `NOT_STARTS_WITH`, `ENDS_WITH`, `NOT_ENDS_WITH`, `LIKE`, `MATCHES_PATTERN`, and the case-insensitive family `IEQUALS`, `INOT_EQUAL`, `ICONTAINS`, `INOT_CONTAINS`, `ISTARTS_WITH`, `INOT_STARTS_WITH`, `IENDS_WITH`, `INOT_ENDS_WITH` | a string operand, on a field that declares `STRING` |
 
-The eight in the first group need a type slot to compare in. Two different
-things are rejected before evaluation, with two different codes, and they
-must not be conflated: an operand that parses into none of a **known**
-field's declared types the operator applies to is `400
-CONDITION_TYPE_MISMATCH` (section 1); a field carrying **no declared type at
-all** has nothing for this check to apply to,
-so it is accepted here and instead fails at preparation with `400
-INVALID_CONDITION` (`errors.INVALID_CONDITION`), because the leaf cannot be
-evaluated against any type. The polarity rule below applies only once an
-operand has been accepted against a real declared type: a stored value whose
-own type produces no surviving sub-condition for that operand still gets a
-determinate answer — **a positive operator answers non-match, `NOT_EQUAL`
-answers match instead**. The other eighteen never read a declared type and
-keep evaluating.
+The string and pattern operators compare their
+fragment or pattern only with stored text (`STRING`). On a field that declares
+other types beside `STRING`, a stored value that is not text — a number, a
+boolean, a date — is never stringified: it gives a positive operator false and
+a negative operator true.
 
-The sixteen string and pattern operators stringify the **operand** only, and
-apply only to a field with a text type (section 1). On a field that has a text
-type among others, a stored value that is not textual gives a positive
-operator non-match; it is never stringified to be compared. The seven negative operators in this group
-(`NOT_CONTAINS`, `NOT_STARTS_WITH`, `NOT_ENDS_WITH`, `INOT_EQUAL`,
-`INOT_CONTAINS`, `INOT_STARTS_WITH`, `INOT_ENDS_WITH`) answer match instead,
-by the same polarity rule. The two presence tests compare nothing at all —
-they read whether the value is present and non-null, and are unaffected by
-either rule.
+### Inside the numeric types an operand keeps its value
 
-### An unsatisfiable comparison follows operator polarity
+Numbers have their own value rules, unchanged by typing: `7.5` on `INTEGER`
+is admitted, `EQUALS` matches nothing, and an ordering operator compares by
+value. So `$.n NOT_EQUAL 12.5` on an `INTEGER` field matches every entity
+holding a number at `n`, because no integer is 12.5. PostgreSQL agrees:
+`select 5::int <> 12.5` is `t`. This is an answer about the entity, not a
+refusal.
 
-When a condition has already been accepted — its operator applies to at
-least one of a known field's declared types and, for a comparison or range
-operator, its operand parses into one of the types the operator applies to —
-evaluation still runs per stored-value type family. A family whose declared
-type produced no surviving sub-condition for that operand gives a
-determinate answer about the entity for that family (*no value of this family
-can satisfy this comparison*), not a failure to evaluate. **The answer
-follows the operator's polarity**: false for a positive operator, true for a
-negative one. This never applies to a comparison or range operand that
-parses into none of the declared types the operator applies to — that is
-rejected before evaluation instead (section 1, `400
-CONDITION_TYPE_MISMATCH`). It also never applies to a field with no declared
-type at all: there is no declared-type check to run, so evaluation is
-attempted and fails at preparation with `400 INVALID_CONDITION` instead — a
-different code, because it is a different failure (nothing to check against,
-not a check that failed).
+### `NOT_EQUAL x` is not `NOT(EQUALS x)`
 
-This is decided **per stored-value type family**, not for the whole
-expansion. A field declared `[INTEGER, String]` is not exempt: the string
-branch may accept an operand the numeric branch drops, but a numeric-typed
-entity's own family still had nothing surviving, and its answer still follows
-polarity.
+They differ in two ways. When the path reaches no present value (absent,
+`null`, `[]`, an array of nulls, or no array under `[*]`), `NOT_EQUAL "x"` is
+false and `NOT(EQUALS "x")` is true. When a `[*]` path reaches one value equal
+to `"x"` and another that differs, `NOT_EQUAL "x"` is true and
+`NOT(EQUALS "x")` is false. On every other value they agree, also on a present
+value of another type (both true). `negation.md` is the full `NOT` contract.
 
-Measured, field declared `INTEGER`, entity `{"n":5}`:
-
-| Leaf | Answers |
-|---|---|
-| `$.n EQUALS 12.5` | false |
-| `$.n NOT_EQUAL 12.5` | **true** |
-
-`$.n NOT_EQUAL 12.5` matches every entity holding a number at `n`, because 5
-is not 12.5. PostgreSQL agrees: `select 5::int <> 12.5` is `t`.
-
-This is not a rejection: `$.n EQUALS 12.5` is a well-formed question whose
-answer is "no", the same way PostgreSQL answers `f` rather than erroring. Nor
-does it touch a coarse temporal operand — `EQUALS "2024"` on a `LocalDate`
-field still floors to `2024-01-01` and compares, because the operand *is*
-satisfiable by the field's declared type (section 3). Null and absent values
-are unaffected either way — section 2's gate runs first and applies uniformly
-to every binary operator, positive or negative.
-
-This is why a condition cannot be answered without the model schema. A mixed
-condition does not degrade uniformly — it answers a short result set that looks
-complete. `path-grammar.md` section 6 states the resulting rule.
+A condition on a data field is admitted and matched by the field's declared
+types, so it cannot be answered without the model schema. `path-grammar.md`
+section 6 states the resulting rule.
 
 An operator name outside this set is `400 INVALID_CONDITION`, on every surface
 that carries a condition, workflow import included. It is not mapped onto a near
@@ -203,32 +223,53 @@ reconciled. `cyoda help predicates` states it for the caller.
 `LIKE` is a glob dialect, not a regular expression. `like-glob-grammar.md` defines
 it.
 
-## 7. Pushdown narrows; it does not decide
+## 7. Pushdown never changes a result
 
 A backend may translate part of a condition into its own query language. That is
 an optimisation.
 
-- The evaluator is the sole authority for match and non-match. Results do not
-  differ across backends however tightly or loosely a backend narrows.
-- A backend that narrows re-checks the candidates it selected, and its answer is
-  final for that request — the engine does not re-check them again. So the
+- The evaluator's rules define match and non-match. Results do not differ
+  across backends however tightly or loosely a backend narrows.
+- A backend whose plan is not exact re-checks the candidates it selected, and
+  its answer is final for that request — the engine does not re-check them
+  again. So the
   re-check inside a backend and the evaluator the engine runs when nothing was
   pushed must be the same resolver. `path-grammar.md` section 10 states that
   requirement.
 - Each pushed leaf is **exact** — the backend predicate matches the evaluator
   exactly — or a **sound superset**, which may over-select and requires the
   re-check. The fast path, which skips the re-check and pushes paging and
-  grouping into the backend, runs only when every pushed leaf is exact. One
-  non-exact leaf drops the whole plan to a full re-check, with paging applied
+  grouping into the backend, runs only when every leaf is pushed and exact. One
+  leaf that is not drops the whole plan to a full re-check, with paging applied
   after it and, for grouped stats, the streaming tally.
 - A backend predicate must never under-select. A row a query drops is never
   re-examined, so over-selection is recoverable and under-selection is not.
 - `LIKE` and `NOT_EQUAL` are evaluated by the evaluator only; no backend
   predicate is pushed for them.
-- Numeric and temporal leaves push as sound supersets on both SQL backends.
-  Neither compares with the evaluator's precision: SQLite's comparison is decided
-  by storage class, and PostgreSQL binds the operand as a double. Neither is a
-  defect to close — the re-check is what makes the answer exact.
+- A backend renders the operand as the evaluator admitted it, with its type
+  on the field (section 1), and compares it only with stored values of that
+  type: a number under each declared numeric type, text as text, a date or
+  time as a value of its type at full precision (section 3), a UUID by value.
+  An operand beyond the range of a backend's own numeric type keeps the
+  evaluator's meaning. A text comparison rendered on the plain stored text of
+  a field that also declares a date or time type selects the stored dates too,
+  so it is at most a superset unless the query excludes them.
+- On PostgreSQL every pushed leaf is exact, except a string operator on a
+  field that also declares a date or time type, which is a superset. Numbers
+  compare as decimals under the admission rule of each declared type, for every
+  stored number and every operand; text compares in byte order; the metadata
+  instants `creationDate` and `lastUpdateTime` compare at the column's
+  microseconds, an operand between two microseconds restated so that nothing
+  is rounded. Not pushed: a comparison on a data field whose stored text must
+  be parsed (a date or a time), whose spellings differ, and a text operand
+  holding U+0000, which PostgreSQL text cannot hold.
+- On SQLite, text, boolean, string-operator and metadata leaves are exact,
+  except a string operator on a field that also declares a date or time type,
+  which is a superset. A
+  numeric leaf is a sound superset: SQLite's conversion of a long stored number
+  to a double can be one binary64 step away from the correctly rounded value,
+  so the pushed range carries a margin and the re-check decides. A comparison
+  on a data field that parses the stored text is not pushed.
 - The memory backend pushes nothing. It has no narrowing step, so it is sound
   with nothing to re-check.
 
@@ -268,11 +309,12 @@ above:
   distributes over a group's children. `NOT(EQUALS)` is not `NOT_EQUAL`; a
   negated `AND` is not an `OR` of negated children. The rewrite changes the
   answer, both over a list and over an absent field.
-- The polarity rule above governs the leaf `NOT` wraps, not `NOT` itself:
-  `NOT` inverts whatever two-valued answer the leaf already gives, including
-  an answer the polarity rule produced.
-- A leaf that cannot be evaluated at all — an undeclared path, a pattern that
-  will not compile — is refused before evaluation, on every surface. Nothing
+- The negative-operator rule (section 1) governs the leaf `NOT` wraps, not
+  `NOT` itself: `NOT` inverts whatever two-valued answer the leaf already
+  gives (section 4 shows where `NOT(EQUALS x)` and `NOT_EQUAL x` differ).
+- A leaf that cannot be evaluated at all — an undeclared path, an operand
+  with no type on its field, a pattern that will not compile — is refused
+  before evaluation, on every surface. Nothing
   reaches `NOT` in a state where refusing versus inverting is ambiguous; see
   `unevaluable-criterion-fails-save.md` for the workflow-criterion door.
 
@@ -294,12 +336,36 @@ above:
   `e2e/parity/search_type_directed.go`
   (`SearchTextOperatorOnNonTextField400`,
   `SearchOrderingOperatorOnUnorderedField400`).
-- The temporal meta fields, section 3 — a string or pattern operator on
-  `creationDate` or `lastUpdateTime` rejected before either evaluator sees it:
-  `internal/domain/search/condition_type_validate_test.go` and
-  `internal/domain/workflow/criterion_temporal_test.go`.
-- The workflow-criterion door, which enforces the same operator table at import
-  rather than at evaluation: `internal/domain/workflow/criterion_operator_test.go`.
+- Operand admission, section 1, every operator against every declared type
+  and operand kind: `cyoda-go-spi`'s `eval_leaf_admission_test.go`
+  (`TestExpandLeaf_AdmissionTable`); one refused leaf per kind on direct and
+  async search, conditional delete and the grouped-statistics condition, and
+  the built-in fields: `internal/e2e/search_operand_type_test.go`; over gRPC,
+  direct and snapshot search with exact number operands:
+  `internal/grpc/search_test.go`.
+- An empty built-in value is absent, section 1: a criterion on a create sees
+  no `transitionForLatestSave` (`IS_NULL` matches, `NOT_EQUAL "X"` does not),
+  on single and collection create, `internal/e2e/criterion_empty_builtin_test.go`;
+  over gRPC, `internal/grpc/criterion_empty_builtin_test.go`; on every
+  backend, `e2e/parity/transition_start_value.go`
+  (`CriterionSeesStartVersionTransition/create_sees_absent`). The operand type
+  of a `lifecycle` clause at workflow import, `400 VALIDATION_FAILED`:
+  `internal/e2e/criterion_empty_builtin_test.go`
+  (`TestCriterionLifecycleOperandType_RefusedAtImport`).
+- Matching over mixed fields and negative operators over values of another
+  type, sections 1 and 3, on every backend: `e2e/parity/search_boundary.go`
+  (`RunSearchMixedTextAndDates`, `RunSearchDateOperandOnMixedField`,
+  `RunSearchSubMillisecondDates`).
+- The built-in date fields, section 3 — strict operands and full precision:
+  `internal/domain/search/condition_type_validate_test.go`,
+  `internal/domain/workflow/criterion_temporal_test.go` and
+  `internal/e2e/search_temporal_test.go`.
+- The workflow-criterion door: the operator table and the operand type of a
+  `lifecycle` clause at import, `internal/domain/workflow/criterion_operator_test.go`
+  and `criterion_temporal_test.go`; a data-field operand with no type at
+  evaluation, `400 WORKFLOW_FAILED` on create, update, manual transition,
+  cascade and the transitions query, `internal/e2e/criterion_operand_type_test.go`,
+  and over gRPC `internal/grpc/criterion_operand_type_test.go`.
 - End to end, on a running backend and over both entry points:
   `internal/e2e/search_unknown_operator_test.go`,
   `internal/e2e/workflow_criterion_operator_test.go`,
@@ -307,10 +373,9 @@ above:
   `internal/e2e/grouped_stats_temporal_test.go`,
   `internal/grpc/search_unknown_operator_test.go` and
   `internal/grpc/search_temporal_test.go`.
-- The unsatisfiable-comparison polarity rule, per operator and per stored-value
-  type family, including the polymorphic `[INTEGER, String]` case: `cyoda-go-spi`'s
+- The negative-operator rule, per operator and per stored-value type family,
+  including the polymorphic `[INTEGER, String]` case: `cyoda-go-spi`'s
   `eval_leaf_test.go` (`TestEvalLeaf_UnsatisfiableComparisonFollowsPolarity`,
-  `TestEvalLeaf_UnsatisfiableComparisonReachabilityMatrix`), mirrored in
-  `internal/match/operators_test.go`, and cross-backend in
+  `TestEvalLeaf_UnsatisfiableComparisonReachabilityMatrix`), and cross-backend in
   `e2e/parity/negation.go`.
 - `NOT` itself: see the Test surface section of `docs/cloud-parity/negation.md`.

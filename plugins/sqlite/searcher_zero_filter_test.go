@@ -11,16 +11,9 @@ import (
 	sqlite "github.com/cyoda/cyoda-go/plugins/sqlite"
 )
 
-// A zero-value Filter means "match all". planQuery treats the empty Op as
-// non-pushable and would install the zero filter as its own residual, so Search
-// guards the call behind planFor. Both spellings of "match everything" — the
-// zero Filter{} and the explicit empty AND that ConditionToFilter emits for a
-// nil condition — must return every row.
-//
-// The guard's own consequence (a needless residual costs LIMIT pushdown and
-// disables native GROUP BY) is asserted directly on planFor in
-// TestPlanFor_MatchAllLeavesNoResidual; these two cover the production entry
-// point end to end.
+// Both spellings of "match everything", the zero Filter{} and the empty AND that
+// ConditionToFilter emits for a nil condition, return every row. That neither
+// leaves a residual is TestPlanFor_Groups's.
 func TestSearch_ZeroValueFilterReturnsAllRows(t *testing.T) {
 	assertMatchAllReturnsEveryRow(t, "zero_filter_test.db", "z", spi.Filter{})
 }

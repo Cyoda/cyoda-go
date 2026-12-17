@@ -52,7 +52,8 @@ interactive read off the back of a long streaming scan.
 
 ### PostgreSQL backend (`CYODA_POSTGRES_*`)
 
-Used when `CYODA_STORAGE_BACKEND=postgres`.
+Used when `CYODA_STORAGE_BACKEND=postgres`. Requires PostgreSQL 18; 17 is the oldest
+version that works.
 
 - `CYODA_POSTGRES_URL` — PostgreSQL connection string, e.g. `postgres://user:pass@host/db`
   (required when using postgres backend)
@@ -85,11 +86,14 @@ The other three each bound one path:
 - `CYODA_POSTGRES_MIGRATE_LOCK_TIMEOUT` — maximum lock wait on the migration connection. That connection disables the two ceilings above, so a long index build is not cancelled mid-flight; what stays bounded is waiting (default: `5m`)
 - `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` — statement ceiling applied per async search scan, which legitimately runs far longer than an interactive statement (default: `30m`; `0` disables it, leaving the scan unbounded)
 
-A job that hits the async search ceiling fails with `search exceeded the backend's
-async search ceiling — narrow the query, or have the operator raise or disable the
-ceiling (see the config.database help topic)`. That ceiling is deliberate operator
-configuration and the only bound the server puts on search work: no backend meters
-rows or imposes a scan budget of its own. Bounding search **time** is the caller's —
+A job that hits the async search ceiling fails with `search exceeded the async
+search ceiling — narrow the query, or have the operator raise or disable the
+ceiling`. That ceiling is deliberate operator
+configuration. PostgreSQL, SQLite and memory put no other bound on search work:
+they meter no rows and impose no scan budget of their own. A backend that runs
+async searches itself, as a commercial backend can, may limit how many entities one
+job matches; a job past that limit fails with the `failureReason`
+`SEARCH_RESULT_LIMIT` (see the search help topic). Bounding search **time** is the caller's —
 `timeoutMillis` on direct search, job cancellation on async.
 
 `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT` reclaims a transaction nothing is driving any more.

@@ -51,7 +51,7 @@ import (
 // it, per that knob's documented convention.
 //
 // Failure is closed and named: classifyAcquireErr mints acquireTimeoutError,
-// which carries the StorageUnavailable marker the domain turns into a retryable
+// which reports spi.ErrStorageUnavailable, which the domain turns into a retryable
 // 503 — pool exhaustion is transient contention, and the next attempt may well
 // find a free connection. It is NOT spi.ErrConflict: nothing here lost a
 // first-committer race, and a 409 would tell the caller to rebuild its write on

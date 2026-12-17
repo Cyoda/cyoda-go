@@ -309,12 +309,11 @@ func TestGroupedStats_NonJSONPathCondition_Returns400(t *testing.T) {
 // --- Schema membership, not just grammar ---
 //
 // The tests above cover paths outside the path GRAMMAR. A grammatically
-// perfect path naming a field the model does not declare was a different
-// matter: grouped stats performed no schema-membership check at all, on any of
-// its three path surfaces, where /search/direct and conditional DELETE both
-// answer 400 INVALID_FIELD_PATH. The answer it gave looked real — an
-// undeclared condition leaf annihilates to a non-match, an undeclared groupBy
-// buckets every entity together, and an undeclared SUM reports 0 as the total.
+// perfect path naming a field the model does not declare is refused with 400
+// INVALID_FIELD_PATH on all three path surfaces of grouped stats, as on
+// /search/direct and conditional DELETE. Without the check an undeclared
+// groupBy would bucket every entity together and an undeclared SUM would
+// report 0 as the total.
 
 // TestGroupedStats_UnknownGroupByField_Returns400 groups by a well-formed path
 // the model does not declare.

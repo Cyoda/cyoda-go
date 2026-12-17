@@ -87,7 +87,7 @@ func validateFilterPaths(f spi.Filter) error {
 // "no field" shape the AND/OR tree operators carry, and validateFilterPaths
 // skips it before ever reaching validateJSONPath — a GroupExpr.Path or
 // AggregateExpr.Field always names a real field to group or aggregate by;
-// there is no operator-node reading for it. validateJSONPath alone now
+// there is no operator-node reading for it. validateJSONPath alone
 // admits "" (it delegates to the one grammar, which is right for a filter
 // leaf), so this function rejects the empty case itself before delegating,
 // rather than silently letting a meaningless "group by nothing" request

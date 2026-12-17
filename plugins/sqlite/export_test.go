@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -50,39 +51,35 @@ const GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 // fencing tests can land exactly on a chunk boundary.
 const SearchResultsChunkSizeForTest = searchResultsChunkSize
 
-// SearchCandidateIDsForTest returns the entity IDs the SQL WHERE fragment
-// planQuery(filter) produces BEFORE any Go-side postFilter re-check — i.e.
-// the raw pushdown candidate set exactly as searchCommitted would scan it,
-// minus the residual application step. Used by the pushdown-soundness
-// property test (soundness_property_test.go) to assert the SQL pre-filter
-// is a SUPERSET of the kernel's true matches (never under-selects) —
-// independent of, and in addition to, the "backend result == kernel result"
-// equality proxy that store.Search() (which DOES apply the residual)
-// provides.
-func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID spi.TenantID, modelName, modelVersion string, filter spi.Filter) ([]string, error) {
+// SearchCandidateIDsForTest returns the ids the statement of a committed
+// Search selects for filter, at pit when it is not nil, before the Go re-check,
+// and whether the plan is exact (nothing is re-checked). It runs the statement
+// searchCommitted runs, with a limit no test reaches.
+func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID spi.TenantID, model spi.ModelRef, filter spi.Filter, pit *time.Time) (ids []string, exact bool, err error) {
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: tenantID, tm: f.tm, cfg: f.cfg}
 	plan, err := planFor(filter)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	baseQuery, baseArgs, err := s.currentRowsQuery(spi.SearchOptions{ModelName: modelName, ModelVersion: modelVersion}, plan, nil, -1)
+	query, args, err := s.committedSearchQuery(plan, spi.SearchOptions{
+		ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: pit, Limit: 1_000_000,
+	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows, err := s.db.QueryContext(ctx, baseQuery, baseArgs...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var ids []string
 	for rows.Next() {
 		e, err := scanEntity(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		ids = append(ids, e.Meta.ID)
 	}
-	return ids, rows.Err()
+	return ids, plan.residual == nil, rows.Err()
 }
 
 // CommittedLogLenForTest reports the length of the factory's committed log.

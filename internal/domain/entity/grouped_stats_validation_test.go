@@ -2,10 +2,14 @@ package entity_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/entity"
+	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
 func TestValidateGroupedStatsRequest(t *testing.T) {
@@ -323,5 +327,77 @@ func TestValidateGroupedStatsRequest_SynthesizedAliasStripsJSONPathPrefix(t *tes
 		if out.Aggregations[i].Field != w {
 			t.Errorf("aggregations[%d].Field = %q, want %q", i, out.Aggregations[i].Field, w)
 		}
+	}
+}
+
+// TestValidateGroupedStatsPaths is the path table of grouped statistics: a
+// groupBy path must hold a value other than null, and an aggregation field
+// must declare a numeric type. Paths the model does not declare are refused
+// before this check, as INVALID_FIELD_PATH.
+func TestValidateGroupedStatsPaths(t *testing.T) {
+	fields := map[string]schema.FieldDescriptor{
+		"$.obj.k":   {Path: "$.obj.k", Types: []spi.DataType{spi.String}},
+		"$.arr[*]":  {Path: "$.arr[*]", Types: []spi.DataType{spi.Integer}, IsArray: true},
+		"$.nul":     {Path: "$.nul", Types: []spi.DataType{spi.Null}},
+		"$.mixed":   {Path: "$.mixed", Types: []spi.DataType{spi.String}},
+		"$.mixed.k": {Path: "$.mixed.k", Types: []spi.DataType{spi.String}},
+		"$.s":       {Path: "$.s", Types: []spi.DataType{spi.String}},
+		"$.d":       {Path: "$.d", Types: []spi.DataType{spi.LocalDate}},
+		"$.b":       {Path: "$.b", Types: []spi.DataType{spi.Boolean}},
+		"$.n":       {Path: "$.n", Types: []spi.DataType{spi.Integer, spi.Null}},
+		"$.ns":      {Path: "$.ns", Types: []spi.DataType{spi.Double, spi.String}},
+	}
+	groupBy := func(p string) *entity.ValidatedGroupedStatsRequest {
+		return &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: p}}}
+	}
+	agg := func(op entity.AggregateOp, p string) *entity.ValidatedGroupedStatsRequest {
+		return &entity.ValidatedGroupedStatsRequest{
+			GroupBy:      []entity.GroupExprValidated{{IsState: true}},
+			Aggregations: []entity.AggregationExprValidated{{Op: op, Field: p, Alias: "a"}},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		req      *entity.ValidatedGroupedStatsRequest
+		wantCode string // "" means accepted
+	}{
+		{"groupBy an object", groupBy("$.obj"), common.ErrCodeInvalidGroupByPath},
+		{"groupBy an array", groupBy("$.arr"), common.ErrCodeInvalidGroupByPath},
+		{"groupBy NULL only", groupBy("$.nul"), common.ErrCodeInvalidGroupByPath},
+		{"groupBy an object or a scalar", groupBy("$.mixed"), ""},
+		{"groupBy a STRING", groupBy("$.s"), ""},
+		{"groupBy a date", groupBy("$.d"), ""},
+		{"groupBy a BOOLEAN", groupBy("$.b"), ""},
+		{"groupBy a number or null", groupBy("$.n"), ""},
+		{"groupBy state", &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{IsState: true}}}, ""},
+		{"sum of a STRING", agg(entity.AggSum, "$.s"), common.ErrCodeInvalidAggregationField},
+		{"avg of an object", agg(entity.AggAvg, "$.obj"), common.ErrCodeInvalidAggregationField},
+		{"max of an array", agg(entity.AggMax, "$.arr"), common.ErrCodeInvalidAggregationField},
+		{"min of NULL only", agg(entity.AggMin, "$.nul"), common.ErrCodeInvalidAggregationField},
+		{"stdev of a date", agg(entity.AggStdev, "$.d"), common.ErrCodeInvalidAggregationField},
+		{"sum of a BOOLEAN", agg(entity.AggSum, "$.b"), common.ErrCodeInvalidAggregationField},
+		{"sum of a number or null", agg(entity.AggSum, "$.n"), ""},
+		{"sum of a number or text", agg(entity.AggSum, "$.ns"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := entity.ValidateGroupedStatsPaths(tc.req, fields)
+			if tc.wantCode == "" {
+				if err != nil {
+					t.Fatalf("got %v, want accepted", err)
+				}
+				return
+			}
+			var ve *entity.GroupedStatsValidationError
+			if !errors.As(err, &ve) || ve.Code != tc.wantCode {
+				t.Fatalf("got %v, want %s", err, tc.wantCode)
+			}
+			path := tc.req.GroupBy[0].Path
+			if len(tc.req.Aggregations) > 0 {
+				path = tc.req.Aggregations[0].Field
+			}
+			if !strings.Contains(ve.Message, path) {
+				t.Errorf("message %q does not name the path", ve.Message)
+			}
+		})
 	}
 }

@@ -526,11 +526,11 @@ func TestService_FailEventCarriesTheArmingPrincipalAndSystemExecutor(t *testing.
 	}
 }
 
-// storageDown is a plugin's transient-unavailability marker.
+// storageDown is a plugin's storage outage: it reports spi.ErrStorageUnavailable.
 type storageDown struct{}
 
-func (storageDown) Error() string            { return "dial tcp db.internal:5432: connect: connection refused" }
-func (storageDown) StorageUnavailable() bool { return true }
+func (storageDown) Error() string        { return "dial tcp db.internal:5432: connect: connection refused" }
+func (storageDown) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func TestService_StorageUnavailableWarnLogsItsCause(t *testing.T) {
 	logs := captureLogs(t)

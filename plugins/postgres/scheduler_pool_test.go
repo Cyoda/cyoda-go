@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	spi "github.com/cyoda/cyoda-go-spi"
 	"testing"
 	"time"
 
@@ -111,8 +112,7 @@ func TestSchedulerPools_AcquireIsBounded(t *testing.T) {
 	start := time.Now()
 	_, err = f.schedulerQuerier("acquire probe").Exec(ctx, `SELECT 1`)
 	elapsed := time.Since(start)
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(err, &su) || !su.StorageUnavailable() {
+	if !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("err = %v, want the storage-unavailable acquire-timeout marker", err)
 	}
 	if elapsed < 4*time.Second || elapsed > 9*time.Second {

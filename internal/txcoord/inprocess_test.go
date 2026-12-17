@@ -498,8 +498,8 @@ func mustNothingHeld(t *testing.T, e *env) {
 
 type storageDown struct{}
 
-func (storageDown) Error() string            { return "storage is down" }
-func (storageDown) StorageUnavailable() bool { return true }
+func (storageDown) Error() string        { return "storage is down" }
+func (storageDown) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func TestOpenChild_SavepointOnDeadSessionBreaks(t *testing.T) {
 	e := newEnv(t)

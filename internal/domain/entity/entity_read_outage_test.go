@@ -37,8 +37,8 @@ const readOutageDSN = "postgres://u:p@db/cyoda"
 
 type readOutageErr struct{}
 
-func (readOutageErr) Error() string            { return "acquire timed out: " + readOutageDSN }
-func (readOutageErr) StorageUnavailable() bool { return true }
+func (readOutageErr) Error() string        { return "acquire timed out: " + readOutageDSN }
+func (readOutageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // storageOutage is the shape a plugin returns when the store could not serve the
 // read at all; wrapped, because every real one is by the time a classifier sees it.

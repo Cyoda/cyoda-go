@@ -193,8 +193,7 @@ func TestKVKeyStore_StaleFailsClosed(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(auth.ErrStoreStale, &su) || !su.StorageUnavailable() {
+	if !errors.Is(auth.ErrStoreStale, spi.ErrStorageUnavailable) {
 		t.Fatal("ErrStoreStale must carry the storage-unavailable marker")
 	}
 	// While stale nothing verifies — a kid the last copy holds and a kid it

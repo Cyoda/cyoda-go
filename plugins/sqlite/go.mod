@@ -1,14 +1,15 @@
 module github.com/cyoda/cyoda-go/plugins/sqlite
 
-go 1.27.4
+go 1.27.5
 
 require (
-	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261208201830-a34a66a1b65d
+	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261217165258-9b4e19d36337
 	github.com/gofrs/flock v0.13.2
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/google/uuid v1.6.0
 	github.com/ncruces/go-sqlite3 v0.37.0
 	github.com/stretchr/testify v1.12.1
+	github.com/tidwall/gjson v1.20.5
 )
 
 require (
@@ -18,7 +19,6 @@ require (
 	github.com/ncruces/go-sqlite3-wasm/v6 v6.5.35401 // indirect
 	github.com/ncruces/julianday v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20200410134404-eec4a21b6bb0 // indirect
-	github.com/tidwall/gjson v1.20.5 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect

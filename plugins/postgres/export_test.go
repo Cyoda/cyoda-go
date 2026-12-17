@@ -198,39 +198,33 @@ const GetResultIDsQueryForTest = getResultIDsQuery
 // silently drift from it.
 var PITBaseQueryForTest = pitBaseQueryTemplate
 
-// SearchCandidateIDsForTest returns the entity IDs the SQL WHERE fragment
-// planQuery(filter) produces BEFORE any Go-side postFilter re-check — i.e.
-// the raw pushdown candidate set exactly as searchCommitted would scan it,
-// minus the residual application step. Used by the pushdown-soundness
-// property test (soundness_property_test.go) to assert the SQL pre-filter
-// is a SUPERSET of the kernel's true matches (never under-selects) —
-// independent of, and in addition to, the "backend result == kernel result"
-// equality proxy that store.Search() (which DOES apply the residual)
-// provides.
-func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID spi.TenantID, entityName, modelVersion string, filter spi.Filter) ([]string, error) {
-	s := &entityStore{q: pool, pool: pool, tenantID: tenantID, keys: newTenantKeys()}
+// SearchCandidateIDsForTest returns the ids the pushed WHERE of filter selects,
+// as of *at when at is set, before any re-check in Go, and whether the plan is
+// exact. The plan and the statement are the ones Search runs, without its
+// LIMIT.
+func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
 	plan, err := planFor(filter)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	baseQuery, baseArgs, err := s.entityScanQuery(entityName, modelVersion, nil, plan, nil)
+	s := &entityStore{tenantID: tenant}
+	query, args, err := s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows, err := s.q.Query(ctx, baseQuery, baseArgs...)
+	rows, err := f.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var ids []string
 	for rows.Next() {
 		e, err := scanEntity(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		ids = append(ids, e.Meta.ID)
 	}
-	return ids, rows.Err()
+	return ids, plan.residual == nil, rows.Err()
 }
 
 // NewStoreFactoryWithAcquireTimeoutForTest builds a factory whose stores carry a
@@ -422,3 +416,6 @@ func testInstant(pit bool) *time.Time {
 	t := time.Unix(0, 0)
 	return &t
 }
+
+// AdmissionSQLForTest exposes admissionSQL to the external postgres_test package.
+var AdmissionSQLForTest = admissionSQL

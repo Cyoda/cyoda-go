@@ -189,6 +189,14 @@ func New(cfg Config) *App {
 		factoryOpts = append(factoryOpts, spi.WithClusterBroadcaster(gossipReg))
 	}
 
+	// The engine's async search runner: a store that runs its own async jobs
+	// (spi.SelfExecutingSearchStore) prepares and words each one through it.
+	// It reads models through the caching store factory, which wraps the
+	// factory built below, so it is given to the plugin now and bound once
+	// that factory exists, before Start.
+	asyncRunner := search.NewAsyncSearchRunner()
+	factoryOpts = append(factoryOpts, spi.WithAsyncSearchRunner(asyncRunner))
+
 	// clk is the platform clock: one source of business time shared by the
 	// search service, the engine, the scheduler, the domain handlers and the
 	// owner's callout loop, so all agree on "now". It is the real clock unless
@@ -253,6 +261,7 @@ func New(cfg Config) *App {
 		cfg.ModelCacheLease,
 	)
 	a.storeFactory = cachingStoreFactory
+	asyncRunner.Bind(cachingStoreFactory, a.healthLatch)
 
 	// Startable plugins (cassandra, etc.) must complete Start BEFORE the
 	// factory can serve TransactionManager: the initial takeover / shard-
@@ -728,14 +737,12 @@ func New(cfg Config) *App {
 		if err != nil {
 			return nil, ref, nil, nil, false, err
 		}
-		// Load the model's declared field types so grouped-stats comparison is
-		// type-directed (temporal data fields compare temporally), consistent
-		// with the search path. A genuine store/schema-load error fails closed
-		// (correctness-over-availability): the schema is a required input for
-		// correct typing, so surface it to the 500-with-ticket path rather than
-		// silently under-match with untyped leaves. The no-schema-registered
-		// case is (nil, nil) — fields stays nil and data leaves degrade to
-		// non-type-directed comparison.
+		// Load the model's declared field types: they type the condition and
+		// the group keys, as on the search path. A genuine store/schema-load
+		// error fails closed (correctness-over-availability): the schema is a
+		// required input for correct typing, so it goes to the
+		// 500-with-ticket path. A model with no schema is (nil, nil): it
+		// declares no field, so every data path the request names is refused.
 		fields, err := search.LoadFieldsMap(ctx, modelStore, ref)
 		if err != nil {
 			return nil, ref, nil, nil, false, err

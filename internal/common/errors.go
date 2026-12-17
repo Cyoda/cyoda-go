@@ -196,14 +196,9 @@ func ModelAdminInJoinedTransaction() *AppError {
 			"the request carries a transaction token; make it without the token, as an independent request")
 }
 
-// StorageUnavailable returns a retryable 503 AppError when err carries the
-// storage layer's transient-unavailability marker, and nil when it does not.
-//
-// Matched with errors.As on an interface rather than a concrete type: the error
-// is already wrapped several times over by the time a classifier sees it, and
-// the marker is a plugin-side type this module must not import. A storage plugin
-// opts in by returning an error whose chain satisfies the interface — no SPI
-// change, so no coordinated cross-repo release.
+// StorageUnavailable returns a retryable 503 AppError when err reports a
+// transient storage outage (spi.ErrStorageUnavailable, matched with
+// errors.Is), and nil when it does not.
 //
 // The cause rides along via WithCause so the log can say WHY storage was
 // unavailable. It stays out of the client-facing message deliberately: unlike a
@@ -211,8 +206,7 @@ func ModelAdminInJoinedTransaction() *AppError {
 // host, user and database (pgx redacts the password), which is operator
 // information, not caller information.
 func StorageUnavailable(err error) *AppError {
-	var su interface{ StorageUnavailable() bool }
-	if err != nil && errors.As(err, &su) && su.StorageUnavailable() {
+	if err != nil && errors.Is(err, spi.ErrStorageUnavailable) {
 		return Operational(
 			http.StatusServiceUnavailable,
 			ErrCodeStorageUnavailable,

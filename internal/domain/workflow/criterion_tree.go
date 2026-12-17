@@ -10,12 +10,11 @@ import (
 
 	"github.com/cyoda/cyoda-go/internal/contract"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
-	"github.com/cyoda/cyoda-go/internal/match"
 )
 
 // A criterion that holds a function condition is evaluated as a tree of three
 // kinds of node: a local unit (a function-free subtree, or a pre-check), which
-// the in-memory matcher evaluates; an engine group (a group that holds a
+// the SPI's filter kernel evaluates; an engine group (a group that holds a
 // function condition), whose members the engine evaluates in declaration order
 // and stops as soon as the group's value is known; and a function condition,
 // which makes a callout unless its pre-check does not match. A criterion with
@@ -35,7 +34,7 @@ type critNode interface {
 type critLocal struct {
 	ptr      string // JSON Pointer of the condition in the criterion
 	cond     predicate.Condition
-	prepared match.Prepared // set by Engine.prepareLocalUnits
+	prepared *spi.PreparedFilter // set by Engine.prepareLocalUnits; nil until then, and match refuses nil
 }
 
 // critGroup is a group that holds at least one function condition.

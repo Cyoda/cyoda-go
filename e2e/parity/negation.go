@@ -8,7 +8,7 @@ import (
 )
 
 // negation.go covers the NOT-node plan's Task 13 cross-backend guard: every
-// search-condition surface (sync search, conditional delete) answers a
+// search-condition surface (direct and async search, conditional delete) answers a
 // GroupCondition{Operator:"NOT"} identically on memory/sqlite/postgres (and
 // any commercial backend the same registry is run against). Single-backend
 // HTTP coverage (arity errors, error codes, job-not-issued guarantees) lives
@@ -47,21 +47,13 @@ func RunSearchNotOverSimpleCondition(t *testing.T, fixture BackendFixture) {
 	}
 
 	cond := notCond(`{"type":"simple","jsonPath":"$.status","operatorType":"EQUALS","value":"inactive"}`)
-	results, err := c.SyncSearch(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(status==inactive): %v", err)
-	}
-	assertResultIDSet(t, "NOT(status==inactive)", results, []string{aliceID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond, "NOT(status==inactive)", []string{aliceID.String()})
 
 	// The complementary NOT must select the other entity, proving this isn't
 	// a group operator silently folded to AND (which would answer the SAME
 	// single row for both directions on this 2-entity fixture).
 	cond2 := notCond(`{"type":"simple","jsonPath":"$.status","operatorType":"EQUALS","value":"active"}`)
-	results2, err := c.SyncSearch(t, modelName, modelVersion, cond2)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(status==active): %v", err)
-	}
-	assertResultIDSet(t, "NOT(status==active)", results2, []string{bobID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond2, "NOT(status==active)", []string{bobID.String()})
 }
 
 // RunSearchNotOverAndGroup pins NOT wrapping an AND group: De Morgan's answer
@@ -98,11 +90,7 @@ func RunSearchNotOverAndGroup(t *testing.T, fixture BackendFixture) {
 			{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_THAN","value":75}
 		]
 	}`)
-	results, err := c.SyncSearch(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(AND(...)): %v", err)
-	}
-	assertResultIDSet(t, "NOT(status==active AND amount>75)", results, []string{bobID.String(), carolID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond, "NOT(status==active AND amount>75)", []string{bobID.String(), carolID.String()})
 }
 
 // RunSearchNotOverOrGroup pins NOT wrapping an OR group: De Morgan's answer
@@ -137,16 +125,11 @@ func RunSearchNotOverOrGroup(t *testing.T, fixture BackendFixture) {
 			{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_THAN","value":150}
 		]
 	}`)
-	results, err := c.SyncSearch(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(OR(...)): %v", err)
-	}
-	assertResultIDSet(t, "NOT(status==active OR amount>150)", results, []string{carolID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond, "NOT(status==active OR amount>150)", []string{carolID.String()})
 }
 
 // RunSearchNotUniversalQuantifierOverWildcard pins the divergence
-// docs/cloud-parity and internal/match.TestPrepare_NotOverWildcardIsUniversal
-// call out explicitly, now at the HTTP layer across every backend: NOT over a
+// docs/cloud-parity/negation.md calls out explicitly: NOT over a
 // wildcard leaf negates "SOME element matches" into "NO element matches" (a
 // universal quantifier), which also gives vacuous truth for free — an empty
 // array, an explicit null, and an absent field all resolve no elements, so
@@ -192,11 +175,7 @@ func RunSearchNotUniversalQuantifierOverWildcard(t *testing.T, fixture BackendFi
 	}
 
 	cond := notCond(`{"type":"simple","jsonPath":"$.tags[*]","operatorType":"EQUALS","value":"red"}`)
-	results, err := c.SyncSearch(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT($.tags[*] EQUALS red): %v", err)
-	}
-	assertResultIDSet(t, "NOT($.tags[*] EQUALS \"red\")", results,
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond, "NOT($.tags[*] EQUALS \"red\")",
 		[]string{noRedID.String(), emptyID.String(), nullID.String(), absentID.String()})
 }
 
@@ -223,27 +202,17 @@ func RunSearchNotVsNegativeTwinDiffer(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity mixed: %v", err)
 	}
 
-	notResults, err := c.SyncSearch(t, modelName, modelVersion,
-		notCond(`{"type":"simple","jsonPath":"$.tags[*]","operatorType":"EQUALS","value":"red"}`))
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(EQUALS red): %v", err)
-	}
-	if len(notResults) != 0 {
-		t.Errorf("NOT($.tags[*] EQUALS \"red\") over [red,blue]: want 0 results (an element IS red), got %d: %v", len(notResults), notResults)
-	}
+	assertSearchBothDoors(t, c, modelName, modelVersion,
+		notCond(`{"type":"simple","jsonPath":"$.tags[*]","operatorType":"EQUALS","value":"red"}`),
+		"NOT($.tags[*] EQUALS \"red\") over [red,blue]: none (an element IS red)", nil)
 
-	neResults, err := c.SyncSearch(t, modelName, modelVersion,
-		`{"type":"simple","jsonPath":"$.tags[*]","operatorType":"NOT_EQUAL","value":"red"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_EQUAL red: %v", err)
-	}
-	assertResultIDSet(t, "$.tags[*] NOT_EQUAL \"red\" over [red,blue] (\"blue\" differs)", neResults, []string{mixedID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.tags[*]","operatorType":"NOT_EQUAL","value":"red"}`, "$.tags[*] NOT_EQUAL \"red\" over [red,blue] (\"blue\" differs)", []string{mixedID.String()})
 }
 
 // RunSearchNotOverAbsentField pins NOT over a SCALAR (non-wildcard) leaf
 // addressing a field the entity omits entirely: a bare path's leaf resolves
 // no value there, so the leaf is false (existentially) and NOT is true —
-// textual inversion, same disposition as internal/match's TestPrepare_Not.
+// textual inversion.
 // Distinct from RunSearchNotUniversalQuantifierOverWildcard's vacuity trio,
 // which is about a WILDCARD path over an empty/null/absent container; this
 // is the plain absent-scalar-field case.
@@ -273,11 +242,7 @@ func RunSearchNotOverAbsentField(t *testing.T, fixture BackendFixture) {
 	}
 
 	cond := notCond(`{"type":"simple","jsonPath":"$.tag","operatorType":"EQUALS","value":"vip"}`)
-	results, err := c.SyncSearch(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT(tag==vip): %v", err)
-	}
-	assertResultIDSet(t, "NOT($.tag EQUALS \"vip\") — absent field inverts to true", results, []string{absentID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, cond, "NOT($.tag EQUALS \"vip\") — absent field inverts to true", []string{absentID.String()})
 }
 
 // RunSearchNotIsNullDiffersFromNotNullOnWildcard pins that NOT(IS_NULL) is
@@ -332,20 +297,11 @@ func RunSearchNotIsNullDiffersFromNotNullOnWildcard(t *testing.T, fixture Backen
 		t.Fatalf("CreateEntity absent: %v", err)
 	}
 
-	notIsNullResults, err := c.SyncSearch(t, modelName, modelVersion,
-		notCond(`{"type":"simple","jsonPath":"$.a[*]","operatorType":"IS_NULL","value":null}`))
-	if err != nil {
-		t.Fatalf("SyncSearch NOT($.a[*] IS_NULL): %v", err)
-	}
-	assertResultIDSet(t, "NOT($.a[*] IS_NULL)", notIsNullResults,
-		[]string{noNullID.String(), emptyID.String(), absentID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion,
+		notCond(`{"type":"simple","jsonPath":"$.a[*]","operatorType":"IS_NULL","value":null}`),
+		"NOT($.a[*] IS_NULL)", []string{noNullID.String(), emptyID.String(), absentID.String()})
 
-	notNullResults, err := c.SyncSearch(t, modelName, modelVersion,
-		`{"type":"simple","jsonPath":"$.a[*]","operatorType":"NOT_NULL","value":null}`)
-	if err != nil {
-		t.Fatalf("SyncSearch $.a[*] NOT_NULL: %v", err)
-	}
-	assertResultIDSet(t, "$.a[*] NOT_NULL", notNullResults, []string{mixedID.String(), noNullID.String()})
+	assertSearchBothDoors(t, c, modelName, modelVersion, `{"type":"simple","jsonPath":"$.a[*]","operatorType":"NOT_NULL","value":null}`, "$.a[*] NOT_NULL", []string{mixedID.String(), noNullID.String()})
 }
 
 // RunDeleteConditionalNotOverCondition pins NOT on the delete-by-condition
@@ -414,35 +370,18 @@ func RunSearchBadPathInsideNot(t *testing.T, fixture BackendFixture) {
 	}
 
 	cond := notCond(`{"type":"simple","jsonPath":"amount","operatorType":"EQUALS","value":100}`)
-	status, body, err := c.SyncSearchRaw(t, modelName, modelVersion, cond)
-	if err != nil {
-		t.Fatalf("SyncSearchRaw NOT(bare path): %v", err)
-	}
-	if status != http.StatusBadRequest {
-		t.Fatalf("NOT wrapping a bare (leader-less) path: expected 400, got %d; body=%s", status, body)
-	}
-	if !containsErrorCode(body, "INVALID_FIELD_PATH") {
-		t.Errorf("NOT wrapping a bare path: expected errorCode INVALID_FIELD_PATH, body=%s", body)
-	}
+	assertRefusedBothDoors(t, c, modelName, modelVersion, cond, "INVALID_FIELD_PATH")
 }
 
-// RunSearchUnsatisfiableComparisonPolarity pins the Task 1 fix (cyoda-go-spi
-// eval_leaf.go EvalLeaf/evalCompare): a comparison for which the stored
-// value's own type family has NO surviving sub-condition now answers by
-// operator polarity — false for a positive operator, true for a negative
-// one — rather than the old blanket "false for everything" bug. $.n
-// NOT_EQUAL 12.5 on an INTEGER-only field used to answer false for every
-// entity; PostgreSQL agrees the correct answer is true (select 5::int <>
-// 12.5 is t), because no integer equals 12.5.
+// RunSearchUnsatisfiableComparisonPolarity: a comparison no stored value can
+// satisfy answers by operator polarity, false for a positive operator and true
+// for a negative one. No integer equals 12.5, so $.n NOT_EQUAL 12.5 on an
+// INTEGER field is true for every entity.
 //
-// The second half is the polymorphic carve-out the fix's own commit message
-// calls out: a field declared [INTEGER, String] is not VOID for the operand
-// "12.5" (the String branch accepts it), yet the INTEGER branch still has no
-// candidate for a stored INTEGER value, so that value's answer must still
-// follow polarity — while a stored STRING value takes the ordinary String
-// comparison, unaffected. A=5 (stored int) and B="12.5" (stored string,
-// chosen to equal the operand exactly) discriminate the two paths: EQUALS
-// must select only B, and NOT_EQUAL must select only A.
+// On a field declared [INTEGER, STRING] the operand has one type. The text
+// "12.5" compares with the stored text only, and the stored number 5 is a
+// present value of another type, for which NOT_EQUAL holds. The number 12.5
+// equals no stored integer and no stored text, "12.5" included.
 func RunSearchUnsatisfiableComparisonPolarity(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -468,20 +407,12 @@ func RunSearchUnsatisfiableComparisonPolarity(t *testing.T, fixture BackendFixtu
 		t.Fatalf("CreateEntity Thirty: %v", err)
 	}
 
-	eqResults, err := c.SyncSearch(t, intModel, intModelVersion, `{"type":"simple","jsonPath":"$.n","operatorType":"EQUALS","value":12.5}`)
-	if err != nil {
-		t.Fatalf("SyncSearch EQUALS 12.5 (int-only): %v", err)
-	}
-	if len(eqResults) != 0 {
-		t.Errorf("$.n EQUALS 12.5 on an INTEGER field: want 0 results (no integer equals 12.5), got %d: %v", len(eqResults), eqResults)
-	}
+	assertSearchBothDoors(t, c, intModel, intModelVersion, `{"type":"simple","jsonPath":"$.n","operatorType":"EQUALS","value":12.5}`,
+		"$.n EQUALS 12.5 on an INTEGER field: none (no integer equals 12.5)", nil)
 
-	neResults, err := c.SyncSearch(t, intModel, intModelVersion, `{"type":"simple","jsonPath":"$.n","operatorType":"NOT_EQUAL","value":12.5}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_EQUAL 12.5 (int-only): %v", err)
-	}
-	assertResultIDSet(t, "$.n NOT_EQUAL 12.5 on an INTEGER field (unsatisfiable comparison, negative polarity -> true for every value)",
-		neResults, []string{fiveID.String(), thirtyID.String()})
+	assertSearchBothDoors(t, c, intModel, intModelVersion, `{"type":"simple","jsonPath":"$.n","operatorType":"NOT_EQUAL","value":12.5}`,
+		"$.n NOT_EQUAL 12.5 on an INTEGER field (unsatisfiable comparison, negative polarity -> true for every value)",
+		[]string{fiveID.String(), thirtyID.String()})
 
 	// --- Part 2: polymorphic [INTEGER, String]. ---
 	const polyModel = "parity-unsat-polarity-poly"
@@ -507,20 +438,12 @@ func RunSearchUnsatisfiableComparisonPolarity(t *testing.T, fixture BackendFixtu
 		t.Fatalf("CreateEntity StringMatch (code=\"12.5\" string): %v", err)
 	}
 
-	polyEqResults, err := c.SyncSearch(t, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":"12.5"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch EQUALS \"12.5\" (poly): %v", err)
-	}
-	assertResultIDSet(t, "$.code EQUALS \"12.5\" (poly [INTEGER,String]): only the exact string match", polyEqResults, []string{stringID.String()})
+	assertSearchBothDoors(t, c, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":"12.5"}`, "$.code EQUALS \"12.5\" (poly [INTEGER,String]): only the exact string match", []string{stringID.String()})
 
-	polyNeResults, err := c.SyncSearch(t, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_EQUAL","value":"12.5"}`)
-	if err != nil {
-		t.Fatalf("SyncSearch NOT_EQUAL \"12.5\" (poly): %v", err)
-	}
-	// intID: stored INTEGER 5, operand "12.5" has no valid Integer
-	// sub-condition (unsatisfiable in that family) -> polarity fix -> true.
-	// stringID: stored STRING "12.5" equals the operand exactly -> NOT_EQUAL
-	// is ordinarily false.
-	assertResultIDSet(t, "$.code NOT_EQUAL \"12.5\" (poly [INTEGER,String]): the stored-int value follows polarity, the exact string match doesn't",
-		polyNeResults, []string{intID.String()})
+	assertSearchBothDoors(t, c, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_EQUAL","value":"12.5"}`,
+		"$.code NOT_EQUAL \"12.5\" (poly [INTEGER,String]): the stored number, not the equal text", []string{intID.String()})
+
+	assertSearchBothDoors(t, c, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"EQUALS","value":12.5}`, "$.code EQUALS 12.5 (poly [INTEGER,String])", nil)
+
+	assertSearchBothDoors(t, c, polyModel, polyModelVersion, `{"type":"simple","jsonPath":"$.code","operatorType":"NOT_EQUAL","value":12.5}`, "$.code NOT_EQUAL 12.5 (poly [INTEGER,String])", []string{intID.String(), stringID.String()})
 }

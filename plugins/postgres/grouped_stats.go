@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -16,24 +18,24 @@ import (
 // *entityStore for the grouped entity statistics query endpoint
 // (POST /api/entity/stats/{name}/{version}/query).
 //
-// Design (spec §6.2, postgres variant):
-//   - Iterate reuses the planFor()/planQuery() WHERE-pushdown machinery from
-//     query_planner.go (Task 14). The residual filter is applied inside
-//     Next() via an in-plugin evaluator (evalPostFilter below) — the same
-//     pre-filter + post-filter pattern sqlite uses, kept self-contained
-//     because plugins are sibling modules and cannot import each other.
+//   - Iterate plans its filter as Search does (planFor, query_planner.go) and
+//     matches the residual, when there is one, inside Next().
 //   - GroupedAggregate pushes COUNT/SUM/AVG/MIN/MAX *and* STDDEV_SAMP as a
-//     native SQL GROUP BY. Unlike sqlite (D9 opts out of stdev because the
-//     one-pass formula is numerically unsafe), postgres's STDDEV_SAMP is
-//     numerically stable, so the request shape is always pushable as long
-//     as no residual is involved. At a point in time the same GROUP BY runs
-//     over the point-in-time lateral base, committed-only.
+//     native SQL GROUP BY. STDDEV_SAMP is numerically stable, so every request
+//     shape is pushable as long as no residual is involved. At a point in time
+//     the same GROUP BY runs over the point-in-time lateral base,
+//     committed-only.
 //
 // Decline case (return spi.ErrAggregationNotPushdownable):
-//   - Filter has a residual (post-aggregation residual application can't
-//     reconstruct per-bucket counts safely).
+//   - The filter has a residual: a GROUP BY over rows that still have to be
+//     matched counts rows the filter does not match.
+//   - Two SQL groups have one key, and the request asks for an aggregate or
+//     reaches its bound (mergeGroups).
+//   - An aggregate overflows float8 on the way to its result
+//     (isAggregateOverflow), and the statement did not run in the caller's
+//     transaction, which its failure aborts.
 //
-// Cardinality detection (D17): LIMIT MaxBuckets+1 and surface
+// Cardinality detection: LIMIT MaxBuckets+1 and surface
 // ErrGroupCardinalityExceeded the moment we observe MaxBuckets+1 rows.
 //
 // A metadata-only statement groups by the full expression (not the column
@@ -48,8 +50,7 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // Iterate implements spi.EntityStore.Iterate.
 //
 // Returns an iterator over entities in the model matching filter. Pushable
-// filter parts go into SQL WHERE; the residual is applied inside Next() via
-// evalPostFilter.
+// filter parts go into SQL WHERE; the residual is matched inside Next().
 //
 // PointInTime (when non-nil) follows entities: a lateral join probes
 // entity_versions once per row in entities to surface the latest version
@@ -121,7 +122,7 @@ func (s *entityStore) Iterate(
 	}
 
 	if ceiling, ok := searchScanCeiling(ctx); ok && s.pool != nil && spi.GetTransaction(ctx) == nil {
-		return s.iterateUnderOwnCeiling(ctx, ceiling, baseQuery, baseArgs, plan.preparedPostFilter)
+		return s.iterateUnderOwnCeiling(ctx, ceiling, baseQuery, baseArgs, plan.residual)
 	}
 
 	// A point-in-time iteration is committed-only, so it runs OFF any ambient
@@ -139,10 +140,10 @@ func (s *entityStore) Iterate(
 		return nil, fmt.Errorf("iterate query: %w", err)
 	}
 	return &postgresIter{
-		ctx:                ctx,
-		rows:               rows,
-		preparedPostFilter: plan.preparedPostFilter,
-		recordRead:         recordRead,
+		ctx:        ctx,
+		rows:       rows,
+		residual:   plan.residual,
+		recordRead: recordRead,
 	}, nil
 }
 
@@ -167,14 +168,14 @@ func (s *entityStore) Iterate(
 //
 // A statement_timeout cancellation (57014) reached mid-iteration surfaces
 // through pgx.Rows.Err() during Next(), not here — postgresIter classifies
-// that error through classifyScanErr (set below) so it comes back as
-// searchCeilingError the same way a same-shaped Search failure does.
+// that error through classifyScanErr (set below) so it comes back wrapping
+// spi.ErrSearchCeilingExceeded the same way a same-shaped Search failure does.
 func (s *entityStore) iterateUnderOwnCeiling(
 	ctx context.Context,
 	ceiling time.Duration,
 	baseQuery string,
 	baseArgs []any,
-	preparedPostFilter *spi.PreparedFilter,
+	residual *spi.PreparedFilter,
 ) (spi.Iterator, error) {
 	// Acquire-only deadline, cancelled the moment Begin has returned — see
 	// newAcquireContext. A deadline that reached the transaction handle would
@@ -210,22 +211,21 @@ func (s *entityStore) iterateUnderOwnCeiling(
 	}
 
 	return &postgresIter{
-		ctx:                ctx,
-		rows:               rows,
-		preparedPostFilter: preparedPostFilter,
-		tx:                 tx,
-		classifyScanErr:    s.classifyScanError,
+		ctx:             ctx,
+		rows:            rows,
+		residual:        residual,
+		tx:              tx,
+		classifyScanErr: s.classifyScanError,
 	}, nil
 }
 
 // shiftPlaceholders renumbers $N tokens in s, adding offset to each. Used to
-// merge planQuery's WHERE fragment (which starts at $1) into a query that
+// merge planFor's WHERE fragment (which starts at $1) into a query that
 // has already used $1..$offset for base args (tenant/model/PIT).
 //
 // The transformation is purely lexical on $N where N is a decimal integer
-// directly following '$'. planQuery only emits this form (see toSQL +
-// nextPlaceholder), so a byte-level rewrite is sufficient and avoids
-// pulling in a full SQL parser.
+// directly following '$'. planFor writes no other '$' (binder.bind), so a
+// byte-level rewrite is sufficient and avoids pulling in a full SQL parser.
 func shiftPlaceholders(s string, offset int) string {
 	if offset == 0 {
 		return s
@@ -257,13 +257,13 @@ func shiftPlaceholders(s string, offset int) string {
 	return b.String()
 }
 
-// postgresIter wraps pgx.Rows, applying any residual filter inside Next()
-// before yielding each row. Err() is sticky; Close() is idempotent;
-// ctx cancellation is observed.
+// postgresIter wraps pgx.Rows, matching the residual filter, when the plan has
+// one, inside Next() before yielding each row. Err() is sticky; Close() is
+// idempotent; ctx cancellation is observed.
 type postgresIter struct {
-	ctx                context.Context
-	rows               pgx.Rows
-	preparedPostFilter *spi.PreparedFilter
+	ctx      context.Context
+	rows     pgx.Rows
+	residual *spi.PreparedFilter
 
 	// recordRead, when non-nil, is called with the id and observed version of
 	// every entity Next() yields — Iterate's TrackingRead read-set recording.
@@ -305,7 +305,7 @@ func (it *postgresIter) Next() bool {
 			it.err = fmt.Errorf("scan iterate row: %w", err)
 			return false
 		}
-		if it.preparedPostFilter != nil && !evalPostFilter(*it.preparedPostFilter, e) {
+		if it.residual != nil && !evalPostFilter(*it.residual, e) {
 			continue
 		}
 		if it.recordRead != nil {
@@ -319,7 +319,7 @@ func (it *postgresIter) Next() bool {
 		// A statement_timeout cancellation (57014) reaching the ceiling-scoped
 		// scan mid-iteration must be classified the same way a same-shaped
 		// Search failure is (searcher.go's classifyScanError) — otherwise the
-		// caller sees a raw driver error rather than searchCeilingError, and
+		// caller sees a raw driver error rather than the ceiling sentinel, and
 		// an operator's log names the wrong knob or none at all.
 		if it.classifyScanErr != nil {
 			it.err = it.classifyScanErr(wrapped)
@@ -360,8 +360,10 @@ func (it *postgresIter) Close() error {
 
 // GroupedAggregate implements spi.GroupedAggregator. Returns
 // ErrAggregationNotPushdownable for request shapes the SQL path cannot
-// safely cover (residual filter); the caller is expected
-// to fall back to Iterate-driven streaming tally.
+// safely cover (the list at the top of this file: a residual filter, two
+// spellings of one date where the request has an aggregate or the statement
+// reaches its bound, an aggregate that overflows); the caller is expected to
+// fall back to Iterate-driven streaming tally.
 func (s *entityStore) GroupedAggregate(
 	ctx context.Context,
 	model spi.ModelRef,
@@ -391,9 +393,8 @@ func (s *entityStore) GroupedAggregate(
 	if err != nil {
 		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
-	if plan.postFilter != nil {
-		// A SQL GROUP BY can't safely apply a residual filter after the
-		// fact — it would corrupt per-bucket counts/aggregates. Defer to
+	if plan.residual != nil {
+		// The GROUP BY would count rows the residual rejects. Defer to the
 		// streaming tally.
 		return nil, spi.ErrAggregationNotPushdownable
 	}
@@ -406,16 +407,23 @@ func (s *entityStore) GroupedAggregate(
 	if opts.PointInTime != nil {
 		qr = s.committedQuerier()
 	}
+	// A statement in the caller's transaction that fails aborts it, and the
+	// tally could read nothing more there, so an overflow is declined only
+	// outside one.
+	declineOverflow := opts.PointInTime != nil || spi.GetTransaction(ctx) == nil
 
 	rows, err := qr.Query(ctx, q, args...)
+	if declineOverflow && isAggregateOverflow(err) {
+		return nil, spi.ErrAggregationNotPushdownable
+	}
 	if err != nil {
 		return nil, fmt.Errorf("grouped aggregate query: %w", err)
 	}
 	defer rows.Close()
 
-	// Build scan destinations once. Each group-key column is a nullable
-	// string (a JSONB-extracted scalar text or NULL), the count is int64,
-	// each aggregate is a nullable float64.
+	// Build scan destinations once. Each group-key column is a text or NULL
+	// (groupExprToSQL), the count is int64, each aggregate is a nullable
+	// float64.
 	nGroups := len(groupBy)
 	nAggs := len(opts.Aggregations)
 	groupVals := make([]*string, nGroups)
@@ -439,19 +447,14 @@ func (s *entityStore) GroupedAggregate(
 		if err := rows.Scan(scanDest...); err != nil {
 			return nil, fmt.Errorf("scan grouped row: %w", err)
 		}
-		// D17: if we ever see MaxBuckets+1 rows, surface the cap-exceeded signal.
-		if opts.MaxBuckets > 0 && len(out) >= opts.MaxBuckets {
-			return nil, spi.ErrGroupCardinalityExceeded
-		}
-
 		bucket := spi.GroupedAggregateBucket{
 			GroupKey: make([]spi.GroupKeyEntry, nGroups),
 			Count:    countVal,
 		}
 		for i, gv := range groupVals {
-			var v any
-			if gv != nil {
-				v = *gv
+			v, err := groupKeyOf(gv, groupBy[i])
+			if err != nil {
+				return nil, fmt.Errorf("GroupedAggregate: %w", err)
 			}
 			bucket.GroupKey[i] = spi.GroupKeyEntry{
 				Path:  groupPaths[i],
@@ -470,11 +473,71 @@ func (s *entityStore) GroupedAggregate(
 		}
 		out = append(out, bucket)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); declineOverflow && isAggregateOverflow(err) {
+		return nil, spi.ErrAggregationNotPushdownable
+	} else if err != nil {
 		return nil, fmt.Errorf("iterate grouped rows: %w", err)
 	}
 
-	return out, nil
+	return mergeGroups(out, opts)
+}
+
+// groupKeyOf is the kernel's key in the dimension g of an SQL group, whose
+// column groupExprToSQL renders: a state, or a data value as JSON text.
+func groupKeyOf(column *string, g spi.GroupExpr) (any, error) {
+	switch {
+	case column == nil:
+		return nil, nil
+	case g.Kind == spi.GroupExprState:
+		return spi.GroupKeyValue(g, &spi.Entity{Meta: spi.EntityMeta{State: *column}})
+	}
+	return spi.GroupKeyOfJSON(g, []byte(*column))
+}
+
+// mergeGroups turns SQL's groups into the kernel's. SQL tells apart every two
+// values with different keys, but also two spellings of one date, which have
+// one key; their groups become one.
+//
+// That needs every group and a count alone: the aggregates of two groups are
+// not added up here, and beyond the bound the statement stops before the last
+// group. Such a request is declined, and the streaming tally answers it. More
+// merged groups than the bound exceed it, whatever else there is. On a stale
+// schema the statement can stop at the bound before the group whose key it
+// cannot type, and the request then reports the bound, not spi.ErrStaleSchema;
+// either way the answer is never wrong data.
+func mergeGroups(groups []spi.GroupedAggregateBucket, opts spi.GroupedAggregationsOptions) ([]spi.GroupedAggregateBucket, error) {
+	merged := make([]spi.GroupedAggregateBucket, 0, len(groups))
+	at := make(map[string]int, len(groups))
+	for _, g := range groups {
+		key := spi.EncodeGroupKey(g.GroupKey)
+		if i, ok := at[key]; ok {
+			merged[i].Count += g.Count
+			continue
+		}
+		at[key] = len(merged)
+		merged = append(merged, g)
+	}
+	switch {
+	case opts.MaxBuckets > 0 && len(merged) > opts.MaxBuckets:
+		return nil, spi.ErrGroupCardinalityExceeded
+	case len(merged) == len(groups):
+		return merged, nil
+	case len(opts.Aggregations) > 0, opts.MaxBuckets > 0 && len(groups) > opts.MaxBuckets:
+		return nil, spi.ErrAggregationNotPushdownable
+	}
+	return merged, nil
+}
+
+// isAggregateOverflow reports whether err is PostgreSQL finding a value of an
+// aggregate beyond the range of float8. It can be an intermediate one, of a
+// result within the range: AVG keeps a sum of squares and raises on 1e200 and
+// 2e200. The streaming tally defines the answer, so such a request is left to
+// it. No other part of the statement raises this error: cyoda_try_float8
+// catches it, and the numeric operands of the filter are within numeric's
+// range.
+func isAggregateOverflow(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgerrcode.NumericValueOutOfRange
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
@@ -491,14 +554,14 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 		groupPaths[i] = path
 	}
 
-	aggFns := make([]string, len(opts.Aggregations))
+	aggFormats := make([]string, len(opts.Aggregations))
 	aggArgs := make([]string, len(opts.Aggregations))
 	for i, a := range opts.Aggregations {
-		fn, arg, err := aggregateExprToSQL(a)
+		format, arg, err := aggregateExprToSQL(a)
 		if err != nil {
 			return "", nil, nil, err
 		}
-		aggFns[i], aggArgs[i] = fn, arg
+		aggFormats[i], aggArgs[i] = format, arg
 	}
 
 	args := groupedBaseArgs(tenant, model.EntityName, model.ModelVersion, opts.PointInTime)
@@ -506,10 +569,10 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 	if len(aggArgs) == 0 && !readsDocument(strings.Join(groupExprs, " ")) && !readsDocument(plan.where) {
 		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
 	} else {
-		q = groupedDocOnceQuery(groupExprs, aggFns, aggArgs, opts.PointInTime != nil, plan, len(args))
+		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, len(args))
 	}
 	args = append(args, plan.args...)
-	// D17 cardinality detection: select one over the cap so we can detect
+	// Cardinality detection: select one over the cap so we can detect
 	// overflow without an extra COUNT(DISTINCT) round-trip.
 	limit := opts.MaxBuckets + 1
 	if opts.MaxBuckets <= 0 {
@@ -567,7 +630,7 @@ func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int)
 		}
 	}
 	if len(groupExprs) > 0 {
-		// GROUP BY uses full expressions (not aliases) for portability — D17.
+		// GROUP BY uses full expressions (not aliases) for portability.
 		q += " GROUP BY " + strings.Join(groupExprs, ", ")
 	}
 	return q
@@ -579,19 +642,19 @@ func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int)
 // group keys gk_i and the aggregate arguments ag_j. The grouping above it,
 // sorted or hashed, therefore never carries a document. OFFSET 0 keeps the
 // planner from pulling the inner query up into the grouping.
-func groupedDocOnceQuery(groupExprs, aggFns, aggArgs []string, pit bool, plan sqlPlan, baseArgs int) string {
+func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, plan sqlPlan, baseArgs int) string {
 	inner := make([]string, 0, len(groupExprs)+len(aggArgs))
 	outer := make([]string, 0, len(groupExprs)+1+len(aggArgs))
 	keys := make([]string, 0, len(groupExprs))
 	for i, expr := range groupExprs {
 		inner = append(inner, fmt.Sprintf("%s AS gk_%d", expr, i))
-		outer = append(outer, fmt.Sprintf("gk_%d", i))
+		outer = append(outer, fmt.Sprintf("gk_%d::text", i))
 		keys = append(keys, fmt.Sprintf("gk_%d", i))
 	}
 	outer = append(outer, "COUNT(*) AS gs_count")
 	for j, arg := range aggArgs {
 		inner = append(inner, fmt.Sprintf("%s AS ag_%d", arg, j))
-		outer = append(outer, fmt.Sprintf("%s(ag_%d) AS agg_%d", aggFns[j], j, j))
+		outer = append(outer, fmt.Sprintf(aggFormats[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
 	}
 	q := "SELECT " + strings.Join(outer, ", ") +
 		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, baseArgs) + " OFFSET 0) g"
@@ -602,7 +665,7 @@ func groupedDocOnceQuery(groupExprs, aggFns, aggArgs []string, pit bool, plan sq
 }
 
 // ErrInvalidGroupExpr signals a malformed spi.GroupExpr reaching the plugin.
-// Inputs are normally validated upstream (Task 6); this is defence-in-depth.
+// Inputs are normally validated upstream; this is defence-in-depth.
 var ErrInvalidGroupExpr = errors.New("invalid group expression")
 
 // groupExprToSQL translates a spi.GroupExpr into a SQL expression and the
@@ -612,6 +675,11 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 // validateJSONPath before interpolation. We re-validate at the SQL boundary
 // as defence-in-depth — a malformed path surfaces as a validation error
 // rather than malformed SQL.
+//
+// A data path groups by the jsonb value. jsonb equality is the kernel's
+// equality of keys but for dates: it compares numbers by value (5, 5.0), texts
+// by their characters, and never two kinds. An object, an array and a JSON null
+// are NULL, as an absent value is.
 func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
@@ -621,20 +689,8 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
 		}
-		// D4: a runtime object/array at a scalar JSONPath MUST coerce to
-		// null so it merges with explicit-null/missing buckets, matching
-		// the streaming-tally path (gjson.JSON → nil in
-		// buildGroupKeyFromEntity). Without this guard, postgres's
-		// doc->>'tag' returns the JSON text of an object/array verbatim
-		// and produces distinct buckets per object content.
-		//
-		// The same wrapped expression goes into both the SELECT (with
-		// `AS gk_N`) and the GROUP BY clause — caller relies on that
-		// identity, see groupExprs reuse in GroupedAggregate.
-		textExpr := jsonbExtractText("doc", g.Path)
-		typeExpr := jsonbExtractJSONB("doc", g.Path)
-		expr := fmt.Sprintf("CASE WHEN jsonb_typeof(%s) IN ('object','array') THEN NULL ELSE %s END", typeExpr, textExpr)
-		return expr, g.Path, nil
+		value := jsonbExtractJSONB("doc", g.Path)
+		return fmt.Sprintf("CASE WHEN jsonb_typeof(%[1]s) IN ('string','number','boolean') THEN %[1]s END", value), g.Path, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown kind %d", ErrInvalidGroupExpr, g.Kind)
 	}
@@ -644,29 +700,45 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 
 // aggregateExprToSQL translates AggSum/AggAvg/AggMin/AggMax/AggStdev into the
-// matching SQL aggregate function and its argument,
-// cyoda_try_float8(doc->>'<field>'). Unlike sqlite, postgres pushes stdev
-// natively via STDDEV_SAMP — the function is numerically stable on postgres.
+// matching SQL aggregate, a format whose %[1]s is the column of the argument,
+// and that argument. Stdev is pushed natively via STDDEV_SAMP, which is
+// numerically stable on postgres, except for a group of very small values.
+// STDDEV_SAMP squares the differences between the values, and when every
+// value is below 1e-120 those squares can fall below float8's normal numbers
+// and lose the answer: 1e-300 and 2e-300 give 0. Such a group's deviation is
+// 'NaN', a value that is not a finite number, which the grouped statistics
+// service answers through its tally. From a
+// largest magnitude M of 1e-120 up the answer holds: unless the values are all
+// equal, one differs from the value of magnitude M by at least M·2^-53, so the
+// sum of squares is at least about 1e-272, and a square too small for a normal
+// float8 is negligible beside it.
+//
+// The argument is the field as the streaming tally reads it: a JSON number as
+// float8, and NULL, which every aggregate skips, for anything else — text that
+// looks like a number included — and for a number beyond float8's range. A
+// number too small for float8 is 0: cyoda_try_float8 is NULL for it, as for one
+// that is too large, and the two lie on either side of 1.
 //
 // Safety invariant: a.Field is re-validated at the SQL boundary even though
-// Task 6 should have validated upstream.
-func aggregateExprToSQL(a spi.AggregateExpr) (fn, arg string, err error) {
+// the caller validates it.
+func aggregateExprToSQL(a spi.AggregateExpr) (format, arg string, err error) {
 	if err := validateJSONPath(a.Field); err != nil {
 		return "", "", err
 	}
-	arg = fmt.Sprintf("cyoda_try_float8(%s)", jsonbExtractText("doc", a.Field))
+	value := jsonbExtractJSONB("doc", a.Field)
+	arg = fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' THEN COALESCE(cyoda_try_float8(%s), CASE WHEN abs(cyoda_jsonb_numeric(%s)) < 1 THEN 0 END) END",
+		value, jsonbExtractText("doc", a.Field), value)
 	switch a.Op {
 	case spi.AggSum:
-		return "SUM", arg, nil
+		return "SUM(%[1]s)", arg, nil
 	case spi.AggAvg:
-		return "AVG", arg, nil
+		return "AVG(%[1]s)", arg, nil
 	case spi.AggMin:
-		return "MIN", arg, nil
+		return "MIN(%[1]s)", arg, nil
 	case spi.AggMax:
-		return "MAX", arg, nil
+		return "MAX(%[1]s)", arg, nil
 	case spi.AggStdev:
-		// postgres STDDEV_SAMP is numerically stable; safe to push.
-		return "STDDEV_SAMP", arg, nil
+		return "CASE WHEN MAX(abs(%[1]s)) > 0 AND MAX(abs(%[1]s)) < 1e-120 THEN 'NaN'::float8 ELSE STDDEV_SAMP(%[1]s) END", arg, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown op %q", ErrInvalidAggregate, a.Op)
 	}

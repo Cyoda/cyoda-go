@@ -48,7 +48,7 @@ Scale envelope depends on the active storage plugin:
 > - **`sqlite`** — persistent, zero-ops single-node storage for desktop,
 >   edge, and containerised single-node production.
 > - **`postgres`** — durable multi-node storage; works against any
->   managed PostgreSQL 14+ platform.
+>   managed PostgreSQL platform (version 18; 17 is the oldest that works).
 >
 > A commercial `cassandra` plugin is also available from Cyoda for
 > deployments that need horizontal write scalability beyond what a
@@ -779,8 +779,8 @@ Cyoda-Go compiles to a single Go binary. No runtime dependencies beyond the bina
 |------|-------------|----------|
 | **Standalone (memory)** | None | Development, testing, CI |
 | **Standalone (sqlite)** | None — embedded WASM SQLite + a writable data directory | Desktop, edge, containerised single-node production |
-| **Standalone (PostgreSQL)** | PostgreSQL 14+ | Single-node production |
-| **Multi-node cluster** | PostgreSQL 14+, nginx LB | HA production |
+| **Standalone (PostgreSQL)** | PostgreSQL 18 | Single-node production |
+| **Multi-node cluster** | PostgreSQL 18, nginx LB | HA production |
 
 ### Multi-Node Docker Deployment
 
@@ -811,7 +811,7 @@ A running binary has exactly one active storage plugin. Per-store routing (mixin
 |--------|--------------|----------|
 | **memory** (default) | None — in-process Go maps | Rapid development, agent-driven application engineering, embedded/test usage. Single-node only; data is lost on restart. |
 | **sqlite** | None — WASM SQLite embedded in the binary | Persistent single-node storage for desktop, edge, and containerised single-node production. Single-process only (flock-guarded); no NFS. |
-| **postgres** | PostgreSQL 14+ | Production durability; single-node or multi-node clusters (2–20 nodes) behind a load balancer. All cluster state flows through PostgreSQL as the consistency authority. |
+| **postgres** | PostgreSQL 18 | Production durability; single-node or multi-node clusters (2–20 nodes) behind a load balancer. All cluster state flows through PostgreSQL as the consistency authority. |
 
 ### Commercial Plugin (available from Cyoda)
 

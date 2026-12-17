@@ -14,10 +14,10 @@ func EvaluateFilter(p spi.PreparedFilter, entity *spi.Entity) bool {
 	return evaluateFilter(p, entity)
 }
 
-// evaluateFilter evaluates an already-prepared filter against an entity's data
-// in Go, for residual (non-pushable) predicates. It takes a prepared filter
-// rather than a spi.Filter so the operand parse, type bucketing and regex
-// compilation happen once per query at the plan site, not once per row here.
+// evaluateFilter evaluates an already-prepared filter against an entity in Go:
+// the residual of a plan (sqlPlan). It takes a prepared filter rather than a
+// spi.Filter so the operand parse, type bucketing and regex compilation happen
+// once per query at the plan site, not once per row here.
 //
 // Delegates to the canonical cross-backend kernel — see spi.Prepare for why
 // this plugin must never grow an evaluator of its own.

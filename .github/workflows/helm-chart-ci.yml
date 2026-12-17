@@ -465,7 +465,7 @@ jobs:
         run: |
           kubectl create namespace cyoda
           kubectl -n cyoda run pg \
-            --image=postgres:16-alpine \
+            --image=postgres:18-alpine \
             --env=POSTGRES_PASSWORD=test \
             --env=POSTGRES_DB=cyoda \
             --env=POSTGRES_USER=cyoda \

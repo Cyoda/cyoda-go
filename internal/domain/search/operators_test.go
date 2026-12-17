@@ -155,12 +155,7 @@ func TestValidateCondition_NonBetweenOperator_ArityCheckSkipped(t *testing.T) {
 
 // TestValidateCondition_UnknownOperatorIsInvalidCondition pins
 // operator-semantics.md §4: "An operator name outside this set is 400
-// INVALID_CONDITION, on every surface that carries a condition." Before this
-// test, validateOperator's error did not wrap ErrInvalidCondition, so
-// structuralConditionErrCode fell through to its BAD_REQUEST default for an
-// unknown operator while an object-operand shape violation on the very same
-// condition surface answered INVALID_CONDITION — two codes for one error
-// class.
+// INVALID_CONDITION, on every surface that carries a condition."
 func TestValidateCondition_UnknownOperatorIsInvalidCondition(t *testing.T) {
 	err := ValidateCondition(&predicate.SimpleCondition{
 		JsonPath: "$.a", OperatorType: "NOT_EQUALS", Value: "x",

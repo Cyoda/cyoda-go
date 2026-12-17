@@ -779,13 +779,13 @@ func (c *captureSearchStore) UpdateJobStatus(ctx context.Context, jobID string, 
 	return c.AsyncSearchStore.UpdateJobStatus(ctx, jobID, epoch, status, resultCount, errMsg, finishTime, calcTimeMs)
 }
 
-// selfExecutingCaptureStore wraps captureSearchStore and implements the
-// spi.SelfExecutingSearchStore marker interface.
+// selfExecutingCaptureStore wraps captureSearchStore and implements
+// spi.SelfExecutingSearchStore.
 type selfExecutingCaptureStore struct {
 	*captureSearchStore
 }
 
-func (s *selfExecutingCaptureStore) SelfExecuting() {}
+func (s *selfExecutingCaptureStore) UsesAsyncSearchRunner() {}
 
 // TestSubmitAsync_SelfExecutingStore_SkipsGoroutine verifies that a store
 // implementing SelfExecutingSearchStore is not driven by the service's
@@ -1048,8 +1048,8 @@ func TestSearch_SortByDataField_PushesOrderSpecToSearcher(t *testing.T) {
 	// Model declares "surname" as a String field.
 	desc := buildSearchDescriptor(t, ref, "surname")
 	ms := &refreshingModelStore{
-		// EnsureModelRegistered + the path step of ValidateConditionForModel
-		// (for $.surname) + its type step + resolveSortKeys each call Get once.
+		// EnsureModelRegistered and the condition's read of the fields call
+		// Get; the sort key is resolved on that same read.
 		getQueue: []*spi.ModelDescriptor{desc, desc, desc, desc},
 	}
 
@@ -1121,8 +1121,8 @@ func TestSearch_UnknownSortField_ReturnsInvalidFieldPath(t *testing.T) {
 	// Model has "surname" but NOT "nonexistent".
 	desc := buildSearchDescriptor(t, ref, "surname")
 	ms := &refreshingModelStore{
-		// validateConditionPaths is called but returns early with nil —
-		// LifecycleCondition has no data paths, so it makes no model-store call.
+		// The condition names no data path, so validating it makes no
+		// model-store call.
 		// resolveSortKeys needs exactly one Get call.
 		getQueue: []*spi.ModelDescriptor{desc},
 	}
@@ -1145,8 +1145,8 @@ func TestSearch_UnknownSortField_ReturnsInvalidFieldPath(t *testing.T) {
 	searchStore, _ := base.AsyncSearchStore(context.Background())
 	svc := search.NewSearchService(cachedFactory(factory), uuids, searchStore, newTestConsistency(t, factory), platformclock.Real())
 
-	// LifecycleCondition: extractFieldPaths returns [] so validateConditionPaths
-	// returns early without touching the model store.
+	// A LifecycleCondition names no data path, so validating it does not touch
+	// the model store.
 	cond := &predicate.LifecycleCondition{
 		Field:        "state",
 		OperatorType: "EQUALS",
@@ -1200,8 +1200,8 @@ func TestSubmitAsync_OrderBy_InvalidField(t *testing.T) {
 	capture := newCaptureSearchStore(baseStore)
 	svc := search.NewSearchService(cachedFactory(factory), uuids, capture, newTestConsistency(t, factory), platformclock.Real())
 
-	// LifecycleCondition has no data paths — validateConditionPaths exits
-	// early without consuming from the model store queue.
+	// A LifecycleCondition names no data path, so validating it consumes
+	// nothing from the model store queue.
 	cond := &predicate.LifecycleCondition{
 		Field:        "state",
 		OperatorType: "EQUALS",
@@ -1828,10 +1828,9 @@ func TestSearch_ThreadsFieldsMapIntoConditionToFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// A non-nil, correctly-typed FieldsMap is what makes this EQUALS leaf
-	// match at all — an empty Declared set (the hardcoded-nil regression
-	// this test guards against) annihilates a comparison leaf to a
-	// non-match per spi.ConditionToFilter's own godoc.
+	// A non-nil, correctly-typed FieldsMap is what lets this EQUALS leaf be
+	// evaluated at all: with an empty Declared set (the hardcoded-nil
+	// regression this test guards against) the kernel refuses the leaf.
 	if len(results) != 1 {
 		t.Fatalf("got %d result(s), want 1: the EQUALS leaf against $.name must match when FieldsMap is threaded correctly", len(results))
 	}
@@ -1878,15 +1877,11 @@ func TestSearch_SearcherResultLimitSentinel_MapsTo400(t *testing.T) {
 // What the async job record says when the search failed
 // ---------------------------------------------------------------------------
 
-// ceilingErr is a storage-plugin error carrying the marker a backend sets when
-// the async-search scan exceeded that backend's own search ceiling. Declared
-// here as an ordinary error type because the marker is matched with errors.As
-// on an interface — no plugin import, and any backend can opt in.
-type ceilingErr struct{ cause error }
-
-func (e *ceilingErr) Error() string               { return "search query: " + e.cause.Error() }
-func (e *ceilingErr) Unwrap() error               { return e.cause }
-func (e *ceilingErr) SearchCeilingExceeded() bool { return true }
+// ceilingErr is a storage-plugin error for an async-search scan that exceeded
+// the backend's own search ceiling: it wraps spi.ErrSearchCeilingExceeded.
+func ceilingErr(cause error) error {
+	return fmt.Errorf("search query: %w: %w", spi.ErrSearchCeilingExceeded, cause)
+}
 
 // runFailingAsyncJob submits an async search whose execution fails with
 // searchErr and returns the persisted job record once the job is terminal.
@@ -1953,12 +1948,10 @@ func runFailingAsyncJob(t *testing.T, searchErr error) *spi.SearchJob {
 //
 // Pinned exactly: the wording is the contract, not an implementation detail.
 func TestAsyncSearchJob_SearchCeiling_RecordsActionableMessage(t *testing.T) {
-	job := runFailingAsyncJob(t, &ceilingErr{
-		cause: errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"),
-	})
+	job := runFailingAsyncJob(t, ceilingErr(errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)")))
 
-	const want = "search exceeded the backend's async search ceiling — narrow the query, " +
-		"or have the operator raise or disable the ceiling (see the config.database help topic)"
+	const want = "search exceeded the async search ceiling — narrow the query, " +
+		"or have the operator raise or disable the ceiling"
 	if job.Error != want {
 		t.Fatalf("job error =\n  %q\nwant\n  %q", job.Error, want)
 	}

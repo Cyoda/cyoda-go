@@ -146,10 +146,8 @@ func TestPGSearcher_BetweenNumeric(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// Kernel-authoritative: FilterBetween is EXCLUSIVE (28 < age < 35). The
-	// inclusive SQL BETWEEN pushed as a sound superset is re-checked by the
-	// kernel, which drops the boundary rows (28, 35). Only age 30 (Alice)
-	// remains. (An inclusive range would use FilterBetweenInclusive.)
+	// FilterBetween is exclusive (28 < age < 35): neither bound matches, and
+	// only age 30 (Alice) remains. FilterBetweenInclusive is the inclusive one.
 	if len(got) != 1 {
 		t.Fatalf("age in (28,35) exclusive: want 1, got %d", len(got))
 	}
@@ -189,15 +187,15 @@ func TestPGSearcher_Or(t *testing.T) {
 	}
 }
 
-// FilterMatchesRegex is non-pushable → becomes a residual evaluated by
-// postgresIter/evalPostFilter. Proves the residual path runs under Search.
+// FilterMatchesRegex is never pushed: the filter is a residual, which
+// postgresIter matches on each row.
 func TestPGSearcher_ResidualRegex(t *testing.T) {
 	store, ctx := setupSearcher(t)
 	// MATCHES_PATTERN is anchored to a whole-string match by the kernel (Cloud
 	// Pattern.matcher(x).matches() semantics), so "A.*" (not the prefix "^A")
 	// expresses "name starts with A".
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*", Declared: []spi.DataType{spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -215,7 +213,7 @@ func TestPGSearcher_MixedPushAndResidual(t *testing.T) {
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
 			// Anchored whole-string match: "C.*" expresses "name starts with C".
-			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*"},
+			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*", Declared: []spi.DataType{spi.String}},
 		},
 	}, baseOpts())
 	if err != nil {
@@ -730,13 +728,10 @@ func TestPGSearcher_NeNumeric(t *testing.T) {
 
 func TestPGSearcher_ContainsNumericValue(t *testing.T) {
 	store, ctx := setupSearcher(t)
-	// Kernel-authoritative: a string op (Contains) acts only on a TEXTUAL stored
-	// value; against a numeric stored slot (age) it is a non-match and never
-	// stringifies. The SQL doc->>'age' extraction stringifies (over-selects), so
-	// it is a sound superset re-checked by the kernel, which drops all numeric
-	// rows. Result: 0 matches (not the old SQL-stringify behaviour).
+	// A string op tests stored text only and never a number's digits. doc->>'age'
+	// is the number's text, so the SQL tests the kind of the stored value too.
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: float64(3)},
+		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: "3", Declared: []spi.DataType{spi.Integer, spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -1004,31 +999,14 @@ func boundedOpts(limit int) spi.SearchOptions {
 	}
 }
 
-// boundedPushdownFilter is IS_NOT_NULL on "tag" — a presence check, which is
-// the ONLY leaf shape query_planner.go's planQuery treats as provably EXACT
-// (see leafExact): no residual, and the pushed leaf itself needs no kernel
-// re-check, so postFilter stays nil and Search takes the SQL "LIMIT
-// limit+1" probe branch.
-//
-// A FilterEq leaf does NOT reach that branch despite being in isPushable's
-// set: leafExact(Eq) is false (its SQL is only a SOUND SUPERSET, e.g. the
-// float8/text coercion in leafToSQL), so planQuery's soundness gate installs
-// the full original filter as postFilter and Search takes the residual path
-// instead. Confirmed by tracing planQuery → allPushedExact → leafExact
-// directly (see query_planner.go), and independently by the shared spitest
-// conformance suite (spitest/searcher.go), which drives its bounded-or-fail
-// assertions through a FilterEq predicate — if that predicate reached
-// postFilter == nil here, this plugin-local pushdown test would be
-// redundant; instead it is the ONLY coverage of the SQL "LIMIT limit+1"
-// probe path in this package. Do not swap this for an Eq filter without
-// re-verifying postFilter == nil.
+// boundedPushdownFilter has no residual, so it drives Search's SQL
+// "LIMIT limit+1" probe.
 var boundedPushdownFilter = spi.Filter{Op: spi.FilterNotNull, Path: "tag", Source: spi.SourceData}
 
-// boundedResidualFilter is a regex — never pushable (query_planner.go's
-// isPushable has no FilterMatchesRegex case) — so it always drives the
-// residual/postgresIter early-raise branch. ".+" matches every seeded row's
+// boundedResidualFilter is a regex, which is never pushed, so it drives
+// Search's early raise over the matches in Go. ".+" matches every seeded row's
 // non-empty "tag" value.
-var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+"}
+var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+", Declared: []spi.DataType{spi.String}}
 
 // TestPGSearcher_PushdownOverLimitFails exercises the no-residual branch: SQL
 // is asked for limit+1 rows, and the extra row proves the matched set (3)

@@ -67,12 +67,8 @@ const MaxConditionEntries = 10_000
 // close everywhere else — nothing would notice the two silently diverging.
 // TestCanonicalOperators_MatchesSPI pins this by construction.
 //
-// The set must include every operator the runtime matcher
-// (internal/match/operators.go) accepts — otherwise previously-valid
-// requests that would have matched correctly in-memory are rejected at
-// the API boundary. Rejecting at the boundary closed the "silently falls through to
-// regex" gap at the default; the set must still admit every operator
-// the system actually supports.
+// It is the whole set the kernel evaluates, so the boundary refuses no
+// operator that works and admits none that does not.
 var canonicalOperators = func() map[string]struct{} {
 	names := spi.OperatorNames()
 	m := make(map[string]struct{}, len(names))
@@ -134,23 +130,7 @@ func validateConditionAtDepth(cond predicate.Condition, depth int) error {
 		}
 		return validateConditionAtDepth(d, depth+1)
 	case *predicate.GroupCondition:
-		// A group operator other than exactly "AND"/"OR"/"NOT" previously
-		// cleared validation and then behaved differently depending on which
-		// execution path the query took: spi.ConditionToFilter's
-		// groupToFilter maps anything non-"OR" (matched case-insensitively)
-		// to FilterAnd, silently answering 200 with the wrong rows, while
-		// match.Prepare requires exactly one of the closed set and returns a
-		// bare "unknown group operator" error that surfaces as a 500 on a
-		// client-supplied condition. Reject it here — the one boundary every
-		// search-shaped entry point funnels through — the same way the
-		// FunctionCondition arm below closes its own 500-on-client-input
-		// class. Case-sensitive: the predicate parser and match.Prepare both
-		// require uppercase, so lowercase "or"/"not" is rejected too rather
-		// than preserved to match the pushdown translator's looser check.
-		// ValidateGroupOperator also enforces NOT's arity-exactly-one
-		// contract — see its doc for why zero or two-or-more is rejected the
-		// same way, rather than left for match.Prepare/groupToFilter to
-		// stumble on downstream.
+		// The closed, uppercase AND/OR/NOT set, and exactly one child for NOT.
 		if err := ValidateGroupOperator(c.Operator, len(c.Conditions)); err != nil {
 			return err
 		}
@@ -163,11 +143,9 @@ func validateConditionAtDepth(cond predicate.Condition, depth int) error {
 	case *predicate.FunctionCondition:
 		// A FUNCTION clause is a criterion shape, not a search shape. The
 		// workflow engine intercepts it in evaluateCriterion and dispatches it
-		// to a compute member; search has no dispatcher, ConditionToFilter
-		// cannot translate it, and match.Prepare has no evaluator for it. Reject
-		// it here — the one boundary every search-shaped entry point funnels
-		// through — rather than letting it reach the evaluator and surface as a
-		// 500 on a client-supplied condition.
+		// to a compute member; search has no dispatcher, and
+		// spi.ConditionToFilter cannot translate it. Refuse it at the one
+		// boundary every search-shaped entry point funnels through.
 		return fmt.Errorf("%w: function conditions are not supported in search; "+
 			"they are only valid as workflow or transition criteria", ErrInvalidCondition)
 	default:
@@ -191,7 +169,7 @@ func validateConditionAtDepth(cond predicate.Condition, depth int) error {
 // ValidateCondition — one operator table for both
 // entry points, per operator-semantics.md §4: "An operator name outside
 // this set is 400 INVALID_CONDITION, on every surface that carries a
-// condition, workflow import included." structuralConditionErrCode
+// condition, workflow import included." conditionErrCode
 // classifies an unknown or missing operator from either entry point
 // identically to the other structural condition failures (object or array
 // operand shape, malformed BETWEEN arity) this file already routes to
@@ -318,13 +296,8 @@ func desugarArrayClause(c *predicate.ArrayCondition) (predicate.Condition, error
 // workflow import (validateCriterion) all refuse a NOT group without exactly
 // one child with the same code, whatever the parser accepts.
 //
-// n is len(GroupCondition.Conditions). Zero or two-or-more is rejected as
-// ErrInvalidCondition — the same sentinel every other structural rejection
-// in this file wraps — rather than left for match.Prepare's own FilterNot
-// arity check (or groupToFilter's translation) to reject downstream, where
-// an unclassified failure would surface as a 500 on client-supplied input
-// exactly like the bare group-operator mismatch this function's caller
-// already closes.
+// n is len(GroupCondition.Conditions). A refusal wraps ErrInvalidCondition,
+// the sentinel every other structural rejection in this file wraps.
 //
 // The workflow engine checks a group that holds a function condition with it.
 func ValidateGroupOperator(operator string, n int) error {

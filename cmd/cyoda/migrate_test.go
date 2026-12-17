@@ -190,7 +190,7 @@ func startTestPostgres(t *testing.T) string {
 		tcpostgres.WithDatabase("cyoda_migrate_test"),
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		t.Fatalf("start postgres container: %v", err)
 	}
@@ -198,7 +198,7 @@ func startTestPostgres(t *testing.T) string {
 		_ = pgContainer.Terminate(ctx)
 	})
 
-	dsn, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	dsn, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		t.Fatalf("get connection string: %v", err)
 	}

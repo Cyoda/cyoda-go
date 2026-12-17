@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,7 +166,7 @@ func TestSqliteIterate_ResidualApplied(t *testing.T) {
 		Op: spi.FilterAnd,
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Source: spi.SourceData, Path: "city", Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		},
 	}
 	iter, err := it.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
@@ -329,7 +332,7 @@ func TestSqliteIterate_InTxPlusPointInTime_CommittedOnly(t *testing.T) {
 	// Sleep briefly so the PIT capture is strictly after the commit's
 	// micro-timestamp; the entity_versions search uses strict <= PIT.
 	time.Sleep(10 * time.Millisecond)
-	pit := time.Now()
+	pit := time.Now() // realtime: an instant after the commit
 
 	tm, err := factory.TransactionManager(ctx)
 	if err != nil {
@@ -605,7 +608,7 @@ func TestSqliteGroupedAggregate_StdevClassification(t *testing.T) {
 		_, store, ctx := gsNewStore(t)
 		gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0})
 
-		at := time.Now()
+		at := time.Now() // realtime: an instant after the seeded commit
 		ga := store.(spi.GroupedAggregator)
 		_, err := ga.GroupedAggregate(ctx, gsModel,
 			[]spi.GroupExpr{{Kind: spi.GroupExprState}},
@@ -626,7 +629,7 @@ func TestSqliteGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	// MatchesRegex is not pushable → residual exists.
 	_, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
@@ -634,21 +637,11 @@ func TestSqliteGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	}
 }
 
-// TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter pins the
-// SQL-pushdown soundness contract (query_planner.go leafExact) at the
-// grouped-stats boundary: Gt IS pushable (it translates to SQL) but is only
-// ever a SOUND SUPERSET — leafToSQL relaxes strict ">" to ">=" because a
-// stored value a sub-ULP beyond the operand can collide to the same REAL, so
-// leafExact(Gt) is false and planQuery installs the FULL filter as postFilter
-// even though the leaf itself pushed cleanly. A native SQL GROUP BY cannot
-// safely apply that residual after aggregating (it would corrupt per-bucket
-// counts), so GroupedAggregate MUST decline with ErrAggregationNotPushdownable
-// — exactly like the already-pinned fully non-pushable regex case
-// (TestSqliteGroupedAggregate_DeclinesOnResidualFilter) — even though Gt DOES
-// translate to SQL, unlike regex which never does. Contrast with
-// TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter below (an
-// EXACT leaf, which DOES use the native fast path) and with
-// TestSqliteGroupedAggregate_PushesCountByState above (no condition at all).
+// A comparison of numbers is pushed, but its SQL selects too many rows and the
+// plan keeps a residual. A native GROUP BY cannot apply the residual after it
+// has aggregated, so GroupedAggregate declines as it does for a filter that is
+// not pushed at all. TestSqliteGroupedAggregate_PushesExactFilters is the
+// other side of the rule.
 func TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
@@ -662,15 +655,144 @@ func TestSqliteGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter(t *testi
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-		t.Fatalf("got %v, want ErrAggregationNotPushdownable (Gt is pushable but SOUND-SUPERSET, not EXACT)", err)
+		t.Fatalf("got %v, want ErrAggregationNotPushdownable (the plan of a numeric comparison has a residual)", err)
 	}
 }
 
-// TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter contrasts
-// the test above: IsNull IS leafExact (the only exact ops are IsNull/NotNull
-// — see leafExact), so a plan carrying only an IsNull leaf is fully EXACT and
-// the native SQL GROUP BY fast path IS used (no decline, no residual
-// re-check needed).
+// An exact plan with comparisons aggregates natively, over current state and at
+// an instant: text in the data, a boolean, and metadata. The number 5 and the
+// text "5" are different values to it.
+func TestSqliteGroupedAggregate_PushesExactFilters(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	gsSave(t, ctx, store, "a", "available", map[string]any{"tag": "5", "on": true})
+	gsSave(t, ctx, store, "b", "available", map[string]any{"tag": "5", "on": false})
+	gsSave(t, ctx, store, "c", "allocated", map[string]any{"tag": "5", "on": true})
+	gsSave(t, ctx, store, "d", "available", map[string]any{"tag": 5, "on": true})
+	gsSave(t, ctx, store, "e", "available", map[string]any{"tag": "50", "on": "true"})
+
+	text := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "tag", Value: "5", Declared: []spi.DataType{spi.String}}
+	on := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "on", Value: true, Declared: []spi.DataType{spi.Boolean}}
+	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "available", Declared: []spi.DataType{spi.String}}
+	before := spi.Filter{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "creationDate", Value: "2999-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	for _, tc := range []struct {
+		name   string
+		filter spi.Filter
+		want   map[string]int64
+	}{
+		{"text", text, map[string]int64{"available": 2, "allocated": 1}},
+		{"boolean", on, map[string]int64{"available": 2, "allocated": 1}},
+		{"text, boolean, state and date", spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{text, on, state, before}}, map[string]int64{"available": 1}},
+	} {
+		for _, pit := range []*time.Time{nil, &at} {
+			res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel,
+				[]spi.GroupExpr{{Kind: spi.GroupExprState}}, tc.filter,
+				spi.GroupedAggregationsOptions{MaxBuckets: 10, PointInTime: pit})
+			if err != nil {
+				t.Fatalf("%s, at an instant: %v: %v", tc.name, pit != nil, err)
+			}
+			got := map[string]int64{}
+			for _, b := range res {
+				k, _ := b.GroupKey[0].Value.(string)
+				got[k] = b.Count
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s, at an instant: %v: counts = %v, want %v", tc.name, pit != nil, got, tc.want)
+			}
+		}
+	}
+}
+
+// The native GROUP BY answers as the Go tally the service falls back to, which
+// defines the result. A value's key has its type, so the numbers 5 and 5.0
+// share a bucket and the text "5" has its own; null, an object, an array, a
+// missing field and the empty state have the key null. Only a JSON number within
+// binary64 counts towards an aggregate, and a bucket without one has null.
+//
+// GroupedAggregate has no other path: where it does not aggregate in SQL it
+// returns ErrAggregationNotPushdownable, which fails the test.
+func TestSqliteGroupedAggregate_AnswersAsTheTally(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	for i, e := range []struct{ state, v string }{
+		{"open", `true`}, {"open", `false`}, {"open", `5`}, {"open", `"5"`}, {"open", `5.0`}, {"open", `2`},
+		{"open", `null`}, {"open", `{"x":1}`}, {"open", `[1]`}, {"open", ""}, {"open", `"abc"`}, {"open", `"7"`},
+		{"open", `1e400`}, {"open", `-1e400`},
+		{"", `true`}, {"", `"7"`},
+		{"low", `-9223372036854775808`},
+	} {
+		doc := map[string]any{"kind": "k"}
+		if e.v != "" {
+			doc["v"] = json.RawMessage(e.v)
+		}
+		gsSave(t, ctx, store, fmt.Sprintf("e%02d", i), e.state, doc)
+	}
+
+	type bucket struct {
+		count              int64
+		sum, avg, min, max any
+	}
+	none := func(count int64) bucket { return bucket{count: count} }
+	one := func(count int64, x float64) bucket { return bucket{count, x, x, x, x} }
+	const minLong = float64(-9223372036854775808)
+	groupings := []struct {
+		name string
+		by   spi.GroupExpr
+		want map[any]bucket
+	}{
+		{"by value", spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: "v"}, map[any]bucket{
+			nil: none(4), true: none(2), false: none(1), json.Number("5"): {2, 10.0, 5.0, 5.0, 5.0}, "5": none(1), json.Number("2"): one(1, 2),
+			"abc": none(1), "7": none(2), json.Number("1e400"): none(1), json.Number("-1e400"): none(1), json.Number("-9223372036854775808"): one(1, minLong),
+		}},
+		{"by state", spi.GroupExpr{Kind: spi.GroupExprState}, map[any]bucket{
+			"open": {14, 12.0, 4.0, 2.0, 5.0}, nil: none(2), "low": one(1, minLong),
+		}},
+	}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	exact := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "kind", Value: "k", Declared: []spi.DataType{spi.String}}
+	for _, g := range groupings {
+		for _, read := range []struct {
+			name   string
+			filter spi.Filter
+			pit    *time.Time
+		}{
+			{"no condition", spi.Filter{}, nil},
+			{"exact condition", exact, nil},
+			{"no condition, at an instant", spi.Filter{}, &at},
+			{"exact condition, at an instant", exact, &at},
+		} {
+			t.Run(g.name+"/"+read.name, func(t *testing.T) {
+				res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{g.by}, read.filter,
+					spi.GroupedAggregationsOptions{MaxBuckets: 100, PointInTime: read.pit, Aggregations: []spi.AggregateExpr{
+						{Op: spi.AggSum, Field: "v", Alias: "sum"}, {Op: spi.AggAvg, Field: "v", Alias: "avg"},
+						{Op: spi.AggMin, Field: "v", Alias: "min"}, {Op: spi.AggMax, Field: "v", Alias: "max"},
+					}})
+				if err != nil {
+					t.Fatalf("GroupedAggregate: %v", err)
+				}
+				got := map[any]bucket{}
+				for _, b := range res {
+					key := b.GroupKey[0].Value
+					if _, twice := got[key]; twice {
+						t.Errorf("two buckets have the key %v", key)
+					}
+					got[key] = bucket{b.Count, b.Aggregations["sum"], b.Aggregations["avg"], b.Aggregations["min"], b.Aggregations["max"]}
+				}
+				for key, want := range g.want {
+					if got[key] != want {
+						t.Errorf("bucket %#v = %v, want %v", key, got[key], want)
+					}
+					delete(got, key)
+				}
+				for key, b := range got {
+					t.Errorf("unexpected bucket %#v = %v", key, b)
+				}
+			})
+		}
+	}
+}
+
+// A presence test alone is an exact plan, so the aggregate runs as a native
+// GROUP BY.
 func TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
@@ -696,19 +818,10 @@ func TestSqliteGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T
 	}
 }
 
-// TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary
-// proves the decline above is not merely a signal but a CORRECTNESS
-// requirement. price==100 sits exactly on the Gt operand: the kernel's
-// strict ">" excludes it, but the relaxed SQL ">= 100" pushdown over-selects
-// it as a pre-recheck candidate. GroupedAggregate declines (proven above);
-// this test exercises the SAME primitive the streaming-tally fallback
-// consumes — Iterate, which applies the identical postFilter kernel
-// re-check — and hand-tallies by state, pinning that the boundary rows are
-// correctly excluded from the final count. This is the count a memory
-// backend would also produce for the identical corpus+filter: memory's
-// Iterate has no SQL layer at all, it evaluates spi.Prepare(filter).Match
-// directly per entity (plugins/memory/grouped_stats.go) — so "correct here"
-// and "identical to memory" are the same claim.
+// The decline above is needed for a correct count. price = 100 is on the
+// operand of >: the kernel refuses it, while the pushed range, which has a
+// margin around the operand, selects it. Iterate, which the caller tallies
+// from after a decline, re-checks every candidate and leaves those rows out.
 func TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "boundary-1", "available", map[string]any{"price": 100.0})
@@ -731,9 +844,8 @@ func TestSqliteGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary(
 	if err := iter.Err(); err != nil {
 		t.Fatalf("iter err: %v", err)
 	}
-	// Only "above" (price=150) satisfies the STRICT kernel Gt. Both price==100
-	// boundary rows must be excluded by the postFilter re-check despite the
-	// relaxed SQL WHERE (">= 100") returning them as pre-recheck candidates.
+	// Only price = 150 is above the operand; the pushed range also selects the
+	// two rows with price = 100, which the re-check leaves out.
 	if counts["available"] != 1 {
 		t.Errorf("available count = %d, want 1 (only price=150; the two price=100 boundary rows must be excluded by the kernel re-check)", counts["available"])
 	}
@@ -751,7 +863,7 @@ func TestSqliteGroupedAggregate_PointInTimePushesDown(t *testing.T) {
 	gsSave(t, ctx, store, "b", "available", map[string]any{"price": 20.0, "tag": "y"})
 	gsSave(t, ctx, store, "c", "allocated", map[string]any{"price": 5.0})
 
-	pit := time.Now().Add(time.Minute)
+	pit := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
 	ga := store.(spi.GroupedAggregator)
 	aggs := []spi.AggregateExpr{{Op: spi.AggSum, Field: "price", Alias: "sum_price"}}
 
@@ -805,7 +917,7 @@ func TestSqliteGroupedAggregate_PointInTimePushesDown(t *testing.T) {
 func TestSqliteGroupedAggregate_PointInTimeExcludesLaterAndDeleted(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 1.0})
-	before := time.Now().Add(-time.Hour)
+	before := time.Now().Add(-time.Hour) // realtime: an instant before the seeded commit
 	ga := store.(spi.GroupedAggregator)
 	res, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
@@ -821,7 +933,7 @@ func TestSqliteGroupedAggregate_PointInTimeExcludesLaterAndDeleted(t *testing.T)
 	if err := store.Delete(ctx, "a"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	after := time.Now().Add(time.Minute)
+	after := time.Now().Add(time.Minute) // realtime: an instant after the delete
 	res, err = ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
 		spi.Filter{},
@@ -1062,8 +1174,8 @@ func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t 
 	goodGroup := []spi.GroupExpr{{Kind: spi.GroupExprState}}
 	stdev := []spi.AggregateExpr{{Op: spi.AggStdev, Field: "price", Alias: "s"}}
 	badAgg := []spi.AggregateExpr{{Op: spi.AggSum, Field: "pri ce", Alias: "s"}}
-	// Gt is pushable but only a SOUND SUPERSET, so planQuery installs a
-	// residual postFilter — the other decline that skipped validation.
+	// The plan of a numeric comparison has a residual, which is the other
+	// reason to decline.
 	residual := spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}}
 
 	cases := []struct {
@@ -1092,5 +1204,120 @@ func TestSqliteGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t 
 				t.Errorf("a malformed path must not be reported as a pushdown decline: %v", err)
 			}
 		})
+	}
+}
+
+// SQLite's SUM and AVG over REAL keep a running sum, which can leave the range
+// of binary64 on the way to a result within it: AVG of 1e308 and 1e308 is
+// +Inf, and so is SUM of 1e308, 1e308 and -1e308 when -1e308 comes last. The
+// native answer is then a number that is not finite, which the service
+// answers through its tally, never a finite wrong value; now and at an
+// instant. A finite result is answered in SQL.
+func TestSqliteGroupedAggregate_ExtremeValuesTrueOrNonFinite(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	for _, d := range []struct{ id, doc string }{
+		{"a", `{"x":1e308}`}, {"b", `{"x":1e308}`},
+		{"c", `{"y":1e308}`}, {"d", `{"y":1e308}`}, {"e", `{"y":-1e308}`},
+		{"f", `{"z":1e300}`}, {"g", `{"z":2e300}`},
+	} {
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: d.id, ModelRef: gsModel, State: "s"}, Data: []byte(d.doc)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	aggregate := func(op spi.AggregateOp, field string, pit *time.Time) float64 {
+		t.Helper()
+		res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{{Op: op, Field: field, Alias: "a"}}})
+		if err != nil || len(res) != 1 {
+			t.Fatalf("%s of %s (at %v): %+v, %v", op, field, pit, res, err)
+		}
+		got, _ := res[0].Aggregations["a"].(float64)
+		return got
+	}
+	for _, pit := range []*time.Time{nil, &at} {
+		for _, tc := range []struct {
+			op    spi.AggregateOp
+			field string
+			want  float64
+		}{
+			{spi.AggAvg, "x", 1e308},
+			{spi.AggSum, "y", 1e308},
+			{spi.AggAvg, "y", 1e308 / 3},
+			{spi.AggSum, "x", math.Inf(1)},
+		} {
+			got := aggregate(tc.op, tc.field, pit)
+			switch {
+			case math.IsInf(tc.want, 0):
+				// A result beyond float64 is infinite, with its sign.
+				if !math.IsInf(got, int(math.Copysign(1, tc.want))) {
+					t.Errorf("%s of %s (at %v) = %v, want %v", tc.op, tc.field, pit, got, tc.want)
+				}
+			case math.IsInf(got, 0) || math.IsNaN(got):
+				// The service answers this through its tally.
+			case math.Abs(got-tc.want) > 1e-12*math.Abs(tc.want):
+				t.Errorf("%s of %s (at %v) = %v, want %v or a number that is not finite", tc.op, tc.field, pit, got, tc.want)
+			}
+		}
+		if got := aggregate(spi.AggAvg, "z", pit); got != 1.5e300 {
+			t.Errorf("avg of 1e300 and 2e300 (at %v) = %v, want 1.5e300", pit, got)
+		}
+	}
+}
+
+// A number SQLite may read differently from the Go tally (20 or more digits:
+// a long coefficient, or a value next to the float64 limit) gives
+// the tally's aggregate or one that is not finite, which the service answers
+// through its tally. The tally reads a JSON number correctly rounded, and
+// leaves out one beyond float64.
+func TestSqliteGroupedAggregate_LongNumberIsTheTallysOrNotFinite(t *testing.T) {
+	_, store, ctx := gsNewStore(t)
+	far := "0." + strings.Repeat("0", 10000) + "1e100000" // 1e89999
+	cases := []struct {
+		name, literal string
+		want          any // the tally's sum, min and max: nil when left out
+	}{
+		{"above the limit", "1.79769313486231580794e308", nil},
+		{"below the limit", "1.79769313486231580793e308", math.MaxFloat64},
+		{"beyond float64, long", far, nil},
+		{"long coefficient", "0.1234567890123456789012345", 0.1234567890123456789012345},
+	}
+	for i, c := range cases {
+		doc := fmt.Sprintf(`{"case":%q,"x":%s}`, c.name, c.literal)
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("e%d", i), ModelRef: gsModel, State: "s"}, Data: []byte(doc)}); err != nil {
+			t.Fatalf("Save %s: %v", c.name, err)
+		}
+	}
+	at := time.Now().Add(time.Minute) // realtime: an instant after every seeded commit
+	for _, pit := range []*time.Time{nil, &at} {
+		res, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, gsModel,
+			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "case"}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{PointInTime: pit, MaxBuckets: 10, Aggregations: []spi.AggregateExpr{
+				{Op: spi.AggSum, Field: "x", Alias: "sum"}, {Op: spi.AggMin, Field: "x", Alias: "min"}, {Op: spi.AggMax, Field: "x", Alias: "max"},
+			}})
+		if err != nil {
+			t.Fatalf("GroupedAggregate (at %v): %v", pit, err)
+		}
+		if len(res) != len(cases) {
+			t.Fatalf("GroupedAggregate (at %v): %d buckets, want %d", pit, len(res), len(cases))
+		}
+		for _, b := range res {
+			name := b.GroupKey[0].Value
+			var want any
+			for _, c := range cases {
+				if c.name == name {
+					want = c.want
+				}
+			}
+			for _, alias := range []string{"sum", "min", "max"} {
+				got := b.Aggregations[alias]
+				if f, ok := got.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+					continue // The service answers this through its tally.
+				}
+				if got != want {
+					t.Errorf("%s of %v (at %v) = %v, want %v or a number that is not finite", alias, name, pit, got, want)
+				}
+			}
+		}
 	}
 }

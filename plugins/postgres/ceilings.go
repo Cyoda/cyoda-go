@@ -99,25 +99,56 @@ func applyCeiling(params map[string]string, name string, d time.Duration, explic
 // A zero timeout disables the deadline, matching the convention the GUC ceilings
 // use.
 func newAcquireContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout <= 0 {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout})
+}
+
+// newFixedAcquireContext is newAcquireContext for a wait that is not an
+// operator setting: the scheduler and heartbeat pools wait a fixed limit that
+// CYODA_POSTGRES_ACQUIRE_TIMEOUT does not change, and an expiry says so.
+func newFixedAcquireContext(ctx context.Context, timeout time.Duration, owner string) (context.Context, context.CancelFunc) {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout, fixedOwner: owner})
+}
+
+// acquireLimit is what bounded one acquire. It travels on the acquire context,
+// so classifyAcquireErr names the limit that applied and not one that merely
+// sounds right: the context that expired is the one that says what its limit was.
+type acquireLimit struct {
+	timeout    time.Duration
+	fixedOwner string // non-empty: not an operator setting; the pool that fixes it
+}
+
+type acquireLimitKey struct{}
+
+func newLimitedAcquireContext(ctx context.Context, l acquireLimit) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, acquireLimitKey{}, l)
+	if l.timeout <= 0 {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, timeout)
+	return context.WithTimeout(ctx, l.timeout)
+}
+
+// describe names the limit in the words an operator can act on.
+func (l acquireLimit) describe() string {
+	if l.fixedOwner != "" {
+		return fmt.Sprintf("the %s's fixed %s connection wait (not an operator setting)", l.fixedOwner, l.timeout)
+	}
+	return fmt.Sprintf("CYODA_POSTGRES_ACQUIRE_TIMEOUT (%s)", l.timeout)
 }
 
 // acquireTimeoutError marks a failure caused by this plugin's own
 // connection-acquire deadline expiring: the pool could not supply a connection
-// in time. It carries the StorageUnavailable marker the application layer
-// matches with errors.As — an interface, not a concrete type, so no
-// cyoda-go-spi change and therefore no coordinated cross-repo release. Another
-// backend can opt in by returning the same shape.
-type acquireTimeoutError struct{ cause error }
+// in time. It reports spi.ErrStorageUnavailable, which the application layer
+// matches with errors.Is.
+type acquireTimeoutError struct {
+	cause error
+	limit acquireLimit
+}
 
 func (e *acquireTimeoutError) Error() string {
-	return "could not acquire a database connection within CYODA_POSTGRES_ACQUIRE_TIMEOUT: " + e.cause.Error()
+	return "could not acquire a database connection within " + e.limit.describe() + ": " + e.cause.Error()
 }
-func (e *acquireTimeoutError) Unwrap() error            { return e.cause }
-func (e *acquireTimeoutError) StorageUnavailable() bool { return true }
+func (e *acquireTimeoutError) Unwrap() error        { return e.cause }
+func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // classifyAcquireErr distinguishes "our acquire deadline expired" from "the
 // caller's request context expired". The pool surfaces a context error for both,
@@ -143,7 +174,12 @@ func (e *acquireTimeoutError) StorageUnavailable() bool { return true }
 // as a server-side outage.
 func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err error) error {
 	if callerCtx.Err() == nil && errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err})
+		// Only newLimitedAcquireContext gives an acquire context its own
+		// deadline, and it always sets the limit; a deadline without one is
+		// a programming error, and the assertion panics rather than name a
+		// limit that did not apply.
+		limit := acquireCtx.Value(acquireLimitKey{}).(acquireLimit)
+		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err, limit: limit})
 	}
 	return fmt.Errorf("%s: %w", what, classifyError(err))
 }
@@ -152,7 +188,7 @@ func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err 
 // — the shape idle_in_transaction_session_timeout produces when it reclaims a
 // transaction that sat idle past the ceiling. Transient contention, like pool
 // exhaustion: the transaction is lost, but the same request on a fresh one may
-// well succeed, so it carries the same StorageUnavailable marker.
+// well succeed, so it reports spi.ErrStorageUnavailable too.
 //
 // The message does not name the ceiling, because one of the two shapes below is
 // a bare torn socket that a network fault produces identically. Whenever the
@@ -163,11 +199,13 @@ type idleInTxAbortError struct{ cause error }
 func (e *idleInTxAbortError) Error() string {
 	return "the transaction was reclaimed before the operation completed: " + e.cause.Error()
 }
-func (e *idleInTxAbortError) Unwrap() error            { return e.cause }
-func (e *idleInTxAbortError) StorageUnavailable() bool { return true }
+func (e *idleInTxAbortError) Unwrap() error { return e.cause }
 
-// Is makes a reclaimed transaction read as a transaction that no longer exists.
-func (e *idleInTxAbortError) Is(target error) bool { return target == spi.ErrTxNotFound }
+// Is makes a reclaimed transaction read as a storage outage and as a
+// transaction that no longer exists.
+func (e *idleInTxAbortError) Is(target error) bool {
+	return target == spi.ErrStorageUnavailable || target == spi.ErrTxNotFound
+}
 
 // isIdleInTxAbort reports whether err is PostgreSQL reclaiming a transaction
 // that sat idle past the ceiling.
@@ -224,26 +262,6 @@ func searchScanCeiling(ctx context.Context) (time.Duration, bool) {
 	d, ok := ctx.Value(searchScanCeilingKey{}).(time.Duration)
 	return d, ok
 }
-
-// searchCeilingError marks a scan cancelled by the async-search path's own
-// statement ceiling.
-//
-// It carries a marker method rather than a sentinel value so the domain can
-// recognise the condition with errors.As on a locally-declared interface — the
-// same shape as StorageUnavailable, and for the same reason: no cyoda-go-spi
-// change, so no coordinated cross-repo release, and any backend that bounds its
-// async scan can opt in by returning the same shape.
-//
-// Deliberately NOT the storage-unavailable marker. Re-running a scan that just
-// exceeded its ceiling will exceed it again, so nothing here may advertise a
-// retry.
-type searchCeilingError struct{ cause error }
-
-func (e *searchCeilingError) Error() string {
-	return "the async search exceeded the search statement ceiling: " + e.cause.Error()
-}
-func (e *searchCeilingError) Unwrap() error               { return e.cause }
-func (e *searchCeilingError) SearchCeilingExceeded() bool { return true }
 
 // isConnectionTorn reports whether the session behind err went away underneath
 // the operation.

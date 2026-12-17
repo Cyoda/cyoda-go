@@ -969,8 +969,8 @@ func TestE2E_AsyncSearch_CeilingExceeded_ServesSanitizedFailureReason(t *testing
 	if !present {
 		t.Fatal("FAILED status carries no failureReason")
 	}
-	const want = "search exceeded the backend's async search ceiling — narrow the query, " +
-		"or have the operator raise or disable the ceiling (see the config.database help topic)"
+	const want = "search exceeded the async search ceiling — narrow the query, " +
+		"or have the operator raise or disable the ceiling"
 	if msg != want {
 		t.Fatalf("failureReason =\n  %q\nwant\n  %q", msg, want)
 	}

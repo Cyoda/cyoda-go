@@ -89,7 +89,7 @@ OUT=$(cosign verify "ghcr.io/cyoda/cyoda:$V" \
 
 ### From source
 
-Requires **Go 1.27.4+**.
+Requires **Go 1.27.5+**.
 
 ```bash
 go install github.com/cyoda/cyoda-go/cmd/cyoda@latest

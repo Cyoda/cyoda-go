@@ -7,17 +7,13 @@ import (
 	"github.com/cyoda/cyoda-go-spi/predicate"
 )
 
-// TestValidateSimpleConditionType_MismatchTruncatesLargeOperand is the M2(b)
-// security-review regression. validateSimpleConditionType's mismatch messages
-// interpolated the raw operand with %v and no bound, so a single oversized
-// operand (search request bodies are capped at 10 MiB, far larger than any
-// sane echoed value) could blow a 400 CONDITION_TYPE_MISMATCH response body up
-// to request size. The operand must be truncated the way the SPI kernel's own
-// truncateOperand convention does (eval_leaf.go), while the message still
-// names the offending field.
+// TestValidateSimpleConditionType_MismatchTruncatesLargeOperand: a refusal
+// echoes the operand cut to a bounded length, so an oversized operand (search
+// request bodies are capped at 10 MiB) cannot blow a 400 response or its log
+// line up to request size, while the message still names the offending field.
 func TestValidateSimpleConditionType_MismatchTruncatesLargeOperand(t *testing.T) {
 	model := buildDoubleModel()
-	bigOperand := strings.Repeat("x", 1024*1024) // 1 MiB, parses into no DOUBLE
+	bigOperand := strings.Repeat("x", 1024*1024) // 1 MiB, no DOUBLE
 
 	cond := &predicate.SimpleCondition{
 		JsonPath:     "$.price",

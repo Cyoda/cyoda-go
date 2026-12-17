@@ -43,7 +43,7 @@ func TestGroupedAtInstantReadsBlob(t *testing.T) {
 		t.Fatalf("grouped point-in-time statement renders the data as text (json()); "+
 			"its group, aggregate and filter expressions must read the BLOB:\n%s", q)
 	}
-	if !strings.Contains(q, "json_extract(data, '$.g')") || !strings.Contains(q, "json_extract(data, '$.x')") {
+	if !strings.Contains(q, "cyoda_group_key(data -> '$.g'") || !strings.Contains(q, "json_extract(data, '$.x')") {
 		t.Fatalf("grouped point-in-time statement lost its data expressions:\n%s", q)
 	}
 }
