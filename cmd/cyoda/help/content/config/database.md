@@ -86,9 +86,9 @@ The other three each bound one path:
 - `CYODA_POSTGRES_MIGRATE_LOCK_TIMEOUT` — maximum lock wait on the migration connection. That connection disables the two ceilings above, so a long index build is not cancelled mid-flight; what stays bounded is waiting (default: `5m`)
 - `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` — statement ceiling applied per async search scan, which legitimately runs far longer than an interactive statement (default: `30m`; `0` disables it, leaving the scan unbounded)
 
-A job that hits the async search ceiling fails with `search exceeded the backend's
-async search ceiling — narrow the query, or have the operator raise or disable the
-ceiling (see the config.database help topic)`. That ceiling is deliberate operator
+A job that hits the async search ceiling fails with `search exceeded the async
+search ceiling — narrow the query, or have the operator raise or disable the
+ceiling`. That ceiling is deliberate operator
 configuration and the only bound the server puts on search work: no backend meters
 rows or imposes a scan budget of its own. Bounding search **time** is the caller's —
 `timeoutMillis` on direct search, job cancellation on async.

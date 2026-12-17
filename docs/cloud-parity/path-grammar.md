@@ -552,8 +552,8 @@ import, not workflow import.
 ## 12. Cloud obligations
 
 Cloud implements every section above. Three points need implementing rather than
-inheriting, because cyoda-go's in-tree backends satisfy them through shared code
-that a self-executing backend does not run:
+inheriting, because every cyoda-go backend satisfies them through the SPI's
+shared filter kernel, which Cloud does not run:
 
 - **Path resolution, for every form.** A backend that executes a search itself
   resolves bare, positional and wildcard paths, and resolves them by the declared

@@ -101,7 +101,14 @@ is refused); group keys are typed
 `GroupKeyOrder`, `EncodeGroupKey`); with new conformance cases under
 `Searcher/Boundary`, `Searcher/Ordered`, `Iterable/Ordered`,
 `Searcher/MetaDatePrecision`, `Searcher/PrepareRefusesMismatchedOperands` and
-`GroupedAggregator/TypedKeys`. `main` adds `EntityVersionMeta.Transition`,
+`GroupedAggregator/TypedKeys`. A store that runs its own async jobs takes
+their preparation and failure wording from the engine, also breaking:
+`AsyncSearchRunner`, `PreparedJob`, `WithAsyncSearchRunner`,
+`FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded` and
+`ErrRecoveredPanic` are added, `SelfExecutingSearchStore`'s marker
+`SelfExecuting()` becomes `UsesAsyncSearchRunner()`, and
+`spitest.SelfExecutingSearchConformance` and the conformance case
+`AsyncSearch/CreateAndGet/ConditionVerbatim` are new. `main` adds `EntityVersionMeta.Transition`,
 the conformance cases for a `_meta` field in entity data and an as-at read
 after a delete, and narrows the filter kernel's meta-path vocabulary to
 `MetaFieldNames()`; it contains the `v0.9.1` release.

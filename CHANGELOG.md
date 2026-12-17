@@ -74,6 +74,19 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   its conformance run. Migration: the cyoda-go-spi changelog lists each change
   and its migration.
 
+- **SPI.** A store that runs its own async search jobs
+  (`SelfExecutingSearchStore`) takes each job's filter, prepared filter and
+  order from the engine's `AsyncSearchRunner` (`PrepareJob`), given through
+  `WithAsyncSearchRunner`, and records every failure's reason from
+  `FailureReason`. Its marker `SelfExecuting()` becomes
+  `UsesAsyncSearchRunner()`; a store that has not adopted the runner is run by
+  the engine instead. New sentinels `ErrSearchCeilingExceeded` (a store's time
+  limit on an async scan, which the PostgreSQL plugin now wraps in place of a
+  `SearchCeilingExceeded()` method) and `ErrRecoveredPanic`; new conformance
+  suite `spitest.SelfExecutingSearchConformance` and case
+  `AsyncSearch/CreateAndGet/ConditionVerbatim` (a stored condition is returned
+  byte for byte). Migration: the cyoda-go-spi changelog.
+
 - **SPI.** `NumericFloat` is removed. Migration: read a stored JSON number
   with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
   or convert the value with a type switch.
@@ -253,6 +266,20 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
   description now gives the default alias the server answers (`sum_amount`,
   not `sum($.amount)`).
+- **An async search's `failureReason` follows the engine's rule on every
+  storage backend.** A backend that runs async searches itself recorded a
+  text of its own, which the status read replaced with `search failed
+  unexpectedly`. Such a backend now prepares each job and words each failure
+  through cyoda-go, so its jobs are refused, ordered and failed as on any
+  other backend, and the status read serves the recorded reason; a job with
+  several failed shards reports the reason of the lowest shard. The ceiling
+  text no longer names a backend or help topic: `search exceeded the async
+  search ceiling — narrow the query, or have the operator raise or disable the
+  ceiling`.
+- **A PostgreSQL async search whose operand is beyond PostgreSQL's numeric
+  range is answered.** Submitting `amount < 1e2000000000` as an async search
+  failed with `500`; the job record could not hold the condition. It now
+  returns what a direct search returns.
 - **A PostgreSQL search whose text operand holds U+0000 is answered.** It
   failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
   holding `"ab"` now returns that entity.

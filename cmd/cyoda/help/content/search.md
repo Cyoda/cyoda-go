@@ -288,13 +288,12 @@ Response: `200 OK`, `application/json`:
 
 A job ends `FAILED` when the search itself failed, when the reaper's reclaim of a dead node's job exhausts `CYODA_SEARCH_JOB_MAX_ATTEMPTS`, or when the model's schema becomes unloadable between submit and execution — the executor re-reads the schema, and a job that cannot validate its condition against it fails rather than finishing `SUCCESSFUL` with a short page.
 
-`failureReason` follows the same rule as an error response. A failure the request itself caused carries the client error a direct search would answer, error code first — for example `INVALID_FIELD_PATH: condition or sort references an invalid field path`. The job checks its condition again when it runs, against the model as the node that runs it reads it; a condition refused then fails the job with that refusal, for example `CONDITION_TYPE_MISMATCH: field "$.amount", operator "GREATER_THAN": …`. Any other failure carries a text that names no internal detail, and the detail stays in the server log. Among them:
+`failureReason` follows the same rule as an error response, on every storage backend. A failure the request itself caused carries the client error a direct search would answer, error code first — for example `INVALID_FIELD_PATH: condition or sort references an invalid field path`. The job checks its condition again when it runs, against the model as the node that runs it reads it; a condition refused then fails the job with that refusal, for example `CONDITION_TYPE_MISMATCH: field "$.amount", operator "GREATER_THAN": …`. Any other failure carries a text that names no internal detail, and the detail stays in the server log. Among them:
 
 - `SERVER_ERROR: internal error [ticket: <uuid>]` — a server-side failure, its detail logged under the ticket, as an error response gives it
 - `STORAGE_UNAVAILABLE: storage is temporarily unavailable — retry` — storage was unavailable, during the scan or anywhere else in the job
-- `search failed unexpectedly` — every failure of a storage backend that runs async searches itself
 - `search abandoned: executor lost repeatedly` — the attempt cap above
-- `search exceeded the backend's async search ceiling — narrow the query, or have the operator raise or disable the ceiling (see the config.database help topic)` — PostgreSQL's async search ceiling (`CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT`)
+- `search exceeded the async search ceiling — narrow the query, or have the operator raise or disable the ceiling` — the storage backend's time limit on an async search (on PostgreSQL `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT`, see the config.database help topic)
 
 The leading error code, when there is one, is stable; the rest of the text is for people, not for parsing. The gRPC `SnapshotGetStatusRequest` answer carries the same text in `status.failureReason`, on the same rule.
 

@@ -182,8 +182,8 @@ children, not on a fixed list of recognised branch operators.
 ## Cloud obligations
 
 Cloud implements every section above. Two points need implementing rather
-than inheriting, because cyoda-go's in-tree backends satisfy them through
-shared code a self-executing backend does not run:
+than inheriting, because every cyoda-go backend satisfies them through the
+SPI's shared filter kernel, which Cloud does not run:
 
 - **Evaluate `FilterNot`** if Cloud self-executes a search: exactly one
   child, inverting a two-valued result, failing rather than matching for a

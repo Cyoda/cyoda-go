@@ -172,6 +172,7 @@ Four importable packages:
   - Optional capability interfaces a store may also implement: `GroupedAggregator`, `CompositeUniqueKeyCapable`, `SelfExecutingSearchStore` (on an `AsyncSearchStore`)
   - The predicate kernel: `Filter`, `ConditionToFilter`, `Prepare`/`PreparedFilter`, the operator registry (`LookupOperator`, `OperatorNames`), path resolution, and the model-schema tree and data-type classification that type a filter's leaves
   - `TransactionManager` interface (Begin/Commit/Rollback/Join/GetSubmitTime/ConsistencyTime/LatestRecordedTime/Savepoint/RollbackToSavepoint/ReleaseSavepoint/LostRace)
+  - `AsyncSearchRunner` interface (`PrepareJob`, `FailureReason`) and `PreparedJob` — the engine's preparation and failure wording of the jobs a `SelfExecutingSearchStore` runs. `WithAsyncSearchRunner` hands it to a plugin and `FactoryConfig.AsyncSearchRunner()` returns it (§4.6)
   - `Clock` interface (`Now() time.Time`) — the business clock a plugin stamps from. `WithClock` hands it to a plugin and `FactoryConfig.Clock()` returns it, nil when none was given. cyoda-go gives none in production: postgres then stamps from the database clock, memory and sqlite from their physical clock (§3.9)
   - Value types: `Entity`, `EntityMeta`, `EntityVersion`, `ModelRef`, `ModelDescriptor`, `WorkflowDefinition`, `StateDefinition`, `TransitionDefinition`, `TransitionSchedule`, `ScheduleFunction`, `ScheduledTask`, `StateMachineEvent`, `TransactionState`, `MessageHeader`, `MessageMetaData`, `ProcessorDefinition`, `SearchJob`, `Principal`, `WriteAttribution`
   - Context: `UserContext`, `Tenant`, `TenantID`, `WithUserContext`/`GetUserContext`, `WithTransaction`/`GetTransaction`
@@ -1653,20 +1654,41 @@ node's claim, and then recovers could overwrite a `FAILED` job with
 **Failure reason.** A `FAILED` job's `errMsg` (`SearchJob.Error`) reaches the
 client: the status read serves it as `failureReason` on HTTP
 (`AsyncSearchStatusDto`) and as `status.failureReason` on the gRPC
-`SnapshotGetStatusRequest` answer, and serves no reason for any other status.
-The engine writes only client-safe text there
-(`internal/domain/search.jobFailureMessage`). It classifies the error as the
-doors do and logs each failure once, with the job id. A failure the request
-caused records its client error's own message, code first. A storage outage,
-a lost write race or a lost shard records its own code (for example
-`STORAGE_UNAVAILABLE: …`), its cause in the log. Any other failure records
-`SERVER_ERROR: internal error [ticket: <uuid>]`, its message and detail
-logged under the ticket; a recovered panic and an undecodable job are
-recorded the same way. Two fixed texts name a known cause: the attempt cap
-and the ceiling.
-A `SelfExecutingSearchStore` writes the field itself, not through
-`jobFailureMessage`, so the status read does not serve its text: a failed job
-of such a store reports `search failed unexpectedly`.
+`SnapshotGetStatusRequest` answer, as recorded, for every store, and serves
+no reason for any other status. Every recorded reason passes one funnel
+(`internal/domain/search.jobReason`), which writes only client-safe text and
+logs each failure once, with the job id. An engine error is recorded as it
+is: a failure the request caused records its client error's own message,
+code first. A storage outage, a lost write race or a lost shard records its
+own code (for example `STORAGE_UNAVAILABLE: …`), its cause in the log. Any
+other failure records `SERVER_ERROR: internal error [ticket: <uuid>]`, its
+message and detail logged under the ticket; a recovered panic and an
+undecodable job are recorded the same way. Two fixed texts name a known
+cause: the attempt cap and the async search ceiling, which a store reports
+by wrapping `spi.ErrSearchCeilingExceeded` and which names no backend's
+setting.
+
+**A store that runs its own jobs.** A `SelfExecutingSearchStore` runs a job
+itself, across shards of its own, and persists its results; the engine runs
+no executor for it and the reclaim sweep skips it. The engine's rules still
+hold for its jobs, through the `spi.AsyncSearchRunner` the engine gives the
+store factory (`spi.WithAsyncSearchRunner`). The runner
+(`internal/domain/search.AsyncSearchRunner`) is built before the factory and
+bound to the caching store factory and the health latch before the factory's
+`Start`. Each shard calls `PrepareJob` with the job's tenant, model and stored
+condition and options. `PrepareJob` reads that tenant's model under a system
+context for the tenant, and runs the core the engine's executor runs
+(`prepareAsyncScan`): the condition held to the current model with one
+refresh, translated, and the stored order. It returns the filter, its
+prepared form and the order. The store re-checks every candidate row with the
+prepared filter and orders by the returned specs. It records every failure's
+reason from `FailureReason`, which passes the funnel above. There an engine
+error is recorded as it is; the store's own conditions are recognised only by
+SPI sentinels (`ErrSearchCeilingExceeded`, `ErrSearchResultLimitExceeded`,
+`ErrRecoveredPanic`, which trips the health latch) and the storage outage
+marker; anything else is a ticketed server error, so no plugin text reaches
+a reason. A job's reason is the one of its failed shard with the lowest
+shard id. A cancelled job or a revoked shard records no failure.
 
 **Orphan handling: heartbeat, claim, and epoch fencing.** The owning node
 heartbeats a running job on `CYODA_SEARCH_JOB_HEARTBEAT_INTERVAL`, starting
