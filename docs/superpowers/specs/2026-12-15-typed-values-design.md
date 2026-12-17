@@ -302,51 +302,84 @@ discarding precision the other backends store.
 
 ### 4.8 Async jobs on a store that runs its own jobs
 
-An async job's client-facing rules are the engine's on every backend: the
-condition is held to the tenant's current model with the one refresh of
-§4.6, translated to a filter, and a failure is classified and worded by the
-engine's one funnel (`jobFailureMessage`). A store that runs its own jobs
-(`spi.SelfExecutingSearchStore`) keeps only the scan: where its shards run
-and how they read rows.
+An async job's condition, order and failure reason follow the engine's rules
+on every backend: the condition is held to the tenant's current model with
+the one refresh of §4.6 and translated; the order is the engine's decoded
+`orderBy`; a failure is classified and worded by the engine's one funnel
+(`jobFailureMessage`). A store that runs its own jobs
+(`spi.SelfExecutingSearchStore`) keeps only the scan: where its shards run,
+how they read rows, and how it persists results.
 
-- **The runner.** At startup the engine gives the store factory an
+- **The runner.** The engine gives the store factory an
   `spi.AsyncSearchRunner` through the factory option
   `spi.WithAsyncSearchRunner`, as it gives the clock and the cluster
   broadcaster. It has two methods.
-  - `PrepareJob(ctx, tenant, model, condition)` parses the condition JSON
-    strictly, holds it to that tenant's current model (refreshing once if
-    the node's copy refuses it), and translates it. It returns the filter or
-    the refusal. It reads the model under a system context for `tenant`,
-    as the search reaper and the scheduler read a tenant's data with no
-    client request, and reads no other tenant's model.
-  - `FailureReason(ctx, jobID, err)` classifies `err` as the async run does
-    (`ClassifyStoreQueryError`, then `jobFailureMessage`), logs it once, and
-    returns the reason to record: a client error's code and message, an
-    outage's code, the search-ceiling text for an error that reports the
-    ceiling, `SEARCH_RESULT_LIMIT` for `spi.ErrSearchResultLimitExceeded`,
-    or `SERVER_ERROR` with a ticket. The text comes only from the engine's
-    own messages; a plugin error's text reaches the log, never the reason.
-- **One implementation.** `runAsyncJob` uses the same two steps for the
-  stores the engine runs, so every backend refuses, translates and words a
-  failure the same way.
-- **Startup order.** The factory is built before the search service, so the
-  runner is created first and bound to the search service once it exists.
-  A store may receive work before that (its consumer can start inside
-  `NewFactory`): `PrepareJob` waits until the runner is bound or `ctx` ends.
-  `FailureReason` needs no binding.
-- **The store's obligation.** A self-executing store takes its filter only
-  from `PrepareJob`, re-checks every candidate row with the kernel
-  (`Prepare` / `PreparedFilter.Match`), and records a failed job's reason
-  only from `FailureReason`, for every failure, including a refusal, a
-  recovered panic and its own limits (a timeout reports the search ceiling;
-  a result-count limit wraps `spi.ErrSearchResultLimitExceeded`). Given no
-  runner, it refuses to create a job. It ships no condition parser or
-  evaluator of its own.
+  - `PrepareJob(ctx, tenant, model, condition, searchOpts)` returns an
+    `spi.PreparedJob`: the filter, its `spi.PreparedFilter`, and the
+    `[]spi.OrderSpec` to order results by. It refuses an empty tenant. It
+    reads the model under a system context for `tenant`, as the search reaper
+    and the scheduler read a tenant's data with no client request, and reads
+    no other tenant's model. It decodes the stored condition and options as
+    the reclaim path does (`decodeStoredJob`); one that does not decode is a
+    defect (ticketed server error), not a client error. It then runs the core
+    `runAsyncJob` runs: the condition held to the current model (one refresh
+    if the node's copy refuses it), translated (a translate failure is a
+    server error, as in `runAsyncJob`), and prepared. A refusal is an engine
+    error carrying its 400 code. A panic inside `PrepareJob` is recovered
+    there as the async run recovers one: value and stack logged under a
+    ticket, the health latch tripped, a ticketed error returned.
+  - `FailureReason(ctx, jobID, err)` returns the reason to record and logs
+    the failure once per call. An engine error (`common.AppError`) in the
+    chain is rendered as it is, never reworded. A plugin-side condition is
+    recognised only by SPI sentinels that render fixed engine text: the
+    search ceiling (`spi.ErrSearchCeilingExceeded`) gives the ceiling text;
+    `spi.ErrSearchResultLimitExceeded` gives `SEARCH_RESULT_LIMIT`; an outage
+    gives its own code; `spi.ErrRecoveredPanic` trips the health latch and
+    gives a ticketed server error. Anything else, including a kernel sentinel
+    a plugin built itself, is a ticketed server error. A plugin error's text
+    reaches the log, never the reason.
+- **One implementation.** `runAsyncJob` runs the same core (it already
+  decodes, checks, translates and words failures the same way), so every
+  backend refuses, translates, orders and words a failure alike. The search
+  ceiling becomes one SPI sentinel, `spi.ErrSearchCeilingExceeded`, which the
+  PostgreSQL plugin wraps in place of the duck-typed
+  `SearchCeilingExceeded()` method; the ceiling text names no backend's
+  setting.
+- **Startup order.** The runner is built over the caching store factory and
+  the health latch, and bound to them before the engine calls the store's
+  `Start`. A self-executing store takes no work before `Start`. An unbound
+  `PrepareJob` is a defect and returns a ticketed error; it never waits.
+- **The store's obligation.**
+  - Take the filter, the prepared filter and the order only from
+    `PrepareJob`; re-check every candidate row with the prepared filter;
+    order results by the returned specs (`spi.LessByOrder`,
+    `spi.MergeOrdered` across shards). Ship no condition parser, evaluator
+    or comparator of its own.
+  - Record a failed job's reason only from `FailureReason`, for every
+    failure, including a refusal, its own recovered panic (wrapping
+    `spi.ErrRecoveredPanic`) and its own limits (a timeout wraps
+    `spi.ErrSearchCeilingExceeded`; a result-count limit wraps
+    `spi.ErrSearchResultLimitExceeded`).
+  - A cancelled job or a revoked shard is not a failure: when the job's or
+    shard's context has ended, take the cancel or revoke path and do not call
+    `FailureReason`, as `runAsyncJob` checks its context before it records.
+  - Serve one deterministic reason per job: the reason recorded by the
+    failed shard with the lowest shard id. Each shard calls `FailureReason`
+    once for its own failure.
+  - The interface's marker method is replaced by one only a store written
+    against the runner implements, so a store that has not adopted it no
+    longer satisfies `SelfExecutingSearchStore` and is run by the engine
+    instead. Given no runner, a self-executing store refuses to create a job.
+- **Shards and schema freshness.** Each shard prepares on its own node's
+  model read. During a widening, two shards of one job can type a value
+  differently, as two nodes can for two direct searches: this is inside the
+  window of §4.6.
 - **Serving.** The status read serves a failed job's recorded reason as it
   is, for every store. The store-type check and the fixed text
   `search failed unexpectedly` are deleted.
 - **Cassandra.** The plugin adopts this under cyoda/cyoda-go-cassandra#127,
-  with the typed kernel of #126.
+  with the typed kernel of #126. Its async path today ignores `orderBy` and
+  evaluates with its own parser and evaluator; both end with the adoption.
 
 ## 5. Grouped statistics
 
@@ -424,11 +457,16 @@ the builder's call, measured.
   is documented accordingly; the key order and the canonical number and date
   spellings are exported for in-process backends.
 - The meta bridge reports an empty built-in value as absent (§4.4).
-- `AsyncSearchRunner`, `WithAsyncSearchRunner` and
-  `FactoryConfig.AsyncSearchRunner` (§4.8); the obligation on
-  `SelfExecutingSearchStore` and the `SearchJob.Condition` note are rewritten
-  to it; `ErrSearchResultLimitExceeded` is documented for a self-executing
-  async job too.
+- §4.8: `AsyncSearchRunner`, `PreparedJob`, `WithAsyncSearchRunner`,
+  `FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded`,
+  `ErrRecoveredPanic`; the `SelfExecutingSearchStore` marker replaced and its
+  obligation and the `SearchJob.Condition` note rewritten;
+  `ErrSearchResultLimitExceeded` documented for a self-executing async job;
+  a spitest conformance suite for a self-executing store, run with a stub
+  runner: the filter and order come only from `PrepareJob`; every failure
+  records exactly the stub's `FailureReason` (refusal, panic, timeout, result
+  limit, a write error); a cancel ends CANCELLED; the reason is the lowest
+  failed shard's; no runner means `CreateJob` refuses.
 - The conformance corpus: cases that encode a conversion between types
   (QuotedNumberEquals, QuotedNumberOrders, QuotedBoolean,
   QuotedNumberOnMixedField, CoarseTemporalMeta, BooleanOperandOfStringOp,
@@ -478,7 +516,7 @@ the builder's call, measured.
 | full precision: operands and stored values differing below a millisecond, in filters, group keys and `orderBy` | kernel + order unit tests | — | — | filter + sort scenario on data-field dates |
 | stale schema: admission refresh; untyped stored value matched as another type; untypable group key refreshes then fails closed | kernel + service tests | — | — | — |
 | async job refused at run time | service test | — | — | — |
-| self-executing store (§4.8): refusal, internal error, ceiling, result limit, panic text never served, tenant read, unbound `PrepareJob` waits | runner + service tests with a fake self-executing store | — | — | — |
+| self-executing store (§4.8) | runner tests: refusal; ceiling, result-limit, outage, panic sentinels; engine error wrapped in plugin text rendered unchanged; plugin-built kernel sentinel → server error; two tenants with one model name and different schemas; empty tenant refused; stale cache refreshed through the caching factory; panic in `PrepareJob` latches; unbound runner errors; service test: status serves the stored reason for a fake self-executing store; spitest conformance (§6) | waived: no in-tree self-executing store | — | the typed-value scenarios also run through async search |
 | group keys typed, numbers by value, dates by instant, round trip, order | GroupKeyValue + order unit tests; native = tally per plugin | stats response shape | — | scenario on every backend |
 | aggregation and groupBy path rows of §5.3 | validation unit tests | one test per row | — | — |
 
@@ -504,8 +542,14 @@ the builder's call, measured.
 - §4.8: `docs/ARCHITECTURE.md` (Failure reason; the self-executing store),
   `cmd/cyoda/help/content/search.md` and `errors/CONDITION_TYPE_MISMATCH.md`
   (the async failure reason now holds on every store), and every other doc
-  that names the fixed text or the store-type check; SPI CHANGELOG and
-  `COMPATIBILITY.md` SPI row; cassandra#127.
+  that names the fixed text or the store-type check, including
+  `docs/cloud-parity/async-search-failure-reason.md` and `search.md`'s
+  ceiling text; the tests that assert the fixed text
+  (`internal/grpc/snapshot_failure_reason_test.go`,
+  `status_response_internal_test.go`,
+  `e2e/parity/client/async_search_test.go`, `failure_reason_test.go`,
+  `reaper_self_executing_test.go`); SPI CHANGELOG and `COMPATIBILITY.md` SPI
+  row; cassandra#127.
 
 ## 9. Left to the builder
 
