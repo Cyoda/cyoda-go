@@ -334,7 +334,7 @@ how they read rows, and how it persists results.
     recognised only by SPI sentinels that render fixed engine text: the
     search ceiling (`spi.ErrSearchCeilingExceeded`) gives the ceiling text;
     `spi.ErrSearchResultLimitExceeded` gives `SEARCH_RESULT_LIMIT`; an outage
-    gives its own code; `spi.ErrRecoveredPanic` trips the health latch and
+    (`spi.ErrStorageUnavailable`) gives `STORAGE_UNAVAILABLE`; `spi.ErrRecoveredPanic` trips the health latch and
     gives a ticketed server error. Anything else, including a kernel sentinel
     a plugin built itself, is a ticketed server error. A plugin error's text
     reaches the log, never the reason.
@@ -459,7 +459,8 @@ the builder's call, measured.
 - The meta bridge reports an empty built-in value as absent (§4.4).
 - §4.8: `AsyncSearchRunner`, `PreparedJob`, `WithAsyncSearchRunner`,
   `FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded`,
-  `ErrRecoveredPanic`; the `SelfExecutingSearchStore` marker replaced and its
+  `ErrRecoveredPanic`, `ErrStorageUnavailable` (replacing the duck-typed
+  `StorageUnavailable()` marker everywhere, as the ceiling's); the `SelfExecutingSearchStore` marker replaced and its
   obligation and the `SearchJob.Condition` note rewritten;
   `ErrSearchResultLimitExceeded` documented for a self-executing async job;
   a spitest conformance suite for a self-executing store, run with a stub
