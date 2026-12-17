@@ -89,8 +89,8 @@ The other three each bound one path:
 A job that hits the async search ceiling fails with `search exceeded the async
 search ceiling — narrow the query, or have the operator raise or disable the
 ceiling`. That ceiling is deliberate operator
-configuration and the only bound the server puts on search work. PostgreSQL, SQLite
-and memory meter no rows and impose no scan budget of their own. A backend that runs
+configuration. PostgreSQL, SQLite and memory put no other bound on search work:
+they meter no rows and impose no scan budget of their own. A backend that runs
 async searches itself, as a commercial backend can, may limit how many entities one
 job matches; a job past that limit fails with the `failureReason`
 `SEARCH_RESULT_LIMIT` (see the search help topic). Bounding search **time** is the caller's —
