@@ -82,8 +82,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `UsesAsyncSearchRunner()`; a store that has not adopted the runner is run by
   the engine instead. New sentinels `ErrSearchCeilingExceeded` (a store's time
   limit on an async scan, which the PostgreSQL plugin now wraps in place of a
-  `SearchCeilingExceeded()` method) and `ErrRecoveredPanic`; new conformance
-  suite `spitest.SelfExecutingSearchConformance` and case
+  `SearchCeilingExceeded()` method), `ErrRecoveredPanic`, and
+  `ErrStorageUnavailable`, which replaces the duck-typed
+  `StorageUnavailable() bool` marker: cyoda-go answers a backend's error with
+  `503 STORAGE_UNAVAILABLE` only when it matches the sentinel through
+  `errors.Is`; new conformance suite `spitest.SelfExecutingSearchConformance`
+  and case
   `AsyncSearch/CreateAndGet/ConditionVerbatim` (a stored condition is returned
   byte for byte). Migration: the cyoda-go-spi changelog.
 

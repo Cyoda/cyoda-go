@@ -107,17 +107,15 @@ func newAcquireContext(ctx context.Context, timeout time.Duration) (context.Cont
 
 // acquireTimeoutError marks a failure caused by this plugin's own
 // connection-acquire deadline expiring: the pool could not supply a connection
-// in time. It carries the StorageUnavailable marker the application layer
-// matches with errors.As — an interface, not a concrete type, so no
-// cyoda-go-spi change and therefore no coordinated cross-repo release. Another
-// backend can opt in by returning the same shape.
+// in time. It reports spi.ErrStorageUnavailable, which the application layer
+// matches with errors.Is.
 type acquireTimeoutError struct{ cause error }
 
 func (e *acquireTimeoutError) Error() string {
 	return "could not acquire a database connection within CYODA_POSTGRES_ACQUIRE_TIMEOUT: " + e.cause.Error()
 }
-func (e *acquireTimeoutError) Unwrap() error            { return e.cause }
-func (e *acquireTimeoutError) StorageUnavailable() bool { return true }
+func (e *acquireTimeoutError) Unwrap() error        { return e.cause }
+func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // classifyAcquireErr distinguishes "our acquire deadline expired" from "the
 // caller's request context expired". The pool surfaces a context error for both,
@@ -152,7 +150,7 @@ func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err 
 // — the shape idle_in_transaction_session_timeout produces when it reclaims a
 // transaction that sat idle past the ceiling. Transient contention, like pool
 // exhaustion: the transaction is lost, but the same request on a fresh one may
-// well succeed, so it carries the same StorageUnavailable marker.
+// well succeed, so it reports spi.ErrStorageUnavailable too.
 //
 // The message does not name the ceiling, because one of the two shapes below is
 // a bare torn socket that a network fault produces identically. Whenever the
@@ -163,11 +161,13 @@ type idleInTxAbortError struct{ cause error }
 func (e *idleInTxAbortError) Error() string {
 	return "the transaction was reclaimed before the operation completed: " + e.cause.Error()
 }
-func (e *idleInTxAbortError) Unwrap() error            { return e.cause }
-func (e *idleInTxAbortError) StorageUnavailable() bool { return true }
+func (e *idleInTxAbortError) Unwrap() error { return e.cause }
 
-// Is makes a reclaimed transaction read as a transaction that no longer exists.
-func (e *idleInTxAbortError) Is(target error) bool { return target == spi.ErrTxNotFound }
+// Is makes a reclaimed transaction read as a storage outage and as a
+// transaction that no longer exists.
+func (e *idleInTxAbortError) Is(target error) bool {
+	return target == spi.ErrStorageUnavailable || target == spi.ErrTxNotFound
+}
 
 // isIdleInTxAbort reports whether err is PostgreSQL reclaiming a transaction
 // that sat idle past the ceiling.

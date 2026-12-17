@@ -272,8 +272,8 @@ func TestAsyncSearchRunner_PrepareJob_UnboundErrors(t *testing.T) {
 // storeOutage is a plugin error carrying the storage outage marker.
 type storeOutage struct{}
 
-func (storeOutage) Error() string            { return "gocql: no hosts available in the pool (10.0.0.7:9042)" }
-func (storeOutage) StorageUnavailable() bool { return true }
+func (storeOutage) Error() string        { return "gocql: no hosts available in the pool (10.0.0.7:9042)" }
+func (storeOutage) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // FailureReason records only the engine's text: an engine error as it is, the
 // SPI sentinels as fixed engine text, and anything else, a kernel sentinel a

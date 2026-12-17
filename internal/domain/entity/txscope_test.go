@@ -544,14 +544,14 @@ const stubUnavailableDSN = "postgres://u:p@db/cyoda"
 
 type stubUnavailable struct{}
 
-func (stubUnavailable) Error() string            { return "acquire timed out: " + stubUnavailableDSN }
-func (stubUnavailable) StorageUnavailable() bool { return true }
+func (stubUnavailable) Error() string        { return "acquire timed out: " + stubUnavailableDSN }
+func (stubUnavailable) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // suMarked is a storage plugin's marker for a transient outage.
 type suMarked struct{}
 
-func (suMarked) Error() string            { return "the session ended" }
-func (suMarked) StorageUnavailable() bool { return true }
+func (suMarked) Error() string        { return "the session ended" }
+func (suMarked) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // TestClassifyCommitErr: what a refused seal or a failed commit answers. A
 // lost race and a first-committer-wins refusal are the retryable 409; a
@@ -606,12 +606,13 @@ func TestClassifyCommitErr_BrokenCauseIsTheOwnersOwn(t *testing.T) {
 }
 
 // deadSessionErr is a dead PostgreSQL session's error: it matches
-// spi.ErrTxNotFound and carries the storage-unavailable marker.
+// spi.ErrTxNotFound and spi.ErrStorageUnavailable.
 type deadSessionErr struct{}
 
-func (deadSessionErr) Error() string            { return "the session ended" }
-func (deadSessionErr) StorageUnavailable() bool { return true }
-func (deadSessionErr) Is(target error) bool     { return target == spi.ErrTxNotFound }
+func (deadSessionErr) Error() string { return "the session ended" }
+func (deadSessionErr) Is(target error) bool {
+	return target == spi.ErrTxNotFound || target == spi.ErrStorageUnavailable
+}
 
 // TestClassifyEngineError_CommitBeforeDispatchSealOfBrokenTx: a
 // COMMIT_BEFORE_DISPATCH segment whose seal is refused because a joined

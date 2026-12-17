@@ -104,8 +104,11 @@ is refused); group keys are typed
 `GroupedAggregator/TypedKeys`. A store that runs its own async jobs takes
 their preparation and failure wording from the engine, also breaking:
 `AsyncSearchRunner`, `PreparedJob`, `WithAsyncSearchRunner`,
-`FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded` and
-`ErrRecoveredPanic` are added, `SelfExecutingSearchStore`'s marker
+`FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded`,
+`ErrRecoveredPanic` and `ErrStorageUnavailable` are added (the last replaces
+the duck-typed `StorageUnavailable() bool` marker, which cyoda-go no longer
+reads: a backend's outage matches only through `errors.Is`),
+`SelfExecutingSearchStore`'s marker
 `SelfExecuting()` becomes `UsesAsyncSearchRunner()`, and
 `spitest.SelfExecutingSearchConformance` and the conformance case
 `AsyncSearch/CreateAndGet/ConditionVerbatim` are new. `main` adds `EntityVersionMeta.Transition`,

@@ -125,8 +125,8 @@ type stampLockTimeoutError struct{ cause error }
 func (e *stampLockTimeoutError) Error() string {
 	return "commit stamp: lock wait exceeded: " + e.cause.Error()
 }
-func (e *stampLockTimeoutError) Unwrap() error            { return e.cause }
-func (e *stampLockTimeoutError) StorageUnavailable() bool { return true }
+func (e *stampLockTimeoutError) Unwrap() error        { return e.cause }
+func (e *stampLockTimeoutError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // stampError marks any failure of cyoda_stamp. The function can fail with the
 // session-level floor mutex in doubt, so whoever holds the transaction closes

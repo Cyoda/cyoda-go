@@ -1685,9 +1685,9 @@ prepared filter and orders by the returned specs. It records every failure's
 reason from `FailureReason`, which passes the funnel above. There an engine
 error is recorded as it is; the store's own conditions are recognised only by
 SPI sentinels (`ErrSearchCeilingExceeded`, `ErrSearchResultLimitExceeded`,
-`ErrRecoveredPanic`, which trips the health latch) and the storage outage
-marker; anything else is a ticketed server error, so no plugin text reaches
-a reason. A job's reason is the one of its failed shard with the lowest
+`ErrStorageUnavailable`, and `ErrRecoveredPanic`, which trips the health
+latch); anything else is a ticketed server error, so no plugin text reaches a
+reason. A job's reason is the one of its failed shard with the lowest
 shard id. A cancelled job or a revoked shard records no failure.
 
 **Orphan handling: heartbeat, claim, and epoch fencing.** The owning node

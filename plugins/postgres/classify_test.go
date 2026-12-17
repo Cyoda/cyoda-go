@@ -30,13 +30,11 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// hasStorageUnavailableMarker reports whether err carries the marker the
-// application layer matches with errors.As to produce a retryable 503. Declared
-// here rather than imported: the marker is an interface by design, so that no
-// package has to own the type.
+// hasStorageUnavailableMarker reports whether err reports
+// spi.ErrStorageUnavailable, which the application layer turns into a
+// retryable 503.
 func hasStorageUnavailableMarker(err error) bool {
-	var su interface{ StorageUnavailable() bool }
-	return errors.As(err, &su) && su.StorageUnavailable()
+	return errors.Is(err, spi.ErrStorageUnavailable)
 }
 
 // TestClassifyError_IdleInTxAbort_BothShapes — 25P03 terminates the SESSION, not

@@ -345,8 +345,8 @@ func TestErrors_UnavailableIsRetryable503(t *testing.T) {
 
 type suErr struct{}
 
-func (suErr) Error() string            { return "down" }
-func (suErr) StorageUnavailable() bool { return true }
+func (suErr) Error() string        { return "down" }
+func (suErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func TestErrors_StorageUnavailableMarker(t *testing.T) {
 	s := New(&fakeTM{next: func(int64) (time.Time, error) { return time.Time{}, suErr{} }})
