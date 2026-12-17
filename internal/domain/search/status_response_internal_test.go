@@ -13,9 +13,9 @@ func TestBuildStatusResponse_FailureReason(t *testing.T) {
 
 	failed := buildStatusResponse(SearchJobStatus{
 		JobID: "j1", Status: "FAILED", CreateTime: created,
-		FailureReason: "search failed unexpectedly",
+		FailureReason: "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit",
 	})
-	if got, ok := failed["failureReason"]; !ok || got != "search failed unexpectedly" {
+	if got, ok := failed["failureReason"]; !ok || got != "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit" {
 		t.Errorf("FAILED body failureReason = %v (present %v), want the recorded reason", got, ok)
 	}
 

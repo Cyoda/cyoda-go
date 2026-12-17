@@ -168,8 +168,8 @@ func (s *entityStore) Iterate(
 //
 // A statement_timeout cancellation (57014) reached mid-iteration surfaces
 // through pgx.Rows.Err() during Next(), not here — postgresIter classifies
-// that error through classifyScanErr (set below) so it comes back as
-// searchCeilingError the same way a same-shaped Search failure does.
+// that error through classifyScanErr (set below) so it comes back wrapping
+// spi.ErrSearchCeilingExceeded the same way a same-shaped Search failure does.
 func (s *entityStore) iterateUnderOwnCeiling(
 	ctx context.Context,
 	ceiling time.Duration,
@@ -319,7 +319,7 @@ func (it *postgresIter) Next() bool {
 		// A statement_timeout cancellation (57014) reaching the ceiling-scoped
 		// scan mid-iteration must be classified the same way a same-shaped
 		// Search failure is (searcher.go's classifyScanError) — otherwise the
-		// caller sees a raw driver error rather than searchCeilingError, and
+		// caller sees a raw driver error rather than the ceiling sentinel, and
 		// an operator's log names the wrong knob or none at all.
 		if it.classifyScanErr != nil {
 			it.err = it.classifyScanErr(wrapped)

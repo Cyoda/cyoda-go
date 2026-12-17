@@ -177,9 +177,9 @@ func (s *entityStore) searchUnderOwnCeiling(ctx context.Context, ceiling time.Du
 	return results, nil
 }
 
-// classifyScanError names the async-search ceiling when it is what fired, and
-// otherwise classifies the error the way every other statement in this plugin is
-// classified.
+// classifyScanError names the async-search ceiling when it is what fired, by
+// wrapping spi.ErrSearchCeilingExceeded, and otherwise classifies the error the
+// way every other statement in this plugin is classified.
 //
 // The ceiling is checked first and does NOT fall through to classifySQLState:
 // that branch logs statement_timeout by name, which would be the wrong setting
@@ -192,7 +192,7 @@ func (s *entityStore) classifyScanError(err error) error {
 		// ceiling was hit.
 		slog.Warn("async search scan cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT", "err", err)
-		return &searchCeilingError{cause: err}
+		return fmt.Errorf("%w: %w", spi.ErrSearchCeilingExceeded, err)
 	}
 	return classifyError(err)
 }

@@ -779,13 +779,13 @@ func (c *captureSearchStore) UpdateJobStatus(ctx context.Context, jobID string, 
 	return c.AsyncSearchStore.UpdateJobStatus(ctx, jobID, epoch, status, resultCount, errMsg, finishTime, calcTimeMs)
 }
 
-// selfExecutingCaptureStore wraps captureSearchStore and implements the
-// spi.SelfExecutingSearchStore marker interface.
+// selfExecutingCaptureStore wraps captureSearchStore and implements
+// spi.SelfExecutingSearchStore.
 type selfExecutingCaptureStore struct {
 	*captureSearchStore
 }
 
-func (s *selfExecutingCaptureStore) SelfExecuting() {}
+func (s *selfExecutingCaptureStore) UsesAsyncSearchRunner() {}
 
 // TestSubmitAsync_SelfExecutingStore_SkipsGoroutine verifies that a store
 // implementing SelfExecutingSearchStore is not driven by the service's
@@ -1877,15 +1877,11 @@ func TestSearch_SearcherResultLimitSentinel_MapsTo400(t *testing.T) {
 // What the async job record says when the search failed
 // ---------------------------------------------------------------------------
 
-// ceilingErr is a storage-plugin error carrying the marker a backend sets when
-// the async-search scan exceeded that backend's own search ceiling. Declared
-// here as an ordinary error type because the marker is matched with errors.As
-// on an interface — no plugin import, and any backend can opt in.
-type ceilingErr struct{ cause error }
-
-func (e *ceilingErr) Error() string               { return "search query: " + e.cause.Error() }
-func (e *ceilingErr) Unwrap() error               { return e.cause }
-func (e *ceilingErr) SearchCeilingExceeded() bool { return true }
+// ceilingErr is a storage-plugin error for an async-search scan that exceeded
+// the backend's own search ceiling: it wraps spi.ErrSearchCeilingExceeded.
+func ceilingErr(cause error) error {
+	return fmt.Errorf("search query: %w: %w", spi.ErrSearchCeilingExceeded, cause)
+}
 
 // runFailingAsyncJob submits an async search whose execution fails with
 // searchErr and returns the persisted job record once the job is terminal.
@@ -1952,12 +1948,10 @@ func runFailingAsyncJob(t *testing.T, searchErr error) *spi.SearchJob {
 //
 // Pinned exactly: the wording is the contract, not an implementation detail.
 func TestAsyncSearchJob_SearchCeiling_RecordsActionableMessage(t *testing.T) {
-	job := runFailingAsyncJob(t, &ceilingErr{
-		cause: errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"),
-	})
+	job := runFailingAsyncJob(t, ceilingErr(errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)")))
 
-	const want = "search exceeded the backend's async search ceiling — narrow the query, " +
-		"or have the operator raise or disable the ceiling (see the config.database help topic)"
+	const want = "search exceeded the async search ceiling — narrow the query, " +
+		"or have the operator raise or disable the ceiling"
 	if job.Error != want {
 		t.Fatalf("job error =\n  %q\nwant\n  %q", job.Error, want)
 	}

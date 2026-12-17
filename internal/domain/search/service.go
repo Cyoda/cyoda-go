@@ -120,40 +120,25 @@ func JobError(err error) *common.AppError {
 	return common.Internal("job lookup failed", err)
 }
 
-// searchCeilingMessage is what a caller sees when their own async job exceeded
-// the backend's async search ceiling. Fixed and non-revealing: GetJob serves
-// this string straight back, so a raw driver error here would put SQL, a
-// SQLSTATE and connection detail in a caller-facing record. Which ceiling and
-// which setting stays in the log.
+// searchCeilingMessage is the recorded reason of an async job whose scan ran
+// past the store's async search ceiling (spi.ErrSearchCeilingExceeded).
+// Fixed and non-revealing: the status read serves it as it is, so a raw driver
+// error here would put SQL, a SQLSTATE and connection detail in a
+// caller-facing record. Which ceiling and which setting stays in the log.
 //
 // The async status response carries no error-code field, so this string is the
-// caller's entire report — it names both ways out (narrow the query, or have the
-// operator change the ceiling) rather than only stating that a limit fired.
-// Backend-neutral by design: any backend that bounds its async scan returns the
-// same marker, so nothing here may name postgres or a driver.
-const searchCeilingMessage = "search exceeded the backend's async search ceiling — " +
-	"narrow the query, or have the operator raise or disable the ceiling " +
-	"(see the config.database help topic)"
-
-// jobFailureFallback is the reason served for every failed job of a store
-// that executes its own searches (spi.SelfExecutingSearchStore): such a store
-// writes its own failure text, which cyoda-go has not classified, so that
-// text is not served.
-const jobFailureFallback = "search failed unexpectedly"
+// caller's entire report. It names both ways out (narrow the query, or have the
+// operator change the ceiling) rather than only stating that a limit fired, and
+// it names no backend or setting: every store that bounds its async scan wraps
+// the same sentinel.
+const searchCeilingMessage = "search exceeded the async search ceiling — " +
+	"narrow the query, or have the operator raise or disable the ceiling"
 
 // jobAttemptsExhausted is the caller-facing failure text for a job the reclaim
 // sweep abandons after its executor was lost (StaleClaims) more times than the
 // configured attempt cap allows. Distinct from a ticketed server-side failure,
 // so a caller can tell a crash-looping job from a one-off internal failure.
 const jobAttemptsExhausted = "search abandoned: executor lost repeatedly"
-
-// searchCeilingExceeded is the marker a backend attaches when the async-search
-// scan exceeded the ceiling that workload runs under. Matched with errors.As on
-// an interface rather than a sentinel value: the marker is a plugin-side type
-// this package must not import, and a backend opts in by returning the same
-// shape — no SPI change, so no coordinated cross-repo release. Mirrors
-// common.StorageUnavailable.
-type searchCeilingExceeded interface{ SearchCeilingExceeded() bool }
 
 // asyncScanScoper is implemented by an AsyncSearchStore whose backend bounds the
 // async-search scan separately from interactive statements. It hands back a
@@ -163,14 +148,28 @@ type asyncScanScoper interface {
 	AsyncScanContext(ctx context.Context) context.Context
 }
 
-// jobFailureMessage is what gets written into the job record when an async
-// search fails.
+// jobFailureMessage is the reason recorded for an async job the engine runs
+// itself that failed with err: jobReason, with a raw error classified as the
+// doors classify one (common.Internal), which keeps a storage outage, a lost
+// race or a lost shard their own codes and makes anything else a server-side
+// failure.
+func jobFailureMessage(jobID string, err error) string {
+	return jobReason(jobID, err, func(err error) *common.AppError {
+		return common.Internal("async search failed", err)
+	})
+}
+
+// jobReason is the one funnel every recorded reason of a failed async job
+// passes, on every store: the engine's own executor (jobFailureMessage) and
+// a store that runs its own jobs (AsyncSearchRunner.FailureReason).
 //
-// It classifies the failure as the doors do (common.Internal for a raw
-// error): an operational error — one the request caused, a storage outage, a
-// lost race, a lost shard — carries its own client-safe text, code first, and
-// anything else is a server-side failure, recorded as the generic text with a
-// ticket and its detail logged under the ticket.
+// An engine error (*common.AppError) in err's chain is rendered as it is. A
+// store's async search ceiling (spi.ErrSearchCeilingExceeded) is the fixed
+// ceiling text. Any other error is classified by classify. An operational
+// error — one the request caused, a storage outage, a lost race — carries its
+// own client-safe text, code first; anything else is a server-side failure,
+// recorded as the generic text with a ticket and its detail logged under the
+// ticket.
 //
 // The string reaches the caller: every status read of a FAILED job serves it
 // as the job's failure reason (SearchJobStatus.FailureReason and
@@ -180,24 +179,20 @@ type asyncScanScoper interface {
 // wire.
 //
 // It logs the failure once, with jobID, through the funnel both doors share
-// (common.LogError): an operational failure (one the request caused, a
-// storage outage, a lost race) at the error's level — INFO unless the refusing
-// site set another — with its detail and cause, and a server-side one at
-// ERROR, with the detail, under the ticket the record names.
-func jobFailureMessage(jobID string, err error) string {
-	var ceiling searchCeilingExceeded
-	if errors.As(err, &ceiling) && ceiling.SearchCeilingExceeded() {
-		// Its own line: the ceiling is a reason only an async job records,
-		// with no error code of its own for the funnel's line to carry.
-		slog.Info("async search job failed", "pkg", "search", "jobID", jobID, "reason", searchCeilingMessage)
-		return searchCeilingMessage
-	}
-	// Classify as the doors do: a raw error goes through common.Internal, which
-	// keeps a storage outage, a lost race or a lost shard their own codes and
-	// makes anything else a server-side failure.
+// (common.LogError): an operational failure at the error's level — INFO
+// unless the refusing site set another — with its detail and cause, and a
+// server-side one at ERROR, with the detail, under the ticket the record
+// names.
+func jobReason(jobID string, err error, classify func(error) *common.AppError) string {
 	var appErr *common.AppError
 	if !errors.As(err, &appErr) {
-		appErr = common.Internal("async search failed", err)
+		if errors.Is(err, spi.ErrSearchCeilingExceeded) {
+			// Its own line: the ceiling is a reason only an async job records,
+			// with no error code of its own for the funnel's line to carry.
+			slog.Info("async search job failed", "pkg", "search", "jobID", jobID, "reason", searchCeilingMessage, "cause", err.Error())
+			return searchCeilingMessage
+		}
+		appErr = classify(err)
 	}
 	// The one line, through the funnel both doors share.
 	ticket := common.LogError(context.Background(), appErr, "pkg", "search", "jobID", jobID)
@@ -255,8 +250,7 @@ func logUnrecordedJobFailure(jobID string, err error) {
 	// end, not a fault. (The job context carries no deadline, so a deadline
 	// here is a statement's own, and is one.) A ceiling breach is the
 	// request's own outcome, as recorded.
-	var ceiling searchCeilingExceeded
-	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &ceiling) && ceiling.SearchCeilingExceeded() {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		return
 	}
 	var appErr *common.AppError
@@ -1007,9 +1001,7 @@ func ClassifyStoreQueryError(err error) *common.AppError {
 	case err == nil:
 		return nil
 	case errors.Is(err, spi.ErrSearchResultLimitExceeded):
-		return common.Operational(http.StatusBadRequest,
-			common.ErrCodeSearchResultLimit,
-			"matched result count exceeds the configured limit").WithCause(err)
+		return resultLimitExceeded(err)
 	case errors.Is(err, spi.ErrInvalidFilterPath):
 		return common.Operational(http.StatusBadRequest,
 			common.ErrCodeInvalidFieldPath,
@@ -1036,6 +1028,14 @@ func ClassifyStoreQueryError(err error) *common.AppError {
 			WithLogLevel(slog.LevelWarn)
 	}
 	return nil
+}
+
+// resultLimitExceeded is the 400 SEARCH_RESULT_LIMIT for err, which wraps
+// spi.ErrSearchResultLimitExceeded.
+func resultLimitExceeded(err error) *common.AppError {
+	return common.Operational(http.StatusBadRequest,
+		common.ErrCodeSearchResultLimit,
+		"matched result count exceeds the configured limit").WithCause(err)
 }
 
 // SubmitAsync starts an asynchronous search job and returns the job ID.
@@ -1083,9 +1083,10 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	// Resolve sort keys synchronously so a bad field path returns 400
 	// before the job is ever created — the client gets an actionable error
 	// without a polling round-trip. The resolved, Kind-bearing specs are
-	// what we persist so a SelfExecutingSearchStore (which executes from
-	// the persisted opts and never runs the domain resolver) orders with
-	// the correct comparison class.
+	// what we persist, so every run of the job — this node's executor, a
+	// reclaim on another node (decodeStoredJob), or the runner preparing a
+	// self-executing store's shard (AsyncSearchRunner.PrepareJob) — orders
+	// by them without resolving the keys again.
 	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy, read)
 	if oerr != nil {
 		return "", oerr
@@ -1122,18 +1123,18 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	now := s.clock.Now()
 
 	// The job record carries the client's condition in DOMAIN wire syntax,
-	// untranslated, by design. A SelfExecutingSearchStore is its only reader
-	// and MUST translate it itself through the SPI's own ConditionToFilter
-	// over FieldsMapFromSchema — which is why both live there. Persisting an
-	// already-translated spi.Filter here was considered and rejected.
+	// untranslated, by design: every run translates it on the schema its
+	// node holds when it runs (prepareAsyncScan), which can be newer than the
+	// one read here. No store reads it; a self-executing store hands it back
+	// to the engine's runner (AsyncSearchRunner.PrepareJob).
 	condJSON, err := json.Marshal(cond)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal search condition: %w", err)
 	}
 
 	// spi.OrderSpec has no json tags, so the OrderBy slice serializes with
-	// PascalCase field names (Path/Source/Desc/Kind/Type). SelfExecutingSearchStore
-	// implementations that decode this blob must expect that casing.
+	// PascalCase field names (Path/Source/Desc/Kind/Type); decodeStoredJob
+	// reads it back. The blob is opaque to every store.
 	optsJSON, err := json.Marshal(struct {
 		Limit       int             `json:"limit"`
 		PointInTime *time.Time      `json:"pointInTime,omitempty"`
@@ -1162,10 +1163,10 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 		return "", fmt.Errorf("failed to create search job: %w", err)
 	}
 
-	// Self-executing stores handle per-shard execution and result persistence
-	// themselves via their own consumer/executor pipeline. Skip the in-process
-	// goroutine for them — calling SaveResults or UpdateJobStatus on a
-	// self-executing store is an error.
+	// A self-executing store runs the job itself, across its own shards,
+	// preparing each shard and wording each failure through the engine's
+	// runner (AsyncSearchRunner). Skip the in-process executor for it —
+	// calling SaveResults or UpdateJobStatus on such a store is an error.
 	if _, ok := s.searchStore.(spi.SelfExecutingSearchStore); ok {
 		return jobID, nil
 	}
@@ -1335,27 +1336,11 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 		}
 	}()
 
-	// The run holds the condition to the schema it runs on, by the sequence a
-	// request runs. That schema is this node's, read now: a job reclaimed by
-	// another node, or run after a widening, can see other types than submit
-	// saw. A refusal is decided on a refreshed schema, once, as for a request,
-	// and fails the job with its code (CONDITION_TYPE_MISMATCH,
-	// INVALID_FIELD_PATH) before anything is scanned: never a successful job
-	// with no rows. A schema that cannot be read or refreshed fails the job as
-	// a server-side failure: without the fields every data leaf declares no
-	// type, and the job would report an outage as a fault of the client's
-	// condition.
-	read, vErr := s.validateConditionForModel(jobCtx, modelRef, cond)
-	if vErr != nil {
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, vErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
-		return
-	}
-	filter, translateErr := spi.ConditionToFilter(cond, read.fields)
-	if translateErr != nil {
-		// Ordinary error handling, not a designed branch: a condition that
-		// translated at submission translates here (schema changes after
-		// locking are additive). Anything else is an unexpected failure.
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, common.Internal("failed to translate search condition", translateErr)), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
+	// The run holds the condition to the schema it runs on, translates it and
+	// orders it by the one core every store's jobs run (prepareAsyncScan).
+	filter, orderBy, prepErr := prepareAsyncScan(jobCtx, s.factory, modelRef, cond, resolvedOrderBy)
+	if prepErr != nil {
+		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, prepErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
 		return
 	}
 
@@ -1369,15 +1354,6 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 	if err != nil {
 		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, err), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
 		return
-	}
-
-	orderBy := resolvedOrderBy
-	if len(orderBy) == 0 {
-		// Iterate's own empty-OrderBy contract is merely "unspecified"
-		// (unlike Search, where empty already means the
-		// engine's canonical entity-ID order) — request that order
-		// explicitly so async results keep today's default order.
-		orderBy = []spi.OrderSpec{{Source: spi.SourceMeta, Path: "id"}}
 	}
 
 	it, iterErr := entityStore.Iterate(jobCtx, modelRef, filter, spi.IterateOptions{
@@ -1564,15 +1540,11 @@ func (s *SearchService) GetAsyncStatus(ctx context.Context, jobID string) (Searc
 	}
 	// Only a failed job has a reason; a message on any other record is not
 	// one and is not served as one.
+	// Every store records a failed job's reason through the engine's one
+	// funnel (jobReason): the engine's executor, and a store that runs its own
+	// jobs through AsyncSearchRunner.FailureReason. It is served as recorded.
 	if job.Status == "FAILED" {
 		status.FailureReason = job.Error
-		// A store that executes its own searches wrote that text itself, not
-		// through jobFailureMessage: it may carry driver or internal detail, so
-		// the caller gets the fixed fallback instead. Fail closed until the
-		// SPI gives a plugin a way to state a client-safe reason.
-		if _, ok := s.searchStore.(spi.SelfExecutingSearchStore); ok {
-			status.FailureReason = jobFailureFallback
-		}
 	}
 	return status, nil
 }

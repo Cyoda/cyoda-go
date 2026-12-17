@@ -220,7 +220,13 @@ func (e *unknownPathsError) Unwrap() error { return errInvalidFieldPath }
 // model is resolved first (404 MODEL_NOT_FOUND before any condition verdict).
 // The sort keys of the request are resolved on the schemaRead it returns.
 func (s *SearchService) validateConditionForModel(ctx context.Context, modelRef spi.ModelRef, cond predicate.Condition) (schemaRead, error) {
-	modelStore, err := s.factory.ModelStore(ctx)
+	return validateConditionOn(ctx, s.factory, modelRef, cond)
+}
+
+// validateConditionOn is the sequence run on the model factory reads for the
+// tenant of ctx: the search service's and the async search runner's.
+func validateConditionOn(ctx context.Context, factory spi.StoreFactory, modelRef spi.ModelRef, cond predicate.Condition) (schemaRead, error) {
+	modelStore, err := factory.ModelStore(ctx)
 	if err != nil {
 		return schemaRead{}, common.Internal("failed to access model store", err)
 	}
