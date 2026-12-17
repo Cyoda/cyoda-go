@@ -72,20 +72,12 @@ func simpleCondition(path, op, value string) string {
 	return fmt.Sprintf(`{"type":"simple","jsonPath":%q,"operatorType":%q,"value":%s}`, path, op, value)
 }
 
-// assertBoundarySearch runs a direct search and asserts that it answers 200
-// with exactly the entities of the given labels.
+// assertBoundarySearch runs condition as a direct search and as an async
+// search, and asserts that each answers with exactly the entities of the given
+// labels: an async job is held to the same typed rules as a direct search.
 func assertBoundarySearch(t *testing.T, c *client.Client, modelName string, ids map[string]string, condition string, wantLabels ...string) {
 	t.Helper()
 	label := abbreviateCondition(condition)
-	status, body, err := c.SyncSearchRaw(t, modelName, 1, condition)
-	if err != nil {
-		t.Fatalf("search %s: %v", label, err)
-	}
-	if status != http.StatusOK {
-		t.Errorf("search %s: status %d, want 200; body: %s", label, status, body)
-		return
-	}
-	got := resultIDs(t, body)
 	want := make([]string, len(wantLabels))
 	for i, l := range wantLabels {
 		id, ok := ids[l]
@@ -94,11 +86,94 @@ func assertBoundarySearch(t *testing.T, c *client.Client, modelName string, ids 
 		}
 		want[i] = id
 	}
-	sort.Strings(got)
 	sort.Strings(want)
-	if !slices.Equal(got, want) {
-		t.Errorf("search %s: got documents %v, want %v", label, labelsOf(ids, got), wantLabels)
+	check := func(door string, got []string) {
+		t.Helper()
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s search %s: got documents %v, want %v", door, label, labelsOf(ids, got), wantLabels)
+		}
 	}
+
+	status, body, err := c.SyncSearchRaw(t, modelName, 1, condition)
+	if err != nil {
+		t.Fatalf("search %s: %v", label, err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("direct search %s: status %d, want 200; body: %s", label, status, body)
+	} else {
+		check("direct", resultIDs(t, body))
+	}
+
+	if got, ok := asyncSearchIDs(t, c, modelName, condition); ok {
+		check("async", got)
+	}
+}
+
+// asyncSearchIDs submits condition as an async search, waits for the job to
+// end, and returns the entity ids of its results. A job that is refused at
+// submission or does not end SUCCESSFUL fails the check and reports false.
+// The documents are not decoded: a number beyond binary64 is not a Go
+// float64.
+func asyncSearchIDs(t *testing.T, c *client.Client, modelName, condition string) ([]string, bool) {
+	t.Helper()
+	label := abbreviateCondition(condition)
+	status, body, err := c.SubmitAsyncSearchRaw(t, modelName, 1, condition)
+	if err != nil {
+		t.Fatalf("async search %s: %v", label, err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("async search %s: submit status %d, want 200; body: %s", label, status, body)
+		return nil, false
+	}
+	var jobID string
+	if err := json.Unmarshal(body, &jobID); err != nil {
+		t.Fatalf("async search %s: decode job id: %v; body: %s", label, err, body)
+	}
+	deadline := time.Now().Add(30 * time.Second) // realtime: test poll deadline
+	for {
+		st, err := c.GetAsyncSearchStatusBody(t, jobID)
+		if err != nil {
+			t.Fatalf("async search %s: status: %v", label, err)
+		}
+		if st.SearchJobStatus == "SUCCESSFUL" {
+			break
+		}
+		if st.SearchJobStatus != "RUNNING" {
+			reason := ""
+			if st.FailureReason != nil {
+				reason = *st.FailureReason
+			}
+			t.Errorf("async search %s: job ended %s (%s), want SUCCESSFUL", label, st.SearchJobStatus, reason)
+			return nil, false
+		}
+		if time.Now().After(deadline) { // realtime: test poll deadline
+			t.Fatalf("async search %s: job %s still RUNNING after 30s", label, jobID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	status, raw, err := c.DoRaw(t, http.MethodGet, "/api/search/async/"+jobID+"?pageSize=1000", "")
+	if err != nil {
+		t.Fatalf("async search %s: results: %v", label, err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("async search %s: results status %d; body: %s", label, status, raw)
+	}
+	var page struct {
+		Content []struct {
+			Meta struct {
+				ID string `json:"id"`
+			} `json:"meta"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatalf("async search %s: decode results: %v", label, err)
+	}
+	ids := make([]string, len(page.Content))
+	for i, r := range page.Content {
+		ids[i] = r.Meta.ID
+	}
+	return ids, true
 }
 
 // resultIDs reads the entity ids of an NDJSON search answer. The documents are
@@ -225,16 +300,22 @@ func RunSearchLargeAndLongNumbers(t *testing.T, fixture BackendFixture) {
 }
 
 // assertOperandRefused asserts that each condition answers 400
-// CONDITION_TYPE_MISMATCH.
+// CONDITION_TYPE_MISMATCH, as a direct search and as an async search's
+// submission.
 func assertOperandRefused(t *testing.T, c *client.Client, modelName string, conditions ...string) {
 	t.Helper()
 	for _, cond := range conditions {
-		status, body, err := c.SyncSearchRaw(t, modelName, 1, cond)
-		if err != nil {
-			t.Fatalf("search %s: %v", cond, err)
-		}
-		if status != http.StatusBadRequest || !containsErrorCode(body, "CONDITION_TYPE_MISMATCH") {
-			t.Errorf("search %s: status %d, want 400 CONDITION_TYPE_MISMATCH; body: %s", cond, status, body)
+		for door, search := range map[string]func(*testing.T, string, int, string) (int, []byte, error){
+			"direct": c.SyncSearchRaw,
+			"async":  c.SubmitAsyncSearchRaw,
+		} {
+			status, body, err := search(t, modelName, 1, cond)
+			if err != nil {
+				t.Fatalf("%s search %s: %v", door, cond, err)
+			}
+			if status != http.StatusBadRequest || !containsErrorCode(body, "CONDITION_TYPE_MISMATCH") {
+				t.Errorf("%s search %s: status %d, want 400 CONDITION_TYPE_MISMATCH; body: %s", door, cond, status, body)
+			}
 		}
 	}
 }
