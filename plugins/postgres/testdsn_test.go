@@ -32,8 +32,11 @@ func testConnectionString(ctx context.Context, c testDSNSource, args ...string) 
 	host := u.Hostname()
 	if net.ParseIP(host) == nil {
 		ips, err := (&net.Resolver{PreferGo: true}).LookupIPAddr(ctx, host)
-		if err != nil || len(ips) == 0 {
-			return "", fmt.Errorf("resolve the container host %q: %v", host, err)
+		if err != nil {
+			return "", fmt.Errorf("resolve the container host %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return "", fmt.Errorf("resolve the container host %q: no address", host)
 		}
 		ip := ips[0].IP
 		for _, a := range ips {
