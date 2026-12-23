@@ -305,7 +305,9 @@ date or time type) is stored as an empty list, distinct from no record (no `omit
 `postgres/model_store.go:49` marshals `uniqueKeys` with it). It is required: a key
 definition without one is an internal error (no stored model predates it).
 `ComputeClaims` types each string with it and nothing else, so a plugin needs no schema. The
-SPI change is additive.
+SPI change is breaking: a store that builds a `UniqueKey` without the record fails
+`ComputeClaims`. The record's type names are the SPI's own literals, the table the claim
+tokens use, so renaming a `DataType` changes neither stored form.
 
 **Why the types are fixed (D12).** A write extends the schema from its node's cached copy
 (`internal/domain/model/ingest/validate.go:89-188`), and the store folds the change into the
