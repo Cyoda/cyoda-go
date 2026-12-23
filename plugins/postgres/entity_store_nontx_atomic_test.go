@@ -184,7 +184,7 @@ func TestNonTxDelete_IsAtomic(t *testing.T) {
 	// delete (and, when Delete fails, a real claim row that must survive) —
 	// without one, releaseClaims is a no-op and that half of atomicity goes
 	// unchecked.
-	spitest.EnsureLockedModel(t, factory, baseCtx, mref, spi.UniqueKey{ID: "n-key", Fields: []string{"$.n"}})
+	spitest.EnsureLockedModel(t, factory, baseCtx, mref, spi.UniqueKey{ID: "n-key", Fields: []string{"$.n"}, DateTypes: []spi.DateTypeSet{{}}})
 	ctx := baseCtx
 
 	if _, err := store.Save(ctx, &spi.Entity{

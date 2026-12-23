@@ -18,7 +18,7 @@ import (
 // so a wait fails the test instead of hanging it.
 
 // ccCodeKey is the single-field unique key over $.code.
-var ccCodeKey = spi.UniqueKey{ID: "code", Fields: []string{"$.code"}}
+var ccCodeKey = spi.UniqueKey{ID: "code", Fields: []string{"$.code"}, DateTypes: []spi.DateTypeSet{{}}}
 
 // ccModel creates ref UNLOCKED with keys and locks it, through the store.
 func ccModel(t *testing.T, fx *pgFixture, ref spi.ModelRef, keys ...spi.UniqueKey) {

@@ -236,7 +236,7 @@ func registerOrderModel(t *testing.T, ctx context.Context, factory spi.StoreFact
 		State:  spi.ModelLocked,
 		Schema: raw,
 		UniqueKeys: []spi.UniqueKey{
-			{ID: "uk1", Fields: []string{"$.email", "$.accountId"}},
+			{ID: "uk1", Fields: []string{"$.email", "$.accountId"}, DateTypes: []spi.DateTypeSet{{}, {}}},
 		},
 	}); err != nil {
 		t.Fatalf("ModelStore.Save: %v", err)

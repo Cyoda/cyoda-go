@@ -51,7 +51,7 @@ func setupUCStore(t *testing.T, keys ...spi.UniqueKey) (spi.EntityStore, context
 }
 
 // emailKey is a single-field unique key over the $.email field.
-var emailKey = spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}}
+var emailKey = spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}, DateTypes: []spi.DateTypeSet{{}}}
 
 // ucEntity builds a minimal entity with the given id and email payload.
 func ucEntity(id, email string) *spi.Entity {

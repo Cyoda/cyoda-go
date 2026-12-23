@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/charmbracelet/glamour v1.0.0
-	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261223163333-2a88f917eda7
+	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261223231834-2720e523af35
 	github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20261223165449-18d43fad9bcd
 	github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20261223165449-18d43fad9bcd
 	github.com/cyoda/cyoda-go/plugins/sqlite v0.9.2-0.20261223165449-18d43fad9bcd

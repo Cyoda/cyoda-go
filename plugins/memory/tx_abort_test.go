@@ -45,7 +45,7 @@ func TestTx_AnAbortedCommitLeavesTheTransactionRolledBack(t *testing.T) {
 		t.Run(a.name, func(t *testing.T) {
 			fx := newTaskFixture(t)
 			spitest.EnsureLockedModel(t, fx.f, ctxWithTenant(taskTenantA), ref,
-				spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}})
+				spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}, DateTypes: []spi.DateTypeSet{{}}})
 			store, err := fx.f.EntityStore(ctxWithTenant(taskTenantA))
 			if err != nil {
 				t.Fatalf("EntityStore: %v", err)
