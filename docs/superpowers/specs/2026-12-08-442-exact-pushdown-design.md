@@ -130,18 +130,10 @@ Settled in this design (the author's calls, open to Paul's review, unless marked
   consistent order); only a node sorting on an out-of-date schema reaches it, since a field
   that holds numbers and text has no single ordering class (`order_class.go:56-58`). The
   kernel changes with this design, and both SQL sort keys then cover numbers only.
-- **D8 — unique-key search relies on the existing rule for changing keys; the system does
-  not protect against breaking it** (Paul). The rule: change a model's state or unique keys
-  only while no entity write of the model is in flight — no open transaction that will write
-  its entities and no write request being processed (a create extends the schema before its
-  transaction begins, `entity/service.go:297`). If it is broken: the entity a transaction
-  commits can lack its claim, so until that entity is next saved its key value is not
-  protected against duplicates (already so today) and an EQUALS search on the key does not
-  return it (new with §6); and a write in flight can add a date or time type to a key field
-  that its new key does not record (D12), after which that key compares the new type's values
-  as text — two spellings of one such value are not a duplicate — and the key lookup is not
-  used for it, until the model is emptied and the key defined again. No guard is added;
-  operators are told plainly (§11).
+- **D8 — model administration happens on an idle system** (Paul). Unlocking a model,
+  changing its unique keys and importing into it are rare events done while the system is
+  idle; operators ensure that, not the platform. Nothing in this design handles them
+  overlapping writes, searches or cached copies of the model.
 - **D9 — SQLite numbers stay SUPERSET** unless §5.3's measured option proves out. SQLite
   reads a JSON number as int64 or float64, and no comparison over those is exact for every
   storable value (§5.3).
@@ -240,9 +232,8 @@ stored value lies beyond those limits.
 A helper beside `ComputeClaims` (`unique_signature.go`) returns, for an EQUALS leaf's view
 and one field of a key, the value tokens a stored value equal under the kernel carries. A
 string operand is tokenised by the same function `ComputeClaims` uses, with the key's
-recorded date and time types (§4.7), never with the view's typing: the view is typed by the
-search node's cached schema, which can be older than the key definition, and byte-equal text
-must always meet the holder's token. The view holds the conditions of the operand's type
+recorded date and time types (§4.7), so an operand and a holder of equal value always have
+one token. The view holds the conditions of the operand's type
 only (`LeafView`, `pushdown.go`), so the answer is one token, or one per numeric
 sub-condition:
 
@@ -268,7 +259,7 @@ token sets, joined as `computeOneClaim` joins them.
 
 - `doc.go:120-123`: a pushed leaf is EXACT or SUPERSET; a backend skips the re-check only
   for an exact plan; a pushed predicate never under-selects.
-- `spi.UniqueKey`: D8's consequence for search.
+- `spi.UniqueKey`: the recorded date and time types (§4.7).
 - `condition_filter.go:77-80`, `:544-546`, `:578-579` and `search_store.go:110-112`
   describe comparison leaves with empty `Declared` as annihilating to false in
   `evalLeafFilter`, which no longer exists; `Prepare` rejects them (V9). Correct all four.
@@ -337,13 +328,6 @@ included); PATCH validates strictly and never extends (`entity/service.go:2276-2
 
 It decides on a fresh read of the model, never on the cache alone:
 
-- **Whenever an extension adds a date or time type to any field** (rare: a field's first
-  value of a new date type), the write reads the model fresh (`modelcache.GetFresh`), runs
-  the key check (`checkUniqueKeys`) and the extension again on the fresh descriptor, and
-  guards against the fresh keys and records. The cached descriptor can lack keys defined
-  since: a lost invalidation keeps an old LOCKED descriptor up to `CYODA_MODEL_CACHE_LEASE`
-  (`app/config.go:396`). An operator who changes keys while writes are in flight breaks D8's
-  rule, and D8 states what follows; the fresh read covers the cache, not that.
 - **Whenever a schema check refuses a write against the cached schema**, the refusal is
   decided again on a fresh read, and only a refusal on the fresh schema stands. A node whose
   cache lacks a STRING another node already added would otherwise refuse a value every
@@ -597,27 +581,18 @@ All of:
   PostgreSQL only (§6.4); never at a point in time;
 - the filter is one leaf or a top-level AND whose EQUALS leaves on `Source=data` paths cover
   every field of one of the model's unique keys (key fields `$.a.b`, filter paths `a.b`);
-- §4.4 returns tokens for each of those leaves;
-- for each key field, the date and time types the planner's schema declares equal the types
-  the key records.
+- §4.4 returns tokens for each of those leaves.
 
 ### 6.2 Rendering
 
 One statement; the EQUALS leaves stay in the WHERE (exact or superset per §5), so the added
 conjunct only changes the access path and needs only be a superset of the matches:
 
-    ( NOT EXISTS (<the model row still defines key k with exactly these fields and
-                  recorded types>)
-      OR entity_id IN (SELECT entity_id FROM unique_claims
-                       WHERE tenant_id = $t AND model_name = $m AND model_version = $v
-                         AND key_id = $k AND signature = ANY($sigs)) )
+    entity_id IN (SELECT entity_id FROM unique_claims
+                  WHERE tenant_id = $t AND model_name = $m AND model_version = $v
+                    AND key_id = $k AND signature = ANY($sigs))
 
-The planner chose `k` from key definitions it read before building the statement. The
-`NOT EXISTS` arm makes the conjunct true if those definitions no longer hold when the
-statement runs, so a stale read can never narrow the result. It compares key `k`'s fields
-and records by equality, in field order (tokens are joined in field order), never by jsonb
-containment (`@>` is a subset test on arrays). Key fields are matched to filter paths by
-their parsed hops, not as strings.
+Key fields are matched to filter paths by their parsed hops, not as strings.
 
 ### 6.3 Why claims are a superset of EQUALS matches
 
@@ -631,7 +606,7 @@ equality; date and time equality is equality of `TemporalValue.At()` within one 
 is what the date token encodes, and the stored string has the operand's type under the
 key's recorded types because D12 keeps them equal to the field's date and time types;
 numeric equality is `Decimal` equality, which is `big.Rat` equality; boolean equality is
-identity. The one exception is a caller breaking D8's rule.
+identity.
 
 ### 6.4 Per backend and inside a transaction
 
@@ -662,9 +637,7 @@ found by another spelling of the instant, and a `LOCAL_TIME` key `"10:00"` found
 `"10:00:00"`; on `[LOCAL_DATE, STRING]`, `"2024-06-01"` found as a date and `"hello"` as
 text; stored `10e6144` found by `1e6145` (the test asserts the row, not the path); an operand of
 65+ digits or `1e2000000000` (no error, kernel's answer); composite key fully covered;
-partially covered (no lookup, same result); a search whose cached key definition or
-schema is older than the stored one (the `NOT EXISTS` arm and the record-typed operand
-token keep the holder); an operand holding U+0000 on PostgreSQL (no error, no row).
+partially covered (no lookup, same result); an operand holding U+0000 on PostgreSQL (no error, no row).
 
 Claim tokens (§4.7): two spellings of one instant on a `ZONED_DATE_TIME` key are refused as
 a duplicate (409 `UNIQUE_VIOLATION`); on `[LOCAL_DATE, STRING]` two texts that spell one
@@ -673,8 +646,7 @@ refused, 422 `INVALID_UNIQUE_KEY_DEFINITION`; a zoned string on a key field the 
 schema already declares STRING for is accepted as text by a node whose cached schema lacks
 STRING (the fresh re-read); adding STRING, a numeric type or BOOLEAN to a key field is
 accepted; an import merging a date type into an unlocked keyed model updates the record; a
-node whose cached descriptor predates the key (or its record) refuses a date type the fresh
-key does not record; a failed fresh read answers as any model read (503, 404, 408, 500).
+failed fresh read answers as any model read (503, 404, 408, 500).
 
 ## 7. Operator indexes
 
@@ -875,8 +847,7 @@ it says nothing about glibc or ICU defaults, which is why every string compariso
 - **Family OR is exact**, given exact sub-conditions: the kernel matches iff a sub-condition
   of the stored value's own family matches, and absent/null never matches a binary op; the
   SQL ORs the same sub-conditions behind gates that fail on NULL.
-- **Claims are a superset of EQUALS matches** (§6.3), and a stale key read cannot narrow
-  (§6.2).
+- **Claims are a superset of EQUALS matches** (§6.3).
 - **The fast path is safe**: only an exact plan takes it; any SUPERSET or residual leaf
   installs the full filter as the residual, as `planQuery` does today
   (`postgres/query_planner.go:154`). `NOT` is never pushed (`dissect`), so no SUPERSET leaf
@@ -1022,9 +993,7 @@ becoming a 500.
 | unique key: collection create/update, per-item 409 and 422 | ✓ | — | ✓ | — | — |
 | unique key: stale cached schema accepts what the fresh schema accepts (fresh re-read) | ✓ (`ValidateOrExtend` with a stale descriptor) | — | — | — | — |
 | unique key: import into an unlocked keyed model updates the record | ✓ | — | ✓ | — | — |
-| key lookup with a stale key definition or schema keeps the holder | ✓ | ✓ | — | — | — |
 | numeric sort matches the kernel: beyond and below float64, the thresholds, 20+-digit and long literals, inside a transaction on SQLite (§1 item 7) | ✓ | ✓ | ✓ | ✓ | — |
-| unique key: cached descriptor older than the key or its record | ✓ | — | — | — | — |
 | fresh read fails: storage unavailable 503, model deleted 404, client timeout 408 | ✓ | — | — | — | — |
 | numeric sort: a non-number value after the numbers by its text (stale-schema case) | ✓ (kernel) | ✓ | — | — | — |
 | any schema refusal of a write is decided on a fresh read (change level, PATCH strict) | ✓ | — | — | — | — |
@@ -1058,12 +1027,9 @@ trigger asserts the envelope (`Success` false, `Error.Code` `UNIQUE_VIOLATION` a
   below it as 0 on every backend, if the help states the numeric order at all.
 - `docs/cloud-parity/unique-key-value-equality.md` (Gate 7): key values compare as conditions
   do, and the D12 refusal; a Cloud ticket ([CaaS]) to match.
-- `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations) states clearly,
-  for operators: stop all writes to a model — open transactions and requests in flight —
-  before unlocking it or changing its unique keys; the system does not protect against doing
-  this; and what follows if it happens (D8): a duplicate key value can be accepted and a
-  search by the key can miss the entity until that entity is next saved, and a key can be
-  left comparing a date type as text until the model is emptied and the key defined again.
+- `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations): unlocking a
+  model and changing its unique keys are done only on an idle system, and operators ensure
+  it (D8).
 - `docs/cloud-parity/operator-semantics.md` §7: numeric leaves are no longer described as
   superset-by-design on PostgreSQL.
 - SPI comments and contract (§4.5).
