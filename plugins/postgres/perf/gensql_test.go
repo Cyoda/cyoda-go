@@ -196,8 +196,8 @@ const domainExpr = `perf_harness.domain(p.struct_seed, p.model_idx, p.i, p.data_
 // document).
 const docExpr = `CASE WHEN p.op = 'D' THEN NULL ELSE ` + domainExpr + ` END`
 
-// metaCols are the metadata columns (migration 000019) of a plan row, in the
-// order of metaColNames. The attribution kinds are constants of the plan.
+// metaColNames and metaColExprs are the metadata columns (migration 000019)
+// of a plan row and the expressions that fill them, in the same order. The attribution kinds are constants of the plan.
 const metaColNames = `state, transition, change_type, change_user, change_user_kind,
                          change_executor_id, change_executor_kind`
 const metaColExprs = `p.state, p.transition, p.change_type, p.change_user, 'user', p.executor_id, 'service'`

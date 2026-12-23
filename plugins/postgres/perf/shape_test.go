@@ -218,8 +218,8 @@ WITH prof AS (
     'entity_uuid_v1', e.entity_id ~ '` + v1UUIDPattern + `',
     'version_eq_max', e.version = (SELECT max(version) FROM entity_versions x
                                     WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id),
-    'doc_eq_last_version_doc', e.doc = coalesce(lv.doc, (SELECT x.doc FROM entity_versions x
-                                   WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id AND x.version = e.version - 1)),
+    'doc_eq_last_version_doc', e.doc = CASE WHEN e.deleted THEN (SELECT x.doc FROM entity_versions x
+                                   WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id AND x.version = e.version - 1) ELSE lv.doc END,
     'creation_eq_first_stamp', e.creation_date = fv.transaction_time,
     'last_modified_eq_last_stamp', e.last_modified = lv.transaction_time,
     'claim', (SELECT jsonb_agg(jsonb_build_object('model', c.model_name || '/' || c.model_version,

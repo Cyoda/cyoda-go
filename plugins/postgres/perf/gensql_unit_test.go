@@ -10,21 +10,32 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// metaColumns are the metadata columns of migration 000019.
-var entityMetaColumns = []string{"state", "transition", "change_type", "change_user", "change_user_kind",
+// metaColumns are the metadata columns of migration 000019, on both tables.
+var metaColumns = []string{"state", "transition", "change_type", "change_user", "change_user_kind",
 	"change_executor_id", "change_executor_kind", "transaction_id"}
 
-var versionMetaColumns = []string{"state", "transition", "change_type", "change_user", "change_user_kind",
-	"change_executor_id", "change_executor_kind", "transaction_id"}
-
+// insertColumns returns the first parenthesised list of stmt, up to its
+// matching close paren.
 func insertColumns(t *testing.T, stmt string) string {
 	t.Helper()
 	i := strings.Index(stmt, "(")
-	j := strings.Index(stmt, ")")
-	if i < 0 || j < i {
+	if i < 0 {
 		t.Fatalf("no column list in %q", stmt)
 	}
-	return stmt[i : j+1]
+	depth := 0
+	for j := i; j < len(stmt); j++ {
+		switch stmt[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return stmt[i : j+1]
+			}
+		}
+	}
+	t.Fatalf("unbalanced column list in %q", stmt)
+	return ""
 }
 
 func TestGenSQL_WritesMetaColumns(t *testing.T) {
@@ -32,8 +43,8 @@ func TestGenSQL_WritesMetaColumns(t *testing.T) {
 		stmt string
 		cols []string
 	}{
-		"entities":        {insertEntitiesSQL, entityMetaColumns},
-		"entity_versions": {insertVersionsSQL, versionMetaColumns},
+		"entities":        {insertEntitiesSQL, metaColumns},
+		"entity_versions": {insertVersionsSQL, metaColumns},
 	} {
 		list := insertColumns(t, tc.stmt)
 		for _, c := range tc.cols {
@@ -45,8 +56,22 @@ func TestGenSQL_WritesMetaColumns(t *testing.T) {
 	if strings.Contains(docExpr, "_meta") {
 		t.Errorf("doc expression still writes _meta: %s", docExpr)
 	}
-	if strings.Contains(harnessSchemaSQL, "_meta") && strings.Contains(harnessSchemaSQL, "FUNCTION perf_harness.meta(") {
+	if strings.Contains(harnessSchemaSQL, "FUNCTION perf_harness.meta(") {
 		t.Errorf("generator still defines the _meta block builder")
+	}
+}
+
+// A deletion has no data: the version row's document is NULL for op 'D', and
+// the insert uses that expression.
+func TestGenSQL_DeleteVersionDocumentIsNull(t *testing.T) {
+	if !strings.Contains(docExpr, "WHEN p.op = 'D' THEN NULL") {
+		t.Errorf("doc expression does not yield NULL for a delete: %s", docExpr)
+	}
+	if !strings.Contains(insertVersionsSQL, docExpr) {
+		t.Errorf("version insert does not use the doc expression")
+	}
+	if strings.Contains(insertEntitiesSQL, docExpr) {
+		t.Errorf("entities insert must keep the last document, not the tombstone's NULL")
 	}
 }
 
