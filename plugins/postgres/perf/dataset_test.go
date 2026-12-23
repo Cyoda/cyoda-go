@@ -283,12 +283,12 @@ func describeDataset(ctx context.Context, conn *pgx.Conn, info *datasetInfo) err
 	if err := conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE NOT deleted) FROM entities`).Scan(&entities, &live); err != nil {
 		return err
 	}
-	if err := conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE doc->'_meta'->>'change_type' = 'DELETED') FROM entity_versions`).Scan(&versions, &deletes); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE change_type = 'DELETED') FROM entity_versions`).Scan(&versions, &deletes); err != nil {
 		return err
 	}
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM entities e WHERE NOT e.deleted AND EXISTS (
 		SELECT 1 FROM entity_versions v WHERE v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id
-		  AND v.doc->'_meta'->>'change_type' = 'DELETED')`).Scan(&recreates); err != nil {
+		  AND v.change_type = 'DELETED')`).Scan(&recreates); err != nil {
 		return err
 	}
 	if err := conn.QueryRow(ctx, `SELECT coalesce(avg(octet_length(doc::text)), 0)::bigint, coalesce(avg(pg_column_size(doc)), 0)::bigint

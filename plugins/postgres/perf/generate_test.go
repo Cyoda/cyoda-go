@@ -143,7 +143,7 @@ func loadClaims(ctx context.Context, conn *pgx.Conn, tenant string, models []mod
 		if len(keys) == 0 {
 			continue
 		}
-		rows, err := conn.Query(ctx, `SELECT entity_id, (doc - '_meta')::text FROM entities
+		rows, err := conn.Query(ctx, `SELECT entity_id, doc::text FROM entities
 			WHERE tenant_id = $1 AND model_name = $2 AND model_version = '1' AND NOT deleted
 			ORDER BY last_modified`, tenant, m.Name)
 		if err != nil {
@@ -303,7 +303,7 @@ func armScheduledTasks(ctx context.Context, s *session, conn *pgx.Conn, tenant s
 	if rate <= 0 {
 		return 0, nil
 	}
-	rows, err := conn.Query(ctx, `SELECT entity_id, model_name, doc->'_meta'->>'state' FROM entities
+	rows, err := conn.Query(ctx, `SELECT entity_id, model_name, state FROM entities
 		WHERE tenant_id = $1 AND NOT deleted
 		  AND perf_harness.u($2, 7, hashtext(entity_id), 1) < $3`, tenant, seed, rate)
 	if err != nil {

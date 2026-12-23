@@ -71,7 +71,7 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant, model string, asAt
 	if err != nil {
 		return nil, fmt.Errorf("pick a live entity of %s: %w", tenant, err)
 	}
-	rows, err := conn.Query(ctx, `SELECT doc->'_meta'->>'state' AS s FROM entities
+	rows, err := conn.Query(ctx, `SELECT state AS s FROM entities
 		WHERE tenant_id = $1 AND model_name = $2 AND NOT deleted GROUP BY s ORDER BY count(*) DESC, s`, tenant, model)
 	if err != nil {
 		return nil, err

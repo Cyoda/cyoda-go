@@ -58,18 +58,18 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 	cases := []struct {
 		name, sql, want string
 	}{
-		{"missing _meta key",
-			`UPDATE entity_versions SET doc = jsonb_set(doc, '{_meta}', (doc->'_meta') - 'change_user_kind')
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_keys"},
 		{"wrong change_type",
-			`UPDATE entity_versions SET doc = jsonb_set(doc, '{_meta,change_type}', '"CREATED"')
+			`UPDATE entity_versions SET change_type = 'CREATED'
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values"},
-		{"_meta number stored as string",
-			`UPDATE entity_versions SET doc = jsonb_set(doc, '{_meta,version}', '"2"')
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_types"},
-		{"transaction_id column differs from the document",
-			`UPDATE entity_versions SET transaction_id = '00000000-0000-1000-8000-000000000000'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_tx_is_column"},
+		{"wrong state",
+			`UPDATE entity_versions SET state = state || 'x'
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values"},
+		{"version document keeps the deleted tombstone's data",
+			`UPDATE entity_versions SET doc = '{}'::jsonb
+			  WHERE tenant_id = 'gen-sample' AND change_type = 'DELETED'`, "doc_null_iff_deleted"},
+		{"entities transaction_id differs from the last version's",
+			`UPDATE entities SET transaction_id = '00000000-0000-1000-8000-000000000000'
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "tx_is_last_version_tx"},
 		{"valid_time differs from transaction_time",
 			`UPDATE entity_versions SET valid_time = valid_time - interval '1 second'
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "valid_eq_tx_time"},
@@ -85,7 +85,7 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "stamp_after_prev"},
 		{"version number gap",
 			`UPDATE entities SET version = version + 1 WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + `;
-			 UPDATE entity_versions SET version = version + 1, doc = jsonb_set(doc, '{_meta,version}', to_jsonb(version + 1))
+			 UPDATE entity_versions SET version = version + 1
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = (
 			    SELECT max(version) FROM entity_versions WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + `)`, "missing"},
 		{"domain field type changed",
@@ -97,10 +97,10 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 		{"last_modified not the last stamp",
 			`UPDATE entities SET last_modified = creation_date
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "last_modified_eq_last_stamp"},
-		{"deleted flag disagrees with the document",
+		{"deleted flag disagrees with the change type",
 			`UPDATE entities SET deleted = true WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "deleted"},
 		{"transaction id not a v1 uuid",
-			`UPDATE entity_versions SET transaction_id = 'tx-1', doc = jsonb_set(doc, '{_meta,transaction_id}', '"tx-1"')
+			`UPDATE entity_versions SET transaction_id = 'tx-1'
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "tx_uuid_v1"},
 		{"unique claim missing",
 			`DELETE FROM unique_claims WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "claim"},

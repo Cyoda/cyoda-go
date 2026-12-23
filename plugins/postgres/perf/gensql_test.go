@@ -14,8 +14,9 @@ import "math"
 // this: it writes one tenant through the plugin's API and generates a twin
 // tenant with the same structure seed, so the two must agree row for row.
 //
-// Row shape: every column and every _meta key below mirrors what the plugin's
-// entity store writes (plugins/postgres/entity_store.go, entity_doc.go). The
+// Row shape: every column below mirrors what the plugin's entity store writes
+// (plugins/postgres/entity_store.go, entity_columns.go): the document holds the
+// domain data only, and each metadata field is a column. The
 // shape check (shape_test.go) is what proves it, against rows the store wrote.
 const harnessSchemaSQL = `
 CREATE SCHEMA IF NOT EXISTS perf_harness;
@@ -105,7 +106,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 $$;
 
 -- The version history of entities [i_from, i_to) of one model of one tenant:
--- one row per version, with the operation (S save, D delete), the _meta
+-- one row per version, with the operation (S save, D delete), the metadata
 -- values and the commit-stamp times in microseconds. A delete is either the
 -- entity's last version or, for a recreated entity, followed by saves.
 CREATE OR REPLACE FUNCTION perf_harness.plan(
@@ -165,20 +166,6 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
     FROM w
 $$;
 
--- The _meta block of a plan row, key for key as entity_doc.go's entityMeta
--- marshals it (change_user_kind and the executor keys are omitempty there and
--- always set here).
-CREATE OR REPLACE FUNCTION perf_harness.meta(entity_id text, tenant text, model text, k int, state text,
-    change_type text, change_user text, executor_id text, tx_id text, transition text, deleted boolean) RETURNS jsonb
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT jsonb_build_object(
-    'id', entity_id, 'tenant_id', tenant, 'model_name', model, 'model_version', '1',
-    'version', k, 'state', state, 'change_type', change_type,
-    'change_user', change_user, 'change_user_kind', 'user',
-    'change_executor_id', executor_id, 'change_executor_kind', 'service',
-    'transaction_id', tx_id, 'transition', transition, 'deleted', deleted)
-$$;
-
 CREATE UNLOGGED TABLE IF NOT EXISTS perf_harness.plan_rows (
     tenant_id text, entity_id text, model_name text, i bigint, k int, n int, op text,
     state text, transition text, change_type text, change_user text, executor_id text,
@@ -200,18 +187,29 @@ const planInsertSQL = `INSERT INTO perf_harness.plan_rows
   SELECT p.*, $1::bigint, $3::int, $14::text
     FROM perf_harness.plan($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) p`
 
-// docExpr is the full stored document of a plan row: the domain document of
-// its data version plus _meta.
-const docExpr = `perf_harness.domain(p.struct_seed, p.model_idx, p.i, p.data_k, p.size, p.prefix)
-    || jsonb_build_object('_meta', perf_harness.meta(p.entity_id, p.tenant_id, p.model_name, p.k, p.state,
-         p.change_type, p.change_user, p.executor_id, p.tx_id, p.transition, p.op = 'D'))`
+// domainExpr is the stored document of a plan row: the domain document of its
+// data version, with no metadata (that is in columns).
+const domainExpr = `perf_harness.domain(p.struct_seed, p.model_idx, p.i, p.data_k, p.size, p.prefix)`
+
+// docExpr is the document a plan row stores in entity_versions: a deletion has
+// no data, so its version row holds NULL (the entities row keeps the last
+// document).
+const docExpr = `CASE WHEN p.op = 'D' THEN NULL ELSE ` + domainExpr + ` END`
+
+// metaCols are the metadata columns (migration 000019) of a plan row, in the
+// order of metaColNames. The attribution kinds are constants of the plan.
+const metaColNames = `state, transition, change_type, change_user, change_user_kind,
+                         change_executor_id, change_executor_kind`
+const metaColExprs = `p.state, p.transition, p.change_type, p.change_user, 'user', p.executor_id, 'service'`
 
 // insertEntitiesSQL inserts the current-state row of every entity whose last
 // version's stamp falls in [$1, $2), in stamp order: a row is rewritten on
 // every update, so the table's physical order follows the last update.
-const insertEntitiesSQL = `INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-  SELECT p.tenant_id, p.entity_id, p.model_name, '1', p.k, p.op = 'D', ` + docExpr + `,
-         perf_harness.ts(p.created_us), perf_harness.ts(p.stamp_us)
+const insertEntitiesSQL = `INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified,
+                      ` + metaColNames + `, transaction_id)
+  SELECT p.tenant_id, p.entity_id, p.model_name, '1', p.k, p.op = 'D', ` + domainExpr + `,
+         perf_harness.ts(p.created_us), perf_harness.ts(p.stamp_us),
+         ` + metaColExprs + `, p.tx_id
     FROM perf_harness.plan_rows p
    WHERE p.k = p.n AND p.stamp_us >= $1 AND p.stamp_us < $2 AND p.tenant_id = ANY($3::text[])
    ORDER BY p.stamp_us`
@@ -220,10 +218,12 @@ const insertEntitiesSQL = `INSERT INTO entities (tenant_id, entity_id, model_nam
 // in stamp order, as commits would append them. valid_time and
 // transaction_time are the commit stamp; wall_clock_time the physical
 // insertion time a little before it; creation_date the entity's first stamp.
-const insertVersionsSQL = `INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, wall_clock_time, transaction_id, creation_date, doc)
+const insertVersionsSQL = `INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, wall_clock_time, transaction_id, creation_date, doc,
+                              ` + metaColNames + `)
   SELECT p.tenant_id, p.entity_id, p.model_name, '1', p.k,
          perf_harness.ts(p.stamp_us), perf_harness.ts(p.stamp_us), perf_harness.ts(p.wall_us),
-         p.tx_id, perf_harness.ts(p.created_us), ` + docExpr + `
+         p.tx_id, perf_harness.ts(p.created_us), ` + docExpr + `,
+         ` + metaColExprs + `
     FROM perf_harness.plan_rows p
    WHERE p.stamp_us >= $1 AND p.stamp_us < $2 AND p.tenant_id = ANY($3::text[])
    ORDER BY p.stamp_us`

@@ -247,17 +247,35 @@ func literals(m *pgtype.Map, oids []uint32, types []string, args []any) ([]strin
 	}
 	out := make([]string, len(args))
 	for i, a := range args {
+		// pgx encodes an empty Go string as NULL on this path; bind it as
+		// non-null text so a replay measures the statement that ran.
+		if str, ok := a.(string); ok && str == "" && isTextOID(oids[i]) {
+			a = pgtype.Text{String: "", Valid: true}
+		}
 		buf, err := m.Encode(oids[i], pgtype.TextFormatCode, a, nil)
 		if err != nil {
 			return nil, fmt.Errorf("encode argument %d as %s: %w", i+1, types[i], err)
 		}
-		if buf == nil {
+		if buf == nil && !isEmptyText(a) {
 			out[i] = "NULL::" + types[i]
 			continue
 		}
 		out[i] = "'" + strings.ReplaceAll(string(buf), "'", "''") + "'::" + types[i]
 	}
 	return out, nil
+}
+
+func isTextOID(oid uint32) bool {
+	switch oid {
+	case pgtype.TextOID, pgtype.VarcharOID, pgtype.BPCharOID, pgtype.NameOID:
+		return true
+	}
+	return false
+}
+
+func isEmptyText(a any) bool {
+	t, ok := a.(pgtype.Text)
+	return ok && t.Valid && t.String == ""
 }
 
 // fillPlan records the plan's shape and the root node's figures.

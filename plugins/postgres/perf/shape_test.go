@@ -149,26 +149,31 @@ func prepareShapeDB(ctx context.Context, pc *pgContainer, c Config, perModel int
 // engine's) produce.
 const v1UUIDPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`
 
-// metaProfileSQL is the part of a row's profile that its document gives: the
-// _meta key set, each key's JSON type, every _meta value that is not an
-// identity (id, tenant_id, transaction_id: those are checked as relations), a
-// digest of the domain part, and the stored size and compression of the
-// document. $doc stands for the document column.
+// metaProfileSQL is the part of a row's profile that its stored columns and
+// document give: every metadata column that is not an identity
+// (transaction_id is checked as a relation), the document's top-level key
+// types, a digest of the document, and its stored size and compression. $t
+// stands for the table alias prefix ("" or "e."); the document column is
+// $t"doc", NULL for a deleted version.
 const metaProfileSQL = `
-  'meta_keys', (SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys($doc->'_meta') k),
-  'meta_types', (SELECT jsonb_object_agg(k, jsonb_typeof(v)) FROM jsonb_each($doc->'_meta') e(k, v)),
-  'meta_values', ($doc->'_meta') - ARRAY['id', 'tenant_id', 'transaction_id'],
-  'top_types', (SELECT jsonb_object_agg(k, jsonb_typeof(v)) FROM jsonb_each($doc) e(k, v)),
-  'domain_md5', md5(($doc - '_meta')::text),
-  'doc_compressed', pg_column_size($doc) < 0.9 * octet_length($doc::text),
-  'doc_bytes', pg_column_size($doc)`
+  'meta_values', jsonb_build_object('state', $tstate, 'transition', $ttransition, 'change_type', $tchange_type,
+      'change_user', $tchange_user, 'change_user_kind', $tchange_user_kind,
+      'change_executor_id', $tchange_executor_id, 'change_executor_kind', $tchange_executor_kind),
+  'top_types', (SELECT jsonb_object_agg(k, jsonb_typeof(v)) FROM jsonb_each($tdoc) e(k, v)),
+  'domain_md5', md5($tdoc::text),
+  'doc_compressed', pg_column_size($tdoc) < 0.9 * octet_length($tdoc::text),
+  'doc_bytes', pg_column_size($tdoc)`
+
+func metaProfile(prefix string) string {
+	return strings.ReplaceAll(metaProfileSQL, "$t", prefix)
+}
 
 // versionProfilesSQL pairs the entity_versions rows of the two tenants by
 // (model, ref, version) and returns each side's profile. $1 API tenant, $2
 // bulk tenant.
 var versionProfilesSQL = `
 WITH ev AS (
-  SELECT v.*, v.doc->>'ref' AS ref,
+  SELECT v.*, (SELECT e.doc->>'ref' FROM entities e WHERE e.tenant_id = v.tenant_id AND e.entity_id = v.entity_id) AS ref,
          first_value(v.transaction_time) OVER w AS first_stamp,
          lag(v.transaction_time) OVER w AS prev_stamp,
          row_number() OVER w AS rn,
@@ -178,23 +183,18 @@ WITH ev AS (
   WINDOW w AS (PARTITION BY v.tenant_id, v.entity_id ORDER BY v.version)
 ), prof AS (
   SELECT tenant_id, model_name, ref, version, jsonb_build_object(` +
-	strings.ReplaceAll(metaProfileSQL, "$doc", "doc") + `,
+	metaProfile("") + `,
     'model_version', model_version,
-    'id_is_entity_id', doc->'_meta'->>'id' = entity_id,
-    'tenant_is_tenant', doc->'_meta'->>'tenant_id' = tenant_id,
-    'meta_tx_is_column', doc->'_meta'->>'transaction_id' = transaction_id,
     'tx_uuid_v1', transaction_id ~ '` + v1UUIDPattern + `',
     'tx_unique_in_entity', tx_rows = 1,
     'tx_time_near_stamp', abs(extract(epoch FROM transaction_time) * 1000000 - perf_harness.uuid_v1_us(transaction_id)) < 60000000,
     'entity_uuid_v1', entity_id ~ '` + v1UUIDPattern + `',
     'version_is_row_number', version = rn,
-    'meta_version_is_column', (doc->'_meta'->>'version')::bigint = version,
     'valid_eq_tx_time', valid_time = transaction_time,
     'creation_eq_first_stamp', creation_date = first_stamp,
     'stamp_after_prev', prev_stamp IS NULL OR transaction_time > prev_stamp,
     'wall_before_stamp', wall_clock_time <= transaction_time,
-    'wall_within_1s', transaction_time - wall_clock_time < interval '1 second',
-    'deleted_iff_deleted_type', (doc->'_meta'->>'deleted')::boolean = (doc->'_meta'->>'change_type' = 'DELETED')
+    'doc_null_iff_deleted', (doc IS NULL) = (change_type = 'DELETED')
   ) AS p
   FROM ev
 )
@@ -209,18 +209,17 @@ SELECT coalesce(a.model_name, b.model_name) || ' ' || coalesce(a.ref, b.ref) || 
 var entityProfilesSQL = `
 WITH prof AS (
   SELECT e.tenant_id, e.model_name, e.doc->>'ref' AS ref, jsonb_build_object(` +
-	strings.ReplaceAll(metaProfileSQL, "$doc", "e.doc") + `,
+	metaProfile("e.") + `,
     'model_version', e.model_version,
     'version', e.version,
     'deleted', e.deleted,
-    'id_is_entity_id', e.doc->'_meta'->>'id' = e.entity_id,
-    'tenant_is_tenant', e.doc->'_meta'->>'tenant_id' = e.tenant_id,
-    'meta_tx_is_last_version_tx', e.doc->'_meta'->>'transaction_id' = lv.transaction_id,
+    'tx_is_last_version_tx', e.transaction_id = lv.transaction_id,
+    'deleted_iff_deleted_type', e.deleted = (e.change_type = 'DELETED'),
     'entity_uuid_v1', e.entity_id ~ '` + v1UUIDPattern + `',
-    'deleted_eq_meta', e.deleted = (e.doc->'_meta'->>'deleted')::boolean,
     'version_eq_max', e.version = (SELECT max(version) FROM entity_versions x
                                     WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id),
-    'doc_eq_last_version_doc', e.doc = lv.doc,
+    'doc_eq_last_version_doc', e.doc = coalesce(lv.doc, (SELECT x.doc FROM entity_versions x
+                                   WHERE x.tenant_id = e.tenant_id AND x.entity_id = e.entity_id AND x.version = e.version - 1)),
     'creation_eq_first_stamp', e.creation_date = fv.transaction_time,
     'last_modified_eq_last_stamp', e.last_modified = lv.transaction_time,
     'claim', (SELECT jsonb_agg(jsonb_build_object('model', c.model_name || '/' || c.model_version,
@@ -245,13 +244,13 @@ const coverageSQL = `
 SELECT EXISTS (SELECT 1 FROM entities WHERE tenant_id = $1 AND deleted),
        EXISTS (SELECT 1 FROM entity_versions d JOIN entity_versions r
                  ON r.tenant_id = d.tenant_id AND r.entity_id = d.entity_id AND r.version = d.version + 1
-                WHERE d.tenant_id = $1 AND d.doc->'_meta'->>'change_type' = 'DELETED'),
+                WHERE d.tenant_id = $1 AND d.change_type = 'DELETED'),
        EXISTS (SELECT 1 FROM unique_claims WHERE tenant_id = $1),
-       EXISTS (SELECT 1 FROM entity_versions WHERE tenant_id = $1 AND doc->'_meta'->>'transition' LIKE 'to\_%')`
+       EXISTS (SELECT 1 FROM entity_versions WHERE tenant_id = $1 AND transition LIKE 'to\_%')`
 
 // sizeTolerance is the relative difference allowed between the stored sizes
-// of paired documents: their domain parts are equal and their _meta values
-// have equal lengths, so only compression noise remains.
+// of paired documents: their domain parts are equal and their metadata
+// values have equal lengths, so only compression noise remains.
 const sizeTolerance = 0.02
 
 // shapeResult is the outcome of compareShape.

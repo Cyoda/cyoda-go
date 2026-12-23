@@ -79,8 +79,8 @@ blocks the harness.
 - **Documents.** 2–10 KB of realistic JSON (customer, address, amounts, tags,
   order lines, notes), skewed toward the small end; text fields are base64 of
   SHA-512 digests, so they do not compress and are stored out of line in
-  TOAST, as large real documents are. `_meta` is exactly what the plugin
-  writes.
+  TOAST, as large real documents are. The metadata is in columns, exactly as
+  the plugin writes it, and a deleted version's document is NULL.
 - **History.** About 5.5 versions per entity on average (geometric), with
   deletes and re-creates at a small rate, each version committed at its own
   stamp; stamps increase per entity and spread over a year. Each table is
@@ -120,8 +120,8 @@ proves it: in a scratch database it writes a sample tenant through the plugin's
 own entity store and transaction manager — one transaction per version, with
 saves, deletes, re-creates and unique claims — and generates a twin tenant
 from the same plan with the bulk SQL. `compareShape` pairs the two tenants'
-rows by model, ref and version and compares 23 keys per version row (the
-`_meta` key set, key types and values, the domain digest, identity relations,
+rows by model, ref and version and compares 16 keys per version row (the
+metadata columns' values, document key types, the domain digest, identity relations,
 v1-UUID formats, stamp order and relations, version numbering, stored size and
 compression) and the current rows' relations and claims. Any mismatch refuses
 the generation. `TestShapeCheckDetectsWrongBulkRows` shows the check fails on
@@ -165,8 +165,7 @@ side in one report. Layouts are measured one after the other, so caches and
 background work differ between them: the entries an overlay cannot affect show
 the run's noise floor, and plan shape and buffer counts compare more reliably
 than milliseconds. An overlay `x.sql` with an `x.down.sql` next to it is
-reverted after its layout; one without stays applied. `overlays/` holds an
-example.
+reverted after its layout; one without stays applied.
 
 ## Output
 
