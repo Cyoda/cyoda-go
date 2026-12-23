@@ -588,12 +588,8 @@ func TestRPC_ModelSetUniqueKeys_PayloadIsTheSchema(t *testing.T) {
 		} else if !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error %q does not say %q", name, err, tc.want)
 		}
-		exported, err := svc.modelHandler.ExportModel(ctx, "product", "1", "JSON_SCHEMA")
-		if err != nil {
-			t.Fatalf("export failed: %v", err)
-		}
-		if len(exported.UniqueKeys) != 1 {
-			t.Errorf("%s: unique keys after the refused request = %v; want the one key kept", name, exported.UniqueKeys)
+		if got := exportedUniqueKeys(t, svc, ctx, "product", "1"); len(got) != 1 {
+			t.Errorf("%s: unique keys after the refused request = %v; want the one key kept", name, got)
 		}
 	}
 
@@ -607,13 +603,26 @@ func TestRPC_ModelSetUniqueKeys_PayloadIsTheSchema(t *testing.T) {
 	if !typed.Success {
 		t.Fatalf("[]: expected success, got error %+v", typed.Error)
 	}
-	exported, err := svc.modelHandler.ExportModel(ctx, "product", "1", "JSON_SCHEMA")
+	if got := exportedUniqueKeys(t, svc, ctx, "product", "1"); len(got) != 0 {
+		t.Errorf("unique keys after [] = %v; want none", got)
+	}
+}
+
+// exportedUniqueKeys returns the uniqueKeys member of the model's export, nil
+// when the export has none.
+func exportedUniqueKeys(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, name, version string) []any {
+	t.Helper()
+	exported, err := svc.modelHandler.ExportModel(ctx, name, version, "JSON_SCHEMA")
 	if err != nil {
 		t.Fatalf("export failed: %v", err)
 	}
-	if len(exported.UniqueKeys) != 0 {
-		t.Errorf("unique keys after [] = %v; want none", exported.UniqueKeys)
+	var body struct {
+		UniqueKeys []any `json:"uniqueKeys"`
 	}
+	if err := json.Unmarshal(exported.Payload, &body); err != nil {
+		t.Fatalf("decode export payload: %v", err)
+	}
+	return body.UniqueKeys
 }
 
 func TestRPC_ModelSetUniqueKeys_409_Locked(t *testing.T) {

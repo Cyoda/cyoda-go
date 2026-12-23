@@ -88,8 +88,7 @@ type ImportModelResult struct {
 
 // ExportModelResult carries the result of a model export.
 type ExportModelResult struct {
-	Payload    json.RawMessage
-	UniqueKeys []spi.UniqueKey
+	Payload json.RawMessage
 }
 
 // ModelTransitionResult carries the result of a model state transition.
@@ -267,14 +266,11 @@ func (h *Handler) ExportModel(ctx context.Context, entityName, modelVersion, con
 		return nil, common.Internal("export failed", err)
 	}
 
-	// Inject uniqueKeys into the exported payload as a sibling field, but ONLY
-	// when the model actually declares composite keys (omitempty semantics). A
-	// model with no keys exports byte-identically to a pre-feature model — the
-	// change is purely additive, and it matches the omitempty convention the
-	// descriptor storage DTOs already use. The export response is free-form
-	// (OpenAPI: additionalProperties), so absence is the natural "no keys".
-	// A key is exported as its id and fields: the record of its fields' date
-	// and time types is computed by the server and is not part of the export.
+	// A model that declares unique keys exports them as a uniqueKeys member
+	// beside the schema; a model with none has no uniqueKeys member. The export
+	// response is free-form (OpenAPI: additionalProperties). A key is exported
+	// as its id and fields: the record of its fields' date and time types is
+	// computed by the server and is not part of the export.
 	uks := desc.UniqueKeys
 	if len(uks) > 0 {
 		type uniqueKeyExport struct {
@@ -297,7 +293,7 @@ func (h *Handler) ExportModel(ctx context.Context, entityName, modelVersion, con
 		exported = b
 	}
 
-	return &ExportModelResult{Payload: exported, UniqueKeys: uks}, nil
+	return &ExportModelResult{Payload: exported}, nil
 }
 
 // LockModel locks a model, preventing further imports.

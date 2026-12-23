@@ -23,6 +23,7 @@ package e2e_test
 //   Export of a key on a date field → each key is exactly id and fields
 //   Date key, same instant respelled → 409 UNIQUE_VIOLATION
 //   Text key, two spellings of a date → both 200
+//   Re-import adds a date type to a keyed field → its spellings collide (409)
 
 import (
 	"encoding/json"
@@ -98,7 +99,13 @@ func setupUKModelFromSample(t *testing.T, entityName, sample, keysJSON string) {
 	}
 
 	lockModelE2E(t, entityName, 1)
+	importDefaultWorkflowE2E(t, entityName)
+}
 
+// importDefaultWorkflowE2E imports a workflow that moves a new entity of
+// entityName/1 to CREATED, so entities can be created.
+func importDefaultWorkflowE2E(t *testing.T, entityName string) {
+	t.Helper()
 	wf := fmt.Sprintf(`{
 		"importMode": "REPLACE",
 		"workflows": [{
@@ -109,7 +116,7 @@ func setupUKModelFromSample(t *testing.T, entityName, sample, keysJSON string) {
 			}
 		}]
 	}`, entityName)
-	status, body = importWorkflowE2E(t, entityName, 1, wf)
+	status, body := importWorkflowE2E(t, entityName, 1, wf)
 	if status != http.StatusOK {
 		t.Fatalf("importWorkflow %s: expected 200, got %d: %s", entityName, status, body)
 	}
@@ -300,6 +307,39 @@ func TestUniqueKeys_DateSpellingDuplicate_409(t *testing.T) {
 		t.Fatalf("same instant, other spelling: expected 409, got %d: %s", status, body)
 	}
 	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+}
+
+// TestUniqueKeys_ImportMergeRecordsNewDateType verifies that a re-import that
+// adds a date and time type to a keyed field, while the model is unlocked,
+// makes the key compare values of that type by value. The key is declared on a
+// ZONED_DATE_TIME field; the re-import adds LOCAL_DATE_TIME. After the lock,
+// two spellings of one local date-time are one value (409), and two spellings
+// of one instant still are (409).
+func TestUniqueKeys_ImportMergeRecordsNewDateType(t *testing.T) {
+	const model = "e2e-uk-import-merge-record"
+	importModelWithSample(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	status, body := setUniqueKeysE2E(t, model, 1, `{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("setUniqueKeys: expected 200, got %d: %s", status, body)
+	}
+	importModelWithSample(t, model, 1, `{"d":"2024-06-01T10:00"}`)
+	lockModelE2E(t, model, 1)
+	importDefaultWorkflowE2E(t, model)
+
+	for _, pair := range [][2]string{
+		{"2024-06-01T10:00", "2024-06-01T10:00:00"},
+		{"2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00"},
+	} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, pair[0]))
+		if status != http.StatusOK {
+			t.Fatalf("create d=%s: expected 200, got %d: %s", pair[0], status, body)
+		}
+		status, body = createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, pair[1]))
+		if status != http.StatusConflict {
+			t.Fatalf("create d=%s after d=%s: expected 409, got %d: %s", pair[1], pair[0], status, body)
+		}
+		assertErrorCode(t, body, "UNIQUE_VIOLATION")
+	}
 }
 
 // TestUniqueKeys_TextDatesDistinct verifies that a key over a STRING field
