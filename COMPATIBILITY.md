@@ -76,45 +76,12 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261217165258-9b4e19d36337`**, a pseudo-version of the
-`cyoda-go-spi` branch `feat/pushdown-plan` for the `v0.10.0` milestone. On top
-of `main` that branch adds the pushdown split `PlanPushdown` (with `LeafView`
-and the leaf classes), `NumericAdmissionOf`, `LimitNumericCondition`,
-`Decimal.ExponentString`, `AggregateAccumulator`, `GroupKeyValue`,
-`AggregateSample`, `JSONNumberFloat64`, the `Searcher/Boundary` conformance
-cases, and `spitest.PushdownSoundness`,
-`spitest.FuzzPushdown` and `spitest.PushdownStoredNumbers`, and removes
-`NumericFloat`. It also makes values typed, all breaking: `ExpandLeaf` takes
-the operand with its JSON kind and refuses one with no type on the field
-(`ErrOperandTypeMismatch`, `OperandTypeMismatchError`, `StringTypeOf`), and
-`FilterCoercion` and the conversion helpers are removed; dates and times
-compare at full precision (`TemporalValue.At`, `time.Time` bounds,
-`StoredInstantCondition`, no `Millis`); `OrderSpec.Type` sorts a data field of
-one date type chronologically; `id` and `transactionId` are UUIDs, an empty
-built-in value is absent, `LeafView` gains `OperandType`, `Declared`,
-`StoredTextSelectsDates` and `SelectsEmptyText`, `IsTemporalMetaField` is
-removed (use `ResolveMetaField(path).Type`), and `Prepare` fixes a built-in
-field's type (an empty `Declared` takes the field's own type, any other type
-is refused); group keys are typed
-(`GroupExpr.Declared`, `ErrStaleSchema`, `GroupKeyOfJSON`,
-`CanonicalNumberKey`, `TemporalValue.Canonical`, `CompareGroupKeyValue`,
-`GroupKeyOrder`, `EncodeGroupKey`); with new conformance cases under
-`Searcher/Boundary`, `Searcher/Ordered`, `Iterable/Ordered`,
-`Searcher/MetaDatePrecision`, `Searcher/PrepareRefusesMismatchedOperands` and
-`GroupedAggregator/TypedKeys`. A store that runs its own async jobs takes
-their preparation and failure wording from the engine, also breaking:
-`AsyncSearchRunner`, `PreparedJob`, `WithAsyncSearchRunner`,
-`FactoryConfig.AsyncSearchRunner`, `ErrSearchCeilingExceeded`,
-`ErrRecoveredPanic` and `ErrStorageUnavailable` are added (the last replaces
-the duck-typed `StorageUnavailable() bool` marker, which cyoda-go no longer
-reads: a backend's outage matches only through `errors.Is`),
-`SelfExecutingSearchStore`'s marker
-`SelfExecuting()` becomes `UsesAsyncSearchRunner()`, and
-`spitest.SelfExecutingSearchConformance` and the conformance case
-`AsyncSearch/CreateAndGet/ConditionVerbatim` are new. `main` adds `EntityVersionMeta.Transition`,
-the conformance cases for a `_meta` field in entity data and an as-at read
-after a delete, and narrows the filter kernel's meta-path vocabulary to
-`MetaFieldNames()`; it contains the `v0.9.1` release.
+`v0.9.2-0.20261223163333-2a88f917eda7`**, a pseudo-version of `cyoda-go-spi`
+`main` for the `v0.10.0` milestone (it adds the pushdown split for storage
+plugins, typed values in search conditions, sorting and grouped statistics,
+and the async search runner for a store that runs its own jobs, with their
+conformance cases, all breaking; it contains the `v0.9.1` release; the SPI
+CHANGELOG lists each change and its migration).
 This module ships breaking changes without a major
 version: a breaking release is a minor, and its `### Breaking` changelog
 section says what broke (see [Independent version axes](#independent-version-axes)).
