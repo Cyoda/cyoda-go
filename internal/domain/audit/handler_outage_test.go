@@ -25,8 +25,8 @@ const smOutageDSN = "postgres://u:p@db/cyoda"
 
 type smOutageErr struct{}
 
-func (smOutageErr) Error() string            { return "acquire timed out: " + smOutageDSN }
-func (smOutageErr) StorageUnavailable() bool { return true }
+func (smOutageErr) Error() string        { return "acquire timed out: " + smOutageDSN }
+func (smOutageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // stubSMAuditStore answers GetEventsByTransaction with either a canned failure
 // or the empty slice every backend returns for a transaction with no events.

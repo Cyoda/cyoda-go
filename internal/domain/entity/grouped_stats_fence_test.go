@@ -29,12 +29,12 @@ func TestGroupedStats_FenceRefusesLaterInstant(t *testing.T) {
 		GroupBy:     []entity.GroupExprValidated{{IsState: true}},
 		PointInTime: &later,
 	}
-	_, err := svc.QueryGroupedStats(ctx, neverReadStore{}, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(ctx, neverReadStore{}, spi.ModelRef{}, nil, req, nil)
 	wantAppErr(t, err, http.StatusBadRequest, common.ErrCodePointInTimeAfterConsistencyTime)
 
 	at := c
 	req.PointInTime = &at
-	buckets, err := svc.QueryGroupedStats(ctx, &fakeIterable{}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(ctx, &fakeIterable{}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("QueryGroupedStats at C: %v", err)
 	}
@@ -51,6 +51,6 @@ func TestGroupedStats_PathErrorBeatsFence(t *testing.T) {
 		Condition:   mustParseCond(t, []byte(`{"type":"simple","jsonPath":"not a path","operatorType":"EQUALS","value":"x"}`)),
 		PointInTime: &later,
 	}
-	_, err := svc.QueryGroupedStats(ctx, neverReadStore{}, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(ctx, neverReadStore{}, spi.ModelRef{}, nil, req, nil)
 	wantAppErr(t, err, http.StatusBadRequest, common.ErrCodeInvalidFieldPath)
 }

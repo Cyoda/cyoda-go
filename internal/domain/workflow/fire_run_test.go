@@ -9,6 +9,7 @@ import (
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
+	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
 func TestPreRunDecision(t *testing.T) {
@@ -270,6 +271,28 @@ func TestFireScheduled_CriterionErrorIsASafeFailure(t *testing.T) {
 		t.Errorf("task = %+v, want untouched under this claim", got)
 	}
 	if got := env.state(t, "crit-e1"); got != "OPEN" {
+		t.Errorf("entity state = %q, want OPEN", got)
+	}
+}
+
+// A scheduled transition whose criterion the model refuses fails the run with
+// the refusal. It is never read as a criterion that does not match, which
+// would leave the transition unfired as if by design.
+func TestFireScheduled_MismatchedCriterionFailsTheRun(t *testing.T) {
+	env := newRunEnv(t, nil)
+	wf := oneHopWF("CLOSED", nil, nil)
+	st := wf.States["OPEN"]
+	st.Transitions[0].Criterion = simpleCriterion("$.amount", "GREATER_THAN", "5")
+	wf.States["OPEN"] = st
+	claimed := env.claimed(t, "mismatch-e1", wf)
+	registerModelFields(t, env.ctx, env.factory, spi.ModelRef{EntityName: "run-mismatch-e1", ModelVersion: "1.0"},
+		map[string]schema.DataType{"amount": schema.Integer})
+
+	r, _ := env.run(claimed)
+	if r.Outcome != OutcomeFailed || !errors.Is(r.Err, spi.ErrOperandTypeMismatch) {
+		t.Fatalf("report = %+v, want failed with spi.ErrOperandTypeMismatch", r)
+	}
+	if got := env.state(t, "mismatch-e1"); got != "OPEN" {
 		t.Errorf("entity state = %q, want OPEN", got)
 	}
 }

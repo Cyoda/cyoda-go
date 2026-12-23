@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,10 +16,8 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/consistency"
-	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/pagination"
 	"github.com/cyoda/cyoda-go/internal/health"
-	"github.com/cyoda/cyoda-go/internal/match"
 
 	"github.com/cyoda/cyoda-go-spi/predicate"
 )
@@ -123,40 +120,25 @@ func JobError(err error) *common.AppError {
 	return common.Internal("job lookup failed", err)
 }
 
-// searchCeilingMessage is what a caller sees when their own async job exceeded
-// the backend's async search ceiling. Fixed and non-revealing: GetJob serves
-// this string straight back, so a raw driver error here would put SQL, a
-// SQLSTATE and connection detail in a caller-facing record. Which ceiling and
-// which setting stays in the log.
+// searchCeilingMessage is the recorded reason of an async job whose scan ran
+// past the store's async search ceiling (spi.ErrSearchCeilingExceeded).
+// Fixed and non-revealing: the status read serves it as it is, so a raw driver
+// error here would put SQL, a SQLSTATE and connection detail in a
+// caller-facing record. Which ceiling and which setting stays in the log.
 //
 // The async status response carries no error-code field, so this string is the
-// caller's entire report — it names both ways out (narrow the query, or have the
-// operator change the ceiling) rather than only stating that a limit fired.
-// Backend-neutral by design: any backend that bounds its async scan returns the
-// same marker, so nothing here may name postgres or a driver.
-const searchCeilingMessage = "search exceeded the backend's async search ceiling — " +
-	"narrow the query, or have the operator raise or disable the ceiling " +
-	"(see the config.database help topic)"
-
-// jobFailureFallback is the reason served for every failed job of a store
-// that executes its own searches (spi.SelfExecutingSearchStore): such a store
-// writes its own failure text, which cyoda-go has not classified, so that
-// text is not served.
-const jobFailureFallback = "search failed unexpectedly"
+// caller's entire report. It names both ways out (narrow the query, or have the
+// operator change the ceiling) rather than only stating that a limit fired, and
+// it names no backend or setting: every store that bounds its async scan wraps
+// the same sentinel.
+const searchCeilingMessage = "search exceeded the async search ceiling — " +
+	"narrow the query, or have the operator raise or disable the ceiling"
 
 // jobAttemptsExhausted is the caller-facing failure text for a job the reclaim
 // sweep abandons after its executor was lost (StaleClaims) more times than the
 // configured attempt cap allows. Distinct from a ticketed server-side failure,
 // so a caller can tell a crash-looping job from a one-off internal failure.
 const jobAttemptsExhausted = "search abandoned: executor lost repeatedly"
-
-// searchCeilingExceeded is the marker a backend attaches when the async-search
-// scan exceeded the ceiling that workload runs under. Matched with errors.As on
-// an interface rather than a sentinel value: the marker is a plugin-side type
-// this package must not import, and a backend opts in by returning the same
-// shape — no SPI change, so no coordinated cross-repo release. Mirrors
-// common.StorageUnavailable.
-type searchCeilingExceeded interface{ SearchCeilingExceeded() bool }
 
 // asyncScanScoper is implemented by an AsyncSearchStore whose backend bounds the
 // async-search scan separately from interactive statements. It hands back a
@@ -166,14 +148,28 @@ type asyncScanScoper interface {
 	AsyncScanContext(ctx context.Context) context.Context
 }
 
-// jobFailureMessage is what gets written into the job record when an async
-// search fails.
+// jobFailureMessage is the reason recorded for an async job the engine runs
+// itself that failed with err: jobReason, with a raw error classified as the
+// doors classify one (common.Internal), which keeps a storage outage, a lost
+// race or a lost shard their own codes and makes anything else a server-side
+// failure.
+func jobFailureMessage(jobID string, err error) string {
+	return jobReason(jobID, err, func(err error) *common.AppError {
+		return common.Internal("async search failed", err)
+	})
+}
+
+// jobReason is the one funnel every recorded reason of a failed async job
+// passes, on every store: the engine's own executor (jobFailureMessage) and
+// a store that runs its own jobs (AsyncSearchRunner.FailureReason).
 //
-// It classifies the failure as the doors do (common.Internal for a raw
-// error): an operational error — one the request caused, a storage outage, a
-// lost race, a lost shard — carries its own client-safe text, code first, and
-// anything else is a server-side failure, recorded as the generic text with a
-// ticket and its detail logged under the ticket.
+// An engine error (*common.AppError) in err's chain is rendered as it is. A
+// store's async search ceiling (spi.ErrSearchCeilingExceeded) is the fixed
+// ceiling text. Any other error is classified by classify. An operational
+// error — one the request caused, a storage outage, a lost race — carries its
+// own client-safe text, code first; anything else is a server-side failure,
+// recorded as the generic text with a ticket and its detail logged under the
+// ticket.
 //
 // The string reaches the caller: every status read of a FAILED job serves it
 // as the job's failure reason (SearchJobStatus.FailureReason and
@@ -183,24 +179,20 @@ type asyncScanScoper interface {
 // wire.
 //
 // It logs the failure once, with jobID, through the funnel both doors share
-// (common.LogError): an operational failure (one the request caused, a
-// storage outage, a lost race) at the error's level — INFO unless the refusing
-// site set another — with its detail and cause, and a server-side one at
-// ERROR, with the detail, under the ticket the record names.
-func jobFailureMessage(jobID string, err error) string {
-	var ceiling searchCeilingExceeded
-	if errors.As(err, &ceiling) && ceiling.SearchCeilingExceeded() {
-		// Its own line: the ceiling is a reason only an async job records,
-		// with no error code of its own for the funnel's line to carry.
-		slog.Info("async search job failed", "pkg", "search", "jobID", jobID, "reason", searchCeilingMessage)
-		return searchCeilingMessage
-	}
-	// Classify as the doors do: a raw error goes through common.Internal, which
-	// keeps a storage outage, a lost race or a lost shard their own codes and
-	// makes anything else a server-side failure.
+// (common.LogError): an operational failure at the error's level — INFO
+// unless the refusing site set another — with its detail and cause, and a
+// server-side one at ERROR, with the detail, under the ticket the record
+// names.
+func jobReason(jobID string, err error, classify func(error) *common.AppError) string {
 	var appErr *common.AppError
 	if !errors.As(err, &appErr) {
-		appErr = common.Internal("async search failed", err)
+		if errors.Is(err, spi.ErrSearchCeilingExceeded) {
+			// Its own line: the ceiling is a reason only an async job records,
+			// with no error code of its own for the funnel's line to carry.
+			slog.Info("async search job failed", "pkg", "search", "jobID", jobID, "reason", searchCeilingMessage, "cause", err.Error())
+			return searchCeilingMessage
+		}
+		appErr = classify(err)
 	}
 	// The one line, through the funnel both doors share.
 	ticket := common.LogError(context.Background(), appErr, "pkg", "search", "jobID", jobID)
@@ -258,8 +250,7 @@ func logUnrecordedJobFailure(jobID string, err error) {
 	// end, not a fault. (The job context carries no deadline, so a deadline
 	// here is a statement's own, and is one.) A ceiling breach is the
 	// request's own outcome, as recorded.
-	var ceiling searchCeilingExceeded
-	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &ceiling) && ceiling.SearchCeilingExceeded() {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		return
 	}
 	var appErr *common.AppError
@@ -857,28 +848,6 @@ func (s *SearchService) ReleaseRegisteredJobs(ctx context.Context) int {
 	return released
 }
 
-// structuralConditionErrCode classifies a ValidateCondition error for the
-// Search/SubmitAsync boundary: a jsonPath outside JSON Path nomenclature
-// (errInvalidFieldPath) maps to INVALID_FIELD_PATH — the same code the
-// schema-driven path check emits, because both mean "that is not a field this
-// request can address"; an object operand, an array operand outside BETWEEN,
-// a BETWEEN operand that is not a pair of two non-null scalar bounds (not a
-// two-element array, or a null or non-scalar bound), an unknown or missing
-// operatorType (operator-semantics.md §4: "on every surface that carries a
-// condition"), an unknown group operator and a malformed array clause all wrap
-// ErrInvalidCondition and map to INVALID_CONDITION; any other structural
-// failure (e.g. condition depth exceeded) keeps the BAD_REQUEST default —
-// nothing in the current validator set reaches it besides that one guard.
-func structuralConditionErrCode(cErr error) string {
-	if errors.Is(cErr, errInvalidFieldPath) {
-		return common.ErrCodeInvalidFieldPath
-	}
-	if errors.Is(cErr, ErrInvalidCondition) {
-		return common.ErrCodeInvalidCondition
-	}
-	return common.ErrCodeBadRequest
-}
-
 // Search performs a synchronous, bounded-or-fail entity search.
 //
 // Contract: opts.Limit >= 1 (a non-positive limit is a caller error, not a
@@ -892,12 +861,15 @@ func structuralConditionErrCode(cErr error) string {
 // otherwise 400 INVALID_CONDITION. There is one path: the store's Search.
 // No whole-model read exists anywhere in the engine.
 //
-// Pre-execution path validation: every condition path is checked against
-// the cached model schema's FieldsMap. When a path is unknown, the model is
-// refreshed from storage exactly once so a search referencing a peer's
-// freshly-extended path succeeds after one authoritative read.
-// Truly-unknown paths surface as 400 INVALID_FIELD_PATH. Unregistered
-// models surface as 404 MODEL_NOT_FOUND.
+// Pre-execution validation: every condition path, and every operand's type,
+// is checked against the cached model schema's FieldsMap. When the cached
+// schema refuses a path or a type, the model is refreshed from storage once,
+// so a search naming a field or a type a peer has just added succeeds after
+// one authoritative read; the sort keys are resolved on the same read, so the
+// request refreshes at most once. A path still unknown is 400
+// INVALID_FIELD_PATH, an operand still without a type 400
+// CONDITION_TYPE_MISMATCH. Unregistered models surface as 404
+// MODEL_NOT_FOUND.
 func (s *SearchService) Search(ctx context.Context, modelRef spi.ModelRef, cond predicate.Condition, opts SearchOptions) ([]*spi.Entity, error) {
 	if opts.Limit <= 0 {
 		return nil, fmt.Errorf("search: limit must be >= 1, got %d", opts.Limit)
@@ -920,12 +892,13 @@ func (s *SearchService) Search(ctx context.Context, modelRef spi.ModelRef, cond 
 	// types — see ValidateConditionForModel), shared with async submit,
 	// conditional delete and grouped stats. This is the single boundary
 	// every transport (HTTP, gRPC) funnels through.
-	validatedFields, vErr := s.validateConditionForModel(ctx, modelRef, cond)
+	read, vErr := s.validateConditionForModel(ctx, modelRef, cond)
 	if vErr != nil {
 		return nil, vErr
 	}
+	validatedFields := read.fields
 
-	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy)
+	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy, read)
 	if oerr != nil {
 		return nil, oerr
 	}
@@ -1003,78 +976,21 @@ func untranslatableCondition(translateErr error) *common.AppError {
 // and a plugin's own check disagree, which is worth a WARN — but the caller's
 // answer is still 400, because the input is what is wrong.
 //
-// spi.ErrUnevaluableLeaf and spi.ErrInvalidPattern are the SPI kernel's own
-// Prepare (spi.Filter side) refusing an operand it cannot type-check or a
-// pattern it cannot compile — the § 14.4 commercial-backend obligation this
-// mapping exists to satisfy. Both collapse to 400 INVALID_CONDITION: the leaf
-// is malformed input, not a storage fault, and neither sentinel is granular
-// enough to say whether the underlying cause was a type mismatch, a path
-// problem, or an uncompilable pattern (spi.ErrUnevaluableLeaf's own doc lists
-// all three as one cause) — but the two are NOT logged at the same severity,
-// because they are not equally likely to mean the same thing:
+// spi.ErrOperandTypeMismatch is spi.Prepare refusing an operand that has no
+// type on its field. It is 400 CONDITION_TYPE_MISMATCH, the code the boundary
+// gives the same leaf, with the refusal's own detail: the path, the operator,
+// the operand's JSON kind and the declared types. Its arm comes first because
+// spi.Prepare wraps spi.ErrUnevaluableLeaf beside it.
 //
-//   - spi.ErrInvalidPattern is UNREACHABLE from the two in-tree evaluators.
-//     Both collapse a pattern-compile failure into ErrUnevaluableLeaf with a
-//     %v, not a %w (spi/prepared_filter.go and match/prepared.go), so the
-//     sentinel never enters the chain; and ValidatePatterns rejects at the
-//     boundary with its own 400 without ever reaching this classifier. The
-//     arm exists solely for a self-executing OUT-OF-TREE backend — the
-//     § 14.4 obligation — which calls spi.ValidateLeafPattern itself and
-//     surfaces the sentinel directly. From such a backend it does mean the
-//     boundary and that backend disagree, which is worth a WARN.
-//
-//     Note what this arm does NOT do: it is not a tripwire for the in-tree
-//     boundary and kernel drifting apart. They cannot drift —
-//     spi.ValidateLeafPattern is a call to compileLeafPattern, so the
-//     validator and the evaluator are the same derivation by construction,
-//     not merely the same algorithm.
-//
-//   - spi.ErrUnevaluableLeaf's single most common cause, by far, is a field
-//     with NO declared type — and condition_type_validate.go's boundary check
-//     deliberately treats that as "no constraint; accept" rather than
-//     rejecting it (see that file's own doc), precisely so a schema-less or
-//     as-yet-unobserved field stays searchable. Hitting this sentinel for
-//     that reason is therefore the DESIGNED interaction between an
-//     intentionally permissive boundary and a kernel that must have a
-//     declared type to compare against — not a boundary/backend disagreement
-//     — and TestSearch_BareLeafField_Postgres_DirectSearch_400InvalidCondition
-//     (internal/e2e) pins exactly this as an ordinary, documented 400. Logging
-//     it at WARN claimed a system inconsistency on every ordinary hit of the
-//     single most common cause, drowning out the rarer, genuinely anomalous
-//     ones (a malformed NOT node, an out-of-grammar path) the sentinel cannot
-//     be told apart from — so this one is logged at the client-error class
-//     level, INFO, by the door's funnel.
-//
-// match.ErrUnevaluableLeaf and match.ErrUnsupportedOperator are
-// internal/match's OWN Prepare (predicate.Condition side, a different
-// evaluator entirely from spi.Prepare — see prepared.go's own package doc:
-// "this package's error set is its own, not a mirror of spi.ErrUnevaluableLeaf,
-// but the disposition is the same") reached through entity's
-// conditional-delete planner and grouped-stats' streaming tally. Every caller of those previously wrapped
-// the error generically ("predicate match failed: %w") or propagated it raw,
-// which classified as an unrecognised 500 — the identical defect
-// ErrInvalidFilterPath's omission was, just on the residual-evaluator side
-// rather than the pushdown side.
-//
-// Both match.ErrUnevaluableLeaf and match.ErrUnsupportedOperator map to 400
-// INVALID_CONDITION — the SAME code as their SPI-side counterparts, not
-// CONDITION_TYPE_MISMATCH. Two reasons: (1) match.ErrUnevaluableLeaf itself
-// wraps three distinct causes (prepared.go's leafNode expansion failure,
-// its empty-leaf-path guard, its path-outside-grammar guard) and only the
-// first is ever a type mismatch, so a single dedicated code would be wrong
-// on its own terms for the other two; (2) a NOT condition can route the
-// identical leaf through either evaluator depending on whether
-// spi.ConditionToFilter can translate it — the query PLAN, not anything
-// about the input — so the client-visible status must not depend on which
-// evaluator happened to run, exactly the invariant this whole feature's
-// pushdown/residual split must preserve one level up.
-//
-// match.ErrUnevaluableLeaf and spi.ErrUnevaluableLeaf share both a name and
-// an error message ("unevaluable leaf") by design — two evaluators, one
-// disposition — so the two cases below name their evaluator in the cause the
-// funnel logs: a caller reaching for the wrong sentinel in a log-line search
-// would otherwise have no way to tell which evaluator actually rejected the
-// leaf.
+// spi.ErrUnevaluableLeaf is spi.Prepare refusing any other leaf it cannot
+// evaluate (a malformed NOT node, a path outside the grammar, an unsupported
+// operator), and spi.ErrInvalidPattern a backend refusing a pattern it cannot
+// compile. Both are 400 INVALID_CONDITION: the leaf is malformed input, not a
+// storage fault. They are not logged alike. A refused leaf is a client error,
+// logged at that class's level. An uncompilable pattern is refused by
+// ValidatePatterns with the kernel's own derivation before any backend sees
+// it, so a backend that still reports one disagrees with the boundary, which
+// is worth a WARN.
 //
 // Exported so callers outside this package that drive a store with an
 // engine-translated Filter (entity's grouped-stats service and conditional
@@ -1085,44 +1001,41 @@ func ClassifyStoreQueryError(err error) *common.AppError {
 	case err == nil:
 		return nil
 	case errors.Is(err, spi.ErrSearchResultLimitExceeded):
-		return common.Operational(http.StatusBadRequest,
-			common.ErrCodeSearchResultLimit,
-			"matched result count exceeds the configured limit").WithCause(err)
+		return resultLimitExceeded(err)
 	case errors.Is(err, spi.ErrInvalidFilterPath):
 		return common.Operational(http.StatusBadRequest,
 			common.ErrCodeInvalidFieldPath,
 			"condition or sort references an invalid field path").
 			WithCause(fmt.Errorf("storage backend rejected a path the boundary grammar accepted: %w", err)).
 			WithLogLevel(slog.LevelWarn)
+	case errors.Is(err, spi.ErrOperandTypeMismatch):
+		detail := spi.ErrOperandTypeMismatch.Error()
+		var mismatch *spi.OperandTypeMismatchError
+		if errors.As(err, &mismatch) {
+			detail = mismatch.Error()
+		}
+		return common.Operational(http.StatusBadRequest,
+			common.ErrCodeConditionTypeMismatch, detail).WithCause(err)
 	case errors.Is(err, spi.ErrUnevaluableLeaf):
-		// The class default (INFO), not WARN — see this function's doc
-		// comment: the dominant cause here (a field with no declared type) is
-		// a documented-normal 400, not a boundary/backend inconsistency.
 		return common.Operational(http.StatusBadRequest,
 			common.ErrCodeInvalidCondition,
-			"condition contains a leaf the backend cannot evaluate").WithCause(fmt.Errorf("rejected by spi.Prepare: %w", err))
+			"condition contains a leaf the backend cannot evaluate").WithCause(err)
 	case errors.Is(err, spi.ErrInvalidPattern):
 		return common.Operational(http.StatusBadRequest,
 			common.ErrCodeInvalidCondition,
 			"condition contains a pattern operand the backend cannot compile").
 			WithCause(fmt.Errorf("storage backend could not compile a condition pattern the boundary accepted: %w", err)).
 			WithLogLevel(slog.LevelWarn)
-	case errors.Is(err, match.ErrUnevaluableLeaf):
-		// The class default (INFO), not WARN — same reasoning as the
-		// spi.ErrUnevaluableLeaf arm above: a NOT condition can route the
-		// identical no-declared-type leaf through this evaluator instead of
-		// spi.Prepare depending on translatability alone (the query PLAN, not
-		// the input), so the same documented-normal case reaches this arm
-		// just as often.
-		return common.Operational(http.StatusBadRequest,
-			common.ErrCodeInvalidCondition,
-			"condition contains a leaf the evaluator cannot evaluate").WithCause(fmt.Errorf("rejected by match.Prepare: %w", err))
-	case errors.Is(err, match.ErrUnsupportedOperator):
-		return common.Operational(http.StatusBadRequest,
-			common.ErrCodeInvalidCondition,
-			"condition uses an operator the evaluator does not support").WithCause(err)
 	}
 	return nil
+}
+
+// resultLimitExceeded is the 400 SEARCH_RESULT_LIMIT for err, which wraps
+// spi.ErrSearchResultLimitExceeded.
+func resultLimitExceeded(err error) *common.AppError {
+	return common.Operational(http.StatusBadRequest,
+		common.ErrCodeSearchResultLimit,
+		"matched result count exceeds the configured limit").WithCause(err)
 }
 
 // SubmitAsync starts an asynchronous search job and returns the job ID.
@@ -1151,10 +1064,11 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 
 	// The same sequence as Search, so an async job is never created for a
 	// malformed or type-unsound condition regardless of transport.
-	validatedFields, vErr := s.validateConditionForModel(ctx, modelRef, cond)
+	read, vErr := s.validateConditionForModel(ctx, modelRef, cond)
 	if vErr != nil {
 		return "", vErr
 	}
+	validatedFields := read.fields
 
 	// Translate once at submission: a persisted job carries a condition that
 	// translates. (The result is discarded; the executor translates against
@@ -1169,10 +1083,11 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	// Resolve sort keys synchronously so a bad field path returns 400
 	// before the job is ever created — the client gets an actionable error
 	// without a polling round-trip. The resolved, Kind-bearing specs are
-	// what we persist so a SelfExecutingSearchStore (which executes from
-	// the persisted opts and never runs the domain resolver) orders with
-	// the correct comparison class.
-	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy)
+	// what we persist, so every run of the job — this node's executor, a
+	// reclaim on another node (decodeStoredJob), or the runner preparing a
+	// self-executing store's shard (AsyncSearchRunner.PrepareJob) — orders
+	// by them without resolving the keys again.
+	orderBy, oerr := s.resolveSortKeys(ctx, modelRef, opts.OrderBy, read)
 	if oerr != nil {
 		return "", oerr
 	}
@@ -1208,18 +1123,18 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 	now := s.clock.Now()
 
 	// The job record carries the client's condition in DOMAIN wire syntax,
-	// untranslated, by design. A SelfExecutingSearchStore is its only reader
-	// and MUST translate it itself through the SPI's own ConditionToFilter
-	// over FieldsMapFromSchema — which is why both live there. Persisting an
-	// already-translated spi.Filter here was considered and rejected.
+	// untranslated, by design: every run translates it on the schema its
+	// node holds when it runs (prepareAsyncScan), which can be newer than the
+	// one read here. No store reads it; a self-executing store hands it back
+	// to the engine's runner (AsyncSearchRunner.PrepareJob).
 	condJSON, err := json.Marshal(cond)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal search condition: %w", err)
 	}
 
 	// spi.OrderSpec has no json tags, so the OrderBy slice serializes with
-	// PascalCase field names (Path/Source/Desc/Kind). SelfExecutingSearchStore
-	// implementations that decode this blob must expect that casing.
+	// PascalCase field names (Path/Source/Desc/Kind/Type); decodeStoredJob
+	// reads it back. The blob is opaque to every store.
 	optsJSON, err := json.Marshal(struct {
 		Limit       int             `json:"limit"`
 		PointInTime *time.Time      `json:"pointInTime,omitempty"`
@@ -1248,10 +1163,10 @@ func (s *SearchService) SubmitAsync(ctx context.Context, modelRef spi.ModelRef, 
 		return "", fmt.Errorf("failed to create search job: %w", err)
 	}
 
-	// Self-executing stores handle per-shard execution and result persistence
-	// themselves via their own consumer/executor pipeline. Skip the in-process
-	// goroutine for them — calling SaveResults or UpdateJobStatus on a
-	// self-executing store is an error.
+	// A self-executing store runs the job itself, across its own shards,
+	// preparing each shard and wording each failure through the engine's
+	// runner (AsyncSearchRunner). Skip the in-process executor for it —
+	// calling SaveResults or UpdateJobStatus on such a store is an error.
 	if _, ok := s.searchStore.(spi.SelfExecutingSearchStore); ok {
 		return jobID, nil
 	}
@@ -1421,36 +1336,11 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 		}
 	}()
 
-	modelStore, err := s.factory.ModelStore(jobCtx)
-	if err != nil {
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, err), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
-		return
-	}
-	// Fail the job rather than answering without the schema. This load is
-	// SEPARATE from the one submit-time validation performed, so the schema
-	// can become unreadable in between — and a nil fields map does not make
-	// the condition unevaluable, it makes it evaluate WRONGLY: empty Declared
-	// annihilates the eight comparison and ordering leaves to a non-match
-	// while the other eighteen keep matching (see spi.ConditionToFilter), so
-	// the job would record a short result set as SUCCESSFUL.
-	fields, fieldsErr := loadFieldsMap(jobCtx, modelStore, modelRef)
-	if fieldsErr != nil {
-		// Classify before recording, naming the step: jobFailureMessage
-		// would classify a raw error the same way, and the explicit wrap
-		// only gives the log line its message.
-		// common.Internal always returns a non-nil *AppError; the job record
-		// gets the ticketed generic text, and its Message and Detail are logged
-		// under the ticket.
-		appErr := common.Internal("failed to load model schema for condition validation", fieldsErr)
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, appErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
-		return
-	}
-	filter, translateErr := spi.ConditionToFilter(cond, fields)
-	if translateErr != nil {
-		// Ordinary error handling, not a designed branch: a condition that
-		// translated at submission translates here (schema changes after
-		// locking are additive). Anything else is an unexpected failure.
-		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, common.Internal("failed to translate search condition", translateErr)), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
+	// The run holds the condition to the schema it runs on, translates it and
+	// orders it by the one core every store's jobs run (prepareAsyncScan).
+	filter, orderBy, prepErr := prepareAsyncScan(jobCtx, s.factory, modelRef, cond, resolvedOrderBy)
+	if prepErr != nil {
+		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, prepErr), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
 		return
 	}
 
@@ -1464,15 +1354,6 @@ func (s *SearchService) runAsyncJob(jobCtx context.Context, cancel context.Cance
 	if err != nil {
 		s.writeAsyncFailure(jobCtx, handle, jobID, epoch, failureReason(jobID, err), s.clock.Now(), time.Since(start).Milliseconds()) // realtime: search job duration
 		return
-	}
-
-	orderBy := resolvedOrderBy
-	if len(orderBy) == 0 {
-		// Iterate's own empty-OrderBy contract is merely "unspecified"
-		// (unlike Search, where empty already means the
-		// engine's canonical entity-ID order) — request that order
-		// explicitly so async results keep today's default order.
-		orderBy = []spi.OrderSpec{{Source: spi.SourceMeta, Path: "id"}}
 	}
 
 	it, iterErr := entityStore.Iterate(jobCtx, modelRef, filter, spi.IterateOptions{
@@ -1659,15 +1540,11 @@ func (s *SearchService) GetAsyncStatus(ctx context.Context, jobID string) (Searc
 	}
 	// Only a failed job has a reason; a message on any other record is not
 	// one and is not served as one.
+	// Every store records a failed job's reason through the engine's one
+	// funnel (jobReason): the engine's executor, and a store that runs its own
+	// jobs through AsyncSearchRunner.FailureReason. It is served as recorded.
 	if job.Status == "FAILED" {
 		status.FailureReason = job.Error
-		// A store that executes its own searches wrote that text itself, not
-		// through jobFailureMessage: it may carry driver or internal detail, so
-		// the caller gets the fixed fallback instead. Fail closed until the
-		// SPI gives a plugin a way to state a client-safe reason.
-		if _, ok := s.searchStore.(spi.SelfExecutingSearchStore); ok {
-			status.FailureReason = jobFailureFallback
-		}
 	}
 	return status, nil
 }
@@ -1848,71 +1725,21 @@ func AlreadyTerminalError(jobID, currentStatus string) *common.AppError {
 	return appErr
 }
 
-// validateConditionPaths runs the pre-execution field-path validation
-// step for Search. The model's schema is read first; if any path referenced by
-// the condition is absent, refreshOnUnknownPaths issues exactly one refresh
-// and the recheck decides the outcome. A stale-schema search referencing a
-// freshly-extended path succeeds after one bounded refresh, and a truly-unknown path surfaces as 4xx without a
-// refresh loop. No refusal is remembered: the next request reads again.
-//
-// Returns nil when validation passes or when no data-field paths are
-// addressed (lifecycle-only conditions). A genuinely unknown path surfaces
-// as a 4xx common.AppError listing the missing paths; a failed bounded
-// refresh (the refresh errored for a reason other than the model being
-// deleted) instead returns a plain error wrapping ErrPathRefreshInfra — the
-// caller must classify that as a 5xx, not fold it into the same 4xx (see
-// ErrPathRefreshInfra's doc).
-func (s *SearchService) validateConditionPaths(ctx context.Context, modelStore spi.ModelStore, modelRef spi.ModelRef, cond predicate.Condition) (map[string]schema.FieldDescriptor, error) {
-	paths := extractFieldPaths(cond)
-	if len(paths) == 0 {
-		// The model schema is a dependency of a condition exactly when the
-		// condition addresses a DATA path. This one addresses none — it is
-		// lifecycle-only — so there is nothing to validate and nothing the
-		// caller needs the fields map for: a meta leaf takes its type from
-		// the static meta vocabulary, not from the map (see
-		// spi.ConditionToFilter, "Meta leaves are unaffected"). Loading the
-		// schema here anyway would fail requests that are answerable, which
-		// is availability spent for no correctness.
-		return nil, nil
-	}
-
-	fields, err := loadFieldsMap(ctx, modelStore, modelRef)
-	if err != nil {
-		// Fail closed. The schema is what decides whether this condition's
-		// paths exist, and nothing downstream re-asks: the matcher has no
-		// field-path check, so an unvalidated search answers an empty page
-		// for a path that is wrong and for a path that simply matched
-		// nothing, identically. Worse, translating against a nil fields map
-		// stamps an empty Declared on every leaf, which annihilates the
-		// eight comparison and ordering operators to a non-match while the
-		// other eighteen keep evaluating (see spi.ConditionToFilter) — so
-		// the result set is not merely unvalidated, it is short.
-		//
-		// Per .claude/rules/correctness-over-availability.md, a dependency a
-		// correct result requires fails the operation rather than
-		// downgrading it.
-		return nil, common.Internal("failed to load model schema for condition validation", err)
-	}
-	// A nil fields map is NOT "nothing to validate against" — it is a model
-	// declaring no fields, against which every data path the condition names
-	// is unknown. findUnknownPaths reports exactly that, and the bounded
-	// refresh still gets its chance to discover a schema this node has not
-	// yet seen. On a refresh the returned map is the refreshed one — the
-	// schema the paths actually validated against, not the stale one.
-	return ValidateKnownPaths(ctx, modelStore, modelRef, paths, fields)
-}
-
 // resolveSortKeys turns the request OrderKeys into typed OrderSpecs, validating
 // scalar-leaf data paths and the meta allowlist. Returns a 400-classified
 // AppError on bad input.
 //
-// A DATA sort key absent from the schema is refreshed exactly once before it
-// is refused (refreshOnUnknownPaths), as for condition paths: a field a peer
-// node had just added sorts on every node, not only the ones that already saw
-// the extension. The bound is required: an unbounded refresh turns a
-// misconfigured client naming a field that will never exist into a refresh
-// storm. No refusal is remembered between requests.
-func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelRef, keys []OrderKey) ([]spi.OrderSpec, error) {
+// read is what the request's condition check read of the schema. The keys are
+// resolved on its fields, which the check has read when its condition names a
+// data path; otherwise the cached schema is read here. Before a DATA sort key
+// is refused for what the schema says about it, the model is refreshed once
+// (refreshFields), unless the condition check already refreshed it: a field a
+// peer node had just added or typed sorts on every node, not only the ones
+// that already saw the extension. The bound is one refresh per request: an
+// unbounded refresh turns a misconfigured client naming a field that will
+// never exist into a refresh storm. No refusal is remembered between
+// requests.
+func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelRef, keys []OrderKey, read schemaRead) ([]spi.OrderSpec, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -1933,32 +1760,23 @@ func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelR
 	if err != nil {
 		return nil, fmt.Errorf("failed to get model store: %w", err)
 	}
-	fields, err := loadFieldsMap(ctx, modelStore, modelRef)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load schema for sort validation: %w", err)
+	fields := read.fields
+	if fields == nil {
+		if fields, err = loadFieldsMap(ctx, modelStore, modelRef); err != nil {
+			return nil, fmt.Errorf("failed to load schema for sort validation: %w", err)
+		}
 	}
 	specs, rerr := resolveOrderBy(keys, fields)
 	if rerr == nil {
 		return specs, nil
 	}
-	if !errors.Is(rerr, errUnknownSortField) {
-		// Grammar, an unknown META field, an array field or an unresolvable
-		// sort kind — none of these can change on refresh, and none of them
-		// is schema-path absence.
+	if read.refreshed || !errors.Is(rerr, errUnknownSortField) && !errors.Is(rerr, errUnsortableField) {
+		// Decided on a refreshed schema already; or grammar, an unknown META
+		// field or an array field, which no refresh can change.
 		return nil, common.Operational(http.StatusBadRequest, common.ErrCodeInvalidFieldPath, rerr.Error())
 	}
 
-	// The exact missing subset, independent of resolveOrderBy's
-	// first-error short-circuit. findUnknownSortPaths — not
-	// findUnknownPaths — applies resolveOrderBy's own exact-key membership
-	// test: a sort key must denote a single scalar leaf, so the
-	// condition-path predicate's container/array widening would
-	// under-report what is missing here.
-	missing := findUnknownSortPaths(normalisedDataSortPaths(keys), fields)
-
-	fresh, _, err := refreshOnUnknownPaths(ctx, modelStore, modelRef, missing, func(f map[string]schema.FieldDescriptor) []string {
-		return findUnknownSortPaths(missing, f)
-	})
+	fresh, err := refreshFields(ctx, modelStore, modelRef)
 	if err != nil {
 		return nil, err
 	}
@@ -1970,37 +1788,4 @@ func (s *SearchService) resolveSortKeys(ctx context.Context, modelRef spi.ModelR
 		return nil, common.Operational(http.StatusBadRequest, common.ErrCodeInvalidFieldPath, rerr.Error())
 	}
 	return specs, nil
-}
-
-// normalisedDataSortPaths returns the deduplicated, canonicalised
-// (spi.NormalisePath) paths of the DATA sort keys in keys — the subset
-// that depends on the model schema. A META key carries none and is never
-// included.
-func normalisedDataSortPaths(keys []OrderKey) []string {
-	seen := make(map[string]struct{}, len(keys))
-	var out []string
-	for _, k := range keys {
-		if k.Source == spi.SourceMeta {
-			continue
-		}
-		p := normalisePath(k.Path)
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
-	}
-	return out
-}
-
-// invalidPathError builds the 4xx response surfaced when one or more
-// condition paths cannot be resolved against the (refreshed) model
-// schema. The message lists each offending path so clients can correct
-// their request without round-tripping to the support team.
-func invalidPathError(paths []string) error {
-	return common.Operational(
-		http.StatusBadRequest,
-		common.ErrCodeInvalidFieldPath,
-		fmt.Sprintf("condition references unknown field path(s): %s", strings.Join(paths, ", ")),
-	)
 }

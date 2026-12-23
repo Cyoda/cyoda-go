@@ -70,13 +70,37 @@ const startValueScheduledWorkflow = `{
 	}]
 }`
 
+// startValueAbsentWorkflow rests a created entity in OPEN. Two automated
+// transitions leave OPEN, in this order: "sawOther" when the criterion sees a
+// transitionForLatestSave other than "X", "sawNone" when it sees none. A
+// create starts from no version, so the field is absent: NOT_EQUAL "X" does
+// not match it, IS_NULL does, and the create ends in SAW_NONE. The manual
+// "touch" leads back to OPEN, where an update sees the stored name.
+const startValueAbsentWorkflow = `{
+	"importMode": "REPLACE",
+	"workflows": [{
+		"version": "1.1", "name": "start-value-absent-wf", "initialState": "OPEN", "active": true,
+		"states": {
+			"OPEN": {"transitions": [
+				{"name": "sawOther", "next": "SAW_OTHER", "manual": false,
+				 "criterion": {"type": "lifecycle", "field": "transitionForLatestSave", "operatorType": "NOT_EQUAL", "value": "X"}},
+				{"name": "sawNone", "next": "SAW_NONE", "manual": false,
+				 "criterion": {"type": "lifecycle", "field": "transitionForLatestSave", "operatorType": "IS_NULL"}}
+			]},
+			"SAW_NONE": {"transitions": [{"name": "touch", "next": "OPEN", "manual": true}]},
+			"SAW_OTHER": {"transitions": [{"name": "touch", "next": "OPEN", "manual": true}]}
+		}
+	}]
+}`
+
 // RunCriterionSeesStartVersionTransition proves, on every backend, that a
 // criterion on transitionForLatestSave sees the name of the version the
 // request started from — never the name the request itself sends, and none
 // on a create — while the version the request saves records the request's
 // own name:
 //
-//   - create: the criteria see none; the version records "loopback".
+//   - create: the criteria see none — the field is absent, so IS_NULL
+//     matches it and NOT_EQUAL "X" does not; the version records "loopback".
 //   - named update: a PUT naming "touch" after a create sees "loopback"; a
 //     PUT naming "submit" after "touch" sees "touch" (neither guard); a PUT
 //     naming "touch" after "submit" sees "submit".
@@ -136,6 +160,32 @@ func RunCriterionSeesStartVersionTransition(t *testing.T, fixture BackendFixture
 
 	t.Run("create", func(t *testing.T) {
 		requireOutcome(t, create(t), "OPEN", "loopback", "a create starts from no version, so the criteria see none")
+	})
+
+	t.Run("create_sees_absent", func(t *testing.T) {
+		const model = "start-value-absent"
+		setupModelWithWorkflow(t, c, model, 1, startValueData, startValueAbsentWorkflow)
+		id, err := c.CreateEntity(t, model, 1, startValueData)
+		if err != nil {
+			t.Fatalf("CreateEntity: %v", err)
+		}
+		e, err := c.GetEntity(t, id)
+		if err != nil {
+			t.Fatalf("GetEntity: %v", err)
+		}
+		if e.Meta.State != "SAW_NONE" {
+			t.Fatalf("state = %q after the create, want SAW_NONE: the criteria see no transitionForLatestSave", e.Meta.State)
+		}
+		// An update starts from the created version, which stores "loopback".
+		if err := c.UpdateEntity(t, id, "touch", startValueData); err != nil {
+			t.Fatalf("PUT touch: %v", err)
+		}
+		if e, err = c.GetEntity(t, id); err != nil {
+			t.Fatalf("GetEntity: %v", err)
+		}
+		if e.Meta.State != "SAW_OTHER" {
+			t.Errorf("state = %q after the update, want SAW_OTHER: the criteria see the stored \"loopback\"", e.Meta.State)
+		}
 	})
 
 	t.Run("named_update", func(t *testing.T) {

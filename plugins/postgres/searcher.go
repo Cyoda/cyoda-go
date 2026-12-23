@@ -14,8 +14,8 @@ import (
 var _ spi.EntityStore = (*entityStore)(nil)
 
 // Search implements spi.EntityStore.Search for the PostgreSQL entity store. Pushable
-// predicates go into the SQL WHERE via planQuery; the residual (regex /
-// case-insensitive ops) is evaluated in Go by postgresIter/evalPostFilter.
+// predicates go into the SQL WHERE (planFor); when the WHERE does not decide the
+// filter on its own, the rows it selects are matched again in Go (postgresIter).
 //
 // Bounding: Search is bounded-or-fail. opts.Limit >= 1 is REQUIRED: it is a
 // cap on the matched set, not a page size. A matched set larger than Limit is
@@ -177,9 +177,9 @@ func (s *entityStore) searchUnderOwnCeiling(ctx context.Context, ceiling time.Du
 	return results, nil
 }
 
-// classifyScanError names the async-search ceiling when it is what fired, and
-// otherwise classifies the error the way every other statement in this plugin is
-// classified.
+// classifyScanError names the async-search ceiling when it is what fired, by
+// wrapping spi.ErrSearchCeilingExceeded, and otherwise classifies the error the
+// way every other statement in this plugin is classified.
 //
 // The ceiling is checked first and does NOT fall through to classifySQLState:
 // that branch logs statement_timeout by name, which would be the wrong setting
@@ -192,7 +192,7 @@ func (s *entityStore) classifyScanError(err error) error {
 		// ceiling was hit.
 		slog.Warn("async search scan cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT", "err", err)
-		return &searchCeilingError{cause: err}
+		return fmt.Errorf("%w: %w", spi.ErrSearchCeilingExceeded, err)
 	}
 	return classifyError(err)
 }
@@ -223,7 +223,7 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
 	// the proof that the matched set does not fit, which bounded-or-fail must
 	// report instead of truncating to limit.
-	if plan.postFilter == nil {
+	if plan.residual == nil {
 		baseQuery += fmt.Sprintf(" LIMIT $%d", len(baseArgs)+1)
 		baseArgs = append(baseArgs, opts.Limit+1)
 	}
@@ -232,13 +232,13 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	if err != nil {
 		return nil, fmt.Errorf("search query: %w", err)
 	}
-	it := &postgresIter{ctx: ctx, rows: rows, preparedPostFilter: plan.preparedPostFilter}
+	it := &postgresIter{ctx: ctx, rows: rows, residual: plan.residual}
 	defer it.Close()
 
 	var results []*spi.Entity
 
 	// No residual: SQL already applied the limit+1 probe; collect everything.
-	if plan.postFilter == nil {
+	if plan.residual == nil {
 		for it.Next() {
 			results = append(results, it.Entity())
 		}
@@ -320,55 +320,47 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 // boundary, so the error is a planning failure, never a fallback.
 // SourceData → JSONB extraction on doc.
 //
-// Kind wraps the base expression:
-//   - OrderNumeric  → cyoda_try_float8(base): NULL-safe coercion (not a raw
-//     ::double precision cast which would error on non-numeric text); the
-//     helper is already used elsewhere in this plugin.
-//   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005) for
-//     RFC3339 text, or a plain epoch extraction for a TIMESTAMPTZ meta
-//     column: epoch-milliseconds either way (canonical resolution for
-//     cross-backend parity) — the same form temporal filter pushdown in
-//     query_planner.go uses, so ORDER BY and WHERE agree.
-//   - OrderBool     → (base)::boolean
-//   - OrderText     → (base) COLLATE "C" (byte-order comparison)
+// A metadata column sorts as it is stored, whatever Kind: an instant at its
+// full precision, a text in byte order, an empty text as the absent value it
+// stands for. entity_id is never empty and stays bare, for its index.
+//
+// For a data field Kind selects the expression:
+//   - OrderNumeric  → cyoda_try_float8(text): NULL-safe coercion (not a raw
+//     ::double precision cast which would error on non-numeric text).
+//   - OrderTemporal → cyoda_date_order(value, type, direction): the dates of
+//     the field's type at full precision, every other value after them.
+//   - OrderBool     → (text)::boolean
+//   - OrderText     → (text) COLLATE "C" (byte-order comparison)
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
 func orderByFieldExpr(spec spi.OrderSpec) (string, error) {
-	var base string
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
-		if err != nil {
+		switch {
+		case err != nil:
 			return "", err
+		case metaColumnIsTimestamp(col):
+			return col, nil
+		case col == "entity_id":
+			return col + ` COLLATE "C"`, nil
 		}
-		base = col
-	} else {
-		base = jsonbExtractText("doc", spec.Path)
+		return "NULLIF(" + col + `, '') COLLATE "C"`, nil
 	}
+	text := jsonbExtractText("doc", spec.Path)
 	switch spec.Kind {
 	case spi.OrderNumeric:
 		// cyoda_try_float8 returns NULL on non-numeric text (→ NULLS LAST),
 		// matching sqlite's lenient CAST; a raw ::double precision cast would
 		// error the whole query on non-numeric stored values.
-		return "cyoda_try_float8(" + base + ")", nil
+		return "cyoda_try_float8(" + text + ")", nil
 	case spi.OrderTemporal:
-		// temporalEpochMillisExpr floors the instant to epoch-milliseconds
-		// (the canonical cross-backend resolution) so all backends agree,
-		// whether base is JSONB RFC3339 text (cyoda_epoch_millis) or a native
-		// TIMESTAMPTZ column (a plain epoch extraction — see that function's
-		// doc comment, query_planner.go).
-		return temporalEpochMillisExpr(spec.Source, base), nil
+		// The type's name is one of spi.DataType's own.
+		return fmt.Sprintf(`cyoda_date_order(%s, '%s', %t) COLLATE "C"`,
+			jsonbExtractJSONB("doc", spec.Path), spec.Type, spec.Desc), nil
 	case spi.OrderBool:
-		return "(" + base + ")::boolean", nil
+		return "(" + text + ")::boolean", nil
 	default: // OrderText (zero value)
-		if spec.Source == spi.SourceMeta && metaColumnIsTimestamp(base) {
-			// base is a TIMESTAMPTZ column, not text: COLLATE does not apply
-			// to it. Every canonical caller sorts these two paths with
-			// Kind=OrderTemporal; a caller that left Kind at its zero-value
-			// default still gets a temporally-correct order rather than SQL
-			// that fails to typecheck.
-			return temporalEpochMillisExpr(spec.Source, base), nil
-		}
-		return "(" + base + `) COLLATE "C"`, nil
+		return "(" + text + `) COLLATE "C"`, nil
 	}
 }

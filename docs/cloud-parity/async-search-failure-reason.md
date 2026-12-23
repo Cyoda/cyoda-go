@@ -27,12 +27,16 @@ The status of an async search carries an optional `failureReason` (string).
     as an error response does — for example `STORAGE_UNAVAILABLE: storage is
     temporarily unavailable — retry` — with its cause logged.
   - A known cause carries a fixed text — `search abandoned: executor lost
-    repeatedly` (a job whose executor was lost too many times) or the ceiling
-    text. The detail goes to the server log. No driver message, query text,
-    stack trace or connection detail appears in it.
-  - A storage backend that runs async searches itself records its own text,
-    which cyoda-go has not sanitised; for such a backend every failed job
-    reports `search failed unexpectedly`.
+    repeatedly` (a job whose executor was lost too many times) or `search
+    exceeded the async search ceiling — narrow the query, or have the
+    operator raise or disable the ceiling` (the backend's time limit on an
+    async search). The detail goes to the server log. No driver message,
+    query text, stack trace or connection detail appears in it.
+  - The rule holds on every storage backend, one that runs async searches
+    itself across shards included: such a backend words every failure
+    through cyoda-go's async search runner, never with text of its own. When
+    several shards of one job fail, the job's reason is the one of the shard
+    with the lowest id, so every read serves the same reason.
   - The leading error code, when there is one, is stable. The rest of the
     text is for people, not for parsing.
 
@@ -62,6 +66,8 @@ Cloud:
 3. Fills it with text that follows the rule above: a client error's own
    message, code first, or a fixed non-revealing text — never the raw
    exception message of a failed shard or a storage call.
+4. Records, for a job with several failed shards, the reason of the shard
+   with the lowest id.
 
 ## Tests
 
@@ -70,6 +76,13 @@ Cloud:
   summary carry the reason for `FAILED` only) and
   `internal/domain/search/status_response_internal_test.go`
   (`TestBuildStatusResponse_FailureReason`: the HTTP body).
+- Unit, a backend that runs its own jobs:
+  `internal/domain/search/async_runner_test.go` (`TestAsyncSearchRunner_*`:
+  preparation, refusal, tenant separation, stale schema, panic, and every
+  failure the runner words) and `failure_reason_test.go`
+  (`TestAsyncStatus_SelfExecutingStoreServesRecordedReason`); the SPI suite
+  `spitest.SelfExecutingSearchConformance` (one reason per failure, the
+  lowest failed shard's reason, no reason for a cancel).
 - gRPC: `internal/grpc/snapshot_failure_reason_test.go`
   (`TestRPC_SnapshotGetStatus_FailureReason`).
 - E2E (PostgreSQL): `internal/e2e/storage_ceilings_e2e_test.go`

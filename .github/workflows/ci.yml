@@ -31,7 +31,7 @@ jobs:
   # everything a plain run checks. Locally, `make test-full` still runs all of
   # it in one command.
   #
-  # Each job has the postgres:17-alpine service. The testcontainers-based
+  # Each job has the postgres:18-alpine service. The testcontainers-based
   # suites (internal/e2e, the postgres parity suite) need that image present,
   # and `preflight` never pulls it; the plugins job also connects to the
   # service directly. Bumping that tag means bumping
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: cyoda
           POSTGRES_PASSWORD: cyoda
@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: cyoda
           POSTGRES_PASSWORD: cyoda
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: cyoda
           POSTGRES_PASSWORD: cyoda

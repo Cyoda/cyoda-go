@@ -27,8 +27,8 @@ const StaleClaimBatch = 100
 // crashed node's job is completed by a live node rather than left failed.
 // Returns the number of jobs re-enqueued.
 //
-// Self-executing stores own their own recovery — skipped, exactly as
-// SubmitAsync skips its own execution goroutine for them.
+// A self-executing store (spi.SelfExecutingSearchStore) owns its own
+// recovery — skipped, exactly as SubmitAsync skips its own executor for it.
 //
 // The claim is bounded by this node's free capacity (pool.Cap() minus the
 // current registry size), so a saturated node claims nothing rather than
@@ -403,7 +403,8 @@ func (s *SearchService) releaseUnrun(ctx context.Context, job *spi.SearchJob) {
 }
 
 // decodeStoredJob reconstructs the condition and search options SubmitAsync
-// persisted on the job row. job.Condition is the client predicate in DOMAIN
+// persisted on the job row, for the reclaim path and for the runner that
+// prepares a self-executing store's job (AsyncSearchRunner.PrepareJob). job.Condition is the client predicate in DOMAIN
 // wire syntax (predicate.ParseCondition), and job.SearchOpts is the same
 // {limit, pointInTime, orderBy} envelope SubmitAsync marshals — orderBy stored
 // as already-resolved spi.OrderSpec values (PascalCase field names, no json

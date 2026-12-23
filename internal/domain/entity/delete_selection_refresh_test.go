@@ -12,16 +12,10 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/search"
 )
 
-// TestPlanDeleteSelection_RefreshableUnknownPath_Succeeds pins the fix for
-// the final-review finding that a conditional delete lost the bounded
-// schema-refresh SearchService.Search's validateConditionPaths has, and so
-// falsely 400ed on a field a peer node had already extended the model with
-// (multi-node is this project's primary target — see
-// .claude/rules/multi-node-primary.md). planDeleteSelection's cached
-// descriptor map only knows field "a"; the store's refresh reveals a
-// second field "b" the condition references. One bounded refresh must be
-// enough to accept it — exactly what /search/direct already gets via
-// validateConditionPaths.
+// TestPlanDeleteSelection_RefreshableUnknownPath_Succeeds: planDeleteSelection's
+// cached fields know only "a"; the store's refresh reveals a second field "b",
+// which a peer node added and the condition names. One bounded refresh must be
+// enough to accept it, as on search.
 func TestPlanDeleteSelection_RefreshableUnknownPath_Succeeds(t *testing.T) {
 	h := &Handler{}
 	ref := spi.ModelRef{EntityName: "E", ModelVersion: "1"}
@@ -81,20 +75,9 @@ func TestPlanDeleteSelection_GenuinelyUnknownPath_StillRejects(t *testing.T) {
 	}
 }
 
-// TestPlanDeleteSelection_SchemaLessModel_RejectsTheDataPath closes a
-// divergence between conditional delete and /search/direct.
-//
-// planDeleteSelection guarded its whole path check with `if fields != nil`,
-// citing validateConditionPaths as doing the same. It no longer does: a model
-// declaring no fields is a model in which the named path does not exist, and
-// search answers 400 INVALID_FIELD_PATH. Delete accepted the path and then
-// translated the condition against a nil fields map — which does not make the
-// filter inert, it makes it SKEWED, because an empty declared-type set
-// annihilates the comparison operators while the string operators keep
-// matching.
-//
-// That skew decides which rows get DELETED. Of the three endpoints sharing
-// this contract, this is the one where guessing is least acceptable.
+// TestPlanDeleteSelection_SchemaLessModel_RejectsTheDataPath: a model declaring
+// no fields is a model in which the named path does not exist, so the
+// condition is refused as on search.
 func TestPlanDeleteSelection_SchemaLessModel_RejectsTheDataPath(t *testing.T) {
 	h := &Handler{}
 	ref := spi.ModelRef{EntityName: "E", ModelVersion: "1"}
@@ -123,7 +106,7 @@ func TestPlanDeleteSelection_SchemaLessModel_RejectsTheDataPath(t *testing.T) {
 
 // TestPlanDeleteSelection_SchemaRefreshFailure_ReturnsInfraNot400 pins the
 // review-round finding that this endpoint (conditional DELETE) shares the
-// same 400→5xx flip as search.ValidateKnownPaths: when the bounded refresh
+// same 400→5xx flip as search: when the bounded refresh
 // itself FAILS (as opposed to succeeding and simply confirming the field is
 // unknown), planDeleteSelection must report infrastructure, not the
 // client-facing 400 INVALID_FIELD_PATH TestPlanDeleteSelection_GenuinelyUnknownPath_StillRejects

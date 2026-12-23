@@ -85,8 +85,6 @@ internal/
   contract/               Consumer-side interfaces internal to cyoda-go:
                           AuthenticationService, ExternalProcessingService and the
                           callout types, NodeRegistry
-  match/                  gjson-based evaluator of a predicate.Condition tree;
-                          evaluates workflow criteria
   logging/                slog wrappers
   observability/          OpenTelemetry SDK init, tracing decorators
   auth/                   JWT (RS256, JWKS), M2M clients, OBO token exchange, trusted keys,
@@ -174,6 +172,7 @@ Four importable packages:
   - Optional capability interfaces a store may also implement: `GroupedAggregator`, `CompositeUniqueKeyCapable`, `SelfExecutingSearchStore` (on an `AsyncSearchStore`)
   - The predicate kernel: `Filter`, `ConditionToFilter`, `Prepare`/`PreparedFilter`, the operator registry (`LookupOperator`, `OperatorNames`), path resolution, and the model-schema tree and data-type classification that type a filter's leaves
   - `TransactionManager` interface (Begin/Commit/Rollback/Join/GetSubmitTime/ConsistencyTime/LatestRecordedTime/Savepoint/RollbackToSavepoint/ReleaseSavepoint/LostRace)
+  - `AsyncSearchRunner` interface (`PrepareJob`, `FailureReason`) and `PreparedJob` — the engine's preparation and failure wording of the jobs a `SelfExecutingSearchStore` runs. `WithAsyncSearchRunner` hands it to a plugin and `FactoryConfig.AsyncSearchRunner()` returns it (§4.6)
   - `Clock` interface (`Now() time.Time`) — the business clock a plugin stamps from. `WithClock` hands it to a plugin and `FactoryConfig.Clock()` returns it, nil when none was given. cyoda-go gives none in production: postgres then stamps from the database clock, memory and sqlite from their physical clock (§3.9)
   - Value types: `Entity`, `EntityMeta`, `EntityVersion`, `ModelRef`, `ModelDescriptor`, `WorkflowDefinition`, `StateDefinition`, `TransitionDefinition`, `TransitionSchedule`, `ScheduleFunction`, `ScheduledTask`, `StateMachineEvent`, `TransactionState`, `MessageHeader`, `MessageMetaData`, `ProcessorDefinition`, `SearchJob`, `Principal`, `WriteAttribution`
   - Context: `UserContext`, `Tenant`, `TenantID`, `WithUserContext`/`GetUserContext`, `WithTransaction`/`GetTransaction`
@@ -188,7 +187,7 @@ Four importable packages:
 - **`spitest`** — the behavioural conformance harness. A plugin runs it against its own `StoreFactory` to prove it satisfies the contract; all three stock plugins do.
 - **`strictjson`** — decodes a client's typed JSON with exact, unique member names and unknown members refused (`Decode`, `Within`); used by `predicate` and by cyoda-go's request decoding.
 
-The `predicate` package imports only the standard library and the SPI's own `strictjson`. A plugin that translates predicates to its own query dialect (SQL, CQL) can import it without pulling in a match engine. The in-process evaluator of a `predicate.Condition` tree, which evaluates workflow criteria, lives in `cyoda-go/internal/match/`.
+The `predicate` package imports only the standard library and the SPI's own `strictjson`. A plugin that translates predicates to its own query dialect (SQL, CQL) can import it without pulling in a match engine. Workflow criteria evaluate in process with the SPI's filter kernel (`spi.ConditionToFilter`, `spi.Prepare`), the one that defines what a search condition matches.
 
 ### Plugin Contract (summary)
 
@@ -326,7 +325,7 @@ configure. Full detail in [docs/plugins/SQLITE.md](plugins/SQLITE.md).
 Durable multi-node storage. PostgreSQL `REPEATABLE READ` provides
 snapshot isolation; an application-layer read-set validation at commit
 time provides first-committer-wins on entity-level conflicts. CI runs
-it against PostgreSQL 17. Full detail in
+it against PostgreSQL 18. Full detail in
 [docs/plugins/POSTGRES.md](plugins/POSTGRES.md).
 
 Model storage splits into two tables: `models` carries stable
@@ -461,7 +460,7 @@ How an abort surfaces depends on whether retrying could plausibly work:
 - **Statement ceiling exceeded → `500` with a ticket, not retryable.** A statement cancelled by `CYODA_POSTGRES_STATEMENT_TIMEOUT`. Re-running work that just exceeded its ceiling will exceed it again, so advertising a retry would be a lie. The exception is the store producing a consistency time: that wait answers a retryable `503 CONSISTENCY_TIME_UNAVAILABLE`.
 - **Async scan ceiling exceeded → recorded on the job, never an HTTP status.** A scan cancelled by `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` fails the job it belongs to: the job goes `FAILED` and its record holds a fixed message, which every status read of the job serves as its `failureReason`. The message names the ceiling and no internal detail, so it carries no ticket.
 
-The server log names the ceiling when PostgreSQL reports it — `statement_timeout`, `idle_in_transaction_session_timeout` when the server's report reaches the driver, and `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` for an async scan — which is what turns an otherwise unexplained failure into a diagnosable one. An acquire timeout is logged as a failure to get a connection within `CYODA_POSTGRES_ACQUIRE_TIMEOUT`. See `cmd/cyoda/help/content/errors/STORAGE_UNAVAILABLE.md` for the caller-facing statement of the retryable/non-retryable split.
+The server log names the ceiling when PostgreSQL reports it — `statement_timeout`, `idle_in_transaction_session_timeout` when the server's report reaches the driver, and `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` for an async scan — which is what turns an otherwise unexplained failure into a diagnosable one. An acquire timeout is logged as a failure to get a connection within the limit that applied: `CYODA_POSTGRES_ACQUIRE_TIMEOUT` and its value on the main and model pools, the fixed 5s wait on the scheduler and heartbeat pools. See `cmd/cyoda/help/content/errors/STORAGE_UNAVAILABLE.md` for the caller-facing statement of the retryable/non-retryable split.
 
 **Callout timeouts must fit under the idle ceiling.** Every callout made while a transaction is open holds that transaction's connection idle for its whole duration — a `SYNC`, `ASYNC_SAME_TX` or `ASYNC_NEW_TX` processor, a `function` criterion, and a `COMMIT_BEFORE_DISPATCH` processor with `startNewTxOnDispatch`, whose `TX_post` is open across the callout — and that duration is the callout's deadline, not one try's answer limit: the owner may try several compute members, and several nodes, under one deadline (§4.3). So the arithmetic that has to fit under `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT` is `tries × answer limit + patience + hand-over allowance`, which is 155s at the defaults and 275s with the answer limit at its configured upper bound. `responseTimeoutMs` is bounded at import by `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` but not against the idle ceiling, and the two are set independently: a deployment that raises the retry count or the allowances past the ceiling gets a transaction PostgreSQL aborts mid-callout, and the caller sees `503 STORAGE_UNAVAILABLE`. `COMMIT_BEFORE_DISPATCH` (§5.4) without `startNewTxOnDispatch` removes the constraint for a given processor by committing before the callout and holding no connection across it.
 
@@ -1655,20 +1654,41 @@ node's claim, and then recovers could overwrite a `FAILED` job with
 **Failure reason.** A `FAILED` job's `errMsg` (`SearchJob.Error`) reaches the
 client: the status read serves it as `failureReason` on HTTP
 (`AsyncSearchStatusDto`) and as `status.failureReason` on the gRPC
-`SnapshotGetStatusRequest` answer, and serves no reason for any other status.
-The engine writes only client-safe text there
-(`internal/domain/search.jobFailureMessage`). It classifies the error as the
-doors do and logs each failure once, with the job id. A failure the request
-caused records its client error's own message, code first. A storage outage,
-a lost write race or a lost shard records its own code (for example
-`STORAGE_UNAVAILABLE: …`), its cause in the log. Any other failure records
-`SERVER_ERROR: internal error [ticket: <uuid>]`, its message and detail
-logged under the ticket; a recovered panic and an undecodable job are
-recorded the same way. Two fixed texts name a known cause: the attempt cap
-and the ceiling.
-A `SelfExecutingSearchStore` writes the field itself, not through
-`jobFailureMessage`, so the status read does not serve its text: a failed job
-of such a store reports `search failed unexpectedly`.
+`SnapshotGetStatusRequest` answer, as recorded, for every store, and serves
+no reason for any other status. Every recorded reason passes one funnel
+(`internal/domain/search.jobReason`), which writes only client-safe text and
+logs each failure once, with the job id. An engine error is recorded as it
+is: a failure the request caused records its client error's own message,
+code first. A storage outage, a lost write race or a lost shard records its
+own code (for example `STORAGE_UNAVAILABLE: …`), its cause in the log. Any
+other failure records `SERVER_ERROR: internal error [ticket: <uuid>]`, its
+message and detail logged under the ticket; a recovered panic and an
+undecodable job are recorded the same way. Two fixed texts name a known
+cause: the attempt cap and the async search ceiling, which a store reports
+by wrapping `spi.ErrSearchCeilingExceeded` and which names no backend's
+setting.
+
+**A store that runs its own jobs.** A `SelfExecutingSearchStore` runs a job
+itself, across shards of its own, and persists its results; the engine runs
+no executor for it and the reclaim sweep skips it. The engine's rules still
+hold for its jobs, through the `spi.AsyncSearchRunner` the engine gives the
+store factory (`spi.WithAsyncSearchRunner`). The runner
+(`internal/domain/search.AsyncSearchRunner`) is built before the factory and
+bound to the caching store factory and the health latch before the factory's
+`Start`. Each shard calls `PrepareJob` with the job's tenant, model and stored
+condition and options. `PrepareJob` reads that tenant's model under a system
+context for the tenant, and runs the core the engine's executor runs
+(`prepareAsyncScan`): the condition held to the current model with one
+refresh, translated, and the stored order. It returns the filter, its
+prepared form and the order. The store re-checks every candidate row with the
+prepared filter and orders by the returned specs. It records every failure's
+reason from `FailureReason`, which passes the funnel above. There an engine
+error is recorded as it is; the store's own conditions are recognised only by
+SPI sentinels (`ErrSearchCeilingExceeded`, `ErrSearchResultLimitExceeded`,
+`ErrStorageUnavailable`, and `ErrRecoveredPanic`, which trips the health
+latch); anything else is a ticketed server error, so no plugin text reaches a
+reason. A job's reason is the one of its failed shard with the lowest
+shard id. A cancelled job or a revoked shard records no failure.
 
 **Orphan handling: heartbeat, claim, and epoch fencing.** The owning node
 heartbeats a running job on `CYODA_SEARCH_JOB_HEARTBEAT_INTERVAL`, starting

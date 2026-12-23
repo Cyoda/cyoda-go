@@ -9,7 +9,6 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
-	"github.com/cyoda/cyoda-go/internal/domain/search"
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
@@ -18,8 +17,7 @@ import (
 // resolves a declared numeric type for `$.age` (the read is eager once the
 // criterion carries `$.age` as a data path — see evaluateCriterion's
 // search.ConditionFieldPaths gate). That is what makes a comparison operator
-// (GREATER_THAN) type-directed rather than degrading to non-match on an
-// untyped leaf.
+// (GREATER_THAN) type-directed.
 func registerTypedModel(t *testing.T, ctx context.Context, factory spi.StoreFactory, ref spi.ModelRef) {
 	t.Helper()
 	node := schema.NewObjectNode()
@@ -38,9 +36,8 @@ func registerTypedModel(t *testing.T, ctx context.Context, factory spi.StoreFact
 // comparison/equality leaf resolves against the declared type. Tests that
 // exercise data-field criteria must register the model the same way
 // production does — otherwise a referenced leaf fails closed either with a
-// model-load error, an undeclared-path error (search.ValidateKnownPaths —
-// see TestEvaluateCriterion_UndeclaredPathAbortsTheSave), or a declared-but-
-// type-mismatched error (search.ValidateConditionValueTypes — see
+// model-load error, an undeclared-path error (see TestEvaluateCriterion_UndeclaredPathAbortsTheSave), or a declared-but-
+// type-mismatched error (see
 // TestEvaluateCriterion_ContainerPathScalarComparisonAbortsTheSave,
 // criterion_model_boundary_test.go).
 func registerModelFields(t *testing.T, ctx context.Context, factory spi.StoreFactory, ref spi.ModelRef, fields map[string]schema.DataType) {
@@ -59,21 +56,7 @@ func registerModelFields(t *testing.T, ctx context.Context, factory spi.StoreFac
 // registerUnionTypedModel saves a model descriptor whose schema declares a
 // single top-level leaf carrying MULTIPLE declared scalar types (the model
 // has observed both, e.g. an early-lifecycle field that started as an
-// Integer and was later also written as a Boolean). Used to isolate
-// match.Prepare's own leaf-expansion-failure branch from
-// search.ValidateConditionValueTypes: for a RANGE operator (BETWEEN),
-// ValidateConditionValueTypes checks EACH bound independently against the
-// declared set (operandParsesDeclared, an operator-independent FilterEq
-// oracle) and accepts as long as every bound parses into SOME declared
-// type — it does not require the SAME type for both bounds. The SPI
-// kernel's own expandBetween is stricter: a numeric range requires BOTH
-// bounds to parse as a number, a temporal range requires both to parse as a
-// timestamp, and only a declared String type accepts a mixed pair
-// lexicographically — so a boolean/numeric mixed pair against
-// [Integer, Boolean] parses per-element but engages no bucket jointly,
-// and match.Prepare (which calls the same expandBetween) fails with
-// ErrUnevaluableLeaf while ValidateConditionValueTypes has already
-// accepted it.
+// Integer and was later also written as a date).
 func registerUnionTypedModel(t *testing.T, ctx context.Context, factory spi.StoreFactory, ref spi.ModelRef, field string, types ...schema.DataType) {
 	t.Helper()
 	if len(types) == 0 {
@@ -142,12 +125,9 @@ func TestEvaluateCriterion_DataFieldTypeDirectedWithRegisteredModel(t *testing.T
 
 // TestEvaluateCriterion_RangeBoundsInNoSingleTypeAreRefused: `$.age` is
 // declared [Integer, LocalDate] and the criterion is BETWEEN [5.5,
-// "2024-01-01"]. Each bound parses into one declared type, but the kernel's
-// range needs both bounds in one family — a number range or a date range —
-// so no range exists to evaluate. The type check refuses it before
-// match.Prepare is reached, as search.ErrConditionTypeMismatch, the same
-// answer a search with this condition gets. (match.Prepare's own refusal of
-// an unevaluable leaf is pinned in internal/match.)
+// "2024-01-01"]. Each bound has one declared type, but a range needs one type
+// for both, so no range exists to evaluate. It is refused as
+// spi.ErrOperandTypeMismatch, the answer a search with this condition gets.
 func TestEvaluateCriterion_RangeBoundsInNoSingleTypeAreRefused(t *testing.T) {
 	engine, factory := setupEngine(t)
 	ctx := ctxWithTenant(testTenant)
@@ -158,8 +138,8 @@ func TestEvaluateCriterion_RangeBoundsInNoSingleTypeAreRefused(t *testing.T) {
 	entity := makeEntity("e1", ref, map[string]any{"age": 30})
 
 	_, err := engine.evaluateCriterion(simpleCriterion("$.age", "BETWEEN", []any{5.5, "2024-01-01"}), entity, &criterionContext{ctx: ctx})
-	if !errors.Is(err, search.ErrConditionTypeMismatch) {
-		t.Fatalf("BETWEEN [5.5, \"2024-01-01\"] on [Integer, LocalDate]: want search.ErrConditionTypeMismatch, got %v", err)
+	if !errors.Is(err, spi.ErrOperandTypeMismatch) {
+		t.Fatalf("BETWEEN [5.5, \"2024-01-01\"] on [Integer, LocalDate]: want spi.ErrOperandTypeMismatch, got %v", err)
 	}
 }
 

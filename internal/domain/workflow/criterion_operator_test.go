@@ -15,7 +15,7 @@ import (
 // validator, an unknown operatorType imported cleanly — walkCriterion only
 // checked jsonPath grammar and lifecycle type-soundness, never the operator
 // — and the transition it guards then silently never fires, because
-// match.Prepare's leaf expansion rejects the unknown operator at evaluation
+// the filter kernel rejects the unknown operator at evaluation
 // time on every subsequent save. That is the failure mode with no result
 // page to look wrong: the workflow simply stalls.
 //

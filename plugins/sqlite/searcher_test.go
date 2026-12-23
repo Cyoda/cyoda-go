@@ -185,10 +185,11 @@ func TestSearcher_ContainsFilter(t *testing.T) {
 	searcher := store
 
 	results, err := searcher.Search(ctx, spi.Filter{
-		Op:     spi.FilterContains,
-		Path:   "name",
-		Source: spi.SourceData,
-		Value:  "li",
+		Op:       spi.FilterContains,
+		Path:     "name",
+		Source:   spi.SourceData,
+		Value:    "li",
+		Declared: []spi.DataType{spi.String},
 	}, spi.SearchOptions{
 		ModelName:    "person",
 		ModelVersion: "1", Limit: 10,
@@ -266,10 +267,11 @@ func TestSearcher_PostFilterRegex(t *testing.T) {
 	// semantics), so the pattern must describe the entire value, not a prefix:
 	// "[A-C].*" = first char in A-C, rest anything → names starting with A/B/C.
 	results, err := searcher.Search(ctx, spi.Filter{
-		Op:     spi.FilterMatchesRegex,
-		Path:   "name",
-		Source: spi.SourceData,
-		Value:  "[A-C].*",
+		Op:       spi.FilterMatchesRegex,
+		Path:     "name",
+		Source:   spi.SourceData,
+		Value:    "[A-C].*",
+		Declared: []spi.DataType{spi.String},
 	}, spi.SearchOptions{
 		ModelName:    "person",
 		ModelVersion: "1", Limit: 10,
@@ -296,7 +298,7 @@ func TestSearcher_MixedPushAndPostFilter(t *testing.T) {
 		Op: spi.FilterAnd,
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*"},
+			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*", Declared: []spi.DataType{spi.String}},
 		},
 	}, spi.SearchOptions{
 		ModelName:    "person",
@@ -385,7 +387,7 @@ func TestSearcher_Bounded_Residual(t *testing.T) {
 	searcher := store
 
 	// Non-pushable filter matching all 5 seeded persons.
-	filter := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*"}
+	filter := spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: ".*", Declared: []spi.DataType{spi.String}}
 
 	t.Run("ZeroLimitRejected", func(t *testing.T) {
 		got, err := searcher.Search(ctx, filter, spi.SearchOptions{
@@ -476,10 +478,11 @@ func TestSearcher_ResidualScanIsUnbounded_SparseMatches(t *testing.T) {
 	searcher := store
 	// FilterMatchesRegex is never pushed down, so this runs the residual path.
 	ids, err := searcher.Search(ctx, spi.Filter{
-		Op:     spi.FilterMatchesRegex,
-		Path:   "val",
-		Source: spi.SourceData,
-		Value:  "match",
+		Op:       spi.FilterMatchesRegex,
+		Path:     "val",
+		Source:   spi.SourceData,
+		Value:    "match",
+		Declared: []spi.DataType{spi.String},
 	}, spi.SearchOptions{ModelName: "item", ModelVersion: "1", Limit: 5})
 	if err != nil {
 		t.Fatalf("residual scan must not be metered: got err %v, want nil", err)
@@ -519,10 +522,11 @@ func TestSearcher_ResultBoundStillTripsOnResidualPath(t *testing.T) {
 
 	searcher := store
 	_, err = searcher.Search(ctx, spi.Filter{
-		Op:     spi.FilterMatchesRegex,
-		Path:   "val",
-		Source: spi.SourceData,
-		Value:  ".*",
+		Op:       spi.FilterMatchesRegex,
+		Path:     "val",
+		Source:   spi.SourceData,
+		Value:    ".*",
+		Declared: []spi.DataType{spi.String},
 	}, spi.SearchOptions{ModelName: "item", ModelVersion: "1", Limit: 2})
 	if !errors.Is(err, spi.ErrSearchResultLimitExceeded) {
 		t.Fatalf("result bound must still trip: got err %v, want ErrSearchResultLimitExceeded", err)
@@ -581,7 +585,7 @@ func TestSearcher_TenantIsolation(t *testing.T) {
 	}
 }
 
-// ---- ORDER BY tests (Task 10: Kind-aware ORDER BY) -------------------------
+// ---- ORDER BY tests (Kind-aware ORDER BY) -------------------------
 
 // assertIDOrder checks that got matches want by entity ID position.
 func assertIDOrder(t *testing.T, got []*spi.Entity, want []string) {

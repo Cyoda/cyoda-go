@@ -15,8 +15,6 @@ import (
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/gofrs/flock"
-
-	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
 // Option is a functional option for newStoreFactory.
@@ -102,7 +100,7 @@ func newStoreFactory(ctx context.Context, cfg config, opts ...Option) (*StoreFac
 	}
 
 	dsn := fmt.Sprintf("file:%s?_txlock=immediate", cfg.Path)
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := openDB(dsn)
 	if err != nil {
 		_ = fl.Unlock()
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -173,7 +171,7 @@ func newStoreFactory(ctx context.Context, cfg config, opts ...Option) (*StoreFac
 	// query_only(1) in readerPragmaParams makes the same guarantee at the
 	// statement level.
 	readerDSN := fmt.Sprintf("file:%s?_txlock=deferred", cfg.Path) + readerPragmaParams(cfg)
-	readDB, err := sql.Open("sqlite3", readerDSN)
+	readDB, err := openDB(readerDSN)
 	if err != nil {
 		db.Close()
 		_ = fl.Unlock()

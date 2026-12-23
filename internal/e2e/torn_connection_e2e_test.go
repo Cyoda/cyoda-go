@@ -5,7 +5,7 @@ package e2e_test
 // A torn socket is the one storage failure PostgreSQL's own error reporting
 // cannot describe: the session is gone before it can say so. The plugin
 // classifies it as transient (ceilings.go's isConnectionTorn → idleInTxAbortError
-// → the StorageUnavailable marker), so it is the shape that produces a retryable
+// → spi.ErrStorageUnavailable), so it is the shape that produces a retryable
 // 503 on a read path that never opens a transaction.
 //
 // It is injected by routing this stack's pool through a TCP proxy the test owns

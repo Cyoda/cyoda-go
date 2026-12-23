@@ -25,7 +25,7 @@ var ErrInvalidFilterPath = fmt.Errorf("%w", spi.ErrInvalidFilterPath)
 // This rejects every character that could terminate the surrounding
 // single-quoted SQL literal or otherwise inject SQL — notably ', ", \, ;,
 // /, whitespace, and control bytes — which is also why the grammar is the
-// injection guard for fieldExpr's interpolation, not just a syntax check.
+// injection guard for leafSQL's interpolation, not just a syntax check.
 //
 // Hyphens are safe inside single-quoted SQLite JSON-path literals: SQL
 // comments ('--') and other hyphen sequences only have special meaning
@@ -82,7 +82,7 @@ func validateFilterPaths(f spi.Filter) error {
 // "no field" shape the AND/OR tree operators carry, and validateFilterPaths
 // skips it before ever reaching validateJSONPath — a GroupExpr.Path or
 // AggregateExpr.Field always names a real field to group or aggregate by;
-// there is no operator-node reading for it. validateJSONPath alone now
+// there is no operator-node reading for it. validateJSONPath alone
 // admits "" (it delegates to the one grammar, which is right for a filter
 // leaf), so this function rejects the empty case itself before delegating,
 // rather than silently letting a meaningless "group by nothing" request

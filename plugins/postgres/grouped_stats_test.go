@@ -155,7 +155,7 @@ func TestPostgresIterate_ResidualApplied(t *testing.T) {
 		Op: spi.FilterAnd,
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Source: spi.SourceData, Path: "city", Value: "Berlin", Declared: []spi.DataType{spi.String}},
-			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+			{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		},
 	}
 	iter, err := it.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
@@ -433,7 +433,7 @@ func TestPostgresGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	// MatchesRegex is not pushable → residual exists.
 	_, err := ga.GroupedAggregate(ctx, gsModel,
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}},
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
@@ -441,43 +441,48 @@ func TestPostgresGroupedAggregate_DeclinesOnResidualFilter(t *testing.T) {
 	}
 }
 
-// TestPostgresGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter pins
-// the SQL-pushdown soundness contract (query_planner.go leafExact) at the
-// grouped-stats boundary: Gt IS pushable (it translates to SQL) but is only
-// ever a SOUND SUPERSET — leafToSQL relaxes strict ">" to ">=" because a
-// stored value a sub-ULP beyond the operand can collide to the same float8,
-// so leafExact(Gt) is false and planQuery installs the FULL filter as
-// postFilter even though the leaf itself pushed cleanly. A native SQL GROUP
-// BY cannot safely apply that residual after aggregating (it would corrupt
-// per-bucket counts), so GroupedAggregate MUST decline with
-// ErrAggregationNotPushdownable — exactly like the already-pinned fully
-// non-pushable regex case (TestPostgresGroupedAggregate_DeclinesOnResidualFilter)
-// — even though Gt DOES translate to SQL, unlike regex which never does.
-// Contrast with TestPostgresGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter
-// below (an EXACT leaf, which DOES use the native fast path) and with
-// TestPostgresGroupedAggregate_PushesCountByState above (no condition at all).
-func TestPostgresGroupedAggregate_DeclinesOnSoundSupersetComparisonFilter(t *testing.T) {
+// A comparison decides its rows in SQL alone, so it takes the native GROUP BY,
+// which has no re-check to correct it: a value on the bound of a strict ">" is
+// in no bucket. Iterate, which the streaming tally is built on, yields the same
+// entities.
+func TestPostgresGroupedAggregate_UsesNativeGroupByOnComparison(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
-	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
-	gsSave(t, ctx, store, "b", "available", map[string]any{"price": 150.0})
-	gsSave(t, ctx, store, "c", "allocated", map[string]any{"price": 50.0})
+	gsSave(t, ctx, store, "bound-1", "available", map[string]any{"price": 100.0})
+	gsSave(t, ctx, store, "bound-2", "available", map[string]any{"price": 100.0})
+	gsSave(t, ctx, store, "above", "available", map[string]any{"price": 150.0})
+	gsSave(t, ctx, store, "below", "allocated", map[string]any{"price": 50.0})
+	gsSave(t, ctx, store, "text", "allocated", map[string]any{"price": "150"})
+	filter := spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}}
 
 	ga := store.(spi.GroupedAggregator)
-	_, err := ga.GroupedAggregate(ctx, gsModel,
-		[]spi.GroupExpr{{Kind: spi.GroupExprState}},
-		spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}},
-		spi.GroupedAggregationsOptions{MaxBuckets: 10},
-	)
-	if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-		t.Fatalf("got %v, want ErrAggregationNotPushdownable (Gt is pushable but SOUND-SUPERSET, not EXACT)", err)
+	res, err := ga.GroupedAggregate(ctx, gsModel,
+		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, filter,
+		spi.GroupedAggregationsOptions{MaxBuckets: 10})
+	if err != nil {
+		t.Fatalf("GroupedAggregate: %v, want the native GROUP BY", err)
+	}
+	if len(res) != 1 || res[0].GroupKey[0].Value != "available" || res[0].Count != 1 {
+		t.Errorf("buckets = %+v, want available with 1 entity and no other", res)
+	}
+
+	iter, err := store.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
+	if err != nil {
+		t.Fatalf("Iterate: %v", err)
+	}
+	defer iter.Close()
+	var ids []string
+	for iter.Next() {
+		ids = append(ids, iter.Entity().Meta.ID)
+	}
+	if err := iter.Err(); err != nil {
+		t.Fatalf("iter err: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != "above" {
+		t.Errorf("Iterate yields %v, want only above", ids)
 	}
 }
 
-// TestPostgresGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter
-// contrasts the test above: IsNull IS leafExact (the only exact ops are
-// IsNull/NotNull — see leafExact), so a plan carrying only an IsNull leaf is
-// fully EXACT and the native SQL GROUP BY fast path IS used (no decline, no
-// residual re-check needed).
+// A presence test takes the native GROUP BY too.
 func TestPostgresGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 100.0})
@@ -491,7 +496,7 @@ func TestPostgresGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing
 		spi.GroupedAggregationsOptions{MaxBuckets: 10},
 	)
 	if err != nil {
-		t.Fatalf("GroupedAggregate: %v (want native pushdown to succeed — IsNull is EXACT)", err)
+		t.Fatalf("GroupedAggregate: %v (want the native GROUP BY)", err)
 	}
 	counts := map[string]int64{}
 	for _, b := range res {
@@ -500,52 +505,6 @@ func TestPostgresGroupedAggregate_UsesNativeGroupByOnIsNullOnlyFilter(t *testing
 	}
 	if counts["available"] != 1 || counts["allocated"] != 1 {
 		t.Errorf("counts = %+v, want available=1 allocated=1 (only the price-missing rows)", counts)
-	}
-}
-
-// TestPostgresGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary
-// proves the decline above is not merely a signal but a CORRECTNESS
-// requirement. price==100 sits exactly on the Gt operand: the kernel's
-// strict ">" excludes it, but the relaxed SQL ">= 100" pushdown over-selects
-// it as a pre-recheck candidate. GroupedAggregate declines (proven above);
-// this test exercises the SAME primitive the streaming-tally fallback
-// consumes — Iterate, which applies the identical postFilter kernel
-// re-check — and hand-tallies by state, pinning that the boundary rows are
-// correctly excluded from the final count. This is the count a memory
-// backend would also produce for the identical corpus+filter: memory's
-// Iterate has no SQL layer at all, it evaluates spi.Prepare(filter).Match
-// directly per entity (plugins/memory/grouped_stats.go) — so "correct here"
-// and "identical to memory" are the same claim.
-func TestPostgresGroupedAggregate_StreamingFallbackCorrectAtSoundSupersetBoundary(t *testing.T) {
-	_, store, ctx := gsNewStore(t)
-	gsSave(t, ctx, store, "boundary-1", "available", map[string]any{"price": 100.0})
-	gsSave(t, ctx, store, "boundary-2", "available", map[string]any{"price": 100.0})
-	gsSave(t, ctx, store, "above", "available", map[string]any{"price": 150.0})
-	gsSave(t, ctx, store, "below", "allocated", map[string]any{"price": 50.0})
-
-	filter := spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}}
-
-	it := store
-	iter, err := it.Iterate(ctx, gsModel, filter, spi.IterateOptions{})
-	if err != nil {
-		t.Fatalf("Iterate: %v", err)
-	}
-	defer iter.Close()
-	counts := map[string]int{}
-	for iter.Next() {
-		counts[iter.Entity().Meta.State]++
-	}
-	if err := iter.Err(); err != nil {
-		t.Fatalf("iter err: %v", err)
-	}
-	// Only "above" (price=150) satisfies the STRICT kernel Gt. Both price==100
-	// boundary rows must be excluded by the postFilter re-check despite the
-	// relaxed SQL WHERE (">= 100") returning them as pre-recheck candidates.
-	if counts["available"] != 1 {
-		t.Errorf("available count = %d, want 1 (only price=150; the two price=100 boundary rows must be excluded by the kernel re-check)", counts["available"])
-	}
-	if counts["allocated"] != 0 {
-		t.Errorf("allocated count = %d, want 0", counts["allocated"])
 	}
 }
 
@@ -612,8 +571,8 @@ func TestGroupedAggregate_PointInTimeIsPushedDown(t *testing.T) {
 		}
 	}
 
-	// An exact filter (the only kind pushed down) attaches to the instant's
-	// base as an AND; it sees the version as of the instant, not today's.
+	// A filter without a residual attaches to the instant's base as an AND; it
+	// sees the version as of the instant, not today's.
 	notNull := run(spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceData, Path: "tag"})
 	if len(notNull) != 1 || notNull["available"] != [2]float64{2, 30} {
 		t.Fatalf("not-null buckets at the instant = %v, want only available {2 30}", notNull)
@@ -621,6 +580,10 @@ func TestGroupedAggregate_PointInTimeIsPushedDown(t *testing.T) {
 	isNull := run(spi.Filter{Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tag"})
 	if len(isNull) != 1 || isNull["allocated"] != [2]float64{1, 5} {
 		t.Fatalf("is-null buckets at the instant = %v, want only allocated {1 5}", isNull)
+	}
+	above := run(spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 10.0, Declared: []spi.DataType{spi.Double}})
+	if len(above) != 1 || above["available"] != [2]float64{1, 20} {
+		t.Fatalf("price > 10 buckets at the instant = %v, want only available {1 20}", above)
 	}
 }
 
@@ -672,7 +635,7 @@ func TestPostgresGroupedAggregate_CardinalityExceeded(t *testing.T) {
 func TestPostgresGroupedAggregate_NonNumericValuesSilentlySkipped(t *testing.T) {
 	_, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 10.0})
-	gsSave(t, ctx, store, "b", "available", map[string]any{"price": "abc"}) // non-numeric → cyoda_try_float8 returns NULL
+	gsSave(t, ctx, store, "b", "available", map[string]any{"price": "abc"})
 	gsSave(t, ctx, store, "c", "available", map[string]any{"price": 20.0})
 
 	ga := store.(spi.GroupedAggregator)
@@ -979,22 +942,13 @@ func TestPostgresGroupedStats_DeclinesInvalidGroupPath(t *testing.T) {
 	}
 }
 
-// TestPostgresGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines:
-// GroupExpr.Path and AggregateExpr.Field were validated inside
-// groupExprToSQL / aggregateExprToSQL, which the residual-filter decline
-// returns before ever reaching. So a malformed group path plus a residual
-// filter answered ErrAggregationNotPushdownable, while the memory backend —
-// which validates both unconditionally — answered ErrInvalidFilterPath for the
-// same request. The service layer then streams a request it should have
-// refused, and gjson resolves the malformed path to nothing, bucketing every
-// entity as null.
-//
-// Validation now sits with validateFilterPaths, after the PIT early-return
-// (which keeps precedence, as on sqlite) and before every other decline.
+// A malformed group path or aggregate field is refused with
+// ErrInvalidFilterPath also when the filter has a residual, for which
+// GroupedAggregate declines. Reported as a decline, the request would be
+// streamed, and the streaming tally resolves the malformed path to nothing and
+// puts every entity in the null bucket.
 func TestPostgresGroupedAggregate_GroupAndAggregatePathsValidatedBeforeDeclines(t *testing.T) {
-	// Gt is pushable but only a SOUND SUPERSET, so planQuery installs a
-	// residual postFilter — the decline that skipped validation.
-	residual := spi.Filter{Op: spi.FilterGt, Source: spi.SourceData, Path: "price", Value: 100.0, Declared: []spi.DataType{spi.Double}}
+	residual := spi.Filter{Op: spi.FilterMatchesRegex, Source: spi.SourceData, Path: "tag", Value: "^x$", Declared: []spi.DataType{spi.String}}
 
 	cases := []struct {
 		name  string

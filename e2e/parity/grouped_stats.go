@@ -2,7 +2,9 @@ package parity
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -26,10 +28,13 @@ import (
 // What this suite does NOT cover:
 //   - per-plugin contract bugs (iterator Err stickiness, ctx cancellation):
 //     those live in plugin-local tests under plugins/*/grouped_stats_test.go.
-//   - low-level rounding (postgres returns float64 STDDEV_SAMP, memory and
-//     sqlite use Welford): the service layer normalises the wire shape, so
-//     the parity assertion uses a 1e-9 relative tolerance for stdev, exact
-//     for sum/min/max, and a smaller tolerance for avg.
+//   - low-level rounding: a sum, an average or a standard deviation may
+//     round differently by backend path and by the order the values are
+//     read in, so a scenario compares stdev within a 1e-9 relative
+//     tolerance and avg within avgTol. min and max pick a stored value and
+//     compare exactly. Scenarios 6 and 8 compare sum exactly only because
+//     their values are small integers, whose float64 sum is exact in any
+//     order and on every path.
 //
 // Scope (spec §7 matrix, pragmatically scoped to v1):
 //   1. ParityGroupedStats_CountByState                   group-by lifecycle state
@@ -41,7 +46,8 @@ import (
 //   7. ParityGroupedStats_StdevLowVarianceHighMean       Welford ↔ STDDEV_SAMP agreement
 //   8. ParityGroupedStats_NonNumericSkipped              text values silently dropped
 //   9. ParityGroupedStats_NonScalarCoercesToNull         object/array → null group-key
-//  10. ParityGroupedStats_CardinalityExceeded            422 GROUP_CARDINALITY_EXCEEDED
+//  10. ParityGroupedStats_TypedKeys                      typed keys, spelling, order, EQUALS round trip
+//  11. ParityGroupedStats_CardinalityExceeded            422 GROUP_CARDINALITY_EXCEEDED
 //
 // Each scenario uses NewTenant for full tenant isolation — there is no
 // shared fixture state between scenarios.
@@ -137,9 +143,8 @@ func findBucketByGroupKey(buckets []client.GroupedStatsBucket, expected []client
 }
 
 // sameKeyValue compares two group-key values using the wire-shape
-// equality rules. nil ↔ nil; strings exact; everything else via ==.
-// Numbers arrive as JSON numbers — the service emits them as their raw
-// text form (string), so equality is direct.
+// equality rules: a key is null, a string, a boolean or a number, which
+// decodes as a float64. Values of two types are never equal.
 func sameKeyValue(a, b any) bool {
 	if a == nil && b == nil {
 		return true
@@ -528,9 +533,9 @@ func RunParityGroupedStats_PointInTime(t *testing.T, fixture BackendFixture) {
 
 // RunParityGroupedStats_AggregationsTier1 creates a single-group corpus
 // with deterministic numeric values, requests sum/avg/min/max on
-// $.price, and asserts the exact result. Tier-1 aggregations are
-// bit-identical across backends (sum/min/max trivially, avg modulo a
-// few ULPs which sit comfortably inside avgTol).
+// $.price, and asserts the result. The prices are small integers, so the
+// sum is exact on every path and compares exactly, as min and max do; avg
+// compares within avgTol.
 func RunParityGroupedStats_AggregationsTier1(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -566,8 +571,8 @@ func RunParityGroupedStats_AggregationsTier1(t *testing.T, fixture BackendFixtur
 	if b.Count != 4 {
 		t.Errorf("count: got %d, want 4", b.Count)
 	}
-	// sum/min/max must be bit-identical across backends — float64 sum
-	// of integer-typed inputs is exact, min/max are by-comparison.
+	// The float64 sum of small integers is exact in any order; min and max
+	// pick a stored value.
 	if got := floatFromAgg(b.Aggregations["total"]); got != 100 {
 		t.Errorf("sum: got %.17g, want 100", got)
 	}
@@ -694,7 +699,8 @@ func RunParityGroupedStats_NonNumericSkipped(t *testing.T, fixture BackendFixtur
 	if b.Count != 5 {
 		t.Errorf("count: got %d, want 5 (numeric + missing)", b.Count)
 	}
-	// Aggregations computed over the numeric subset {10, 20, 30}.
+	// Aggregations computed over the numeric subset {10, 20, 30}: small
+	// integers, so the sum is exact in any order.
 	if got := floatFromAgg(b.Aggregations["total"]); got != 60 {
 		t.Errorf("sum: got %.17g, want 60", got)
 	}
@@ -707,75 +713,145 @@ func RunParityGroupedStats_NonNumericSkipped(t *testing.T, fixture BackendFixtur
 	assertAggFloat(t, "mean", floatFromAgg(b.Aggregations["mean"]), 20.0, avgTol)
 }
 
-// --- Scenario 9 — missing path coerces to null group-key ---
+// --- Scenario 9 — an object or an array keys null ---
 
-// RunParityGroupedStats_NonScalarCoercesToNull asserts both arms of
-// spec D4's non-scalar coercion rule:
+// RunParityGroupedStats_NonScalarCoercesToNull: on a path that holds an
+// object in some entities and a scalar in others, an absent value and an
+// object are both keyed null, in one group, and the scalar is its own group.
+// The tally keys an object or an array as nil in spi.GroupKeyValue; a native
+// grouping must do the same.
 //
-//  1. Missing-path: an absent $.meta resolves to a single null bucket.
-//  2. Runtime-object: when $.meta is present but holds an object/array,
-//     the group-key MUST still resolve to null so it merges with the
-//     missing-path bucket. The streaming-tally path achieves this via
-//     gjson.JSON → nil in buildGroupKeyFromEntity; the native pushdown
-//     path achieves it via the CASE WHEN jsonb_typeof / json_type
-//     wrapper in each plugin's groupExprToSQL.
-//
-// Mixed corpus design constraint: the model schema infers a single
-// DataType per JSONPath at import time (see internal/domain/model/schema)
-// and locks it. Once $.meta is an object in the imported sample doc, a
-// subsequent entity submitting $.meta as a scalar fails validation with
-// INCOMPATIBLE_TYPE. We cannot therefore submit (string-alpha,
-// string-beta, object-gamma) at the same path through the HTTP API.
-//
-// Instead, the scenario submits a mix of:
-//   - 2 entities OMITTING $.meta (exercises the missing-path arm)
-//   - 3 entities WITH distinct object values at $.meta (exercises the
-//     runtime-object arm — pre-fix this produced 3 distinct buckets
-//     keyed by the object's JSON text on the pushdown path; post-fix
-//     all 3 fold into the missing-path null bucket)
-//
-// The single null bucket therefore has count=5 when both arms of D4
-// hold across all backends.
+// The model declares $.meta both as an object and as STRING: every document
+// is imported as a sample before the model is locked. A path that is only an
+// object or an array has no value to group by and is refused with 400
+// INVALID_GROUP_BY_PATH before any backend runs.
 func RunParityGroupedStats_NonScalarCoercesToNull(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 
 	const modelName = "parity-stats-nonscalar"
-	const modelVersion = 1
-	setupStatsModel(t, c, modelName, modelVersion)
+	setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, []boundaryDoc{
+		{"missing-1", `{"variantId":"v1"}`},
+		{"missing-2", `{"variantId":"v1"}`},
+		{"object-alpha", `{"variantId":"v1","meta":{"source":"alpha"}}`},
+		{"object-beta", `{"variantId":"v1","meta":{"source":"beta"}}`},
+		{"object-gamma", `{"variantId":"v1","meta":{"source":"gamma"}}`},
+		{"text", `{"variantId":"v1","meta":"plain"}`},
+	})
 
-	bodies := []string{
-		// Missing-path arm (gjson !Exists → nil; SQL NULL extraction).
-		`{"variantId":"v1"}`,
-		`{"variantId":"v1"}`,
-		// Runtime-object arm (D4 coerces object → nil regardless of
-		// content; without the D4 wrappers the pushdown path would
-		// produce 3 distinct buckets keyed by the object's JSON text).
-		`{"variantId":"v1","meta":{"source":"alpha"}}`,
-		`{"variantId":"v1","meta":{"source":"beta"}}`,
-		`{"variantId":"v1","meta":{"source":"gamma"}}`,
-	}
-	for _, b := range bodies {
-		if _, err := c.CreateEntity(t, modelName, modelVersion, b); err != nil {
-			t.Fatalf("CreateEntity %s: %v", b, err)
-		}
-	}
-
-	buckets, err := c.QueryGroupedStats(t, modelName, modelVersion, client.GroupedStatsRequest{
+	buckets, err := c.QueryGroupedStats(t, modelName, 1, client.GroupedStatsRequest{
 		GroupBy: []string{"$.meta"},
 	})
 	if err != nil {
 		t.Fatalf("QueryGroupedStats: %v", err)
 	}
-	if len(buckets) != 1 {
-		t.Fatalf("expected 1 null bucket, got %d: %+v", len(buckets), buckets)
+	if len(buckets) != 2 {
+		t.Fatalf("expected 2 buckets, got %d: %+v", len(buckets), buckets)
 	}
 	if b := findBucketByGroupKey(buckets, []client.GroupKeyEntry{{Path: "$.meta", Value: nil}}); b == nil || b.Count != 5 {
-		t.Errorf("null bucket (missing + object both coerce): got %+v, want count=5", b)
+		t.Errorf("null bucket (missing and objects): got %+v, want count=5", b)
+	}
+	if b := findBucketByGroupKey(buckets, []client.GroupKeyEntry{{Path: "$.meta", Value: "plain"}}); b == nil || b.Count != 1 {
+		t.Errorf("text bucket: got %+v, want count=1", b)
 	}
 }
 
-// --- Scenario 10 — cardinality ceiling exceeded ---
+// --- Scenario 10 — typed keys, their spelling and their order ---
+
+// RunParityGroupedStats_TypedKeys: a group key is the stored value under its
+// type, in one canonical spelling. Numbers group by value (5, 5.0 and 5e0 are
+// one group, answered as the number 5), a 30-digit number is kept exact, and
+// a ZONED_DATE_TIME groups by instant, answered in UTC with Z, so two offsets
+// of one instant are one group. Groups of one count are ordered by key:
+// numbers by value (9 before 10), dates of one type by time, so a whole
+// second before the same second with a fraction, and text by its bytes. Each
+// key, sent as the operand of EQUALS on its path, selects exactly its group.
+func RunParityGroupedStats_TypedKeys(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-stats-typed-keys"
+	setupBoundaryEntities(t, c, modelName, statsModelAutoWorkflowJSON, []boundaryDoc{
+		{"5", `{"n":5,"at":"2024-06-01T10:00:00Z","s":"a"}`},
+		{"5.0", `{"n":5.0,"at":"2024-06-01T12:00:00+02:00","s":"a"}`},
+		{"5e0", `{"n":5e0,"at":"2024-06-01T09:00:00Z","s":"5"}`},
+		{"9", `{"n":9,"at":"2024-06-01T07:00:00-02:00","s":"5"}`},
+		{"10", `{"n":10,"at":"2024-06-01T11:00:00Z","s":"b"}`},
+		{"long-0", `{"n":123456789012345678901234567890,"at":"2024-06-01T08:00:00Z","s":"b"}`},
+		{"long-1", `{"n":123456789012345678901234567891,"at":"2024-06-01T08:00:00.5Z","s":"b"}`},
+	})
+
+	type key struct {
+		value any
+		count int64
+	}
+	for _, tc := range []struct {
+		path string
+		want []key // in the order of the response
+	}{
+		{"$.n", []key{
+			{json.Number("5"), 3},
+			{json.Number("9"), 1},
+			{json.Number("10"), 1},
+			{json.Number("123456789012345678901234567890"), 1},
+			{json.Number("123456789012345678901234567891"), 1},
+		}},
+		{"$.at", []key{
+			{"2024-06-01T09:00:00Z", 2},
+			{"2024-06-01T10:00:00Z", 2},
+			// By time, not by bytes: "08:00:00.5Z" < "08:00:00Z" as text.
+			{"2024-06-01T08:00:00Z", 1},
+			{"2024-06-01T08:00:00.5Z", 1},
+			{"2024-06-01T11:00:00Z", 1},
+		}},
+		{"$.s", []key{
+			{"b", 3},
+			{"5", 2},
+			{"a", 2},
+		}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			status, body, err := c.QueryGroupedStatsRaw(t, modelName, 1, client.GroupedStatsRequest{GroupBy: []string{tc.path}})
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("QueryGroupedStatsRaw: status %d err %v body %s", status, err, body)
+			}
+			// Numbers are kept as their JSON text: a float64 cannot tell the
+			// two 30-digit numbers apart.
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			var buckets []client.GroupedStatsBucket
+			if err := dec.Decode(&buckets); err != nil {
+				t.Fatalf("decode %s: %v", body, err)
+			}
+			if len(buckets) != len(tc.want) {
+				t.Fatalf("got %d buckets, want %d: %s", len(buckets), len(tc.want), body)
+			}
+			for i, w := range tc.want {
+				if got := buckets[i].GroupKey[0].Value; got != w.value || buckets[i].Count != w.count {
+					t.Errorf("bucket %d = %v (%T) count %d, want %v (%T) count %d: %s", i, got, got, buckets[i].Count, w.value, w.value, w.count, body)
+				}
+			}
+			// Each key, sent as the operand of EQUALS on the same path,
+			// selects exactly its group. A number is sent as the JSON
+			// number it was answered as, every digit kept.
+			for _, b := range buckets {
+				value := b.GroupKey[0].Value
+				cond, err := json.Marshal(map[string]any{"type": "simple", "jsonPath": tc.path, "operatorType": "EQUALS", "value": value})
+				if err != nil {
+					t.Fatalf("marshal condition: %v", err)
+				}
+				found, err := c.SyncSearch(t, modelName, 1, string(cond))
+				if err != nil {
+					t.Fatalf("SyncSearch %s: %v", cond, err)
+				}
+				if int64(len(found)) != b.Count {
+					t.Errorf("EQUALS %v on %s selects %d entities, want its group of %d", value, tc.path, len(found), b.Count)
+				}
+			}
+		})
+	}
+}
+
+// --- Scenario 11 — cardinality ceiling exceeded ---
 
 // RunParityGroupedStats_CardinalityExceeded constructs a corpus whose
 // group-by cardinality exceeds the server's CYODA_STATS_GROUP_MAX

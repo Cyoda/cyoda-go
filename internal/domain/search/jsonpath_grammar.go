@@ -48,9 +48,9 @@ const jsonPathLeader = "$."
 //     them. They are valid JSON Path, and the kernel resolves a subscripted
 //     path directly (see [spi.ResolvePath]) — a positional index pushes down
 //     as a JSON array access on every backend, while a wildcard leaf has no
-//     SQL form on either backend until a quantifier node exists (each SQL
-//     planner's isLeafPushable routes it to the residual, same as a shape
-//     neither backend can push down at all) and the backend's own residual
+//     SQL form on either backend until a quantifier node exists (the split
+//     both SQL backends share, spi.PlanPushdown, leaves it to the residual, same
+//     as a shape neither backend can push down at all) and the backend's own residual
 //     evaluates it instead. Either way the request is served, not refused.
 //   - [ValidateScalarJSONPath] — the groupBy, aggregation-field and SORT-key
 //     surfaces — REJECTS them. Those paths must denote a single scalar; a

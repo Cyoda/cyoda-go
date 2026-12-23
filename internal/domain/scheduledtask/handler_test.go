@@ -344,12 +344,12 @@ func TestList_DuplicateStatusesDeduplicated(t *testing.T) {
 	}
 }
 
-// outageErr carries the storage plugin's transient-unavailability marker and,
+// outageErr reports the storage plugin's spi.ErrStorageUnavailable and,
 // in its text, the kind of connection detail a driver error carries.
 type outageErr struct{}
 
-func (outageErr) Error() string            { return "acquire timed out: postgres://u:p@db/cyoda" }
-func (outageErr) StorageUnavailable() bool { return true }
+func (outageErr) Error() string        { return "acquire timed out: postgres://u:p@db/cyoda" }
+func (outageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func TestList_StorageUnavailable_503(t *testing.T) {
 	st := &fakeStore{err: fmt.Errorf("failed to query scheduled tasks: %w", outageErr{})}

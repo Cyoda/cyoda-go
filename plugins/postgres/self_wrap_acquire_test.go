@@ -25,12 +25,11 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// storageUnavailable reports whether err carries the marker the application
-// layer turns into a retryable 503. Matched on the interface, exactly as
-// common.StorageUnavailable does.
+// storageUnavailable reports whether err reports spi.ErrStorageUnavailable,
+// which the application layer turns into a retryable 503, matched as
+// common.StorageUnavailable matches it.
 func storageUnavailable(err error) bool {
-	var su interface{ StorageUnavailable() bool }
-	return errors.As(err, &su) && su.StorageUnavailable()
+	return errors.Is(err, spi.ErrStorageUnavailable)
 }
 
 // newSaturatedFactory returns a factory on a one-connection pool with a short

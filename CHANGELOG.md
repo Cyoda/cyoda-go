@@ -16,7 +16,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   collection update item, an empty string; on a scheduled firing, the name the
   previous request saved. Now, for the whole run, on every door, they see the
   name of the version the request started from, as its transaction sees it
-  (its own earlier writes included); on a create, the empty string. A
+  (its own earlier writes included); on a create, none: the field is absent,
+  so `IS_NULL` matches it and no operator with an operand does. A
   `COMMIT_BEFORE_DISPATCH` boundary does not change it. So a request no
   longer chooses, through the transition it names, which workflow definition
   or which guards apply to itself. A read of the entity during the run
@@ -26,7 +27,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   criterion `transitionForLatestSave == "X"` on an automated transition fired
   only in the cascade of a request that names X; it now fires in the cascade
   of any request that follows a version saved by X. There is no field for the
-  current request's name; route on the state instead.
+  current request's name; route on the state instead. To act on a create,
+  test `transitionForLatestSave IS_NULL`; `NOT(EQUALS "X")` also matches the
+  absent value.
 
 - **SPI.** `EntityVersionMeta.Transition`: `EntityStore.GetVersionMetadata`
   returns the transition each version was saved with, and none on a DELETED
@@ -50,6 +53,57 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (`GetAsAt` at an instant after the delete returns `ErrNotFound`). A storage
   plugin that does not meet them fails its conformance run.
 
+- **SPI.** `Search` returns every entity the filter kernel matches, also at
+  the limits of the types. The new conformance group `Searcher/Boundary`
+  compares `Search` with the kernel on such operands and stored values. A
+  storage plugin whose pushed predicate loses an entity fails its
+  conformance run. Migration: split the filter with the new `PlanPushdown`
+  and render its `LeafView`s.
+
+- **SPI.** Typed values. `ExpandLeaf` takes the operand with its JSON kind
+  and refuses an operand with no type on the field with
+  `ErrOperandTypeMismatch`; dates and times compare at full precision
+  (`TemporalValue.At`, `time.Time` bounds, no `Millis`); `id` and
+  `transactionId` are UUIDs and an empty built-in value is absent;
+  `OrderSpec.Type` names the date type a data field sorts by; `GroupKeyValue`
+  reads `GroupExpr.Declared` and returns typed keys, or `ErrStaleSchema`. New
+  conformance cases under `Searcher/Boundary`, `Searcher/Ordered`,
+  `Iterable/Ordered`, `Searcher/MetaDatePrecision`,
+  `Searcher/PrepareRefusesMismatchedOperands` and
+  `GroupedAggregator/TypedKeys`; a storage plugin that does not meet them fails
+  its conformance run. Migration: the cyoda-go-spi changelog lists each change
+  and its migration.
+
+- **SPI.** A store that runs its own async search jobs
+  (`SelfExecutingSearchStore`) takes each job's filter, prepared filter and
+  order from the engine's `AsyncSearchRunner` (`PrepareJob`), given through
+  `WithAsyncSearchRunner`, and records every failure's reason from
+  `FailureReason`. Its marker `SelfExecuting()` becomes
+  `UsesAsyncSearchRunner()`; a store that has not adopted the runner is run by
+  the engine instead. New sentinels `ErrSearchCeilingExceeded` (a store's time
+  limit on an async scan, which the PostgreSQL plugin now wraps in place of a
+  `SearchCeilingExceeded()` method), `ErrRecoveredPanic`, and
+  `ErrStorageUnavailable`, which replaces the duck-typed
+  `StorageUnavailable() bool` marker: cyoda-go answers a backend's error with
+  `503 STORAGE_UNAVAILABLE` only when it matches the sentinel through
+  `errors.Is`; new conformance suite `spitest.SelfExecutingSearchConformance`
+  and case
+  `AsyncSearch/CreateAndGet/ConditionVerbatim` (a stored condition is returned
+  byte for byte). Migration: the cyoda-go-spi changelog.
+
+- **SPI.** `NumericFloat` is removed. Migration: read a stored JSON number
+  with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
+  or convert the value with a type switch.
+
+- **Grouped statistics aggregate JSON numbers only, with every operator.**
+  `sum`, `avg`, `min`, `max` and `stdev` read a field's JSON numbers and skip
+  every other value, text that reads as a number, such as `"7"`, included, on
+  every backend, inside and outside a transaction. Outside a transaction,
+  PostgreSQL and SQLite aggregated such text as its number, on PostgreSQL as
+  `cyoda help crud` documented, and the help described `min` and `max` as
+  comparing text. Migration: store a value to aggregate as a JSON number
+  (`7`, not `"7"`).
+
 ### Added
 
 - **The change history records the transition each version's request named.**
@@ -69,6 +123,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Changed
 
+- **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
+  The functions `cyoda_try_float8` and `cyoda_number_text` catch an exception
+  and are `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
+  cyoda-go is built and tested on 18. The test, CI, example and dev images are
+  `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
+  so the compose files mount their volume there.
 - **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
   migration `000019` and SQLite migration `000015` move each entity's state,
   transition, change type, attribution and transaction id into columns, out
@@ -125,6 +185,116 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   its example showed `"UPDATE"`, which reads as a change type rather than a
   transition name; `search` listed the field among the meta dates (it is a
   string).
+- **A search on PostgreSQL or SQLite returns every matching entity.** Some
+  conditions returned too few or none, in direct and async search, conditional
+  delete and grouped statistics: a number beyond the double range, as operand
+  (`amount < 1e400`) or, on PostgreSQL, as stored value; on SQLite a large
+  whole number under a fractional operand, `9007199254740993.0` stored on an
+  integer field, numbers of 20 or more digits, and `ENDS_WITH ""`; on
+  PostgreSQL a date operand on a field that is both date and text. Each now
+  returns what the memory backend returns. (The quoted numbers and booleans,
+  coarse dates and mismatched string operators these backends also answered
+  wrongly are now refused; see the entry on condition operands below.)
+- **SQLite grouped statistics key buckets and select the values they
+  aggregate as the other backends do.**
+  Outside a transaction, a boolean was keyed `"1"` or `"0"` and aggregated as
+  `1` or `0`, text that does not read as a number was aggregated as `0`, and a
+  stored `1e400` was keyed `"+Inf"` and made an aggregate infinite.
+- **A grouped-statistics aggregate whose result is finite is answered.** A
+  standard deviation or average of very large or very small values (of
+  `1e300` and `2e300`; of `1e308` and `1e308`) came out infinite, `NaN` or
+  `0`, and PostgreSQL failed the average of `1e200` and `2e200`. An aggregate
+  that is not a finite number was answered `200` with an empty body; a result
+  beyond the double range now fails with `500` and a ticket.
+- **A grouped-statistics aggregate reads a stored number correctly rounded.**
+  A number with a long coefficient and an exponent of 100,000 or more was
+  misread (`0.<10,000 zeros>1e100000` as `0.1`), and SQLite aggregated a
+  number just above the largest double, which the other backends leave out.
+- **A grouped-statistics aggregate that is zero is answered as `0`.** A `min`
+  or `max` of zero was answered as `-0` or `0` depending on the order the
+  backend read the numbers in, for example over a stored `-0` and `0`.
+- **On PostgreSQL a position over a value that is no array is absent.**
+  For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
+  `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
+- **A condition operand must have a type its field declares; nothing is
+  converted between types.** This holds on every surface that takes a
+  condition: direct and async search over HTTP and gRPC, conditional delete,
+  the grouped-statistics condition and workflow criteria. An operand keeps its
+  JSON type: a number has the field's numeric types, a boolean `BOOLEAN`, and
+  a string the date or time type it is written in, else `STRING`. An operand
+  with no type on its field that the operator applies to is refused with
+  `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
+  every operand was turned into text and parsed again: `EQUALS "7"` matched a
+  stored `7`, the number `2024` was read as a year, `EQUALS 7` and
+  `EQUALS true` were compared as text on a text field, the operand of a
+  string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
+  and a string operator matched a stored date as text. A positive operator
+  compares the operand only with stored values of its type, and a negative
+  operator is its complement over present values: `NOT_CONTAINS "2024"` on a
+  field of date-times and text returns every date-time. An async search job
+  checks its condition again when it runs, reading the model once more if its
+  node's copy refuses it, and fails with the refusal a direct search answers.
+  Migration: send each operand as the JSON type of the field (`7`, not `"7"`;
+  `true`, not `"true"`).
+- **Built-in fields are typed.** `state` and `transitionForLatestSave` are
+  text, `id` and `transactionId` are UUIDs, and `creationDate` and
+  `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
+  `id STARTS_WITH "ab"`, an ordering on `id` and
+  `creationDate LESS_THAN "2024"` are refused, in a search and at workflow
+  import (`400 VALIDATION_FAILED`). A UUID compares by value, so the same id
+  in upper case is equal. An empty built-in value is absent: while a create
+  runs, a criterion sees no `transitionForLatestSave`, so `IS_NULL` matches it
+  and `NOT_EQUAL "X"` no longer does.
+- **Dates and times are strict and compare at full precision.** A date or
+  time operand is written in the format of a type the field declares. A year,
+  a date or a date-time without an offset is no longer moved to an instant on
+  `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, and a
+  date-time with an offset is refused on a `LOCAL_DATE_TIME` field. Dates and
+  times compare to the nanosecond, in conditions and in search `orderBy`, and
+  are no longer cut to milliseconds; digits finer than a nanosecond are
+  dropped. A data field that declares one date or time type sorts
+  chronologically, a `ZONED_DATE_TIME` by its instant; it sorted by its text.
+- **Grouped-statistics keys are typed.** A key keeps its JSON type: the number
+  `5` and the string `"5"` are two buckets, `5`, `5.0` and `5e0` are one, and
+  a number key has one exact spelling; `true` and `false` are booleans; two
+  offsets of one instant are one bucket, keyed in UTC. Buckets of equal count
+  are ordered by key by meaning: numbers by value (`9` before `10`), dates and
+  times chronologically. Before, a key was the JSON text of the value, numbers
+  were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
+  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket
+  (on a node whose copy of the model is current).
+- **Grouped statistics check their paths against the model.** A `groupBy`
+  path the model declares only as an object or an array, or only as null, is
+  refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
+  aggregation `field` that declares no numeric type is refused with
+  `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
+  description now gives the default alias the server answers (`sum_amount`,
+  not `sum($.amount)`).
+- **An async search's `failureReason` follows the engine's rule on every
+  storage backend.** A backend that runs async searches itself recorded a
+  text of its own, which the status read replaced with `search failed
+  unexpectedly`. Such a backend now prepares each job and words each failure
+  through cyoda-go, so its jobs are refused, ordered and failed as on any
+  other backend, and the status read serves the recorded reason; a job with
+  several failed shards reports the reason of the lowest shard. The ceiling
+  text no longer names a backend or help topic: `search exceeded the async
+  search ceiling — narrow the query, or have the operator raise or disable the
+  ceiling`.
+- **A PostgreSQL async search whose operand is beyond PostgreSQL's numeric
+  range is answered.** Submitting `amount < 1e2000000000` as an async search
+  failed with `500`; the job record could not hold the condition. It now
+  returns what a direct search returns.
+- **A PostgreSQL search whose text operand holds U+0000 is answered.** It
+  failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
+  holding `"ab"` now returns that entity.
+
+### Security
+
+- Bumped the Go toolchain `go 1.27.4` → `go 1.27.5` (root, all three plugin
+  modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
+  -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
+- Bumped `golang.org/x/net` `v0.62.0` → `v0.64.0` (with `golang.org/x/crypto`
+  `v0.59.0` → `v0.60.0`) to clear GO-2026-7051 in `idna`.
 
 ## [0.9.1] — 2026-11-25
 

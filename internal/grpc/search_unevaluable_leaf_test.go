@@ -19,21 +19,15 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
-// search_unevaluable_leaf_test.go covers the gRPC entry point for Task 5's
-// classification of spi.ErrUnevaluableLeaf. Spec §10: "Over gRPC a rejection
-// is an envelope error with success=false and error.code = CLIENT_ERROR, the
-// message carrying the code above — never an empty stream, which a client
-// reads as 'no matches'."
+// search_unevaluable_leaf_test.go covers the refusal of a condition on a field
+// that declares no type, over gRPC: an envelope error with success=false and
+// error.code = CLIENT_ERROR, the message carrying the domain code — never an
+// empty stream, which a client reads as "no matches".
 //
-// Reproduction is the same bare-typeless-leaf shape used by the search-package
-// unit tests and the internal/e2e Postgres test: a model field recorded as a
-// bare {"kind":"LEAF"} node (no declared scalar type) is a real schema shape
-// the condition-type boundary explicitly accepts ("no constraint") but the
-// leaf kernel cannot evaluate a comparison against. It cannot be reached via
-// modelHandler.ImportModel's SAMPLE_DATA converter (every concrete sample
-// value infers a real scalar type), so this test builds its own env with
-// direct access to the memory factory's ModelStore, exactly like
-// newTestEnv/importAndLockModel do for everything else.
+// A field recorded as a bare {"kind":"LEAF"} node declares no type, so no
+// operand has a type on it. ImportModel's SAMPLE_DATA converter never produces
+// one, so this test builds its own env with direct access to the memory
+// factory's ModelStore.
 func newTestEnvWithFactory(t *testing.T) (*CloudEventsServiceImpl, context.Context, *memory.StoreFactory) {
 	t.Helper()
 	factory := memory.NewStoreFactory(memory.WithApplyFunc(schema.ApplyMany))
@@ -90,13 +84,10 @@ func saveBareLeafModelGRPC(t *testing.T, ctx context.Context, factory *memory.St
 	}
 }
 
-// TestRPC_DirectSearch_UnevaluableLeaf_400_InvalidCondition covers the
-// bounded gRPC search route (EntitySearchCollection -> SearchService.Search
-// with a resolved positive limit -> the memory plugin's Search, which calls
-// spi.Prepare on the whole filter unconditionally). Asserts the full spec §10
-// envelope contract: Success=false, Error.Code=CLIENT_ERROR, and the message
-// carries the domain code — never an empty (matchless) stream.
-func TestRPC_DirectSearch_UnevaluableLeaf_400_InvalidCondition(t *testing.T) {
+// TestRPC_DirectSearch_FieldWithoutDeclaredType_Refused asserts the full
+// envelope: Success=false, Error.Code=CLIENT_ERROR, and the domain code in the
+// message.
+func TestRPC_DirectSearch_FieldWithoutDeclaredType_Refused(t *testing.T) {
 	svc, ctx, factory := newTestEnvWithFactory(t)
 	saveBareLeafModelGRPC(t, ctx, factory, "widget", "1", "score")
 
@@ -133,12 +124,12 @@ func TestRPC_DirectSearch_UnevaluableLeaf_400_InvalidCondition(t *testing.T) {
 	if typed.Error.Code != "CLIENT_ERROR" {
 		t.Errorf("expected envelope code CLIENT_ERROR, got %s", typed.Error.Code)
 	}
-	if !strings.Contains(typed.Error.Message, "INVALID_CONDITION") {
-		t.Errorf("expected message to contain INVALID_CONDITION, got %s", typed.Error.Message)
+	if !strings.Contains(typed.Error.Message, "CONDITION_TYPE_MISMATCH") {
+		t.Errorf("expected message to contain CONDITION_TYPE_MISMATCH, got %s", typed.Error.Message)
 	}
 }
 
-// TestRPC_DirectSearch_UnevaluableLeaf_ValidTypedField_200 is the
+// TestRPC_DirectSearch_TypedField_200 is the
 // accept-side counterpart: the SAME condition shape against a field that DOES
 // carry a declared type must still search normally (no accept/reject skew
 // introduced by this classification).
@@ -152,7 +143,7 @@ func TestRPC_DirectSearch_UnevaluableLeaf_400_InvalidCondition(t *testing.T) {
 // no assertions at all and the test passes vacuously — silently, exactly
 // the failure mode a `NOT` rejection must never look like (spec §10: "never
 // an empty stream, which a client reads as 'no matches'").
-func TestRPC_DirectSearch_UnevaluableLeaf_ValidTypedField_200(t *testing.T) {
+func TestRPC_DirectSearch_TypedField_200(t *testing.T) {
 	svc, ctx := newTestEnv(t)
 	importAndLockModel(t, svc, ctx, "widget", "1", map[string]any{"score": 0})
 
@@ -193,10 +184,9 @@ func TestRPC_DirectSearch_UnevaluableLeaf_ValidTypedField_200(t *testing.T) {
 	}
 }
 
-// The refusal of a condition leaf the backend cannot evaluate is one log
-// line — the funnel's INFO line, carrying the evaluator's error as its cause —
-// and not a DEBUG line from the search service besides.
-func TestRPC_DirectSearch_UnevaluableLeaf_LoggedOnce(t *testing.T) {
+// The refusal of a condition is one log line — the funnel's INFO line — and
+// not a DEBUG line from the search service besides.
+func TestRPC_DirectSearch_FieldWithoutDeclaredType_LoggedOnce(t *testing.T) {
 	svc, ctx, factory := newTestEnvWithFactory(t)
 	saveBareLeafModelGRPC(t, ctx, factory, "widget", "1", "score")
 	logs := captureLogs(t)
@@ -219,7 +209,7 @@ func TestRPC_DirectSearch_UnevaluableLeaf_LoggedOnce(t *testing.T) {
 		}
 	}
 	got := logs.lines("INFO")
-	if len(got) != 1 || !strings.Contains(got[0], "operational error") || !strings.Contains(got[0], "cause=") {
-		t.Errorf("INFO lines = %q, want the funnel's one line with the cause", got)
+	if len(got) != 1 || !strings.Contains(got[0], "operational error") || !strings.Contains(got[0], "CONDITION_TYPE_MISMATCH") {
+		t.Errorf("INFO lines = %q, want the funnel's one line with the code", got)
 	}
 }

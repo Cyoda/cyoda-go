@@ -253,12 +253,13 @@ func async(f func()) <-chan struct{} {
 }
 
 // deadSession is a dead PostgreSQL session's error: it matches
-// spi.ErrTxNotFound and carries the storage-unavailable marker.
+// spi.ErrTxNotFound and spi.ErrStorageUnavailable.
 type deadSession struct{}
 
-func (deadSession) Error() string            { return "the session ended" }
-func (deadSession) StorageUnavailable() bool { return true }
-func (deadSession) Is(target error) bool     { return target == spi.ErrTxNotFound }
+func (deadSession) Error() string { return "the session ended" }
+func (deadSession) Is(target error) bool {
+	return target == spi.ErrTxNotFound || target == spi.ErrStorageUnavailable
+}
 
 // mustSuperseded polls until the scope on ctx reads superseded: the call under
 // test raises the number (or ends the callout) before it waits, so this is the

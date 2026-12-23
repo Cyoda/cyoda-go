@@ -282,8 +282,8 @@ func TestValidateOrExtend_AddNewField_NotTouchingKeyedField_Succeeds(t *testing.
 // marker, the shape a plugin returns when the pool could not supply a connection.
 type schemaExtendOutageErr struct{}
 
-func (schemaExtendOutageErr) Error() string            { return "acquire timed out: postgres://u:p@db/cyoda" }
-func (schemaExtendOutageErr) StorageUnavailable() bool { return true }
+func (schemaExtendOutageErr) Error() string        { return "acquire timed out: postgres://u:p@db/cyoda" }
+func (schemaExtendOutageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // A schema extension that failed because storage was unavailable is retryable,
 // and must be reported as such even though ingest tags it ErrInternalSchema on

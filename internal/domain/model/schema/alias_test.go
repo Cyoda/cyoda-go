@@ -7,9 +7,9 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
-// One definition. The engine's field walk and a self-executing backend's field
-// walk are the same code now, so they cannot drift apart — and they had, on
-// every field observed as more than one kind.
+// One definition. The engine's field walk and the SPI's field walk are the
+// same code now, so they cannot drift apart — and they had, on every field
+// observed as more than one kind.
 func TestModelNodeIsTheSPIType(t *testing.T) {
 	var n *schema.ModelNode = spi.NewObjectNode()
 	n.SetChild("k", schema.NewLeafNode(schema.String))

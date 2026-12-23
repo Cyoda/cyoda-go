@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 282 scenarios in this package: the entries of its literal
+// allTests holds 300 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -35,10 +35,10 @@ type NamedTest struct {
 // Every backend wrapper picks the new entry up automatically — there is
 // no per-backend wiring to forget.
 var allTests = []NamedTest{
-	// Phase 1 — smoke test
+	// Smoke test
 	{"SmokeTest", RunSmokeTest},
 
-	// Phase 4a — model lifecycle (Task 4a.1)
+	// Model lifecycle
 	{"ModelImportAndExport", RunModelImportAndExport},
 	{"ModelLockAndUnlock", RunModelLockAndUnlock},
 	{"ModelListModels", RunModelListModels},
@@ -55,7 +55,7 @@ var allTests = []NamedTest{
 	{"WorkflowProcCriterionAnnotationsRoundTrip", RunWorkflowProcCriterionAnnotationsRoundTrip},
 	{"WorkflowProcAttachEntityDefaultRoundTrip", RunWorkflowProcAttachEntityDefaultRoundTrip},
 
-	// Phase 4a — entity CRUD (Task 4a.2)
+	// Entity CRUD
 	{"EntityCreateAndGet", RunEntityCreateAndGet},
 	{"EntityNulPayloadRejected", RunEntityNulPayloadRejected},
 	{"EntityUnstorableTextRejected", RunEntityUnstorableTextRejected},
@@ -68,7 +68,7 @@ var allTests = []NamedTest{
 	{"EntityListByModel", RunEntityListByModel},
 	{"EntityMetaShape", RunEntityMetaShape},
 	{"GetAllEntitiesAsAt", RunGetAllEntitiesAsAt},
-	// GetPage paging contract (task E5): determinism, page0++page1 ==
+	// GetPage paging contract: determinism, page0++page1 ==
 	// double-wide page, and set-equality with the full model — deliberately
 	// NOT a specific cross-engine id sequence, since GetPage's canonical
 	// order is per-engine (documented on spi.EntityStore.GetPage).
@@ -77,14 +77,14 @@ var allTests = []NamedTest{
 	{"EntityUpdateCollectionHappyPath", RunEntityUpdateCollectionHappyPath},
 	{"EntityUpdateCollectionRollback", RunEntityUpdateCollectionRollback},
 
-	// Phase 4a — bi-temporal (Task 4a.3)
+	// Bi-temporal reads
 	{"TemporalPointInTimeRetrieval", RunTemporalPointInTimeRetrieval},
 	{"TemporalGetAsAtPopulatesFullMeta", RunTemporalGetAsAtPopulatesFullMeta},
 	{"PITBoundaryExactT", RunPITBoundaryExactT},
 	{"PITDeletedSinceInstant", RunPITDeletedSinceInstant},
 	{"PITCreatedAfterInstant", RunPITCreatedAfterInstant},
 
-	// Phase 4a — audit (Task 4a.4)
+	// Audit
 	{"AuditEntityHistory", RunAuditEntityHistory},
 	{"AuditWorkflowEvents", RunAuditWorkflowEvents},
 	{"AuditPostTxIdMatchesWorkflowFinished", RunAuditPostTxIdMatchesWorkflowFinished},
@@ -101,9 +101,9 @@ var allTests = []NamedTest{
 	// committed still has its result in the trail.
 	{"AuditCBDFailedProcessorRecorded", RunAuditCBDFailedProcessorRecorded},
 
-	// History reads (task E6): getEntityChangesMetadata's
+	// History reads: getEntityChangesMetadata's
 	// newest-first/Version-DESC-tiebreak/tombstone-HasEntity contract and
-	// getOneEntity's by-transaction lookup, both now backed by
+	// getOneEntity's by-transaction lookup, both backed by
 	// spi.EntityStore.GetVersionMetadata / GetVersionByTransaction.
 	{"HistoryReadsChangesMetadataAndTransactionLookup", RunHistoryReadsChangesMetadataAndTransactionLookup},
 	// One version per entity per transaction, seen through /changes, and the
@@ -117,7 +117,7 @@ var allTests = []NamedTest{
 	// create, named update, loopback update, scheduled firing.
 	{"CriterionSeesStartVersionTransition", RunCriterionSeesStartVersionTransition},
 
-	// Phase 4a — tenant isolation (Task 4a.5)
+	// Tenant isolation
 	{"TenantIsolationEntities", RunTenantIsolationEntities},
 	{"TenantIsolationModels", RunTenantIsolationModels},
 	// v0.6.3 — temporal-query tenant isolation (existence-oracle pinning;
@@ -129,7 +129,7 @@ var allTests = []NamedTest{
 	{"TenantIsolationChangesAtPITInvisible", RunTenantIsolationChangesAtPITInvisible},
 	{"TenantIsolationWorkflowFinishedInvisible", RunTenantIsolationWorkflowFinishedInvisible},
 
-	// Phase 4a — messaging (Task 4a.6)
+	// Messaging
 	{"MessageCreateAndGet", RunMessageCreateAndGet},
 	{"MessageDelete", RunMessageDelete},
 	{"MessageLargePayload", RunMessageLargePayload},
@@ -138,24 +138,24 @@ var allTests = []NamedTest{
 	// contract).
 	{"MessageDeleteBatchWithAbsentID", RunMessageDeleteBatchWithAbsentID},
 
-	// Edge message — flat metaData round-trip (Task 7, group 4)
+	// Edge message — flat metaData round-trip
 	{"MessageRoundTrip", RunMessageRoundTrip},
 
-	// Phase 4a — schema symmetry (Task 4a.7)
+	// Schema symmetry
 	{"DeepSchemaSymmetry", RunDeepSchemaSymmetry},
 
-	// Phase 4a — empty tenant + search consistency (Task 4a.8)
+	// Empty tenant + search consistency
 	{"EmptyTenantOperations", RunEmptyTenantOperations},
 	{"SearchIndexImmediateConsistency", RunSearchIndexImmediateConsistency},
 
-	// Phase 4b — workflow + processors + criteria (Tasks 4b.2-5)
+	// Workflow, processors and criteria
 	{"WorkflowProcessorChainOnCreation", RunWorkflowProcessorChainOnCreation},
 	{"WorkflowCriteriaMatch", RunWorkflowCriteriaMatch},
 	{"WorkflowCriteriaNoMatch", RunWorkflowCriteriaNoMatch},
 	{"WorkflowMultiStateCascade", RunWorkflowMultiStateCascade},
 	{"WorkflowManualTransition", RunWorkflowManualTransition},
 
-	// Phase 4b — search scenarios (Task 4b.6-8)
+	// Search
 	{"SearchSimpleCondition", RunSearchSimpleCondition},
 	{"SearchFunctionCondition400", RunSearchFunctionCondition400},
 	{"SearchFunctionConditionNestedInGroup400", RunSearchFunctionConditionNestedInGroup400},
@@ -206,21 +206,21 @@ var allTests = []NamedTest{
 	{"SearchStringMetaVocabulary", RunSearchStringMetaVocabulary},
 	{"SearchBetweenArity400", RunSearchBetweenArity400},
 	// Group-identity contract: an explicit empty AND matches everything, an
-	// explicit empty OR matches nothing — standalone and nested. The SQL
-	// planners previously pushed a childless OR as an empty WHERE fragment,
-	// flipping "match nothing" into "match everything".
+	// explicit empty OR matches nothing — standalone and nested. A SQL planner
+	// that pushed a childless OR as an empty WHERE fragment would flip "match
+	// nothing" into "match everything".
 	{"SearchEmptyGroupIdentities", RunSearchEmptyGroupIdentities},
 	// Type-directed contract: a scalar comparison on a PURE-container path (a
 	// known structural interior with substructure but no scalar observation)
 	// is rejected with HTTP 400 INVALID_FIELD_PATH uniformly across backends —
-	// fail-closed rather than the pre-fix silent empty-result degradation.
+	// it fails closed, never answering a silent empty result.
 	{"SearchScalarOnContainerPath400", RunSearchScalarOnContainerPath400},
 
 	// Path grammar — addressing rules (docs/cloud-parity/path-grammar.md
-	// §§3-5, 8). ArrayClausePositional reproduces the original defect: an
-	// "array" clause's positional leaf resolved to a DOTTED index, which a
-	// dotted numeric segment is a field name (not an index) for — memory's
-	// evaluator matched anyway, both SQL backends did not. Only a scenario
+	// §§3-5, 8). ArrayClausePositional: an "array" clause's positional leaf
+	// resolves to an index, never to a DOTTED numeric segment, which is a
+	// field name — a backend that resolved it to the dotted form would miss
+	// the element where the others match it. Only a scenario
 	// asserting an exact count across all three backends catches that
 	// asymmetry. PathAddressingByDeclaredShape and PathVacuity are the
 	// union rule and the presence/nullness table, which apply to the array
@@ -232,12 +232,12 @@ var allTests = []NamedTest{
 	{"PathAddressingByDeclaredShape", RunPathAddressingByDeclaredShape},
 	{"PathVacuity", RunPathVacuity},
 
-	// Phase 4b — workflow selection (Task 4b.7). Selection applies on every
+	// Workflow selection. Selection applies on every
 	// engine door, so the post-creation doors are pinned alongside creation.
 	{"WorkflowCriteriaSelectingWorkflow", RunWorkflowCriteriaSelectingWorkflow},
 	{"WorkflowSelectionAfterCreation", RunWorkflowSelectionAfterCreation},
 
-	// Phase 4b — distributed-safety contracts (Tasks 4b.9-10)
+	// Distributed-safety contracts
 	{"ConcurrentConflictingUpdate", RunConcurrentConflictingUpdate},
 	{"ConcurrentTransitionsDifferentEntities", RunConcurrentTransitionsDifferentEntities},
 
@@ -378,12 +378,12 @@ var allTests = []NamedTest{
 	{"UniqueSameValueTwiceInTx", RunUniqueSameValueTwiceInTx},
 	{"UniqueIntermediateDuplicateFixed", RunUniqueIntermediateDuplicateFixed},
 
-	// Search sort — cross-backend sort ordering contract (Task 15).
+	// Search sort — cross-backend sort ordering contract.
 	// Each scenario seeds entities, issues a sorted sync search, and asserts
 	// the exact entity-id sequence.  Divergence here is a real bug in the
 	// backend comparator or default-order path, not a test weakness.
 	{"SearchSortDataText", RunSearchSortDataText},
-	{"SearchSortDataTemporalLexical", RunSearchSortDataTemporalLexical},
+	{"SearchSortDataDate", RunSearchSortDataDate},
 	{"SearchSortDataNumeric", RunSearchSortDataNumeric},
 	{"SearchSortDataBool", RunSearchSortDataBool},
 	{"SearchSortMetaCreationDate", RunSearchSortMetaCreationDate},
@@ -408,6 +408,7 @@ var allTests = []NamedTest{
 	{"GroupedStats_StdevLowVarianceHighMean", RunParityGroupedStats_StdevLowVarianceHighMean},
 	{"GroupedStats_NonNumericSkipped", RunParityGroupedStats_NonNumericSkipped},
 	{"GroupedStats_NonScalarCoercesToNull", RunParityGroupedStats_NonScalarCoercesToNull},
+	{"GroupedStats_TypedKeys", RunParityGroupedStats_TypedKeys},
 	{"GroupedStats_CardinalityExceeded", RunParityGroupedStats_CardinalityExceeded},
 
 	// Unknown-model contract — unified 404 MODEL_NOT_FOUND (stats/audit/search slice).
@@ -446,17 +447,15 @@ var allTests = []NamedTest{
 	// instead of change history.
 	{"MessageAttribution", RunMessageAttribution},
 
-	// Spec §10 backend-agnostic scenarios that lacked a dedicated named
-	// parity scenario (search_type_directed.go). Data-field temporal
-	// resolution is registered separately below.
+	// Backend-agnostic type-directed search scenarios
+	// (search_type_directed.go). Data-field temporal resolution is
+	// registered separately below.
 	//
-	// SearchPolymorphicIntStringExpansion guards the polymorphic [INTEGER,
-	// STRING] pushdown soundness fix: an operand matching stored values of
-	// different SQLite storage classes (int-30 and string-"30") must return
-	// both on every backend. sqlite achieves this by routing polymorphic
-	// comparison leaves to the residual (kernel-evaluated) rather than pushing
-	// a single-storage-class-bound WHERE that under-selects — see
-	// plugins/sqlite/query_planner.go isLeafPushable.
+	// SearchPolymorphicIntStringExpansion: on a field declared [INTEGER,
+	// STRING] an operand matching stored values of both JSON kinds (30 and
+	// "30") returns both on every backend. A SQL planner tests each stored
+	// value only against the condition of its own JSON kind and ORs the
+	// conditions, so neither kind is dropped from the candidate set.
 	{"SearchPolymorphicIntStringExpansion", RunSearchPolymorphicIntStringExpansion},
 	{"SearchNumericBucketRounding", RunSearchNumericBucketRounding},
 	{"SearchLikeAnchoredEscapedGlob", RunSearchLikeAnchoredEscapedGlob},
@@ -465,12 +464,12 @@ var allTests = []NamedTest{
 	{"SearchNegativeOpOnAbsentField", RunSearchNegativeOpOnAbsentField},
 	{"SearchIsNullAbsentVsPresentNull", RunSearchIsNullAbsentVsPresentNull},
 
-	// Task 1 fix (cyoda-go-spi eval_leaf.go): an unsatisfiable comparison
-	// answers by operator polarity rather than a blanket false, including the
-	// polymorphic [INTEGER, String] carve-out. See negation.go.
+	// An unsatisfiable comparison answers by operator polarity rather than a
+	// blanket false (cyoda-go-spi eval_leaf.go), including the polymorphic
+	// [INTEGER, String] carve-out. See negation.go.
 	{"SearchUnsatisfiableComparisonPolarity", RunSearchUnsatisfiableComparisonPolarity},
 
-	// NOT-node plan Task 13: cross-backend NOT scenarios. See negation.go.
+	// Cross-backend NOT scenarios. See negation.go.
 	{"SearchNotOverSimpleCondition", RunSearchNotOverSimpleCondition},
 	{"SearchNotOverAndGroup", RunSearchNotOverAndGroup},
 	{"SearchNotOverOrGroup", RunSearchNotOverOrGroup},
@@ -481,16 +480,34 @@ var allTests = []NamedTest{
 	{"DeleteConditionalNotOverCondition", RunDeleteConditionalNotOverCondition},
 	{"SearchBadPathInsideNot", RunSearchBadPathInsideNot},
 
-	// Spec §4 — data-field temporal (subsumes the earlier standalone
-	// temporal-search-on-data-fields work). Model discovery content-sniffs
-	// ISO-8601 sample strings into a temporal subtype, so a data field
-	// compares chronologically with cross-subtype resolution: a LocalDate
-	// field's `>= 2024-09-09` is a chronological compare, and a Year field
-	// resolves that same operand to `> 2024` (imprecise-floor op mutation) —
-	// matching 2025, not 2024. See search_type_directed.go.
-	{"SearchDataFieldTemporalResolution", RunSearchDataFieldTemporalResolution},
+	// Data-field date search. Model discovery gives a field whose samples are
+	// dates the date type they are written in; the field compares
+	// chronologically with operands of that type and refuses every other.
+	// See search_type_directed.go.
+	{"SearchDataFieldDates", RunSearchDataFieldDates},
 
-	// Async-search result ordering (task E7.2, design §9 row 19): per-backend
+	// Searches whose operand or stored value sits at the edge of what a SQL
+	// backend represents, and grouped statistics over values of mixed kinds:
+	// every backend returns the rows the kernel selects (search_boundary.go).
+	{"SearchNumberBeyondFloat64", RunSearchNumberBeyondFloat64},
+	{"SearchNumberBelowFloat64", RunSearchNumberBelowFloat64},
+	{"SearchOperandBeyondStorableNumber", RunSearchOperandBeyondStorableNumber},
+	{"SearchLargeAndLongNumbers", RunSearchLargeAndLongNumbers},
+	{"SearchQuotedNumberRefused", RunSearchQuotedNumberRefused},
+	{"SearchQuotedNumberOnMixedField", RunSearchQuotedNumberOnMixedField},
+	{"SearchUnquotedOperandOnTextField", RunSearchUnquotedOperandOnTextField},
+	{"SearchCoarseDateOnMeta", RunSearchCoarseDateOnMeta},
+	{"SearchEmptyTransactionId", RunSearchEmptyTransactionId},
+	{"SearchEndsWithEmpty", RunSearchEndsWithEmpty},
+	{"SearchLimitOnNumericCondition", RunSearchLimitOnNumericCondition},
+	{"GroupedStats_NumericCondition", RunParityGroupedStats_NumericCondition},
+	{"SearchDateOperandOnMixedField", RunSearchDateOperandOnMixedField},
+	{"SearchMixedTextAndDates", RunSearchMixedTextAndDates},
+	{"SearchSubMillisecondDates", RunSearchSubMillisecondDates},
+	{"GroupedStats_MixedValues", RunParityGroupedStats_MixedValues},
+	{"GroupedStats_AggregatesAtFloat64Limits", RunParityGroupedStats_AggregatesAtFloat64Limits},
+
+	// Async-search result ordering: per-backend
 	// deterministic order respecting the requested sort key, with entity-ID
 	// tie-break — set+pairwise-key assertions, no cross-engine sequence
 	// compare (see async_ordering.go's doc comment).
@@ -508,8 +525,8 @@ var allTests = []NamedTest{
 	{"ScheduledTasksQueryTenantIsolation", RunScheduledTasksQueryTenantIsolation},
 
 	// Signing key-pair lifecycle: issue, current, JWKS, invalidate,
-	// reactivate, delete — the same lifecycle now round-trips through
-	// each plugin's shared KV store rather than a per-node in-memory one.
+	// reactivate, delete — the lifecycle round-trips through each
+	// plugin's shared KV store rather than a per-node in-memory one.
 	// Signing key pairs are server-global, not tenant-scoped, and there is
 	// no audience to isolate a scenario's own key from the others: other
 	// scenarios must not leave an issued key pair active inside its window

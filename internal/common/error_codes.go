@@ -35,9 +35,8 @@ const (
 	// field). Equivalent to Cloud's
 	// FoundIncompatibleTypeWithEntityModelException. Distinct from
 	// ErrCodeConditionTypeMismatch which is the search-side equivalent
-	// for a condition whose operator applies to none of the field's
-	// declared types, or whose comparison or range operand parses into none
-	// of the types the operator applies to.
+	// for a condition whose operand has no type the field declares and the
+	// operator applies to.
 	ErrCodeIncompatibleType     = "INCOMPATIBLE_TYPE"
 	ErrCodeInvalidChangeLevel   = "INVALID_CHANGE_LEVEL"
 	ErrCodeInvalidFieldPath     = "INVALID_FIELD_PATH"
@@ -125,16 +124,19 @@ const (
 	ErrCodeSearchJobNotFound        = "SEARCH_JOB_NOT_FOUND"
 	ErrCodeSearchJobAlreadyTerminal = "SEARCH_JOB_ALREADY_TERMINAL"
 	ErrCodeSearchResultLimit        = "SEARCH_RESULT_LIMIT"
-	// ErrCodeConditionTypeMismatch is returned when a simple condition's
-	// operator applies to none of the field's declared DataTypes, or a
-	// comparison or range operand parses into none of the types the operator
-	// applies to (e.g. EQUALS "abc" against a DOUBLE field). A string or
-	// pattern operand is not parsed against the field's types. Equivalent to
-	// Cloud's InvalidTypesInClientConditionException for the operand case.
+	// ErrCodeConditionTypeMismatch is returned when a condition's operand has
+	// no type among the field's declared DataTypes that the operator applies
+	// to. An operand's type is that of its JSON kind: a number has the
+	// numeric types, a boolean BOOLEAN, and a string the date or time type it
+	// is written in, else STRING; a text operator's operand needs STRING
+	// (e.g. EQUALS "7" or CONTAINS "a" against a DOUBLE field, EQUALS 5 on
+	// state). Equivalent to Cloud's InvalidTypesInClientConditionException
+	// for the operand case.
 	ErrCodeConditionTypeMismatch = "CONDITION_TYPE_MISMATCH"
 	// ErrCodeInvalidCondition is returned when a request body condition
-	// (QueryConditionDto) cannot be parsed. Non-retryable: the client
-	// must fix the malformed condition.
+	// (QueryConditionDto) cannot be parsed, fails a structural or operand
+	// shape check, or carries a number too large to read. Non-retryable:
+	// the client must fix the malformed condition.
 	ErrCodeInvalidCondition = "INVALID_CONDITION"
 	// ErrCodeSearchTimeout is returned when the client-supplied
 	// timeoutMillis expires before the search result set was collected. No
@@ -202,15 +204,18 @@ const (
 	// the reserved `state` token nor a scalar JSONPath within the wire grammar
 	// (search.ValidateScalarJSONPath): the `$.` leader is required and array
 	// subscripts/projections are rejected, because the entry must denote a
-	// single scalar. 400, non-retryable.
+	// single scalar — or when the model declares the path only as an object
+	// or an array, or only as null, so it holds no value to group by.
+	// 400, non-retryable.
 	ErrCodeInvalidGroupByPath = "INVALID_GROUP_BY_PATH"
 	// ErrCodeInvalidAggregationOp is returned when an aggregation `op` is not
 	// one of sum, avg, min, max, stdev. 400, non-retryable.
 	ErrCodeInvalidAggregationOp = "INVALID_AGGREGATION_OP"
 	// ErrCodeInvalidAggregationField is returned when an aggregation `field`
 	// is outside the same scalar JSONPath grammar ErrCodeInvalidGroupByPath
-	// enforces. The `state` token is groupBy-only, so it is rejected here as a
-	// path missing its leader. 400, non-retryable.
+	// enforces, or when the field declares no numeric type and so holds no
+	// number to aggregate. The `state` token is groupBy-only, so it is
+	// rejected here as a path missing its leader. 400, non-retryable.
 	ErrCodeInvalidAggregationField = "INVALID_AGGREGATION_FIELD"
 	// ErrCodeDuplicateAggregationAlias is returned when two aggregations over
 	// different (op, field) pairs resolve to the same response key — whether

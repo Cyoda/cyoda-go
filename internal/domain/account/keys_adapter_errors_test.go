@@ -31,8 +31,8 @@ func (f failingKeyStore) Delete(context.Context, string) error { return f.err }
 
 type unavailable struct{}
 
-func (unavailable) Error() string            { return "down" }
-func (unavailable) StorageUnavailable() bool { return true }
+func (unavailable) Error() string        { return "down" }
+func (unavailable) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // operatorReq builds a request as a platform operator (ROLE_ADMIN in
 // auth.PlatformTenantID) — required by the key-pair handlers this file tests.

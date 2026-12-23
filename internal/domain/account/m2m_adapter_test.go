@@ -996,8 +996,8 @@ const storeOutage = "postgres://u:p@db/cyoda"
 
 type m2mUnavailableErr struct{}
 
-func (m2mUnavailableErr) Error() string            { return "acquire timed out: " + storeOutage }
-func (m2mUnavailableErr) StorageUnavailable() bool { return true }
+func (m2mUnavailableErr) Error() string        { return "acquire timed out: " + storeOutage }
+func (m2mUnavailableErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // failingM2MStore fails every call with err, as the shipped store does when
 // the KV store fails: the cause is wrapped.

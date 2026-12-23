@@ -1067,8 +1067,8 @@ func (h *Handler) planDeleteSelection(ctx context.Context, modelStore spi.ModelS
 	// search.ValidateConditionForModel). Its errors are *common.AppError with
 	// the code each surface shares, or an infrastructure error; both pass
 	// through DeleteEntitiesConditional/deleteBatched unchanged. A cluster
-	// node whose cached schema lacks a peer-added field is refreshed once on
-	// a path miss inside it.
+	// node whose cached schema refuses the condition is refreshed once inside
+	// it, before the refusal stands.
 	fields, vErr := search.ValidateConditionForModel(ctx, modelStore, ref, cond, nil,
 		func() (map[string]schema.FieldDescriptor, error) {
 			f, err := search.LoadFieldsMap(ctx, modelStore, ref)
@@ -1112,8 +1112,8 @@ func drainDeleteSelection(ctx context.Context, store spi.EntityStore, ref spi.Mo
 	it, err := store.Iterate(ctx, ref, plan.filter, spi.IterateOptions{PointInTime: pointInTime})
 	if err != nil {
 		// Classify before returning raw: a plugin refusing plan.filter because
-		// the query planner cannot evaluate one of its leaves
-		// (spi.ErrUnevaluableLeaf/spi.ErrInvalidPattern) is a malformed CLIENT
+		// it cannot evaluate one of its leaves (spi.ErrOperandTypeMismatch,
+		// spi.ErrUnevaluableLeaf, spi.ErrInvalidPattern) is a malformed CLIENT
 		// condition, not a storage failure (search.ClassifyStoreQueryError's
 		// doc). Every caller reached through here — selectDeleteIDs's
 		// DeleteEntitiesConditional, resolveBatchTargetsOnePass — must see the

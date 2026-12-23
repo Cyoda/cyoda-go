@@ -78,7 +78,7 @@ func TestMain(m *testing.M) {
 		tcpostgres.WithDatabase("minicyoda_test"),
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		log.Fatalf("failed to start postgres container: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMain(m *testing.M) {
 		_ = pgContainer.Terminate(ctx)
 	}()
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		log.Fatalf("failed to get connection string: %v", err)
 	}

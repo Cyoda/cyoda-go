@@ -528,8 +528,7 @@ func TestE2E_SearchCeiling_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	if err == nil {
 		t.Fatal("the async scan completed under a 1ms search ceiling; nothing bounded it")
 	}
-	var exceeded interface{ SearchCeilingExceeded() bool }
-	if !errors.As(err, &exceeded) || !exceeded.SearchCeilingExceeded() {
+	if !errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		t.Fatalf("scan failed with %v, which the domain cannot recognise as the search ceiling firing", err)
 	}
 
@@ -599,8 +598,7 @@ func TestE2E_SearchCeiling_Iterate_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	if err == nil {
 		t.Fatal("the async iterate completed under a 1ms search ceiling; nothing bounded it")
 	}
-	var exceeded interface{ SearchCeilingExceeded() bool }
-	if !errors.As(err, &exceeded) || !exceeded.SearchCeilingExceeded() {
+	if !errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		t.Fatalf("iterate failed with %v, which the domain cannot recognise as the search ceiling firing", err)
 	}
 

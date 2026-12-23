@@ -8,9 +8,13 @@ future [sqlite-vec](https://github.com/asg017/sqlite-vec) support. The
 ideal backend for desktop binary users, edge deployments, and
 containerised single-node production.
 
-Search predicate pushdown to SQL — the majority of entity search
-predicates resolve in the SQL engine rather than post-filter in Go,
-matching the PostgreSQL plugin's search shape.
+Search predicate pushdown to SQL, for `EQUALS`, the ordering operators,
+`BETWEEN`, `BETWEEN_INCLUSIVE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`,
+`IS_NULL` and `NOT_NULL`. On text, booleans and metadata SQL answers the
+condition alone. On numbers SQL selects a slightly wider range, and the
+filter kernel re-checks those rows in Go. Every other operator, a `NOT`, a
+`[*]` path and a date or UUID comparison on a data field are left to the
+kernel.
 
 ## Concurrency model
 

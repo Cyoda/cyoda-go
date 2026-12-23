@@ -35,8 +35,8 @@
 //
 // The search ceiling is neither. It applies only to async-search scans
 // (see AsyncScanContext), which have no HTTP response to carry a status:
-// classifyScanError returns a searchCeilingError, and the domain records
-// the job FAILED with a fixed message that GetJob serves back verbatim.
+// classifyScanError wraps spi.ErrSearchCeilingExceeded, and the domain records
+// the job FAILED with a fixed message that the status read serves as it is.
 //
 // In every case the server log names the setting that fired.
 //

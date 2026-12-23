@@ -18,17 +18,12 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
-// A search validates its condition's field paths against the model's schema.
-// When that schema cannot be loaded, validateConditionPaths returned nil —
-// "validation passed" — and the search answered anyway.
-//
-// The answer it gives is not merely unvalidated, it is wrong. With no fields
-// map, spi.ConditionToFilter stamps an empty Declared on every leaf, and per
-// its own godoc that does not degrade every leaf the same way: the eight
-// comparison and ordering leaves annihilate to a non-match while the other
-// eighteen evaluate normally. So a comparison that should have matched
-// silently matches nothing, and the caller receives 200 with a short result
-// set indistinguishable from a legitimate one.
+// A search validates its condition's field paths and operand types against
+// the model's schema. When that schema cannot be loaded, the search fails.
+// Without the schema every data leaf declares no type, so the kernel refuses
+// it, and the search would answer 400 CONDITION_TYPE_MISMATCH: an outage
+// reported as a fault of the client's condition. The search must fail as a
+// server error instead.
 
 // brokenSchemaModelStore answers Get with a descriptor whose schema blob does
 // not parse. Model EXISTENCE therefore still resolves — EnsureModelRegistered
@@ -129,7 +124,7 @@ func TestSearch_SchemaLoadFails_FailsClosedInsteadOfAnswering(t *testing.T) {
 	if !strings.Contains(appErr.Message, "for condition validation") {
 		t.Errorf("appErr.Message = %q, want the path-validation guard "+
 			"(%q); the type-validation guard firing instead means "+
-			"validateConditionPaths let the request through",
+			"the load failure was let through",
 			appErr.Message, "failed to load model schema for condition validation")
 	}
 }
@@ -245,11 +240,9 @@ func (s *breakOnCreateStore) CreateJob(ctx context.Context, job *spi.SearchJob) 
 	return s.AsyncSearchStore.CreateJob(ctx, job)
 }
 
-// TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails covers the executor's own
-// load. runAsyncJob discarded the fields-map error outright
-// ("fields, _ := loadFieldsMap(...) // best-effort; nil-tolerant") and
-// translated the condition against a nil map, so the job completed
-// SUCCESSFUL with a result set built from part-annihilated leaves.
+// TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails covers the run's own read
+// of the schema, which breaks after submit has validated. The job must fail
+// as a server error, not report the outage as a fault of the condition.
 func TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails(t *testing.T) {
 	base := memory.NewStoreFactory()
 	defer base.Close()
@@ -287,6 +280,10 @@ func TestAsyncSearch_SchemaBreaksAfterSubmit_JobFails(t *testing.T) {
 		t.Fatalf("job status = %q with %d result(s), want FAILED: the executor could "+
 			"not load the schema its condition must be typed against, so it must not "+
 			"report a result set", status.Status, status.Total)
+	}
+	if !strings.HasPrefix(status.FailureReason, common.ErrCodeServerError+": internal error [ticket: ") {
+		t.Errorf("failure reason %q, want the ticketed server-side failure: the outage is not a fault of the condition",
+			status.FailureReason)
 	}
 }
 

@@ -117,7 +117,7 @@ func TestValidateJSONPath_AcceptsSubscripts(t *testing.T) {
 // TestValidateGroupAndAggregatePaths_RejectsEmpty: unlike a filter leaf's
 // Path (where "" is the legitimate "no field" shape the AND/OR tree
 // operators carry), a GroupExpr.Path or AggregateExpr.Field always names a
-// real field. validateJSONPath alone now admits "" (spi.ValidateFilterPath
+// real field. validateJSONPath alone admits "" (spi.ValidateFilterPath
 // is right to, for a filter leaf), so validateGroupAndAggregatePaths must
 // catch the empty case itself rather than silently accepting a meaningless
 // "group by nothing" / "aggregate nothing" request.

@@ -164,6 +164,49 @@ func TestTxIterate_TrackingReadRecordsYieldsOnly(t *testing.T) {
 	}
 }
 
+// A committed row that the SQL selects and the filter refuses is neither yielded
+// nor recorded as read, whether the filter is pushed with a margin or not at
+// all.
+func TestTxIterate_RechecksCommittedRows(t *testing.T) {
+	f, tm := newAttrFactory(t)
+	ctx := attrCtx("tenant-ovl", "u1", spi.PrincipalUser)
+	ref := spi.ModelRef{EntityName: "m-ovl-rc", ModelVersion: "1"}
+	spitest.EnsureLockedModel(t, f, ctx, ref)
+	store, _ := f.EntityStore(ctx)
+	seedN(t, store, ctx, ref, 4) // i = 0..3
+
+	for name, filter := range map[string]spi.Filter{
+		"pushed with a margin": {Op: spi.FilterGt, Path: "i", Source: spi.SourceData, Value: 1, Declared: []spi.DataType{spi.Integer}},
+		"not pushed": {Op: spi.FilterNot, Children: []spi.Filter{
+			{Op: spi.FilterLt, Path: "i", Source: spi.SourceData, Value: 2, Declared: []spi.DataType{spi.Integer}},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			txID, txCtx, err := tm.Begin(ctx)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			defer func() { _ = tm.Rollback(txCtx, txID) }()
+			it, err := store.Iterate(txCtx, ref, filter, spi.IterateOptions{TrackingRead: true})
+			if err != nil {
+				t.Fatalf("Iterate: %v", err)
+			}
+			want := []string{"e02", "e03"}
+			if got := drainIDs(t, it); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("ids = %v, want %v", got, want)
+			}
+			var recorded []string
+			for id := range spi.GetTransaction(txCtx).ReadSet {
+				recorded = append(recorded, id)
+			}
+			sort.Strings(recorded)
+			if fmt.Sprint(recorded) != fmt.Sprint(want) {
+				t.Errorf("ReadSet = %v, want %v", recorded, want)
+			}
+		})
+	}
+}
+
 // A same-tx Delete while the iterator is open must not deadlock (the cursor
 // reads from readDB, never the single writer connection).
 func TestTxIterate_SameTxDeleteWhileOpen_NoDeadlock(t *testing.T) {

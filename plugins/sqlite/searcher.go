@@ -28,8 +28,7 @@ import (
 //     residual in Go; the bound is enforced in SQL (LIMIT limit+1, so the extra
 //     row is the proof of overflow) when no residual exists, or by counting
 //     matches as they stream in Go when a residual post-filter is active. In-tx
-//     PIT is committed-only (no buffer overlay, no read-set) — the overlay for
-//     that dimension is a later task.
+//     PIT is committed-only (no buffer overlay, no read-set).
 //   - in-tx, PointInTime==nil: read-your-own-writes overlay via searchTxOverlay —
 //     a bounded streaming merge (spi.MergeBounded) of the committed snapshot (at
 //     tx.SnapshotTime, suppressing tx.Deletes and buffered ids) with the matching
@@ -70,27 +69,9 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 		return nil, fmt.Errorf("Search: %w", err)
 	}
 
-	// When there is no residual, push the bound into SQL. Ask for limit+1: the
-	// extra row is the proof that the matched set does not fit, which is what
-	// bounded-or-fail must report instead of truncating to limit. opts.Limit is
-	// guaranteed >= 1 here — Search rejects Limit <= 0 before this is reached.
-	limit := -1
-	if plan.postFilter == nil {
-		limit = opts.Limit + 1
-	}
-
-	var baseQuery string
-	var baseArgs []any
-	if opts.PointInTime != nil {
-		baseQuery, baseArgs, err = s.snapshotRowsQuery(opts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, limit, 0)
-		if err != nil {
-			return nil, fmt.Errorf("Search: %w", err)
-		}
-	} else {
-		baseQuery, baseArgs, err = s.currentRowsQuery(opts, plan, opts.OrderBy, limit)
-		if err != nil {
-			return nil, fmt.Errorf("Search: %w", err)
-		}
+	baseQuery, baseArgs, err := s.committedSearchQuery(plan, opts)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx, baseQuery, baseArgs...)
@@ -119,7 +100,7 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 			return nil, scanErr
 		}
 
-		if plan.preparedPostFilter != nil && !evaluateFilter(*plan.preparedPostFilter, e) {
+		if plan.residual != nil && !evaluateFilter(*plan.residual, e) {
 			continue
 		}
 
@@ -144,6 +125,24 @@ func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, op
 	}
 
 	return results, nil
+}
+
+// committedSearchQuery returns the statement searchCommitted runs: the
+// committed rows plan's WHERE admits, at opts.PointInTime when it is set.
+//
+// With no residual the bound is in the SQL. It asks for limit+1: the extra row
+// is the proof that the matched set does not fit, which is what
+// bounded-or-fail must report instead of truncating to limit. With a residual
+// there is no bound, because the re-check may drop any of the rows.
+func (s *entityStore) committedSearchQuery(plan sqlPlan, opts spi.SearchOptions) (string, []any, error) {
+	limit := -1
+	if plan.residual == nil {
+		limit = opts.Limit + 1
+	}
+	if opts.PointInTime != nil {
+		return s.snapshotRowsQuery(opts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, limit, 0)
+	}
+	return s.currentRowsQuery(opts, plan, opts.OrderBy, limit)
 }
 
 // currentRowsQuery returns the statement selecting full rows (scanEntity's
@@ -308,14 +307,9 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
-	// The buffered own-writes are matched against the FULL original filter
-	// (not the residual), so they need their own prepared value, independent
-	// of plan.preparedPostFilter (which stays nil whenever the plan is fully
-	// EXACT — see planQuery). The error is ignored, not unchecked: planFor's
-	// success above already ran spi.Prepare on this exact filter value
-	// (planQuery calls it unconditionally, before dissection, precisely so no
-	// plan shape can skip evaluability), so a second failure here is
-	// impossible — this call exists only to obtain the PreparedFilter value.
+	// The transaction's own writes never pass through plan.where, so they are
+	// matched with the whole filter even where plan.residual is nil. planFor
+	// has prepared the same filter, so this call cannot fail.
 	pf, _ := spi.Prepare(filter)
 
 	// Committed candidate SQL: snapshot at tx.SnapshotTime, ORDER BY, no LIMIT.
@@ -359,7 +353,7 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 				if scanErr != nil {
 					return nil, false, scanErr
 				}
-				if plan.preparedPostFilter != nil && !evaluateFilter(*plan.preparedPostFilter, e) {
+				if plan.residual != nil && !evaluateFilter(*plan.residual, e) {
 					continue
 				}
 				return e, true, nil
@@ -503,9 +497,14 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
 // column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
 // boundary, so the error is a planning failure, never a fallback.
-// SourceData → json_extract on the data BLOB.
-// Kind wraps the expression: Numeric → CAST AS REAL, Temporal → /1000 (µs→ms
-// floor), Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
+// A metadata column sorts as it is stored, whatever Kind: an instant in whole
+// microseconds, a text in byte order, an empty text as the absent value it
+// stands for. entity_id is never empty, and descending the empty text is last
+// by itself: there the column stays bare, so that an index can serve it.
+//
+// SourceData → json_extract on the data BLOB, wrapped by Kind: Numeric → CAST
+// AS REAL, Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
+// Temporal → the kernel's own order of the field's dates (dateOrderSQL).
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
@@ -518,23 +517,25 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 		}
 		return col
 	}
-	var base string
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
-		if err != nil {
+		mf, _ := spi.ResolveMetaField(spec.Path)
+		switch {
+		case err != nil:
 			return "", err
+		case mf.Type == spi.ZonedDateTime:
+			return qualify(col), nil
+		case spec.Path == "id" || spec.Desc:
+			return qualify(col) + " COLLATE BINARY", nil
 		}
-		base = qualify(col)
-	} else {
-		base = fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
+		return "NULLIF(" + qualify(col) + ", '') COLLATE BINARY", nil
 	}
+	base := fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
 	switch spec.Kind {
 	case spi.OrderNumeric:
 		return "CAST(" + base + " AS REAL)", nil
 	case spi.OrderTemporal:
-		// Instants are stored as microseconds; floor to ms via integer
-		// division for cross-backend parity (Cassandra HLC precision floor).
-		return "(" + base + ") / 1000", nil
+		return dateOrderSQL(fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path), spec.Type, spec.Desc), nil
 	case spi.OrderBool:
 		return base, nil // json_extract yields 0/1 natively
 	default: // OrderText (zero value)

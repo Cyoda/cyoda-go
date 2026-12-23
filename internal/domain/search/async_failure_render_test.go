@@ -21,8 +21,8 @@ import (
 // marker, as a plugin returns it when it cannot get a connection.
 type scanOutageError struct{}
 
-func (scanOutageError) Error() string            { return "acquire: pool exhausted (db.internal:5432)" }
-func (scanOutageError) StorageUnavailable() bool { return true }
+func (scanOutageError) Error() string        { return "acquire: pool exhausted (db.internal:5432)" }
+func (scanOutageError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // runFailingAsync runs one async search whose scan is shaped by iterate and
 // returns the job's final status and everything logged meanwhile.

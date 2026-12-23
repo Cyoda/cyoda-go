@@ -63,8 +63,9 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 	if err != nil {
 		return nil, err
 	}
-	// planFor's success already ran spi.Prepare on this filter; this call
-	// only obtains the prepared value for the buffer side.
+	// The buffer never passes through plan.where, so it is matched with the
+	// whole filter. planFor has prepared the same filter, so this call cannot
+	// fail.
 	pf, _ := spi.Prepare(filter)
 
 	opts := spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}
@@ -149,7 +150,7 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 			if scanErr != nil {
 				return nil, false, fmt.Errorf("tx overlay: %w", scanErr)
 			}
-			if plan.preparedPostFilter != nil && !evaluateFilter(*plan.preparedPostFilter, e) {
+			if plan.residual != nil && !evaluateFilter(*plan.residual, e) {
 				continue
 			}
 			return e, true, nil

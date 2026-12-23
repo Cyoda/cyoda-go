@@ -46,7 +46,7 @@ are rejected with `400 INVALID_FIELD_PATH`.
 
 | Code | Condition |
 |---|---|
-| 400 Bad Request — `INVALID_FIELD_PATH` | A `sort` path is absent from the locked model schema, refers to a non-scalar or array field, names an unknown meta field, exceeds the server's key cap, or has malformed grammar |
+| 400 Bad Request — `INVALID_FIELD_PATH` | A `sort` path is absent from the locked model schema, refers to a non-scalar or array field, declares types of two kinds among number, boolean and string (for example `[LOCAL_DATE, INTEGER]` or `[INTEGER, STRING]`, which have no order), names an unknown meta field, exceeds the server's key cap, or has malformed grammar |
 
 ## 2. gRPC surface
 
@@ -93,10 +93,10 @@ to each backend via `OrderSpec.Kind`:
 
 | Kind | Comparison | Schema types |
 |---|---|---|
-| `OrderText` | Byte order (BINARY / `COLLATE "C"` / `bytes.Compare`) | `string`, `uuid`, `localDate`, `localDateTime`, `localTime`, `zonedDateTime`, `year`, `yearMonth`, and derived types |
+| `OrderText` | Byte order (BINARY / `COLLATE "C"` / `bytes.Compare`) | `string`, `uuid`; and a data field that declares several string-kind types (two date or time types, or a date or time type and `string`), which has no single chronological order |
 | `OrderNumeric` | IEEE-754 double | All numeric types (`integer`, `long`, `float`, `double`, `bigDecimal`, …) |
 | `OrderBool` | `false < true` | `boolean` |
-| `OrderTemporal` | Chronological (ms-floored epoch instant) | Engine meta date fields only (`creationDate`, `lastUpdateTime`) |
+| `OrderTemporal` | Chronological at full precision, to the nanosecond, never cut to milliseconds; a `zonedDateTime` by its instant | the meta date fields (`creationDate`, `lastUpdateTime`, at the precision the store stamps and reports), and a data field whose declared types, null aside, are exactly one of `localDate`, `localDateTime`, `localTime`, `zonedDateTime`, `year`, `yearMonth`; the engine passes that type in `OrderSpec.Type` |
 
 `OrderText` is the zero value; any backend implementation must treat an absent
 `Kind` as `OrderText`.

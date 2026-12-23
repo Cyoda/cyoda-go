@@ -11,18 +11,14 @@ import (
 )
 
 // A criterion's jsonPath is JSON Path nomenclature, exactly like a search
-// condition's. Search rejects a path outside the grammar at its API boundary;
-// a criterion evaluates through match.Prepare and never through
-// spi.ConditionToFilter, so nothing rejected it — a bare "amount" imported
-// cleanly and fired transitions. The two spellings of one model syntax
-// disagreed on which paths exist.
+// condition's: a bare "amount" is no path on either surface.
 //
 // Import is where a criterion is rejected: it is the only boundary a criterion
 // crosses. Failing at evaluation time instead would fail a save, repeatedly,
 // long after the workflow was accepted.
 //
-// The CONDITION variant of the grammar is used, not the scalar one: criteria
-// evaluate in memory, so an array subscript ("$.tags[*].name", "$.arr[0]") is
+// The CONDITION variant of the grammar is used, not the scalar one: the
+// filter kernel resolves an array subscript, so one ("$.tags[*].name", "$.arr[0]") is
 // resolvable and must stay valid.
 
 func simplePathCriterion(path string) json.RawMessage {

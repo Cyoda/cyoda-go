@@ -479,12 +479,11 @@ func TestInternal_ConflictStillRetryable(t *testing.T) {
 	}
 }
 
-// stubUnavailable is a storage error carrying the transient-unavailability
-// marker. The marker is an interface by design — no package owns the type — so
-// a plugin opts in simply by returning this shape.
+// stubUnavailable is a storage error of a plugin's own type that reports
+// spi.ErrStorageUnavailable, as a plugin's outage does.
 type stubUnavailable struct{ error }
 
-func (stubUnavailable) StorageUnavailable() bool { return true }
+func (stubUnavailable) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // TestInternal_StorageUnavailableBecomes503 — the marker has to be honoured on
 // the generic 500 funnel, not only at the transaction-Begin call sites. A

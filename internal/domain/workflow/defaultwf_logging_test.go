@@ -103,9 +103,8 @@ func TestDefaultFallback_NoCriterionMatched_EmitsSlogWarn(t *testing.T) {
 	// Model declares the entity's real leaf `k` as String, so the
 	// criterion's EQUALS comparison evaluates cleanly and genuinely doesn't
 	// match (the entity's k is "v", not "match-me") — exercising the
-	// "no_criterion_matched" fallback reason rather than a load error. A
-	// reference to an undeclared field would instead fail Prepare outright
-	// (leafNode's expansion-failure branch, internal/match/prepared.go).
+	// "no_criterion_matched" fallback reason. A reference to an undeclared
+	// field would fail the transition instead.
 	registerModelFields(t, ctx, factory, modelRef, map[string]schema.DataType{"k": schema.String})
 
 	entity := makeEntity("ord-1", modelRef, map[string]any{"k": "v"})
