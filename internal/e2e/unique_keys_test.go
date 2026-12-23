@@ -20,6 +20,9 @@ package e2e_test
 //   Multiple independent keys      → each enforced independently
 //   Schema-extend after lock       → unique keys preserved; duplicate still 409
 //   Model export includes keys     → uniqueKeys field present
+//   Export of a key on a date field → each key is exactly id and fields
+//   Date key, same instant respelled → 409 UNIQUE_VIOLATION
+//   Text key, two spellings of a date → both 200
 
 import (
 	"encoding/json"
@@ -80,7 +83,14 @@ func assertErrorCode(t *testing.T, body, expectedCode string) {
 //  4. Import a simple workflow so entities can be created.
 func setupUKModel(t *testing.T, entityName string, keysJSON string) {
 	t.Helper()
-	importModelWithSample(t, entityName, 1, ukSampleData)
+	setupUKModelFromSample(t, entityName, ukSampleData, keysJSON)
+}
+
+// setupUKModelFromSample is setupUKModel with the model's schema inferred from
+// sample instead of ukSampleData.
+func setupUKModelFromSample(t *testing.T, entityName, sample, keysJSON string) {
+	t.Helper()
+	importModelWithSample(t, entityName, 1, sample)
 
 	status, body := setUniqueKeysE2E(t, entityName, 1, keysJSON)
 	if status != http.StatusOK {
@@ -270,6 +280,41 @@ func TestUniqueKeys_CreateDuplicate(t *testing.T) {
 		t.Fatalf("duplicate create: expected 409, got %d: %s", status, body)
 	}
 	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+}
+
+// TestUniqueKeys_DateSpellingDuplicate_409 verifies that a key over a
+// ZONED_DATE_TIME field compares values by instant: a second entity holding the
+// same instant in another spelling is a duplicate.
+func TestUniqueKeys_DateSpellingDuplicate_409(t *testing.T) {
+	const model = "e2e-uk-date-spelling"
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01T00:00:00Z"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	if status != http.StatusOK {
+		t.Fatalf("first create: expected 200, got %d: %s", status, body)
+	}
+
+	status, body = createEntityRaw(t, model, 1, `{"d":"2024-01-01T01:00:00+01:00"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("same instant, other spelling: expected 409, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+}
+
+// TestUniqueKeys_TextDatesDistinct verifies that a key over a STRING field
+// compares values as text: two spellings of one instant are two values.
+func TestUniqueKeys_TextDatesDistinct(t *testing.T) {
+	const model = "e2e-uk-text-dates"
+	setupUKModelFromSample(t, model, `{"s":"hello"}`,
+		`{"uniqueKeys":[{"id":"s-key","fields":["$.s"]}]}`)
+
+	for _, v := range []string{"2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00"} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"s":%q}`, v))
+		if status != http.StatusOK {
+			t.Fatalf("create s=%s: expected 200, got %d: %s", v, status, body)
+		}
+	}
 }
 
 // TestUniqueKeys_PartialKeyCreate verifies that providing only some fields of a
@@ -664,6 +709,33 @@ func TestUniqueKeys_ExportIncludesKeys(t *testing.T) {
 		if !ids[wantID] {
 			t.Errorf("export missing uniqueKey id=%q; found ids: %v", wantID, ids)
 		}
+	}
+}
+
+// TestUniqueKeys_ExportOmitsRecord verifies that the export of a key over a
+// date field carries the key's id and fields and nothing else: the date and
+// time types the server records for the key are not part of the export.
+func TestUniqueKeys_ExportOmitsRecord(t *testing.T) {
+	const model = "e2e-uk-export-record"
+
+	importModelWithSample(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	status, body := setUniqueKeysE2E(t, model, 1, `{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("setUniqueKeys: expected 200, got %d: %s", status, body)
+	}
+	lockModelE2E(t, model, 1)
+
+	uks, ok := exportModelE2E(t, model, 1)["uniqueKeys"].([]any)
+	if !ok || len(uks) != 1 {
+		t.Fatalf("export uniqueKeys = %v; want one key", uks)
+	}
+	item, ok := uks[0].(map[string]any)
+	if !ok {
+		t.Fatalf("export uniqueKeys[0] = %T; want an object", uks[0])
+	}
+	keys := mapKeys(item)
+	if len(item) != 2 || item["id"] != "d-key" || item["fields"] == nil {
+		t.Errorf("export uniqueKeys[0] = %v (members %v); want exactly id and fields", item, keys)
 	}
 }
 

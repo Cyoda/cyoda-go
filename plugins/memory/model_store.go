@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -19,8 +20,28 @@ func cloneDescriptor(src *spi.ModelDescriptor) *spi.ModelDescriptor {
 		cp.Schema = make([]byte, len(src.Schema))
 		copy(cp.Schema, src.Schema)
 	}
-	cp.UniqueKeys = append([]spi.UniqueKey(nil), src.UniqueKeys...)
+	cp.UniqueKeys = cloneUniqueKeys(src.UniqueKeys)
 	return &cp
+}
+
+// cloneUniqueKeys copies keys down to each key's fields and date-type record,
+// so a caller changing a key it passed or got back does not change the stored
+// one.
+func cloneUniqueKeys(keys []spi.UniqueKey) []spi.UniqueKey {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]spi.UniqueKey, len(keys))
+	for i, k := range keys {
+		out[i] = spi.UniqueKey{ID: k.ID, Fields: slices.Clone(k.Fields)}
+		if k.DateTypes != nil {
+			out[i].DateTypes = make([]spi.DateTypeSet, len(k.DateTypes))
+			for j, set := range k.DateTypes {
+				out[i].DateTypes[j] = slices.Clone(set)
+			}
+		}
+	}
+	return out
 }
 
 func (s *ModelStore) Save(ctx context.Context, desc *spi.ModelDescriptor) error {

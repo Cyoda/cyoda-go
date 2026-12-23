@@ -220,6 +220,9 @@ func (h *Handler) ImportModel(ctx context.Context, input ImportModelInput) (*Imp
 				}
 				return nil, common.Internal("failed to validate existing unique key definitions against new schema", valErr)
 			}
+			// The merged schema can declare new date and time types on a keyed
+			// field; the keys are saved with the record of this schema.
+			desc.UniqueKeys = schema.RecordUniqueKeys(finalNode, desc.UniqueKeys)
 		}
 	}
 
@@ -270,6 +273,8 @@ func (h *Handler) ExportModel(ctx context.Context, entityName, modelVersion, con
 	// change is purely additive, and it matches the omitempty convention the
 	// descriptor storage DTOs already use. The export response is free-form
 	// (OpenAPI: additionalProperties), so absence is the natural "no keys".
+	// A key is exported as its id and fields: the record of its fields' date
+	// and time types is computed by the server and is not part of the export.
 	uks := desc.UniqueKeys
 	if len(uks) > 0 {
 		type uniqueKeyExport struct {
@@ -615,9 +620,11 @@ func (h *Handler) SetUniqueKeys(ctx context.Context, entityName, modelVersion st
 	}
 
 	// The read descriptor can be shared with other readers of this model (one
-	// coalesced storage read), so the change goes into a copy.
+	// coalesced storage read), so the change goes into a copy. Each key is
+	// saved with the date and time types its fields declare in this schema;
+	// a record the caller put on a key is not used.
 	updated := *desc
-	updated.UniqueKeys = keys
+	updated.UniqueKeys = schema.RecordUniqueKeys(node, keys)
 	if err := store.Save(ctx, &updated); err != nil {
 		return nil, common.Internal("failed to save model", err)
 	}

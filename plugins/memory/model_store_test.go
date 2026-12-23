@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -316,5 +317,48 @@ func TestModelStoreGetAllDescriptors(t *testing.T) {
 	}
 	if !found["Order"] || !found["Product"] {
 		t.Errorf("expected Order and Product in refs, got %v", refs)
+	}
+}
+
+// TestModelStoreUniqueKeysDeepCopy_FieldsAndRecord verifies that the store
+// keeps its own copy of each key's fields and date-type record: changing them
+// in the saved descriptor or in a descriptor Get returned leaves the stored
+// key as it was saved.
+func TestModelStoreUniqueKeysDeepCopy_FieldsAndRecord(t *testing.T) {
+	factory := memory.NewStoreFactory()
+	ctx := ctxWithTenant("tenant-A")
+	store, err := factory.ModelStore(ctx)
+	if err != nil {
+		t.Fatalf("ModelStore: %v", err)
+	}
+
+	desc := &spi.ModelDescriptor{
+		Ref:        spi.ModelRef{EntityName: "Product", ModelVersion: "1"},
+		State:      spi.ModelUnlocked,
+		UpdateDate: time.Now(),
+		UniqueKeys: []spi.UniqueKey{{ID: "uk1", Fields: []string{"$.d"},
+			DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.LocalDate)}}},
+	}
+	if err := store.Save(ctx, desc); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	desc.UniqueKeys[0].Fields[0] = "$.changed-original"
+	desc.UniqueKeys[0].DateTypes[0][0] = spi.ZonedDateTime
+
+	got1, err := store.Get(ctx, desc.Ref)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got1.UniqueKeys[0].Fields[0] = "$.changed-returned"
+	got1.UniqueKeys[0].DateTypes[0][0] = spi.Year
+
+	got2, err := store.Get(ctx, desc.Ref)
+	if err != nil {
+		t.Fatalf("Get2: %v", err)
+	}
+	want := spi.UniqueKey{ID: "uk1", Fields: []string{"$.d"},
+		DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.LocalDate)}}
+	if !reflect.DeepEqual(got2.UniqueKeys, []spi.UniqueKey{want}) {
+		t.Errorf("stored key = %+v; want %+v", got2.UniqueKeys, want)
 	}
 }
