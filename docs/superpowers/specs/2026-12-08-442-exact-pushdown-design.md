@@ -122,15 +122,26 @@ Settled in this design (the author's calls, open to Paul's review, unless marked
   Neither SQL backend does today (§1 item 7), a bug fixed here: on each backend the numeric
   sort key becomes a total function that gives the kernel's sort value of the stored value
   (§7.1, §7.3). A numeric sort is served by an index on that sort expression,
-  not by the exact-decimal filter expression.
+  not by the exact-decimal filter expression. A stored value that is not a JSON number
+  sorts, under a numeric sort, after every number by its text, absent and null last — the
+  rule a date sort already applies to values that are no date (`order_compare.go:53-57`).
+  Today the kernel sorts it by `gjson`'s `Float()` (strings through Go's float grammar,
+  `"NaN"` as NaN, which `cmpOrderFloat` calls equal to every value, so the sort has no
+  consistent order); only a node sorting on an out-of-date schema reaches it, since a field
+  that holds numbers and text has no single ordering class (`order_class.go:56-58`). The
+  kernel changes with this design, and both SQL sort keys then cover numbers only.
 - **D8 — unique-key search relies on the existing rule for changing keys; the system does
-  not protect against breaking it** (Paul). `cyoda help models` already says: change a
-  model's state or unique keys only while no transaction that will write its entities is
-  open. If a model is unlocked and its unique keys are changed while such a transaction is
-  in flight, the entity it commits can lack its claim. Until that entity is next saved, its
-  key value is not protected against duplicates (already so today) and an EQUALS search on
-  the key does not return it (new with §6). No guard is added; operators are told plainly
-  (§11).
+  not protect against breaking it** (Paul). The rule: change a model's state or unique keys
+  only while no entity write of the model is in flight — no open transaction that will write
+  its entities and no write request being processed (a create extends the schema before its
+  transaction begins, `entity/service.go:297`). If it is broken: the entity a transaction
+  commits can lack its claim, so until that entity is next saved its key value is not
+  protected against duplicates (already so today) and an EQUALS search on the key does not
+  return it (new with §6); and a write in flight can add a date or time type to a key field
+  that its new key does not record (D12), after which that key compares the new type's values
+  as text — two spellings of one such value are not a duplicate — and the key lookup is not
+  used for it, until the model is emptied and the key defined again. No guard is added;
+  operators are told plainly (§11).
 - **D9 — SQLite numbers stay SUPERSET** unless §5.3's measured option proves out. SQLite
   reads a JSON number as int64 or float64, and no comparison over those is exact for every
   storable value (§5.3).
@@ -298,7 +309,9 @@ and the stores marshal `spi.UniqueKey` whole (`postgres/model_store.go:49`,
 `sqlite/model_store.go:35`). cyoda-go sets it from the schema in `SetUniqueKeys` and again
 whenever an import merges a new schema into an unlocked model that has keys
 (`model/service.go:180-221`); each saves the whole descriptor, so schema, keys and records in
-a row agree. The record lists type names in one canonical order. It is required: a key
+a row agree. The record lists type names in one canonical order, and an empty record (a field with no
+date or time type) is stored as an empty list, distinct from no record (no `omitempty`;
+`postgres/model_store.go:49` marshals `uniqueKeys` with it). It is required: a key
 definition without one is an internal error (no stored model predates it).
 `ComputeClaims` types each string with it and nothing else, so a plugin needs no schema. The
 SPI change is additive.
@@ -325,26 +338,31 @@ included); PATCH validates strictly and never extends (`entity/service.go:2276-2
 It decides on a fresh read of the model, never on the cache alone:
 
 - **Whenever an extension adds a date or time type to any field** (rare: a field's first
-  value of a new date type), the write reads the model fresh (`modelcache.GetFresh`) and runs
-  the extension and the guard again on the fresh descriptor — its schema, its keys, its
-  records, its state. The cached descriptor can lack keys defined since (a lost
-  invalidation keeps an old LOCKED descriptor up to `CYODA_MODEL_CACHE_LEASE`,
-  `app/config.go:396`), and the store does not check that an extended model is locked
-  (`postgres/model_store.go:279-280`). On the fresh descriptor, a model that is not LOCKED
-  refuses the write as any write to an unlocked model is refused, so no date type reaches a
-  key field while keys are being changed.
-- **Whenever the guard or any other schema check refuses a write against the cached
-  schema**, the refusal is decided again on a fresh read, and only a refusal on the fresh
-  schema stands. A node whose cache lacks a STRING another node already added would
-  otherwise refuse a value every up-to-date node accepts as text (`schema/admit.go:225-240`),
-  and a 4xx is not retried. This is one rule for every schema refusal of a write — the D12
-  guard, the non-scalar key guard, a change-level violation, strict validation (PATCH) — as
-  typed values already decide a refused condition on a fresh schema (typed-values design
-  §4.6).
-- A fresh read that fails or times out fails the write as storage unavailable, 503
-  retryable; it neither keeps the cached answer nor accepts. `ValidateOrExtend` returns the
-  fresh descriptor, so the processor pipeline (`processor_output.go:79`) and the collection
-  loop (`entity/service.go:2028-2033`) do not repeat the stale check per item.
+  value of a new date type), the write reads the model fresh (`modelcache.GetFresh`), runs
+  the key check (`checkUniqueKeys`) and the extension again on the fresh descriptor, and
+  guards against the fresh keys and records. The cached descriptor can lack keys defined
+  since: a lost invalidation keeps an old LOCKED descriptor up to `CYODA_MODEL_CACHE_LEASE`
+  (`app/config.go:396`). An operator who changes keys while writes are in flight breaks D8's
+  rule, and D8 states what follows; the fresh read covers the cache, not that.
+- **Whenever a schema check refuses a write against the cached schema**, the refusal is
+  decided again on a fresh read, and only a refusal on the fresh schema stands. A node whose
+  cache lacks a STRING another node already added would otherwise refuse a value every
+  up-to-date node accepts as text (`schema/admit.go:225-240`), and a 4xx is not retried.
+  This is one rule for every refusal that depends on the schema — the D12 guard, the
+  non-scalar key guard, a change-level violation, strict validation (PATCH) — as typed
+  values already decide a refused condition on a fresh schema (typed-values design §4.6).
+  Refusals that do not depend on the schema (a root that is no object, a field name the
+  path grammar cannot address, `ingest/validate.go:85,104`) read nothing. A refusal that
+  stands costs one model read each time (`RefreshAndGet` skips the cache,
+  `modelcache/factory.go:152-158`); refusals are not a hot path.
+- A failed fresh read is classified as any model read is: `spi.ErrStorageUnavailable` →
+  503 retryable (`common.StorageUnavailable`, `common/errors.go:208-217`); model not found →
+  404 `MODEL_NOT_FOUND`; the client's own timeout → 408 (`common.ClassifyRequestTimeout`);
+  anything else → 500 with a ticket. Never the cached answer. On processor output the error
+  carries `ingest.ErrInternalSchema`, so `processor_output.go:70-73` keeps its class.
+- `ValidateOrExtend` returns the fresh descriptor, so the processor pipeline
+  (`processor_output.go:78`) and the collection loop (`entity/service.go:2028-2033`) do not
+  repeat the stale check per item.
 
 A refusal that stands is 422 `INVALID_UNIQUE_KEY_DEFINITION`, naming the key, the field and
 the type, and saying what the client can do: a model holding data cannot gain the type,
@@ -656,7 +674,7 @@ schema already declares STRING for is accepted as text by a node whose cached sc
 STRING (the fresh re-read); adding STRING, a numeric type or BOOLEAN to a key field is
 accepted; an import merging a date type into an unlocked keyed model updates the record; a
 node whose cached descriptor predates the key (or its record) refuses a date type the fresh
-key does not record; a failed fresh read is 503.
+key does not record; a failed fresh read answers as any model read (503, 404, 408, 500).
 
 ## 7. Operator indexes
 
@@ -674,16 +692,15 @@ expression where an index can match it:
 | date or time type T | `cyoda_date_key(doc->'p', 'T')` | EQUALS, ranges, sort |
 
 The numeric sort key is a total IMMUTABLE function of `doc->'p'`, calling only `pg_catalog`,
-whose value is the kernel's sort value `gjson.Result.Float()` of the stored value
-(`order_compare.go:92`), NULL for an absent value or JSON null; it replaces
-`cyoda_try_float8` in the sort (§1 item 7). For a number: `+Infinity` exactly when
-`x ≥ 2^1024 − 2^970`, `-Infinity` mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise
-`x::numeric::float8`, which on 18.7 matched Go's `ParseFloat` at every probed point including
-the halfway cases and subnormals (it raises exactly where Go gives ±Inf or 0, hence the
-thresholds); `-0` and `0` compare equal on both sides. For a string, a boolean or a
-container it gives what `Float()` gives (a string parsed as a float, else 0; `true` 1;
-`false` 0), a case only a node sorting on an out-of-date schema reaches. The builder's
-corpus test compares it with `Float()` over every stored value of §8.1.
+whose value for a JSON number is the kernel's sort value (`gjson`'s `Float()` of it,
+`order_compare.go:92`) and NULL for anything else; it replaces `cyoda_try_float8` in the
+sort (§1 item 7). For a number: `+Infinity` exactly when `x ≥ 2^1024 − 2^970`, `-Infinity`
+mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `x::numeric::float8`, which on
+18.7 (musl) matched Go's `ParseFloat` at every probed point including halfway cases and
+subnormals (it raises exactly where Go gives ±Inf or 0, hence the thresholds); `-0` and `0`
+compare equal on both sides. The sort renders it `NULLS LAST`, then the kernel's text of a
+value whose key is NULL `COLLATE "C"` (D7), then the entity id — the shape of §5.7's date
+sort. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
 Each with the shipped prefix `(tenant_id, model_name, model_version, …) WHERE NOT deleted`;
 the prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
@@ -741,11 +758,11 @@ with the note that only a connection that registers the function can read or wri
 with such an index (§5.7).
 
 The numeric sort on SQLite renders `cyoda_number_order(data -> '$.p')`, a Go function
-registered DETERMINISTIC and INNOCUOUS on every connection, that returns
-`gjson.Parse(text).Float()` of the verbatim JSON text — the kernel's sort value by the
-kernel's own code — and NULL for an absent value or JSON null (name the builder's). It
-replaces `CAST(json_extract(..) AS REAL)` in the sort, so the SQL order and the in-transaction
-buffer's `LessByOrder` order are one order.
+registered DETERMINISTIC and INNOCUOUS on every connection, that returns, for a JSON number,
+`gjson`'s `Float()` of the verbatim text — the kernel's sort value by the kernel's own code —
+and NULL for anything else (name the builder's); then the kernel's text of a value whose key
+is NULL, then the id, as on PostgreSQL. It replaces `CAST(json_extract(..) AS REAL)` in the
+sort, so the SQL order and the in-transaction buffer's `LessByOrder` order are one order.
 
 ### 7.4 Guard
 
@@ -762,29 +779,29 @@ and `ANALYZE`. A function that calls another by an unqualified name fails it.
 
 ### 7.5 An indexed function is part of the stored data
 
-Once an operator indexes `cyoda_date_key`, `cyoda_jsonb_numeric`, a numeric sort key or
-`cyoda_number_order`, the index holds the function's results; once a model has unique keys,
-`unique_claims` holds claim tokens. Changing what such a function or `ComputeClaims` returns
-makes the stored results wrong without an error: an index scan loses rows, the key lookup
-misses a holder, a duplicate is accepted. `CREATE OR REPLACE FUNCTION` does not rebuild
-dependent indexes on PostgreSQL. On SQLite, and for claim tokens on every backend, the
-function is Go code in the process (`ParseTemporalSubtype`, gjson, Go's `time.Parse` and
-`strconv.ParseFloat`), so an SPI pin, a dependency update or a Go toolchain update can
-change it.
+Once an operator indexes `cyoda_date_key`, `cyoda_jsonb_numeric` or a numeric sort key, the
+index holds the function's results; once a model has unique keys, `unique_claims` holds
+claim tokens. Changing what such a function or `ComputeClaims` returns makes the stored
+results wrong without an error: an index scan loses rows, the key lookup misses a holder, a
+duplicate is accepted. `CREATE OR REPLACE FUNCTION` does not rebuild dependent indexes on
+PostgreSQL. On SQLite, and for claim tokens on every backend, the function is Go code in the
+process (`ParseTemporalSubtype`, gjson, Go's `time.Parse` and `strconv.ParseFloat`), so an
+SPI pin, a dependency update or a Go toolchain update can change it.
 
 - Every indexable function is total: it returns a value or NULL for every jsonb value and
   never raises. A raise would fail every write of that document and every `REINDEX`.
 - A golden test per plugin pins each indexable function's output over the corpus (§8.1),
   and one in the SPI pins `ComputeClaims`'s tokens over the corpus's numbers, texts and
-  dates. A change fails the test.
-- A change to what such a function returns ships under a new function name, leaving the old
-  one in place, so existing indexes stay correct until the operator rebuilds them — the help
-  states the new expression. A change to the claim tokens ships with a migration, run from
-  Go (PostgreSQL cannot run `ComputeClaims`), that recomputes every claim of the changed
-  kind.
-- The maintenance test (§7.4) and the golden tests run on every PostgreSQL major CI runs,
-  since `pg_upgrade` keeps expression indexes and `pg_catalog` behaviour can change between
-  majors.
+  dates. A change to a pinned output fails the test, so it cannot happen unnoticed.
+- Such a change is then a deliberate, breaking change to stored data, and ships with a
+  migration designed with it: for an index, a rebuild of the indexes that depend on the
+  function (PostgreSQL `pg_depend`; SQLite `sqlite_master` entries naming it), stated in the
+  release notes since it locks; for claim tokens, a recompute of every claim of the changed
+  kind, run from Go before any node serves writes, which fails closed — the upgrade stops —
+  if the recomputed tokens collide. Nothing of this is built now; the golden tests are.
+- The maintenance test (§7.4) and the golden tests run on the musl image the repository uses
+  (`postgres:18-alpine`) and on a glibc image (`postgres:18`), since `numeric::float8` may go
+  through the C library's `strtod`.
 - The documented data indexes use `COLLATE "C"`, which has no collation version; nothing in
   them depends on the database's default collation.
 - `sqlite/sql_functions.go:18-22` says no index uses the plugin's functions, so a database
@@ -974,7 +991,9 @@ No new error codes and no API shape change. Behaviour changes are bug fixes (§1
 previously lost are returned; §1 item 6: two spellings of one date on a unique key are now a
 duplicate, 409 `UNIQUE_VIOLATION`), one new refusal (D12: a write that would add a date or
 time type to a unique-key field, 422 `INVALID_UNIQUE_KEY_DEFINITION`, the code the non-scalar
-guard answers), and performance. The codes these paths raise
+guard answers; on processor output the processor-output rejection), a schema refusal decided
+on a fresh read (a stale node no longer refuses what the fresh schema accepts; a failed read
+answers as any model read), and performance. The codes these paths raise
 (`INVALID_CONDITION`, `INVALID_FIELD_PATH`, `CONDITION_TYPE_MISMATCH`, `SEARCH_RESULT_LIMIT`,
 `GROUP_CARDINALITY_EXCEEDED`) keep their conditions; §4.3 keeps operands beyond `numeric` from
 becoming a 500.
@@ -989,7 +1008,7 @@ becoming a 500.
 | BETWEEN with bound `0e2000000000`; `> -5e-16384` keeps `0` | ✓ | ✓ | ✓ | ✓ | — |
 | `creationDate < "2024-01-01"` | ✓ | ✓ | ✓ | ✓ | — |
 | SQLite `ENDS_WITH ""` | ✓ | ✓ | — | ✓ | — |
-| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` | ✓ | ✓ | ✓ | ✓ | — |
+| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` (now a 400 refusal before any planner runs) | ✓ | — | ✓ | ✓ | — |
 | UUID spellings under `[UUID]` (API cannot reach it) | ✓ | ✓ | — | — | — |
 | exact plan: no re-check, LIMIT probe, bounded-or-fail unchanged | ✓ | ✓ | ✓ | ✓ | — |
 | conditioned grouped aggregate runs native GROUP BY, same buckets | ✓ | ✓ | ✓ | ✓ | — |
@@ -1005,7 +1024,9 @@ becoming a 500.
 | unique key: import into an unlocked keyed model updates the record | ✓ | — | ✓ | — | — |
 | key lookup with a stale key definition or schema keeps the holder | ✓ | ✓ | — | — | — |
 | numeric sort matches the kernel: beyond and below float64, the thresholds, 20+-digit and long literals, inside a transaction on SQLite (§1 item 7) | ✓ | ✓ | ✓ | ✓ | — |
-| unique key: cached descriptor older than the key or its record; fresh read fails (503) | ✓ | — | — | — | — |
+| unique key: cached descriptor older than the key or its record | ✓ | — | — | — | — |
+| fresh read fails: storage unavailable 503, model deleted 404, client timeout 408 | ✓ | — | — | — | — |
+| numeric sort: a non-number value after the numbers by its text (stale-schema case) | ✓ (kernel) | ✓ | — | — | — |
 | any schema refusal of a write is decided on a fresh read (change level, PATCH strict) | ✓ | — | — | — | — |
 | claim tokens pinned (§7.5) | ✓ (SPI golden) | — | — | — | — |
 | operator index used per §7.1, both sort directions | — | plan test | — | — | — |
@@ -1038,15 +1059,19 @@ trigger asserts the envelope (`Success` false, `Error.Code` `UNIQUE_VIOLATION` a
 - `docs/cloud-parity/unique-key-value-equality.md` (Gate 7): key values compare as conditions
   do, and the D12 refusal; a Cloud ticket ([CaaS]) to match.
 - `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations) states clearly,
-  for operators: stop all writes to a model before unlocking it or changing its unique keys;
-  the system does not protect against doing this while a transaction is saving entities of
-  the model; and what follows if it happens (D8): a duplicate key value can be accepted, and
-  a search by the key can miss the entity, until that entity is next saved.
+  for operators: stop all writes to a model — open transactions and requests in flight —
+  before unlocking it or changing its unique keys; the system does not protect against doing
+  this; and what follows if it happens (D8): a duplicate key value can be accepted and a
+  search by the key can miss the entity until that entity is next saved, and a key can be
+  left comparing a date type as text until the model is emptied and the key defined again.
 - `docs/cloud-parity/operator-semantics.md` §7: numeric leaves are no longer described as
   superset-by-design on PostgreSQL.
 - SPI comments and contract (§4.5).
 - Cassandra issue: persist the key's recorded date and time types with the key; the claim
-  tokens change for dates (`ComputeClaims`, no code change beyond persisting the field);
+  tokens change for dates (`ComputeClaims`); Cassandra releases claims by recomputing them
+  from the old document (`internal/store/unique_claims.go`, `computeClaimSets`), so a token
+  change leaves old claims unreleased unless they are migrated (no Cassandra users today,
+  so no migration now); the kernel's numeric-sort change for non-numbers;
   unique-key lookup; adopt `spi.Prepare` and the new conformance cases;
   two unverified observations — its scan limit `CYODA_CASSANDRA_SEARCH_SCAN_LIMIT`
   contradicts `cyoda help search`, and a point-in-time full scan may drop entities deleted
