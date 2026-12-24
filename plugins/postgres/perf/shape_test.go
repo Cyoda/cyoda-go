@@ -280,6 +280,20 @@ SELECT table_name::text FROM information_schema.columns
 // a tenant table whose row count differs between the two tenants (the
 // plugin's writes fill a table the generator does not).
 func checkCoverage(ctx context.Context, q querier, apiTenant, bulkTenant string) ([]string, error) {
+	out, err := checkColumns(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := checkRowCounts(ctx, q, apiTenant, bulkTenant)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, counts...), nil
+}
+
+// checkColumns reports a column of a table the bulk generator writes that
+// its rows do not.
+func checkColumns(ctx context.Context, q querier) ([]string, error) {
 	var out []string
 	written := bulkColumns()
 	var tables []string
@@ -304,8 +318,14 @@ func checkCoverage(ctx context.Context, q querier, apiTenant, bulkTenant string)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return out, nil
+}
 
-	rows, err = q.Query(ctx, tenantTablesSQL)
+// checkRowCounts reports a tenant table whose row count differs between the
+// two tenants, unfilledTenantTables aside.
+func checkRowCounts(ctx context.Context, q querier, apiTenant, bulkTenant string) ([]string, error) {
+	var out []string
+	rows, err := q.Query(ctx, tenantTablesSQL)
 	if err != nil {
 		return nil, fmt.Errorf("tenant tables: %w", err)
 	}

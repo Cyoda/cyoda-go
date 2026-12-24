@@ -40,17 +40,23 @@ type layoutInfo struct {
 	ApplySec float64 `json:"applySeconds,omitempty"`
 }
 
-// writeResults writes results.json and report.md into dir, a new directory.
-// The run id is predictable, so nothing already at dir is used: the
-// directory is created (0700) and refused if anything is there, a link
-// included, and each file is created exclusively (0600).
-func writeResults(dir string, r *runResult) error {
+// createRunDir creates the run's directory when the run starts, so a run
+// whose id is taken fails before any work. The run id is predictable, so
+// nothing already at dir is used: the directory is created (0700) and
+// refused if anything is there, a link included.
+func createRunDir(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return err
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return fmt.Errorf("create the run directory: %w", err)
 	}
+	return nil
+}
+
+// writeResults writes results.json and report.md into dir, the run's
+// directory; each file is created exclusively (0600).
+func writeResults(dir string, r *runResult) error {
 	j, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err

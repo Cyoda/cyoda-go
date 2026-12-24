@@ -386,15 +386,22 @@ func shapeCheck(ctx context.Context, pc *pgContainer, c Config, log logf) (shape
 	return shape, nil
 }
 
-// migrateDataset brings a kept dataset to the plugin's latest migration:
-// the plugin's migrations, then the shape check against the migrated schema
-// (the generator's rows must still match what the plugin writes), the
+// migrateDataset brings a kept dataset to the plugin's latest migration.
+// First the shape check, in a scratch database at the latest migration: the
+// generator's rows must still match what the plugin writes, and a failure
+// refuses the dataset before it is changed. Then the plugin's migrations on
+// the kept database, the column check against its migrated tables, the
 // harness schema again, statistics for what the migrations added, a
-// checkpoint, and the new migration recorded. A failed shape check refuses
-// the dataset.
+// checkpoint, and the new migration recorded.
 func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Conn, dsn string, d *datasetInfo,
 	want datasetParams, log logf) error {
+	const regenerate = "drop it (CYODA_PERF_ACTION=drop) and generate it again"
 	log("dataset in %s was migrated to migration %d; migrating it to %d", pc.Name, d.Params.MigrationVersion, want.MigrationVersion)
+	shape, err := shapeCheck(ctx, pc, c, log)
+	if err != nil {
+		return fmt.Errorf("%w\nthe generator no longer matches what the plugin writes; the kept dataset in %s is left as it was: %s",
+			err, pc.Name, regenerate)
+	}
 	sess, err := openSession(ctx, dsn, 4)
 	if err != nil {
 		return err
@@ -404,9 +411,13 @@ func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Co
 	if err != nil {
 		return fmt.Errorf("migrate the kept dataset: %w", err)
 	}
-	shape, err := shapeCheck(ctx, pc, c, log)
+	unwritten, err := checkColumns(ctx, conn)
 	if err != nil {
-		return fmt.Errorf("%w\nthe kept dataset in %s no longer matches what the plugin writes; drop it (CYODA_PERF_ACTION=drop) and generate it again", err, pc.Name)
+		return err
+	}
+	if len(unwritten) > 0 {
+		return fmt.Errorf("the migrated dataset in %s has columns the bulk rows do not write:\n%s\n%s",
+			pc.Name, strings.Join(unwritten, "\n"), regenerate)
 	}
 	if err := installHarness(ctx, conn); err != nil {
 		return err

@@ -100,6 +100,20 @@ func TestWriteReplays(t *testing.T) {
 		t.Errorf("tx_create recorded no version insert")
 	}
 
+	// A delete's replay meets the entity its call deleted: every plan of it
+	// points to the client time.
+	del := measureWarm(ctx, conn, byName["tx_delete"], 2, &rep)
+	if del.Failed {
+		t.Fatalf("tx_delete failed: %s", del.MethodError)
+	}
+	for _, s := range del.Statements {
+		for _, pr := range s.Plans {
+			if pr.ReplayNote == "" {
+				t.Errorf("tx_delete #%d %s not flagged:\n%s", s.Index, pr.Mode, s.SQL)
+			}
+		}
+	}
+
 	update := measureWarm(ctx, conn, byName["tx_update"], 2, &rep)
 	if update.Failed {
 		t.Fatalf("tx_update failed: %s", update.MethodError)

@@ -16,7 +16,15 @@ func TestWriteResultsCreatesAPrivateRunDirectory(t *testing.T) {
 	base := t.TempDir()
 	r := &runResult{RunID: "run"}
 
+	// The run directory is created when the run starts, so a second run
+	// with the same id fails before it does any work.
 	dir := filepath.Join(base, "fresh", "run")
+	if err := createRunDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := createRunDir(dir); err == nil {
+		t.Error("a second run with the same id got the run directory")
+	}
 	if err := writeResults(dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -28,9 +36,8 @@ func TestWriteResultsCreatesAPrivateRunDirectory(t *testing.T) {
 			t.Errorf("%s mode %v (%v), want 0600", f, st.Mode().Perm(), err)
 		}
 	}
-
 	if err := writeResults(dir, r); err == nil {
-		t.Error("an existing run directory was written into")
+		t.Error("existing result files were overwritten")
 	}
 
 	target := filepath.Join(base, "elsewhere")
@@ -41,8 +48,8 @@ func TestWriteResultsCreatesAPrivateRunDirectory(t *testing.T) {
 	if err := os.Symlink(target, planted); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeResults(planted, r); err == nil {
-		t.Error("a link planted at the run directory was followed")
+	if err := createRunDir(planted); err == nil {
+		t.Error("a link planted at the run directory was accepted")
 	}
 	if entries, _ := os.ReadDir(target); len(entries) != 0 {
 		t.Errorf("the planted link's target was written: %v", entries)

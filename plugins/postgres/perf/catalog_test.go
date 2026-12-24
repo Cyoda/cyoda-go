@@ -46,6 +46,10 @@ type entry struct {
 	// CONFLICT arm the call itself takes, so a replay that takes it is not
 	// flagged: an update's entities upsert.
 	ConflictArm []string
+	// ReplayCaveat marks every plan of the entry: its replay does not meet
+	// the rows the call met (a delete's replay meets the entity the call
+	// deleted), so the client time is its measurement.
+	ReplayCaveat string
 }
 
 // takesConflictArm reports whether the call takes sql's ON CONFLICT arm.
@@ -342,6 +346,7 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 				return err
 			}},
 		{Name: "tx_delete", Group: "write", Write: true,
+			ReplayCaveat: "replay meets the entity the call deleted; use client ms",
 			Run: func(ctx context.Context, rep int) error {
 				_, err := inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
 					return es.Delete(ctx, a.DeleteIDs[rep%len(a.DeleteIDs)])

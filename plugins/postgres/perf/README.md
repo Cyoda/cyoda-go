@@ -64,10 +64,12 @@ dataset records its parameters, the plugin migration it was migrated to and
 a SHA-256 of the generator (its SQL and a revision of its Go side). One made
 by another generator or with other parameters is refused, not overwritten,
 and so is one migrated past the plugin's latest migration. One at an older
-migration is brought up to date on reuse: the plugin's migrations run on it,
-the shape check runs again against the migrated schema (a failure refuses the
-dataset), the harness schema is reinstalled, the database analysed and
-checkpointed, and the new migration recorded; the report's dataset record
+migration is brought up to date on reuse: the shape check runs first, in a
+scratch database at the latest migration (a failure refuses the dataset,
+which is left as it was), then the plugin's migrations run on it, its
+migrated tables are checked for columns the bulk rows do not write, the
+harness schema is reinstalled, the database analysed and checkpointed, and
+the new migration recorded; the report's dataset record
 keeps the migration it was generated at. Remove a refused dataset with
 `CYODA_PERF_ACTION=drop` and generate it again.
 
@@ -206,8 +208,9 @@ SQL. For each entry:
   without it, the committed row standing in), and its submit-time insert
   takes the ON CONFLICT arm the call did not. A delete's replay meets the
   entity already deleted. The report marks a plan `use client ms` when its
-  replay failed or took an ON CONFLICT arm the call did not (an update's
-  entities upsert takes it in the call too and is not marked).
+  replay failed, took an ON CONFLICT arm the call did not (an update's
+  entities upsert takes it in the call too and is not marked), or belongs to
+  a delete.
 - **Cold**: after a container restart (empty `shared_buffers`), one timed
   custom execution of each statement. The Docker VM's page cache survives a
   restart unless `CYODA_PERF_DROP_CACHES=1`; the report says which.
@@ -230,7 +233,9 @@ buffers, plan summaries and full plans, and the number of other containers
 running on the Docker host when the measurement started (work that competes
 with it; a quiet machine has none). `report.md` is the readable summary
 (tier, layout, scenario, statement, plan mode, median ms, buffers, plan).
-Both are written to a new, private run directory under `CYODA_PERF_OUT`. The
+Both are written to a new, private run directory under `CYODA_PERF_OUT`,
+created when the run starts, so a second run with the same id (same
+scenario and tier, started in the same second) fails before any work. The
 default lies in the user's cache directory, which the system may clear: set
 `CYODA_PERF_OUT` to keep results elsewhere.
 

@@ -260,6 +260,8 @@ func flagReplay(pr *planResult, e entry, sql string) {
 		pr.ReplayNote = "replay failed; use client ms"
 	case pr.ConflictingTuples > 0 && !e.takesConflictArm(sql):
 		pr.ReplayNote = fmt.Sprintf("replay took ON CONFLICT on %.0f row(s), the call did not; use client ms", pr.ConflictingTuples)
+	case e.ReplayCaveat != "":
+		pr.ReplayNote = e.ReplayCaveat
 	}
 }
 

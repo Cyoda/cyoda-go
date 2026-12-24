@@ -29,6 +29,15 @@ func TestPerf(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now().UTC() // realtime: run identification
+	runID := started.Format("20060102T150405Z") + "-" + c.Scenario + "-" + strings.ToLower(c.Tier)
+	dir := filepath.Join(c.OutDir, runID)
+	if c.Action == "run" {
+		// Taken now, so a run whose id is in use fails before any work.
+		if err := createRunDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(dir) }) // only an empty one: a run that wrote no results
+	}
 	pc, err := ensureContainer(ctx, c)
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +72,6 @@ func TestPerf(t *testing.T) {
 		return
 	}
 
-	runID := started.Format("20060102T150405Z") + "-" + c.Scenario + "-" + strings.ToLower(c.Tier)
 	r := &runResult{RunID: runID, StartedAt: started, Scenario: c.Scenario, Tier: c.Tier, Container: pc.Name,
 		Reps: c.Reps, Dataset: info}
 	// Other work on the machine competes with the measurement; how much is
@@ -154,7 +162,6 @@ func TestPerf(t *testing.T) {
 	}
 	r.Layouts = layouts
 	r.FinishedAt = time.Now().UTC() // realtime: run identification
-	dir := filepath.Join(c.OutDir, runID)
 	if err := writeResults(dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -209,6 +216,9 @@ func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Con
 	}
 	_ = (*owner).Close(context.Background())
 	for i := range results {
+		if results[i].Failed {
+			continue // nothing to measure
+		}
 		if err := pc.restart(ctx, c.DropCaches); err != nil {
 			return nil, fmt.Errorf("restart for cold measurement: %w", err)
 		}
