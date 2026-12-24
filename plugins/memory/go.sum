@@ -1,5 +1,5 @@
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224011222-c925d82f6aba h1:yA4TFZghq7FlgFIklo9+OiSV9A6u/0S6xEt8ZxB417k=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224011222-c925d82f6aba/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224015851-ca37d49ddf68 h1:qcGLfAuSbWc7m1OkmXDu4sLNHf7DgNmcbnPByH6GnxU=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224015851-ca37d49ddf68/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

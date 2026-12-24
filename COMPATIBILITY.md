@@ -76,7 +76,7 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261224011222-c925d82f6aba`**, a pseudo-version of the
+`v0.9.2-0.20261224015851-ca37d49ddf68`**, a pseudo-version of the
 `cyoda-go-spi` feature branch `feat/typed-claims-key-lookup`
 (cyoda-go-spi#98) for the `v0.10.0` milestone, which moves to `cyoda-go-spi`
 `main` when that PR merges. On top of what `main` has (the pushdown split for
