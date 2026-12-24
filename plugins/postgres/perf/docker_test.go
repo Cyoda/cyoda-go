@@ -135,13 +135,20 @@ func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 		Reuse:   true,
 	}
 	tc, err := testcontainers.GenericContainer(ctx, req)
+	if tc != nil {
+		pc.c = tc
+	}
 	if err != nil {
+		pc.removeIfCreated(ctx, ownerPW)
 		return nil, fmt.Errorf("start container %s: %w", pc.Name, err)
 	}
-	pc.c = tc
+	fail := func(err error) (*pgContainer, error) {
+		pc.removeIfCreated(ctx, ownerPW)
+		return nil, err
+	}
 	info, err := tc.Inspect(ctx)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if info.Config.Labels[labelPerf] != "1" {
 		return nil, fmt.Errorf("container %s exists and is not a perf-harness container; refusing to use it", pc.Name)
@@ -150,7 +157,7 @@ func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 	// this run's, this run created it.
 	pc.Created = info.Config.Labels[labelOwner] == ownerPW
 	if err := pc.waitReady(ctx); err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if pc.Created {
 		// The owner role and database: a non-superuser that owns the
@@ -158,17 +165,32 @@ func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 		// needs no quoting.
 		admin, err := pc.connectAdmin(ctx, "postgres")
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		defer func() { _ = admin.Close(context.Background()) }()
 		if _, err := admin.Exec(ctx, "CREATE ROLE "+ownerRole+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '"+ownerPW+"'"); err != nil {
-			return nil, errors.New("create owner role failed")
+			return fail(errors.New("create owner role failed"))
 		}
 		if _, err := admin.Exec(ctx, "CREATE DATABASE "+dbName+" OWNER "+ownerRole); err != nil {
-			return nil, fmt.Errorf("create database: %w", err)
+			return fail(fmt.Errorf("create database: %w", err))
 		}
 	}
 	return pc, nil
+}
+
+// removeIfCreated removes the container and volume of a setup that failed,
+// when this run created them (the container carries this run's owner
+// password). A reused container, or one the harness did not make, is left
+// alone.
+func (pc *pgContainer) removeIfCreated(ctx context.Context, ownerPW string) {
+	if pc.c == nil {
+		return
+	}
+	info, err := pc.c.Inspect(ctx)
+	if err != nil || info.Config.Labels[labelPerf] != "1" || info.Config.Labels[labelOwner] != ownerPW {
+		return
+	}
+	_ = pc.drop(context.Background())
 }
 
 func parseBytes(s string) int64 {
