@@ -16,7 +16,8 @@ Docker must be running, with the `postgres:18-alpine` image present locally.
 From this directory:
 
 ```sh
-# Generate (or reuse) the dataset, measure, write the report, drop the dataset.
+# Generate (or reuse) the dataset, measure, write the report; a dataset this
+# run generated is dropped at the end unless CYODA_PERF_KEEP=1.
 go test -tags perf -run '^TestPerf$' -timeout 0 -v .
 
 # The generator's gate on its own.
@@ -43,7 +44,7 @@ Every parameter is an environment variable:
 | `CYODA_PERF_SCHED_RATE` | `0.02` | live entities with a waiting scheduled task |
 | `CYODA_PERF_SEARCH_JOBS` | `3` | finished search jobs per measured tenant |
 | `CYODA_PERF_CONTAINER` | `cyoda-perf-<shape>-<tier>` | container (and `<name>-data` volume) of the dataset |
-| `CYODA_PERF_KEEP` | `0` | `1` keeps the container and volume after the run |
+| `CYODA_PERF_KEEP` | `0` | `1` keeps the container and volume this run created; a reused one is always kept |
 | `CYODA_PERF_IMAGE` | `postgres:18-alpine` | server image |
 | `CYODA_PERF_SHARED_BUFFERS` | `256MB` | `shared_buffers` |
 | `CYODA_PERF_EFFECTIVE_CACHE_SIZE` | `1GB` | `effective_cache_size` |
@@ -57,9 +58,13 @@ Every parameter is an environment variable:
 
 Generation is the slow part, so keep a dataset you will measure again:
 `CYODA_PERF_KEEP=1` on the first run, then the same variables (the container
-name follows from scenario and tier) on later runs. A container whose dataset
-was generated with other parameters is refused, not overwritten. Remove it
-with `CYODA_PERF_ACTION=drop`.
+name follows from scenario and tier) on later runs. A run that reuses a
+dataset leaves it in place; only `CYODA_PERF_ACTION=drop` removes it. A
+dataset is reused only if it was generated with the same parameters, migrated
+to the plugin's current latest migration and made by the same generator SQL
+(its SHA-256 is recorded); otherwise the run is refused, not overwritten, and
+names the difference. Remove it with `CYODA_PERF_ACTION=drop` and generate it
+again.
 
 The harness drives Docker through testcontainers-go with its reaper disabled,
 so a kept dataset survives the run. A sandbox that blocks the Docker socket

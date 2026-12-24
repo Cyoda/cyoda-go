@@ -4,10 +4,14 @@ package perf
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,10 +36,54 @@ type datasetParams struct {
 	SchedRate      float64  `json:"schedRate"`
 	SharedBuffers  string   `json:"sharedBuffers"`
 	EffectiveCache string   `json:"effectiveCacheSize"`
+	// The plugin and generator the dataset was made by: the plugin's latest
+	// migration, which the schema was migrated to, and a digest of the bulk
+	// generator's SQL.
+	MigrationVersion uint   `json:"migrationVersion"`
+	GeneratorSHA256  string `json:"generatorSha256"`
 }
 
-func paramsOf(c Config) datasetParams {
-	p := datasetParams{Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
+// migrationsDir is the plugin's migrations, relative to this package (go test
+// runs in it): the files postgres.Migrate embeds.
+const migrationsDir = "../migrations"
+
+// latestMigration returns the highest migration version in migrationsDir.
+func latestMigration() (uint, error) {
+	files, err := filepath.Glob(filepath.Join(migrationsDir, "*.up.sql"))
+	if err != nil {
+		return 0, err
+	}
+	var latest uint
+	for _, f := range files {
+		n, _, _ := strings.Cut(filepath.Base(f), "_")
+		v, err := strconv.ParseUint(n, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("migration file %s: %w", f, err)
+		}
+		latest = max(latest, uint(v))
+	}
+	if latest == 0 {
+		return 0, fmt.Errorf("no migrations in %s", migrationsDir)
+	}
+	return latest, nil
+}
+
+// generatorDigest is the SHA-256 of the bulk generator's SQL.
+func generatorDigest() string {
+	h := sha256.New()
+	for _, s := range []string{harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL, strings.Join(claimColumns, ",")} {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func paramsOf(c Config) (datasetParams, error) {
+	mig, err := latestMigration()
+	if err != nil {
+		return datasetParams{}, err
+	}
+	p := datasetParams{MigrationVersion: mig, GeneratorSHA256: generatorDigest(),Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
 		DeleteRate: c.DeleteRate, RecreateRate: c.RecreateRate, ZipfS: c.ZipfS, Seed: c.Seed,
 		TimelineDays: c.TimelineDays, SchedRate: c.SchedRate,
 		SharedBuffers: c.SharedBuffers, EffectiveCache: c.EffectiveCache}
@@ -48,7 +96,31 @@ func paramsOf(c Config) datasetParams {
 	for _, m := range c.Models {
 		p.Models = append(p.Models, m.Name)
 	}
-	return p
+	return p, nil
+}
+
+// checkReuse refuses a kept dataset that was not made with want: another
+// plugin schema, another generator, or other parameters.
+func checkReuse(container string, stored, want datasetParams) error {
+	if reflect.DeepEqual(stored, want) {
+		return nil
+	}
+	const drop = "; drop it (CYODA_PERF_ACTION=drop) and generate it again, or name another CYODA_PERF_CONTAINER"
+	switch {
+	case stored.MigrationVersion != want.MigrationVersion:
+		return fmt.Errorf("container %s holds a dataset migrated to migration %d; the plugin's migrations are now at %d%s",
+			container, stored.MigrationVersion, want.MigrationVersion, drop)
+	case stored.GeneratorSHA256 != want.GeneratorSHA256:
+		return fmt.Errorf("container %s holds a dataset made by another version of the bulk generator%s", container, drop)
+	}
+	got, _ := json.Marshal(stored)
+	return fmt.Errorf("container %s holds a dataset generated with other parameters (%s)%s", container, got, drop)
+}
+
+// dropAtEnd reports whether the run removes the dataset when it ends: a plain
+// run that created it. A reused dataset was kept on purpose.
+func dropAtEnd(c Config, created bool) bool {
+	return c.Action == "run" && !c.Keep && created
 }
 
 // datasetInfo is what the generator recorded about a dataset.
@@ -149,13 +221,15 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 
-	want := paramsOf(c)
+	want, err := paramsOf(c)
+	if err != nil {
+		return nil, err
+	}
 	if d, complete, err := readDataset(ctx, conn); err != nil {
 		return nil, err
 	} else if d != nil {
-		if !reflect.DeepEqual(d.Params, want) {
-			got, _ := json.Marshal(d.Params)
-			return nil, fmt.Errorf("container %s holds a dataset generated with other parameters (%s); drop it (CYODA_PERF_ACTION=drop) or name another CYODA_PERF_CONTAINER", pc.Name, got)
+		if err := checkReuse(pc.Name, d.Params, want); err != nil {
+			return nil, err
 		}
 		if !complete {
 			return nil, fmt.Errorf("container %s holds an incomplete dataset (an earlier generation stopped); drop it with CYODA_PERF_ACTION=drop", pc.Name)

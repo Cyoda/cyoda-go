@@ -40,8 +40,7 @@ func TestPerf(t *testing.T) {
 		t.Logf("dropped container %s and volume %s", pc.Name, pc.Volume)
 		return
 	}
-	keep := c.Keep || c.Action == "generate"
-	if !keep {
+	if dropAtEnd(c, pc.Created) {
 		t.Cleanup(func() {
 			if err := pc.drop(context.Background()); err != nil {
 				t.Errorf("drop container %s: %v", pc.Name, err)
@@ -49,6 +48,10 @@ func TestPerf(t *testing.T) {
 			}
 			t.Logf("dropped container %s and volume %s (CYODA_PERF_KEEP=1 keeps them)", pc.Name, pc.Volume)
 		})
+	}
+
+	if !pc.Created && !c.Keep && c.Action == "run" {
+		t.Logf("container %s was there before this run: it is kept (CYODA_PERF_ACTION=drop removes it)", pc.Name)
 	}
 
 	info, err := prepareDataset(ctx, pc, c, t.Logf)
