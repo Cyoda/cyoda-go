@@ -40,19 +40,39 @@ type layoutInfo struct {
 	ApplySec float64 `json:"applySeconds,omitempty"`
 }
 
-// writeResults writes results.json and report.md into dir.
+// writeResults writes results.json and report.md into dir, a new directory.
+// The run id is predictable, so nothing already at dir is used: the
+// directory is created (0700) and refused if anything is there, a link
+// included, and each file is created exclusively (0600).
 func writeResults(dir string, r *runResult) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return fmt.Errorf("create the run directory: %w", err)
 	}
 	j, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "results.json"), j, 0o644); err != nil {
+	if err := createFile(filepath.Join(dir, "results.json"), j); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "report.md"), []byte(markdown(r)), 0o644)
+	return createFile(filepath.Join(dir, "report.md"), []byte(markdown(r)))
+}
+
+// createFile writes b to a new file at path; an existing file or link there
+// is an error.
+func createFile(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func markdown(r *runResult) string {

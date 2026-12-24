@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,20 +68,28 @@ func disableReaper() {
 	_ = os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true")
 }
 
-// refuseOrphanVolume fails when the dataset's volume exists but its container
-// does not. The volume then holds an initialised data directory: PostgreSQL
-// would skip initdb and keep the earlier run's passwords, not the ones this
-// run is about to set. The harness never removes it on its own.
-func refuseOrphanVolume(ctx context.Context, name, volume string) error {
+// preflight runs before anything is created or started. It refuses a
+// container of the dataset's name that the harness did not make (no
+// cyoda.perf label): starting it, or running a command in it, would run
+// someone else's container. It also refuses the dataset's volume when its
+// container is gone: the volume then holds an initialised data directory,
+// PostgreSQL would skip initdb and keep the earlier run's passwords, not the
+// ones this run is about to set. The harness never removes either on its
+// own.
+func preflight(ctx context.Context, name, volume string) error {
 	cli, err := testcontainers.NewDockerClientWithOpts(ctx)
 	if err != nil {
 		return fmt.Errorf("docker client: %w", err)
 	}
 	defer func() { _ = cli.Close() }()
-	cs, err := cli.ContainerList(ctx, client.ContainerListOptions{
-		All: true, Filters: make(client.Filters).Add("name", "^/"+name+"$")})
+	cs, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: nameFilter(name)})
 	if err != nil {
 		return fmt.Errorf("list containers: %w", err)
+	}
+	for _, c := range cs.Items {
+		if c.Labels[labelPerf] != "1" {
+			return fmt.Errorf("container %s exists and is not a perf-harness container; refusing to use it", name)
+		}
 	}
 	if len(cs.Items) > 0 {
 		return nil
@@ -98,13 +107,20 @@ func refuseOrphanVolume(ctx context.Context, name, volume string) error {
 	return nil
 }
 
+// nameFilter is the Docker list filter that matches the container named
+// name and no other: Docker matches the filter as a regular expression, so
+// the name is quoted.
+func nameFilter(name string) client.Filters {
+	return make(client.Filters).Add("name", "^/"+regexp.QuoteMeta(name)+"$")
+}
+
 // ensureContainer starts the dataset's container, creating it and its volume
 // when they do not exist. A container of that name that the harness did not
 // make is refused, and so is a volume left without its container.
 func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 	disableReaper()
 	pc := &pgContainer{Name: c.Container, Volume: c.Container + "-data", image: c.Image}
-	if err := refuseOrphanVolume(ctx, pc.Name, pc.Volume); err != nil {
+	if err := preflight(ctx, pc.Name, pc.Volume); err != nil {
 		return nil, err
 	}
 	superPW, ownerPW := randomSecret(), randomSecret()

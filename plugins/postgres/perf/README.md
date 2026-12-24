@@ -54,7 +54,7 @@ Every parameter is an environment variable:
 | `CYODA_PERF_REPS` | `5` | repetitions; results are medians |
 | `CYODA_PERF_COLD` | `1` | measure cold (one restart per catalog entry) |
 | `CYODA_PERF_DROP_CACHES` | `0` | `1` also drops the Docker VM's page cache on each restart; affects every container on the VM |
-| `CYODA_PERF_OUT` | `$TMPDIR/cyoda-perf` | results directory; each run writes `<run id>/results.json` and `report.md` |
+| `CYODA_PERF_OUT` | `<user cache dir>/cyoda-perf` | results directory (`~/Library/Caches/cyoda-perf` on macOS, `~/.cache/cyoda-perf` on Linux); each run creates `<run id>/` (0700, refused if it exists) and writes `results.json` and `report.md` (0600) in it |
 
 Generation is the slow part, so keep a dataset you will measure again:
 `CYODA_PERF_KEEP=1` on the first run, then the same variables (the container
@@ -73,7 +73,9 @@ keeps the migration it was generated at. Remove a refused dataset with
 
 The harness drives Docker through testcontainers-go with its reaper disabled,
 so a kept dataset survives the run. A sandbox that blocks the Docker socket
-blocks the harness.
+blocks the harness. Before it creates or starts anything, it refuses a
+container of the dataset's name that does not carry its `cyoda.perf=1`
+label: it never starts, or runs a command in, a container it did not make.
 
 ## The profile
 
@@ -221,6 +223,9 @@ buffers, plan summaries and full plans, and the number of other containers
 running on the Docker host when the measurement started (work that competes
 with it; a quiet machine has none). `report.md` is the readable summary
 (tier, layout, scenario, statement, plan mode, median ms, buffers, plan).
+Both are written to a new, private run directory under `CYODA_PERF_OUT`. The
+default lies in the user's cache directory, which the system may clear: set
+`CYODA_PERF_OUT` to keep results elsewhere.
 
 ## Limits
 

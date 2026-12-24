@@ -206,7 +206,15 @@ func LoadConfig() (Config, error) {
 	c.Reps = geti("CYODA_PERF_REPS", 5)
 	c.Cold = getb("CYODA_PERF_COLD", true)
 	c.DropCaches = getb("CYODA_PERF_DROP_CACHES", false)
-	c.OutDir = envStr("CYODA_PERF_OUT", filepath.Join(os.TempDir(), "cyoda-perf"))
+	// Results default to the user's own cache directory, not a shared
+	// temporary one where another user could plant the predictable run path.
+	if c.OutDir = envStr("CYODA_PERF_OUT", ""); c.OutDir == "" {
+		cache, cerr := os.UserCacheDir()
+		if cerr != nil {
+			errs = append(errs, fmt.Errorf("CYODA_PERF_OUT unset and no user cache directory: %w", cerr))
+		}
+		c.OutDir = filepath.Join(cache, "cyoda-perf")
+	}
 
 	switch c.Scenario {
 	case ScenarioSingle, ScenarioNewTenant:

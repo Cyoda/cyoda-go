@@ -46,7 +46,7 @@ func TestDiskRefusalRemovesWhatTheRunCreated(t *testing.T) {
 	}
 	defer func() { _ = cli.Close() }()
 	cs, cerr := cli.ContainerList(ctx, client.ContainerListOptions{
-		All: true, Filters: make(client.Filters).Add("name", "^/"+c.Container+"$")})
+		All: true, Filters: nameFilter(c.Container)})
 	if cerr != nil {
 		t.Fatal(cerr)
 	}

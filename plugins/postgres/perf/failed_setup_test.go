@@ -38,7 +38,7 @@ func TestFailedSetupRemovesWhatTheRunCreated(t *testing.T) {
 		_, _ = cli.VolumeRemove(context.Background(), vol, client.VolumeRemoveOptions{Force: true})
 	})
 	cs, cerr := cli.ContainerList(ctx, client.ContainerListOptions{
-		All: true, Filters: make(client.Filters).Add("name", "^/"+c.Container+"$")})
+		All: true, Filters: nameFilter(c.Container)})
 	if cerr != nil {
 		t.Fatal(cerr)
 	}
