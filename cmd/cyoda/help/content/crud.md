@@ -21,6 +21,7 @@ see_also:
   - errors.NO_COMPUTE_MEMBER_FOR_TAG
   - errors.UNIQUE_VIOLATION
   - errors.INVALID_UNIQUE_KEY
+  - errors.INVALID_UNIQUE_KEY_DEFINITION
   - messages
   - openapi
 ---
@@ -762,6 +763,7 @@ See `cyoda help errors ENTITY_MODIFIED` for the recovery flow on a `412`.
 - `errors.CONFLICT` — `409` — storage-level transaction serialization conflict (retryable); never caused by a schema extension, which commits on its own
 - `errors.UNIQUE_VIOLATION` — `409` — a declared composite unique key already holds this field-value combination
 - `errors.INVALID_UNIQUE_KEY` — `422` — a unique-key field is null, missing, or has an out-of-range value
+- `errors.INVALID_UNIQUE_KEY_DEFINITION` — `422` — the write's schema extension would add a date or time type to a unique-key field that the key did not record when it was defined (`cyoda help models`)
 - `errors.TRANSITION_NOT_FOUND` — `400` — named transition does not exist in the workflow
 - `errors.WORKFLOW_FAILED` — `400` — the workflow engine rejected the operation: a transition criterion did not match, a processor failed, the workflow selected for the entity does not declare its current state, or a workflow selection criterion could not be evaluated. Reachable on create, a named transition, a transition-less (loopback) update, and both transitions reads — selection runs on every door
 - `errors.NO_COMPUTE_MEMBER_FOR_TAG` — `503` — retryable — a function condition in a criterion, or a processor, needs a compute member for its tags and none is connected. Reachable on the transitions reads too, since they evaluate workflow selection criteria and make the callouts those need
@@ -924,6 +926,7 @@ curl -s -X POST \
 - errors.CONFLICT
 - errors.UNIQUE_VIOLATION
 - errors.INVALID_UNIQUE_KEY
+- errors.INVALID_UNIQUE_KEY_DEFINITION
 - errors.TRANSITION_NOT_FOUND
 - messages
 - openapi
