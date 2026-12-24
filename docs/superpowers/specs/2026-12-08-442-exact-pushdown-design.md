@@ -613,8 +613,11 @@ identity.
 ### 6.4 Per backend and inside a transaction
 
 - **PostgreSQL**: claims are written at commit (`commit_claims.go`), so inside a transaction
-  they lack its own saves. Add `OR entity_id = ANY($written)`, the ids the transaction wrote
-  (`txState.WrittenEntities`, `txstate.go:177-179`). Claims and entities are read in the
+  they lack its own saves. The candidate set adds the ids the transaction wrote
+  (`txState.WrittenEntities`, `txstate.go:177-179`) inside the subquery —
+  `entity_id IN (<claims> UNION ALL SELECT unnest($written::text[]))` — not as an `OR` beside
+  it: PostgreSQL does not turn an `IN` under `OR` into a join, so the `OR` form reads every
+  row of the model (EXPLAIN, 20,000 entities). Claims and entities are read in the
   transaction's REPEATABLE READ snapshot, so they agree. Entities it deleted are dropped by
   `NOT deleted`; entities it moved off the value by the kept EQUALS leaves. The builder
   confirms `WrittenEntities` after a savepoint rollback still covers every id whose row the
