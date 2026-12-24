@@ -715,10 +715,12 @@ The numeric sort key is a total IMMUTABLE function of `doc->'p'`, calling only `
 whose value for a JSON number is the kernel's sort value (`spi.NumberSortValue`, the
 correctly rounded float64) and NULL for anything else; it replaces `cyoda_try_float8` in the
 sort (§1 item 7). For a number: `+Infinity` exactly when `x ≥ 2^1024 − 2^970`, `-Infinity`
-mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `x::numeric::float8`, which on
-18.7 (musl) matched Go's `ParseFloat` at every probed point including halfway cases and
-subnormals (it raises exactly where Go gives ±Inf or 0, hence the thresholds); `-0` and `0`
-compare equal on both sides. The sort renders it in §5.8's shape. The builder's corpus test compares it with the kernel over every stored value of §8.1.
+mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `|x|::numeric::float8`, negated
+for a negative x. On 18.7 (musl) the conversion of a magnitude matched Go's `ParseFloat` at
+every probed point including halfway cases and subnormals (it raises exactly where Go gives
+±Inf or 0, hence the thresholds); converting a negative value directly misrounded 30 of 9,000
+long negative subnormal midpoints toward 0, so the key converts the magnitude, and negation
+is exact. The key is never `-0`: every zero is `+0`, as `NumberSortValue` gives. The sort renders it in §5.8's shape. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
 Each with the shipped prefix `(tenant_id, model_name, model_version, …) WHERE NOT deleted`;
 the prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
