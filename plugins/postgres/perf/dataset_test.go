@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -68,19 +69,49 @@ func latestMigration() (uint, error) {
 	return latest, nil
 }
 
-// generatorRevision stands for the Go side of the generator (scheduled tasks,
-// search jobs, claims) in the digest: bump it when that side changes what it
-// writes, so a kept dataset made by the old one is refused.
+// generatorRevision stands for the Go side of the generator that is not
+// derived from the SPI (scheduled tasks, search jobs, the shape of the claim
+// rows): bump it when that side changes what it writes, so a kept dataset made
+// by the old one is refused. The claim tokens themselves are covered by
+// generatorDigest directly.
 const generatorRevision = "2"
 
-// generatorDigest is the SHA-256 of the bulk generator's SQL and of
-// generatorRevision.
+// claimSampleDoc is the fixed document whose claims, under the order model's
+// unique keys, stand for the claim format in the digest.
+const claimSampleDoc = `{"ref":"ORD-0000000001"}`
+
+// sampleClaims derives the claims spi.ComputeClaims gives claimSampleDoc under
+// the unique keys of the order model: what loadClaims and the replay write as
+// claim rows, so a change to the SPI's claim tokens shows here.
+func sampleClaims() ([]spi.UniqueClaim, error) {
+	return spi.ComputeClaims(uniqueKeys(modelSpec{Name: "order", Unique: true}), []byte(claimSampleDoc))
+}
+
+// generatorDigest is the SHA-256 of the bulk generator's SQL, of
+// generatorRevision and of the sample claims.
 func generatorDigest() string {
+	claims, err := sampleClaims()
+	if err != nil {
+		// The sample is fixed; a failure is a harness defect, and a digest
+		// that hashes the error cannot match a dataset's.
+		return digestOf(nil) + "!" + err.Error()
+	}
+	return digestOf(claims)
+}
+
+// digestOf hashes the generator's SQL, its revision and claims.
+func digestOf(claims []spi.UniqueClaim) string {
 	h := sha256.New()
 	for _, s := range []string{generatorRevision, harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL,
 		strings.Join(claimColumns, ",")} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
+	}
+	for _, c := range claims {
+		for _, s := range []string{c.KeyID, c.Signature} {
+			h.Write([]byte(s))
+			h.Write([]byte{0})
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

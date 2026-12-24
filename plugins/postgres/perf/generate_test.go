@@ -110,7 +110,16 @@ func uniqueKeys(m modelSpec) []spi.UniqueKey {
 	if !m.Unique {
 		return nil
 	}
-	return []spi.UniqueKey{{ID: "ref", Fields: []string{"$.ref"}}}
+	fields := []string{"$.ref"}
+	// The key records, per field, the date and time types the model's schema
+	// declares there when the key is defined (the server's RecordUniqueKeys,
+	// which this module cannot import): profileFields is that schema's field
+	// view.
+	dates := make([]spi.DateTypeSet, len(fields))
+	for i, f := range fields {
+		dates[i] = spi.NewDateTypeSet(profileFields[f].Types...)
+	}
+	return []spi.UniqueKey{{ID: "ref", Fields: fields, DateTypes: dates}}
 }
 
 // saveModels registers the models of tenant through the plugin's model store.
