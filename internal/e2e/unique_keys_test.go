@@ -14,6 +14,7 @@ package e2e_test
 //   Update moves key (frees old)   → 200; collides with existing → 409 UNIQUE_VIOLATION
 //   PATCH nulls key field          → 422 INVALID_UNIQUE_KEY
 //   Soft-delete frees value        → re-create succeeds → 200
+//   Direct search EQUALS on a key  → 200 with the holder; after its delete, 200 with none
 //   DeleteAll frees values         → re-create succeeds → 200
 //   Collection intra-batch dup     → 409 UNIQUE_VIOLATION (no partial commit)
 //   Mixed-model batch              → per-item key enforcement
@@ -532,6 +533,49 @@ func TestUniqueKeys_SoftDeleteFreesValue(t *testing.T) {
 	status, body = createEntityRaw(t, model, 1, `{"name":"Eve","amount":20,"status":"draft"}`)
 	if status != http.StatusOK {
 		t.Fatalf("re-create after delete: expected 200, got %d: %s", status, body)
+	}
+}
+
+// TestUniqueKeys_SearchByKeyValue verifies that a direct search whose EQUALS
+// condition covers a unique key returns the key's holder, and nothing once the
+// holder is deleted.
+func TestUniqueKeys_SearchByKeyValue(t *testing.T) {
+	const model = "e2e-uk-search"
+	setupUKModel(t, model, `{"uniqueKeys":[{"id":"name-key","fields":["$.name"]}]}`)
+
+	status, body := createEntityRaw(t, model, 1, `{"name":"Eve","amount":10,"status":"draft"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create Eve: expected 200, got %d: %s", status, body)
+	}
+	holder := extractEntityID(t, body)
+	status, body = createEntityRaw(t, model, 1, `{"name":"Max","amount":10,"status":"draft"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create Max: expected 200, got %d: %s", status, body)
+	}
+
+	cond := `{"type":"simple","jsonPath":"$.name","operatorType":"EQUALS","value":"Eve"}`
+	status, results := directSearch(t, model, 1, cond)
+	if status != http.StatusOK {
+		t.Fatalf("search: expected 200, got %d", status)
+	}
+	if len(results) != 1 {
+		t.Fatalf("search: expected 1 result, got %d: %v", len(results), results)
+	}
+	meta, _ := results[0]["meta"].(map[string]any)
+	if got, _ := meta["id"].(string); got != holder {
+		t.Errorf("search: found %q, want the holder %q", got, holder)
+	}
+
+	status, body = deleteEntityRaw(t, holder)
+	if status != http.StatusOK {
+		t.Fatalf("delete: expected 200, got %d: %s", status, body)
+	}
+	status, results = directSearch(t, model, 1, cond)
+	if status != http.StatusOK {
+		t.Fatalf("search after delete: expected 200, got %d", status)
+	}
+	if len(results) != 0 {
+		t.Errorf("search after delete: expected no result, got %v", results)
 	}
 }
 

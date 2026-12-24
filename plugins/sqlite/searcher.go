@@ -54,17 +54,17 @@ func (s *entityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 	return s.searchCommitted(ctx, filter, opts)
 }
 
-// searchCommitted runs the committed pushdown: plan the filter, push the
-// pushable portion to SQL, post-filter the residual in Go, and enforce the
-// bounded-or-fail cap. Used by the non-tx path and the in-tx point-in-time
-// path (committed-only).
+// searchCommitted runs the committed pushdown: plan the filter (committedPlan,
+// which adds a unique-key lookup where one applies), push the pushable portion
+// to SQL, post-filter the residual in Go, and enforce the bounded-or-fail cap.
+// Used by the non-tx path and the in-tx point-in-time path (committed-only).
 //
 // The result bound (opts.Limit) is the only bound over the streamed rows. The
 // residual scan itself is unmetered: time-unbounded work is the caller's to
 // bound, via the direct-search timeout or async job cancellation, never the
 // backend's.
 func (s *entityStore) searchCommitted(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	plan, err := planFor(filter)
+	plan, err := s.committedPlan(filter, opts)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}

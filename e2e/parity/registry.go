@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 300 scenarios in this package: the entries of its literal
+// allTests holds 303 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -377,6 +377,12 @@ var allTests = []NamedTest{
 	{"UniqueFreeAfterClaim", RunUniqueFreeAfterClaim},
 	{"UniqueSameValueTwiceInTx", RunUniqueSameValueTwiceInTx},
 	{"UniqueIntermediateDuplicateFixed", RunUniqueIntermediateDuplicateFixed},
+	// Searches covering a unique key return what the conditions match,
+	// whether or not the backend finds them through the key's claims
+	// (unique_key_search.go).
+	{"UniqueKeySearch_ByValue", RunUniqueKeySearch_ByValue},
+	{"UniqueKeySearch_DateSpelling", RunUniqueKeySearch_DateSpelling},
+	{"UniqueKeySearch_Composite", RunUniqueKeySearch_Composite},
 
 	// Search sort — cross-backend sort ordering contract.
 	// Each scenario seeds entities, issues a sorted sync search, and asserts
