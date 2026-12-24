@@ -166,6 +166,9 @@ func classifyBeginErr(err error) *common.AppError {
 // Classification is sentinel-based to keep it robust against wording drift
 // in the wrap strings:
 //
+//   - a *common.AppError in the chain → passed through: a guard's 4xx (such as
+//     the unique-key guards' 422), or the class of a failed fresh read of the
+//     model (404 MODEL_NOT_FOUND, 503 STORAGE_UNAVAILABLE, 500)
 //   - *ingest.IncompatibleTypeError  → 4xx INCOMPATIBLE_TYPE with structured Props
 //     (fieldPath, expectedType, actualType) — Cloud's
 //     FoundIncompatibleTypeWithEntityModelException equivalent
@@ -211,8 +214,9 @@ func classifyValidateOrExtendErr(err error) *common.AppError {
 		if incompatErr.EntityName != "" {
 			props["entityName"] = incompatErr.EntityName
 		}
-		if incompatErr.EntityVersion != "" {
-			props["entityVersion"] = incompatErr.EntityVersion
+		// entityVersion is a number on the wire, as in every other error.
+		if v, perr := strconv.ParseInt(incompatErr.EntityVersion, 10, 32); perr == nil {
+			props["entityVersion"] = v
 		}
 		appErr.Props = props
 		return appErr

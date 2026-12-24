@@ -67,7 +67,7 @@ var ucModel = spi.ModelRef{EntityName: "UCModel", ModelVersion: "1"}
 
 // emailKeys returns a single composite unique key over the $.email field.
 func emailKeys() []spi.UniqueKey {
-	return []spi.UniqueKey{{ID: "email-key", Fields: []string{"$.email"}}}
+	return []spi.UniqueKey{{ID: "email-key", Fields: []string{"$.email"}, DateTypes: []spi.DateTypeSet{{}}}}
 }
 
 // ucEntity builds a minimal entity with the given id and email payload.
@@ -172,8 +172,8 @@ func TestUniqueClaims_MixedModelBatch(t *testing.T) {
 	fx := setupUC(t)
 	m1 := spi.ModelRef{EntityName: "M1", ModelVersion: "1"}
 	m2 := spi.ModelRef{EntityName: "M2", ModelVersion: "1"}
-	spitest.EnsureLockedModel(t, fx.factory, fx.ctx, m1, spi.UniqueKey{ID: "key-a", Fields: []string{"$.emailA"}})
-	spitest.EnsureLockedModel(t, fx.factory, fx.ctx, m2, spi.UniqueKey{ID: "key-b", Fields: []string{"$.emailB"}})
+	spitest.EnsureLockedModel(t, fx.factory, fx.ctx, m1, spi.UniqueKey{ID: "key-a", Fields: []string{"$.emailA"}, DateTypes: []spi.DateTypeSet{{}}})
+	spitest.EnsureLockedModel(t, fx.factory, fx.ctx, m2, spi.UniqueKey{ID: "key-b", Fields: []string{"$.emailB"}, DateTypes: []spi.DateTypeSet{{}}})
 
 	txID, txCtx, err := fx.tm.Begin(fx.ctx)
 	if err != nil {

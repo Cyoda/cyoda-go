@@ -356,17 +356,7 @@ func (h *Handler) ImportEntityModelWorkflow(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if _, err := modelStore.Get(r.Context(), ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			appErr := common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%d", entityName, modelVersion))
-			appErr.Props = map[string]any{
-				"entityName":    entityName,
-				"entityVersion": modelVersion,
-			}
-			common.WriteError(w, r, appErr)
-			return
-		}
-		common.WriteError(w, r, common.Internal("failed to load model", err))
+		common.WriteError(w, r, common.ModelReadError(ref, err))
 		return
 	}
 
@@ -538,17 +528,7 @@ func (h *Handler) ExportEntityModelWorkflow(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if _, err := modelStore.Get(r.Context(), ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			appErr := common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%d", entityName, modelVersion))
-			appErr.Props = map[string]any{
-				"entityName":    entityName,
-				"entityVersion": modelVersion,
-			}
-			common.WriteError(w, r, appErr)
-			return
-		}
-		common.WriteError(w, r, common.Internal("failed to load model", err))
+		common.WriteError(w, r, common.ModelReadError(ref, err))
 		return
 	}
 

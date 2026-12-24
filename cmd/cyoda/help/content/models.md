@@ -155,13 +155,13 @@ Response: `200 OK`, `application/json`, `EntityModelActionResultDto`.
 
 Unlock a model. The model must be `LOCKED` and have zero associated entities. Returns `409 MODEL_HAS_ENTITIES` if entities exist, and `409 MODEL_ALREADY_UNLOCKED` if the model is not locked. The unlocked model keeps every field that entity writes added while it was locked.
 
-Unlock requires that the model has no entities. Stop writes to the model before you unlock it. See LIFECYCLE.
+Unlock requires that the model has no entities. Unlock only on an idle system, which operators ensure; see LIFECYCLE.
 
 Response: `200 OK`, `application/json`, `EntityModelActionResultDto`.
 
 **PUT /api/model/{entityName}/{modelVersion}/unique-keys**
 
-Declare composite unique keys for a model. Allowed only while the model is `UNLOCKED`. This call is idempotent — it replaces the model's entire key list atomically.
+Declare composite unique keys for a model. Allowed only while the model is `UNLOCKED`, and done only on an idle system, which operators ensure. This call is idempotent — it replaces the model's entire key list atomically.
 
 Request body (`application/json`):
 
@@ -188,6 +188,10 @@ Returns `200 OK` with `EntityModelActionResultDto` on success.
 - `409 MODEL_ALREADY_LOCKED` — model is not in `UNLOCKED` state.
 - `422 COMPOSITE_KEY_UNSUPPORTED` — the active storage backend does not support composite unique keys.
 - `422 INVALID_UNIQUE_KEY_DEFINITION` — a key's `id` is empty or missing or duplicated, its `fields` is empty or missing or names a field twice, or a field path references a non-scalar/unknown/array field.
+
+**Comparison.** A key compares values as a search condition does: a number by its value (`1`, `1.0` and `1e0` are one value), a date or time by its value within its type (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"` are one `ZONED_DATE_TIME`), and any other text by its bytes. A value of a different type is a different value: `5` and `"5"` do not collide. A key field's date and time types are those the field has when the key is defined (an import into the unlocked model that adds one takes it into the key as well); a write that would add one is refused with `422 INVALID_UNIQUE_KEY_DEFINITION`. A model that holds entities cannot gain the type, since unlocking a model needs it to be empty. Once the field declares `STRING`, such a value is accepted as text.
+
+Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key, without reading the model's other entities.
 
 **Enforcement.** Keys are checked when a transaction commits, on the entities as the transaction leaves them, with the unique-key definitions of the stored model (they change only as LIFECYCLE says). A value an entity frees in the same transaction — by being deleted or re-keyed — is free for another entity of that transaction, in either order: two entities can swap their key values, and a chain of moves commits, as long as the final entities are unique. A value claimed by two entities of one transaction, or held by an entity outside it, refuses the commit with `409 UNIQUE_VIOLATION`; a final entity that fills a key in part refuses it with `422 INVALID_UNIQUE_KEY`. A `COMMIT_BEFORE_DISPATCH` processor commits the transaction it runs in before its callout, and the request goes on in a new one (`cyoda help workflows`); each of these commits is checked on the entities as it leaves them. A request body that fills a key in part is refused with `422` before its workflow runs.
 
@@ -352,9 +356,9 @@ The API keeps these rules:
 
 A model's state reaches the other nodes eventually. Each node keeps only `LOCKED` models in its model cache, which an invalidation broadcast updates (normally within milliseconds) or, if the broadcast is lost, `CYODA_MODEL_CACHE_LEASE` expires. A model a node reads as not `LOCKED` therefore comes from storage, and a create that reads it so reads it once more before it refuses with `409 MODEL_NOT_LOCKED`, so a read that raced the lock does not refuse it.
 
-Run model administration — import, lock, unlock, delete, change level, unique-key definitions — from one place, such as a deploy step, not concurrently on the same model, and not while writes to the model are in flight. Register and lock a model once, from one caller, rather than from every replica of an application at start-up, and stop writes to a model before you unlock it.
+Run model administration — import, lock, unlock, delete, change level, unique-key definitions — from one place, such as a deploy step. Register and lock a model once, from one caller, rather than from every replica of an application at start-up.
 
-Change a model's state or its unique-key definitions (`uniqueKeys`) — import, lock, unlock, unique-key change — only while no transaction that will write entities of that model is open. In practice, deploy a model before anything ingests data into it, and change it only while nothing writes to it.
+Unlocking a model and changing its unique keys are done only on an idle system, and operators ensure it. In practice, deploy a model before anything ingests data into it.
 
 ## SCHEMA EXTENSION
 
@@ -370,7 +374,7 @@ What follows from this:
 
 - A new field can be visible to other clients — in the model export, in search path validation, in criteria — before the write that brought it commits. A query on that field finds nothing from that write until it commits.
 - If the write fails after its extension — a workflow or processor error, a unique-key violation, a conflict, the client cancelling, a crash — the model keeps the field. Removing it takes unlocking the model (which needs zero entities), deleting it and importing it again: an import into an existing model merges.
-- A write whose own data fills a composite unique key only in part, or puts a value that is not a scalar in a key's field, is refused with `422 INVALID_UNIQUE_KEY` before it extends the model. A collection create checks every item's key before any item's schema is checked. A collection update checks each item's key before that item's schema is checked: if a later item is refused, an extension an earlier item made stays, as for any failed write. A partial key in data a workflow processor returns is found only when the entity is saved, after the extension.
+- A write whose own data fills a composite unique key only in part, or puts a value that is not a scalar in a key's field, is refused with `422 INVALID_UNIQUE_KEY` before it extends the model. A write whose extension would add a date or time type to a key's field that the key did not record when it was defined is refused with `422 INVALID_UNIQUE_KEY_DEFINITION` (unique-keys operation, above). A collection create checks every item's key before any item's schema is checked. A collection update checks each item's key before that item's schema is checked: if a later item is refused, an extension an earlier item made stays, as for any failed write. A partial key in data a workflow processor returns is found only when the entity is saved, after the extension.
 - An extension made by a compute-node callback that joined a transaction stays even if that transaction rolls back, or if the callback's work is undone: an `ASYNC_NEW_TX` processor that fails discards its callbacks' entity writes, not their extensions.
 - Writes that bring different types for one field leave the model admitting both.
 - A failed request may still have extended the model. Retrying it is safe: an extension the schema already holds writes nothing.
@@ -391,7 +395,7 @@ What follows from this:
 - `errors.UNIQUE_VIOLATION` — `409` — entity write rejected because it would duplicate a composite unique key value-set held by another live entity
 - `errors.INVALID_UNIQUE_KEY` — `422` — entity write rejected because a key is partially filled (all-or-nothing rule), the numeric value exceeded the allowed precision bound, or a key field path resolves to a non-scalar value
 - `errors.COMPOSITE_KEY_UNSUPPORTED` — `422` — composite unique key declared on a backend that does not support the feature
-- `errors.INVALID_UNIQUE_KEY_DEFINITION` — `422` — model administration only: a key declaration with a non-scalar or unknown field path, a duplicate key `id` or an empty `fields` array, or a re-import that would make a keyed field non-scalar. An entity write is never answered with it: a write that puts a non-scalar value in a keyed field is refused with `INVALID_UNIQUE_KEY`
+- `errors.INVALID_UNIQUE_KEY_DEFINITION` — `422` — a key declaration with a non-scalar or unknown field path, a duplicate key `id` or an empty `fields` array, a re-import that would make a keyed field non-scalar, or an entity write whose schema extension would add a date or time type to a key field that the key did not record when it was defined. A write that puts a non-scalar value in a keyed field is refused with `INVALID_UNIQUE_KEY`
 
 ## EXAMPLES
 

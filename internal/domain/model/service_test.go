@@ -3,6 +3,7 @@ package model_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -856,5 +857,93 @@ func TestImportModel_ReadFailure_RefusesWithoutSaving(t *testing.T) {
 	}
 	if absent.saveCount != 1 {
 		t.Errorf("not found: %d saves, want 1", absent.saveCount)
+	}
+}
+
+// dateKeySchema is a schema whose one field $.d declares ZONED_DATE_TIME.
+func dateKeySchema(t *testing.T) []byte {
+	t.Helper()
+	root := schema.NewObjectNode()
+	root.SetChild("d", schema.NewLeafNode(schema.ZonedDateTime))
+	b, err := schema.Marshal(root)
+	if err != nil {
+		t.Fatalf("marshal schema: %v", err)
+	}
+	return b
+}
+
+// TestSetUniqueKeys_RecordsDateTypes verifies that SetUniqueKeys saves each
+// key with the date and time types its fields declare, taken from the schema,
+// and that a record the caller put on a key is not what is saved.
+func TestSetUniqueKeys_RecordsDateTypes(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "Dataset", ModelVersion: "1"}
+	ms := &refreshingModelStore{refreshDescriptor: &spi.ModelDescriptor{
+		Ref:    ref,
+		State:  spi.ModelUnlocked,
+		Schema: dateKeySchema(t),
+	}}
+	h := model.New(&capableStoreFactory{
+		fakeStoreFactory: fakeStoreFactory{modelStore: ms},
+		supports:         true,
+	}, platformclock.Real())
+
+	for _, c := range []struct {
+		name string
+		key  spi.UniqueKey
+	}{
+		{"no record supplied", spi.UniqueKey{ID: "d", Fields: []string{"$.d"}}},
+		{"record supplied", spi.UniqueKey{ID: "d", Fields: []string{"$.d"},
+			DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.LocalDate)}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := h.SetUniqueKeys(context.Background(), "Dataset", "1", []spi.UniqueKey{c.key}); err != nil {
+				t.Fatalf("SetUniqueKeys: %v", err)
+			}
+			saved := ms.Saved()
+			if saved == nil || len(saved.UniqueKeys) != 1 {
+				t.Fatalf("expected one saved key, got %+v", saved)
+			}
+			want := []spi.DateTypeSet{spi.NewDateTypeSet(spi.ZonedDateTime)}
+			if got := saved.UniqueKeys[0].DateTypes; !reflect.DeepEqual(got, want) {
+				t.Errorf("saved record = %v; want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestImport_RecomputesRecord verifies that an import merging a new date type
+// into a keyed field of an unlocked model saves the key with the record of the
+// merged schema.
+func TestImport_RecomputesRecord(t *testing.T) {
+	ref := spi.ModelRef{EntityName: "Dataset", ModelVersion: "1"}
+	existing := &spi.ModelDescriptor{
+		Ref:    ref,
+		State:  spi.ModelUnlocked,
+		Schema: dateKeySchema(t),
+		UniqueKeys: []spi.UniqueKey{{ID: "d", Fields: []string{"$.d"},
+			DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.ZonedDateTime)}}},
+	}
+	ms := &refreshingModelStore{getDescriptor: existing, refreshDescriptor: existing}
+	h := model.New(&fakeStoreFactory{modelStore: ms}, platformclock.Real())
+
+	if _, err := h.ImportModel(context.Background(), model.ImportModelInput{
+		EntityName:   "Dataset",
+		ModelVersion: "1",
+		Format:       "JSON",
+		Converter:    "SAMPLE_DATA",
+		Data:         []byte(`{"d":"2024-01-01"}`),
+	}); err != nil {
+		t.Fatalf("ImportModel: %v", err)
+	}
+	saved := ms.Saved()
+	if saved == nil || len(saved.UniqueKeys) != 1 {
+		t.Fatalf("expected one saved key, got %+v", saved)
+	}
+	want := []spi.DateTypeSet{spi.NewDateTypeSet(spi.LocalDate, spi.ZonedDateTime)}
+	if got := saved.UniqueKeys[0].DateTypes; !reflect.DeepEqual(got, want) {
+		t.Errorf("saved record = %v; want %v", got, want)
+	}
+	if got := existing.UniqueKeys[0].DateTypes; !reflect.DeepEqual(got, []spi.DateTypeSet{spi.NewDateTypeSet(spi.ZonedDateTime)}) {
+		t.Errorf("import wrote into the descriptor it read: record now %v", got)
 	}
 }

@@ -21,8 +21,10 @@ var _ spi.EntityStore = (*EntityStore)(nil)
 // prefix. opts.Limit <= 0 is a contract violation, rejected up front.
 //
 // Three branches:
-//   - non-tx: iterate the current committed model (or the PIT snapshot when
-//     opts.PointInTime is set), filter, sort, bound. No read-set.
+//   - non-tx: iterate the current committed model, or the holders of a
+//     unique key's claims when the filter covers one (committedRows), or the
+//     PIT snapshot when opts.PointInTime is set; filter, sort, bound. No
+//     read-set.
 //   - in-tx with PointInTime: committed-only snapshot at the PIT — no buffer
 //     overlay, no read-set (mirrors GetPage's committed-only PIT branch).
 //   - in-tx, PointInTime==nil: read-your-own-writes overlay — a k-way merge of
@@ -60,22 +62,11 @@ func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 	}
 
 	if tx == nil {
-		// Non-transaction: snapshot the committed model under entityMu, then
-		// filter/sort/page. IIFE so the unlock runs via defer even though the
-		// filter/sort work happens after we release the lock.
-		var committed []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			if opts.PointInTime != nil {
-				committed, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, *opts.PointInTime)
-			} else {
-				committed, snapErr = s.currentStatePointersUnlocked(ctx, modelRef)
-			}
-		}()
-		if snapErr != nil {
-			return nil, fmt.Errorf("Search: %w", snapErr)
+		// Non-transaction: the committed candidates (committedRows), then
+		// filter/sort/page outside the store's lock.
+		committed, err := s.committedRows(ctx, modelRef, filter, opts)
+		if err != nil {
+			return nil, fmt.Errorf("Search: %w", err)
 		}
 		return matchSortBounded(ctx, pf, committed, opts.OrderBy, opts.Limit)
 	}

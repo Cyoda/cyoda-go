@@ -43,17 +43,6 @@ func deterministicID(ref spi.ModelRef) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(ref.String()))
 }
 
-// modelNotFound returns an AppError for a missing model, including properties.
-func modelNotFound(entityName string, modelVersion int32) *common.AppError {
-	appErr := common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-		fmt.Sprintf("cannot find model entityName=%s, version=%d", entityName, modelVersion))
-	appErr.Props = map[string]any{
-		"entityName":    entityName,
-		"entityVersion": modelVersion,
-	}
-	return appErr
-}
-
 // successResult returns an EntityModelActionResultDto with success=true.
 func successResult(msg, entityName string, modelVersion int32) genapi.EntityModelActionResultDto {
 	ref := modelRef(entityName, modelVersion)

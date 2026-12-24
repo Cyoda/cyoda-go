@@ -190,7 +190,7 @@ So a schema extension is in use on the node that served the write when the write
 
 Composite unique keys are part of the model descriptor, but they are not enforced from a node's model cache. When a transaction commits, its entities are checked against the unique-key definitions of the stored model (`cyoda help models`, LIFECYCLE). A node whose cached model is out of date after an unlock, key change and relock therefore still enforces the stored definitions. The early check of a request body for a partly filled key (`422 INVALID_UNIQUE_KEY`) uses the node's cached model.
 
-Changing the unique-key definitions needs the model unlocked, which needs zero live entities: delete the model's entities, unlock, change the unique-key definitions, then relock. Stop writes to the model while you do (`cyoda help models`, LIFECYCLE).
+Changing the unique-key definitions needs the model unlocked, which needs zero live entities: delete the model's entities, unlock, change the unique-key definitions, then relock. Do this only on an idle system, which operators ensure (`cyoda help models`, LIFECYCLE).
 
 ## SEE ALSO
 

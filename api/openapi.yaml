@@ -3103,7 +3103,7 @@ paths:
         "413":
           $ref: '#/components/responses/JoinedPayloadTooLarge'
         "422":
-          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value."
+          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value; INVALID_UNIQUE_KEY_DEFINITION: the write would add a date or time type to a unique-key field."
           content:
             application/problem+json:
               schema:
@@ -3326,7 +3326,7 @@ paths:
         "413":
           $ref: '#/components/responses/JoinedPayloadTooLarge'
         "422":
-          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value."
+          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value; INVALID_UNIQUE_KEY_DEFINITION: the write would add a date or time type to a unique-key field."
           content:
             application/problem+json:
               schema:
@@ -3513,7 +3513,7 @@ paths:
         "413":
           $ref: '#/components/responses/JoinedPayloadTooLarge'
         "422":
-          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value."
+          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value; INVALID_UNIQUE_KEY_DEFINITION: the write would add a date or time type to a unique-key field."
           content:
             application/problem+json:
               schema:
@@ -3856,7 +3856,7 @@ paths:
         "413":
           $ref: '#/components/responses/JoinedPayloadTooLarge'
         "422":
-          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value."
+          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value; INVALID_UNIQUE_KEY_DEFINITION: the write would add a date or time type to a unique-key field."
           content:
             application/problem+json:
               schema:
@@ -4252,7 +4252,7 @@ paths:
         "413":
           $ref: '#/components/responses/JoinedPayloadTooLarge'
         "422":
-          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value."
+          description: "Unprocessable Entity — INVALID_UNIQUE_KEY: a unique-key field is null, missing, or has an out-of-range or non-scalar value; INVALID_UNIQUE_KEY_DEFINITION: the write would add a date or time type to a unique-key field."
           content:
             application/problem+json:
               schema:

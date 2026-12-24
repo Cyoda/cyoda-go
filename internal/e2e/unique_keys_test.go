@@ -14,12 +14,19 @@ package e2e_test
 //   Update moves key (frees old)   → 200; collides with existing → 409 UNIQUE_VIOLATION
 //   PATCH nulls key field          → 422 INVALID_UNIQUE_KEY
 //   Soft-delete frees value        → re-create succeeds → 200
+//   Direct search EQUALS on a key  → 200 with the holder; after its delete, 200 with none
 //   DeleteAll frees values         → re-create succeeds → 200
 //   Collection intra-batch dup     → 409 UNIQUE_VIOLATION (no partial commit)
 //   Mixed-model batch              → per-item key enforcement
 //   Multiple independent keys      → each enforced independently
 //   Schema-extend after lock       → unique keys preserved; duplicate still 409
 //   Model export includes keys     → uniqueKeys field present
+//   Export of a key on a date field → each key is exactly id and fields
+//   Date key, same instant respelled → 409 UNIQUE_VIOLATION
+//   Text key, two spellings of a date → both 200
+//   Re-import adds a date type to a keyed field → its spellings collide (409)
+//   Write adds a date type to a key field → 422 INVALID_UNIQUE_KEY_DEFINITION
+//     (create, collection create, update, collection update); adding STRING → 200
 
 import (
 	"encoding/json"
@@ -80,7 +87,14 @@ func assertErrorCode(t *testing.T, body, expectedCode string) {
 //  4. Import a simple workflow so entities can be created.
 func setupUKModel(t *testing.T, entityName string, keysJSON string) {
 	t.Helper()
-	importModelWithSample(t, entityName, 1, ukSampleData)
+	setupUKModelFromSample(t, entityName, ukSampleData, keysJSON)
+}
+
+// setupUKModelFromSample is setupUKModel with the model's schema inferred from
+// sample instead of ukSampleData.
+func setupUKModelFromSample(t *testing.T, entityName, sample, keysJSON string) {
+	t.Helper()
+	importModelWithSample(t, entityName, 1, sample)
 
 	status, body := setUniqueKeysE2E(t, entityName, 1, keysJSON)
 	if status != http.StatusOK {
@@ -88,7 +102,13 @@ func setupUKModel(t *testing.T, entityName string, keysJSON string) {
 	}
 
 	lockModelE2E(t, entityName, 1)
+	importDefaultWorkflowE2E(t, entityName)
+}
 
+// importDefaultWorkflowE2E imports a workflow that moves a new entity of
+// entityName/1 to CREATED, so entities can be created.
+func importDefaultWorkflowE2E(t *testing.T, entityName string) {
+	t.Helper()
 	wf := fmt.Sprintf(`{
 		"importMode": "REPLACE",
 		"workflows": [{
@@ -99,7 +119,7 @@ func setupUKModel(t *testing.T, entityName string, keysJSON string) {
 			}
 		}]
 	}`, entityName)
-	status, body = importWorkflowE2E(t, entityName, 1, wf)
+	status, body := importWorkflowE2E(t, entityName, 1, wf)
 	if status != http.StatusOK {
 		t.Fatalf("importWorkflow %s: expected 200, got %d: %s", entityName, status, body)
 	}
@@ -270,6 +290,74 @@ func TestUniqueKeys_CreateDuplicate(t *testing.T) {
 		t.Fatalf("duplicate create: expected 409, got %d: %s", status, body)
 	}
 	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+}
+
+// TestUniqueKeys_DateSpellingDuplicate_409 verifies that a key over a
+// ZONED_DATE_TIME field compares values by instant: a second entity holding the
+// same instant in another spelling is a duplicate.
+func TestUniqueKeys_DateSpellingDuplicate_409(t *testing.T) {
+	const model = "e2e-uk-date-spelling"
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01T00:00:00Z"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	if status != http.StatusOK {
+		t.Fatalf("first create: expected 200, got %d: %s", status, body)
+	}
+
+	status, body = createEntityRaw(t, model, 1, `{"d":"2024-01-01T01:00:00+01:00"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("same instant, other spelling: expected 409, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+}
+
+// TestUniqueKeys_ImportMergeRecordsNewDateType verifies that a re-import that
+// adds a date and time type to a keyed field, while the model is unlocked,
+// makes the key compare values of that type by value. The key is declared on a
+// ZONED_DATE_TIME field; the re-import adds LOCAL_DATE_TIME. After the lock,
+// two spellings of one local date-time are one value (409), and two spellings
+// of one instant still are (409).
+func TestUniqueKeys_ImportMergeRecordsNewDateType(t *testing.T) {
+	const model = "e2e-uk-import-merge-record"
+	importModelWithSample(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	status, body := setUniqueKeysE2E(t, model, 1, `{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("setUniqueKeys: expected 200, got %d: %s", status, body)
+	}
+	importModelWithSample(t, model, 1, `{"d":"2024-06-01T10:00"}`)
+	lockModelE2E(t, model, 1)
+	importDefaultWorkflowE2E(t, model)
+
+	for _, pair := range [][2]string{
+		{"2024-06-01T10:00", "2024-06-01T10:00:00"},
+		{"2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00"},
+	} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, pair[0]))
+		if status != http.StatusOK {
+			t.Fatalf("create d=%s: expected 200, got %d: %s", pair[0], status, body)
+		}
+		status, body = createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, pair[1]))
+		if status != http.StatusConflict {
+			t.Fatalf("create d=%s after d=%s: expected 409, got %d: %s", pair[1], pair[0], status, body)
+		}
+		assertErrorCode(t, body, "UNIQUE_VIOLATION")
+	}
+}
+
+// TestUniqueKeys_TextDatesDistinct verifies that a key over a STRING field
+// compares values as text: two spellings of one instant are two values.
+func TestUniqueKeys_TextDatesDistinct(t *testing.T) {
+	const model = "e2e-uk-text-dates"
+	setupUKModelFromSample(t, model, `{"s":"hello"}`,
+		`{"uniqueKeys":[{"id":"s-key","fields":["$.s"]}]}`)
+
+	for _, v := range []string{"2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00"} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"s":%q}`, v))
+		if status != http.StatusOK {
+			t.Fatalf("create s=%s: expected 200, got %d: %s", v, status, body)
+		}
+	}
 }
 
 // TestUniqueKeys_PartialKeyCreate verifies that providing only some fields of a
@@ -445,6 +533,49 @@ func TestUniqueKeys_SoftDeleteFreesValue(t *testing.T) {
 	status, body = createEntityRaw(t, model, 1, `{"name":"Eve","amount":20,"status":"draft"}`)
 	if status != http.StatusOK {
 		t.Fatalf("re-create after delete: expected 200, got %d: %s", status, body)
+	}
+}
+
+// TestUniqueKeys_SearchByKeyValue verifies that a direct search whose EQUALS
+// condition covers a unique key returns the key's holder, and nothing once the
+// holder is deleted.
+func TestUniqueKeys_SearchByKeyValue(t *testing.T) {
+	const model = "e2e-uk-search"
+	setupUKModel(t, model, `{"uniqueKeys":[{"id":"name-key","fields":["$.name"]}]}`)
+
+	status, body := createEntityRaw(t, model, 1, `{"name":"Eve","amount":10,"status":"draft"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create Eve: expected 200, got %d: %s", status, body)
+	}
+	holder := extractEntityID(t, body)
+	status, body = createEntityRaw(t, model, 1, `{"name":"Max","amount":10,"status":"draft"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create Max: expected 200, got %d: %s", status, body)
+	}
+
+	cond := `{"type":"simple","jsonPath":"$.name","operatorType":"EQUALS","value":"Eve"}`
+	status, results := directSearch(t, model, 1, cond)
+	if status != http.StatusOK {
+		t.Fatalf("search: expected 200, got %d", status)
+	}
+	if len(results) != 1 {
+		t.Fatalf("search: expected 1 result, got %d: %v", len(results), results)
+	}
+	meta, _ := results[0]["meta"].(map[string]any)
+	if got, _ := meta["id"].(string); got != holder {
+		t.Errorf("search: found %q, want the holder %q", got, holder)
+	}
+
+	status, body = deleteEntityRaw(t, holder)
+	if status != http.StatusOK {
+		t.Fatalf("delete: expected 200, got %d: %s", status, body)
+	}
+	status, results = directSearch(t, model, 1, cond)
+	if status != http.StatusOK {
+		t.Fatalf("search after delete: expected 200, got %d", status)
+	}
+	if len(results) != 0 {
+		t.Errorf("search after delete: expected no result, got %v", results)
 	}
 }
 
@@ -667,6 +798,33 @@ func TestUniqueKeys_ExportIncludesKeys(t *testing.T) {
 	}
 }
 
+// TestUniqueKeys_ExportOmitsRecord verifies that the export of a key over a
+// date field carries the key's id and fields and nothing else: the date and
+// time types the server records for the key are not part of the export.
+func TestUniqueKeys_ExportOmitsRecord(t *testing.T) {
+	const model = "e2e-uk-export-record"
+
+	importModelWithSample(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	status, body := setUniqueKeysE2E(t, model, 1, `{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("setUniqueKeys: expected 200, got %d: %s", status, body)
+	}
+	lockModelE2E(t, model, 1)
+
+	uks, ok := exportModelE2E(t, model, 1)["uniqueKeys"].([]any)
+	if !ok || len(uks) != 1 {
+		t.Fatalf("export uniqueKeys = %v; want one key", uks)
+	}
+	item, ok := uks[0].(map[string]any)
+	if !ok {
+		t.Fatalf("export uniqueKeys[0] = %T; want an object", uks[0])
+	}
+	keys := mapKeys(item)
+	if len(item) != 2 || item["id"] != "d-key" || item["fields"] == nil {
+		t.Errorf("export uniqueKeys[0] = %v (members %v); want exactly id and fields", item, keys)
+	}
+}
+
 // TestUniqueKeys_ExportOmitsKeysWhenNoneDeclared verifies that a model with no
 // composite unique keys exports WITHOUT a uniqueKeys field (omitempty
 // semantics) — the field appears only when keys are declared, keeping the
@@ -712,5 +870,196 @@ func TestUniqueKeys_CollectionUpdateNonObjectRoot_400(t *testing.T) {
 			continue
 		}
 		assertErrorCode(t, body, "VALIDATION_FAILED")
+	}
+}
+
+// setupDateKeyModel sets up a model whose field d is a LOCAL_DATE under a
+// unique key, at change level TYPE, so a write may add a type to d.
+func setupDateKeyModel(t *testing.T, model string) {
+	t.Helper()
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	setChangeLevelE2E(t, model, 1, "TYPE")
+}
+
+// listEntitiesE2E returns the entities of model version 1.
+func listEntitiesE2E(t *testing.T, model string) []map[string]any {
+	t.Helper()
+	resp := doAuth(t, http.MethodGet, fmt.Sprintf("/api/entity/%s/1?pageSize=100&pageNumber=0", model), "")
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list %s: expected 200, got %d: %s", model, resp.StatusCode, body)
+	}
+	var entities []map[string]any
+	if err := json.Unmarshal([]byte(body), &entities); err != nil {
+		t.Fatalf("list %s: parse: %v; body: %s", model, err, body)
+	}
+	return entities
+}
+
+// assertKeyFieldGainsDateType422 asserts the refusal of a write that would add
+// ZONED_DATE_TIME to the key field $.d.
+func assertKeyFieldGainsDateType422(t *testing.T, status int, body string) {
+	t.Helper()
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "INVALID_UNIQUE_KEY_DEFINITION")
+	for _, want := range []string{"$.d", "ZONED_DATE_TIME"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refusal does not name %s: %s", want, body)
+		}
+	}
+}
+
+// TestUniqueKeys_KeyFieldGainsDateType_422 verifies that a write which would
+// add a date or time type to a unique-key field is refused, and the model
+// keeps the field as it was.
+func TestUniqueKeys_KeyFieldGainsDateType_422(t *testing.T) {
+	const model = "e2e-uk-gains-date-type"
+	setupDateKeyModel(t, model)
+	before := exportModelE2E(t, model, 1)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if after := exportModelE2E(t, model, 1); fmt.Sprint(before["model"]) != fmt.Sprint(after["model"]) {
+		t.Errorf("the model changed\n before: %v\n after:  %v", before["model"], after["model"])
+	}
+}
+
+// TestUniqueKeys_KeyFieldGainsString_OK verifies that a key field may gain
+// STRING: a value that is no date is accepted as text.
+func TestUniqueKeys_KeyFieldGainsString_OK(t *testing.T) {
+	const model = "e2e-uk-gains-string"
+	setupDateKeyModel(t, model)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"hello"}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", status, body)
+	}
+}
+
+// TestUniqueKeys_CollectionKeyFieldGainsDateType verifies that a collection
+// create in which one item would add a date type to a key field is refused
+// whole: no item is stored.
+func TestUniqueKeys_CollectionKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-coll-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	status, body := collectionCreate(t, []string{
+		collectionItem(model, 1, `{"d":"2024-01-01"}`),
+		collectionItem(model, 1, `{"d":"2024-01-01T00:00:00Z"}`),
+	})
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if entities := listEntitiesE2E(t, model); len(entities) != 0 {
+		t.Errorf("expected no entity after the refused batch, got %d", len(entities))
+	}
+}
+
+// TestUniqueKeys_UpdateKeyFieldGainsDateType verifies the refusal on the
+// update door, and that the entity keeps its data.
+func TestUniqueKeys_UpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-update-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create: expected 200, got %d: %s", status, body)
+	}
+	id := extractEntityID(t, body)
+
+	status, body = updateEntityRaw(t, id, `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if data := getEntityData(t, id, ""); data["d"] != "2024-01-01" {
+		t.Errorf("the entity changed: %v", data)
+	}
+}
+
+// TestUniqueKeys_TransitionUpdateKeyFieldGainsDateType verifies the refusal on
+// the named-transition update door (PUT /entity/JSON/{id}/{transition}): the
+// entity keeps its data and its state.
+func TestUniqueKeys_TransitionUpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-tr-update-gains-date-type"
+	setupDateKeyModel(t, model)
+	if status, body := importWorkflowE2E(t, model, 1, ukManualTransitionWF(model)); status != http.StatusOK {
+		t.Fatalf("importWorkflow: expected 200, got %d: %s", status, body)
+	}
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create: expected 200, got %d: %s", status, body)
+	}
+	id := extractEntityID(t, body)
+
+	status, body = updateEntityRawTr(t, id, "modify", `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if data := getEntityData(t, id, ""); data["d"] != "2024-01-01" {
+		t.Errorf("the entity changed: %v", data)
+	}
+}
+
+// TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType verifies the refusal on
+// the collection update door: a batch whose second item would add a date type
+// to the key field is refused with 422, and neither entity changes.
+func TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-coll-update-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	ids := make([]string, 2)
+	for i, d := range []string{"2024-01-01", "2024-01-02"} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, d))
+		if status != http.StatusOK {
+			t.Fatalf("create d=%s: expected 200, got %d: %s", d, status, body)
+		}
+		ids[i] = extractEntityID(t, body)
+	}
+
+	items, err := json.Marshal([]any{
+		map[string]any{"id": ids[0], "transition": "", "payload": `{"d":"2024-01-03"}`},
+		map[string]any{"id": ids[1], "transition": "", "payload": `{"d":"2024-01-01T00:00:00Z"}`},
+	})
+	if err != nil {
+		t.Fatalf("marshal items: %v", err)
+	}
+	resp := doAuth(t, http.MethodPut, "/api/entity/JSON", string(items))
+	body := readBody(t, resp)
+	assertKeyFieldGainsDateType422(t, resp.StatusCode, body)
+
+	for i, want := range []string{"2024-01-01", "2024-01-02"} {
+		if data := getEntityData(t, ids[i], ""); data["d"] != want {
+			t.Errorf("entity %d changed: %v; want d=%s", i, data, want)
+		}
+	}
+}
+
+// TestUniqueKeys_CollectionDateSpellingDuplicate verifies that two items of
+// one collection create holding the same instant in different spellings are a
+// duplicate: 409 UNIQUE_VIOLATION, and neither is stored.
+func TestUniqueKeys_CollectionDateSpellingDuplicate(t *testing.T) {
+	const model = "e2e-uk-coll-date-spelling"
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01T00:00:00Z"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+
+	item := func(d string) string {
+		return collectionItem(model, 1, fmt.Sprintf(`{"d":%q}`, d))
+	}
+	status, body := collectionCreate(t, []string{item("2024-01-01T00:00:00Z"), item("2024-01-01T01:00:00+01:00")})
+	if status != http.StatusConflict {
+		t.Fatalf("same instant in two spellings: expected 409, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+
+	listResp := doAuth(t, http.MethodGet, fmt.Sprintf("/api/entity/%s/1?pageSize=100&pageNumber=0", model), "")
+	listBody := readBody(t, listResp)
+	var entities []map[string]any
+	if err := json.Unmarshal([]byte(listBody), &entities); err != nil {
+		t.Fatalf("list after rollback: parse: %v; body: %s", err, listBody)
+	}
+	if len(entities) != 0 {
+		t.Errorf("expected 0 entities after rollback, got %d", len(entities))
 	}
 }

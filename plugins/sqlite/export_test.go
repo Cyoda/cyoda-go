@@ -86,3 +86,14 @@ func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID sp
 func CommittedLogLenForTest(f *StoreFactory) int {
 	return f.tm.CommittedLogLen()
 }
+
+// CommittedSearchQueryForTest is the statement, and its arguments, a Search
+// outside a transaction runs for filter and opts in tenantID.
+func CommittedSearchQueryForTest(f *StoreFactory, tenantID spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: tenantID, tm: f.tm, cfg: f.cfg}
+	plan, err := s.committedPlan(filter, opts)
+	if err != nil {
+		return "", nil, err
+	}
+	return s.committedSearchQuery(plan, opts)
+}

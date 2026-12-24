@@ -41,6 +41,12 @@ func (s *recordingModelStore) Get(_ context.Context, _ spi.ModelRef) (*spi.Model
 	defer s.mu.Unlock()
 	return s.descriptor, nil
 }
+
+// RefreshAndGet is the read past the cache a request-scoped store offers; the
+// fake has no cache, so it answers what Get answers.
+func (s *recordingModelStore) RefreshAndGet(ctx context.Context, ref spi.ModelRef) (*spi.ModelDescriptor, error) {
+	return s.Get(ctx, ref)
+}
 func (s *recordingModelStore) GetAll(context.Context) ([]spi.ModelRef, error)       { return nil, nil }
 func (s *recordingModelStore) Delete(context.Context, spi.ModelRef) error           { return nil }
 func (s *recordingModelStore) Lock(context.Context, spi.ModelRef) error             { return nil }
@@ -188,7 +194,7 @@ func TestValidateOrExtend_WideningKeyedNullLeaf_Returns422(t *testing.T) {
 	node := schema.NewObjectNode()
 	node.SetChild("score", schema.NewLeafNode(schema.Null))
 	desc := descriptorWithChangeLevelAndKeys(t, node, spi.ChangeLevelStructural, []spi.UniqueKey{
-		{ID: "uk-score", Fields: []string{"$.score"}},
+		{ID: "uk-score", Fields: []string{"$.score"}, DateTypes: []spi.DateTypeSet{{}}},
 	})
 	ms := &recordingModelStore{descriptor: desc}
 
@@ -228,7 +234,7 @@ func TestValidateOrExtend_WideningKeyedScalarLeaf_Returns422(t *testing.T) {
 	node := schema.NewObjectNode()
 	node.SetChild("score", schema.NewLeafNode(schema.String))
 	desc := descriptorWithChangeLevelAndKeys(t, node, spi.ChangeLevelStructural, []spi.UniqueKey{
-		{ID: "uk-score", Fields: []string{"$.score"}},
+		{ID: "uk-score", Fields: []string{"$.score"}, DateTypes: []spi.DateTypeSet{{}}},
 	})
 	ms := &recordingModelStore{descriptor: desc}
 
@@ -259,7 +265,7 @@ func TestValidateOrExtend_AddNewField_NotTouchingKeyedField_Succeeds(t *testing.
 	node := schema.NewObjectNode()
 	node.SetChild("score", schema.NewLeafNode(schema.Null))
 	desc := descriptorWithChangeLevelAndKeys(t, node, spi.ChangeLevelStructural, []spi.UniqueKey{
-		{ID: "uk-score", Fields: []string{"$.score"}},
+		{ID: "uk-score", Fields: []string{"$.score"}, DateTypes: []spi.DateTypeSet{{}}},
 	})
 	ms := &recordingModelStore{descriptor: desc}
 

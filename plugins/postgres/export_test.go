@@ -419,3 +419,12 @@ func testInstant(pit bool) *time.Time {
 
 // AdmissionSQLForTest exposes admissionSQL to the external postgres_test package.
 var AdmissionSQLForTest = admissionSQL
+
+// SearchQueryForTest is the statement and arguments Search runs for filter
+// and opts in tenant, built by the production builder; written is the ids a
+// transaction wrote, nil outside one.
+func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
+	s := &entityStore{tenantID: tenant}
+	q, args, _, err := s.searchQuery(filter, opts, func() ([]string, bool) { return written, true })
+	return q, args, err
+}

@@ -319,7 +319,7 @@ func TestSMAudit_UniqueViolationAbortDropsStagedEvents(t *testing.T) {
 		t.Fatalf("StateMachineAuditStore: %v", err)
 	}
 	ref := spi.ModelRef{EntityName: "audit-unique-abort", ModelVersion: "1"}
-	spitest.EnsureLockedModel(t, factory, ctx, ref, spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}})
+	spitest.EnsureLockedModel(t, factory, ctx, ref, spi.UniqueKey{ID: "email-key", Fields: []string{"$.email"}, DateTypes: []spi.DateTypeSet{{}}})
 
 	txID, txCtx, err := tm.Begin(ctx)
 	if err != nil {

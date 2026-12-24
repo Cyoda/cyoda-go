@@ -15,7 +15,7 @@ import (
 // fire attaches no keys of its own.
 
 // codeKey is the one unique key of the key-fire model: $.code.
-var codeKey = spi.UniqueKey{ID: "code-key", Fields: []string{"$.code"}}
+var codeKey = spi.UniqueKey{ID: "code-key", Fields: []string{"$.code"}, DateTypes: []spi.DateTypeSet{{}}}
 
 // keyFireEnv is a memory engine whose model holds codeKey, with a workflow
 // OPEN -[AutoClose, scheduled]-> CLOSED whose idempotent SYNC processor sets

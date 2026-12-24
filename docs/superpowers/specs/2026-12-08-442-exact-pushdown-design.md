@@ -9,7 +9,7 @@ kernel matches). Milestone v0.10.0. Branch `feat/442-exact-pushdown` from releas
 A field search on PostgreSQL or SQLite does only the work its indexes allow, and returns
 exactly the rows the kernel would return — never fewer.
 
-Four things stand in the way today:
+Seven things stand in the way today:
 
 1. Every pushed comparison is a *sound superset* (only `IS_NULL`/`NOT_NULL` are exact,
    `plugins/postgres/query_planner.go:58-60`, `plugins/sqlite/query_planner.go:46-48`).
@@ -35,16 +35,9 @@ Four things stand in the way today:
      returns nothing;
    - SQLite `ENDS_WITH ""`: `substr(col, -0)` is the whole string, so the kernel's `true`
      becomes `false` for every row (`sqlite/query_planner.go:594`);
-   - a quoted number: validation accepts `"value": "42"` on a numeric field and the kernel
-     reads it as the number 42, but both planners choose the comparison from the operand's
-     Go type and compare text (`postgres/query_planner.go:585-593`, `:733-740`;
-     `sqlite/query_planner.go:412-417`, where a text bind never equals a stored number).
-     Over HTTP, with `i` = 42 and 100: `i EQUALS "42"` returns nothing on SQLite;
-     `i EQUALS "42.0"` and `i GREATER_THAN "42"` return nothing on either; memory answers
-     all three. The contract is that a quoted number and a JSON number mean the same
-     (`docs/cloud-parity/operator-semantics.md` §1, `cyoda help predicates`), as on Cloud.
-     A quoted boolean (`EQUALS "true"`) has the same flaw on SQLite, where the text bind
-     meets the integer 1;
+   - a quoted number: the planners compared `"42"` with a stored number as text. Typed
+     values since refuse such an operand (400 `CONDITION_TYPE_MISMATCH`), so the case is
+     closed by refusal, not by pushdown;
    - UUID-typed fields, where the kernel compares parsed UUIDs and the SQL compares text, so
      another spelling of the same UUID is dropped. Model inference never declares that type
      today, so no search over the API reaches it; the planner must still not under-select.
@@ -60,6 +53,33 @@ Four things stand in the way today:
    answer keyed by value (`postgres/migrations/000003_unique_claims.up.sql`, UNIQUE
    (tenant_id, model_name, model_version, key_id, signature)). Baseline `search_ref`:
    585,729 buffers at tier L for one row; a probe through `unique_claims_uq` read 7.
+5. A condition on a date or time field in entity data is never pushed
+   (`postgres/query_planner.go:73`, `sqlite/query_planner.go:62`): a search with one is
+   re-checked in Go row by row, pushes no `LIMIT`, runs no native `GROUP BY`, and no index
+   serves it. The one SQL reading of a stored date at full precision, `cyoda_date_order`
+   (PostgreSQL migration 000021), cannot be indexed: it calls `cyoda_number_text` by an
+   unqualified name, and since PostgreSQL 17 `CREATE INDEX`, `REINDEX`, `ANALYZE`, `VACUUM`,
+   `CLUSTER` and materialized-view creation and refresh run with the search path
+   `pg_catalog, pg_temp`. Probed on 18.7: `CREATE INDEX` on it fails
+   with `function cyoda_number_text(text) does not exist` once a stored value at the path is
+   a number.
+6. A unique key compares a date as text, while a condition compares it as a value.
+   `tokenize` (`cyoda-go-spi/unique_signature.go`) claims every string by its bytes, so on a
+   `ZONED_DATE_TIME` key `"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"` are
+   accepted as two values, though `EQUALS` with either finds both. Numbers are claimed by
+   value (`42` and `42.0` collide); dates are not.
+7. Neither SQL backend sorts numbers as the kernel does. The kernel sorts by
+   `gjson.Result.Float()` of the stored value (`order_compare.go:92`): correctly rounded,
+   ±Inf beyond float64's range, 0 below it. PostgreSQL's sort expression
+   `cyoda_try_float8(doc->>'p')` is NULL for `1e400`, `-1e400` and `1e-400` (probed), so they
+   sort with the absent values, last, by id; the kernel orders
+   `-1e400, -1, 1e-400 (as 0), 5, 1e400, absent`. SQLite's `CAST(json_extract(..) AS REAL)`
+   is not correctly rounded (§5.3): `1.00000000000000011102230246251565404236316680908203124`
+   and `…126` tie as 1 where the kernel separates them, `167296.634425856245799` lands one
+   step off, and `0.<100000 zeros>25e100001` (2.5) sorts as 0 (probed, SQLite 3.54.1). Inside
+   a transaction SQLite also merges its SQL-ordered rows with a buffer sorted by
+   `spi.LessByOrder` (`sqlite/searcher.go:269-285`), so the two disagreeing orders interleave
+   out of order (no row is lost).
 
 ## 2. Decisions
 
@@ -68,7 +88,7 @@ Taken with Paul:
 - **D1 — PostgreSQL indexes are the operator's.** cyoda-go creates no automatic index on
   data fields. It makes sure the indexes an operator adds are used, and `cyoda help` says
   which expression to index for each field type.
-- **D2 — no new rejections.** An operand beyond a type's range keeps the meaning the kernel
+- **D2 — no new operand rejections.** An operand beyond a type's range keeps the meaning the kernel
   gives it (Cloud's semantics, `cyoda-go-spi/numeric_bucket.go:135-199`): beyond the range,
   `<` becomes "the field is present" and `>` matches nothing; EQUALS against an operand too
   precise for `DOUBLE` matches nothing; on integer types `n > 12.5` is `n >= 13`.
@@ -79,25 +99,48 @@ Taken with Paul:
   other pushed leaf is a sound superset with the full kernel re-check.
 - **D5 — measure first** on the agreed profile with the harness (§9).
 - **D6 — unique-key lookup on every in-tree backend**, under §6.
+- **D10 — a date condition on entity data is pushed, through an indexable date key**
+  (§5.7, §7.1). The operator indexes the key expression as any other (D1). This is the
+  pattern SQL engines use for dates inside JSON — an expression index over a parse function
+  that depends on its input alone (MySQL functional indexes over a cast, SQL Server computed
+  columns with a deterministic `CONVERT` style, SQLite's date functions). Rejected: a cast
+  to `timestamptz` (it reads `DateStyle` and `TimeZone`, so PostgreSQL refuses it in an
+  index; it also rounds to microseconds and accepts spellings the kernel refuses); a
+  comparison of the stored text (two spellings of one value are two texts: it under-selects);
+  a column the system fills on every write, by trigger or generated column (an automatic
+  index in all but name, against D1, paid by every write); a function labelled IMMUTABLE
+  over a cast (the label would be false); a normalised date format required of writers
+  (the document is stored as written, and the kernel accepts several spellings).
+- **D11 — a unique key compares values as a condition does** (Paul: the text comparison of
+  dates is a bug). A claim token follows the value's type on the field (§4.7).
 - Out of scope: automatic indexes; point-in-time search (#751); the Cassandra plugin (§11).
 
-Settled in this design (the author's calls, open to Paul's review):
+Settled in this design (the author's calls, open to Paul's review, unless marked Paul):
 
 - **D7 — sort semantics do not change.** The kernel orders numbers by their float value
-  (`cyoda-go-spi/order_compare.go:75`) and every backend sorts the same way; that is a
-  cross-backend contract this work does not touch. A numeric sort is therefore served by an
-  index on the existing sort expression (§7.1), not by the exact-decimal filter expression.
-- **D8 — unique-key search relies on the existing rule for changing keys; the system does
-  not protect against breaking it** (Paul). `cyoda help models` already says: change a
-  model's state or unique keys only while no transaction that will write its entities is
-  open. If a model is unlocked and its unique keys are changed while such a transaction is
-  in flight, the entity it commits can lack its claim. Until that entity is next saved, its
-  key value is not protected against duplicates (already so today) and an EQUALS search on
-  the key does not return it (new with §6). No guard is added; operators are told plainly
-  (§11).
+  (`cyoda-go-spi/order_compare.go:92`), beyond float64's range as ±Inf and below it as 0.
+  Neither SQL backend does today (§1 item 7), a bug fixed here: on each backend the numeric
+  sort key becomes a total function that gives the kernel's sort value of the stored value
+  (§7.1, §7.3). A numeric sort is served by an index on that sort expression,
+  not by the exact-decimal filter expression. A stored value that is not a JSON number
+  sorts, under a numeric sort, after every number by its text, absent and null last — the
+  rule a date sort already applies to values that are no date (`order_compare.go:53-57`).
+  Today the kernel sorts it by `gjson`'s `Float()` (strings through Go's float grammar,
+  `"NaN"` as NaN, which `cmpOrderFloat` calls equal to every value, so the sort has no
+  consistent order); only a node sorting on an out-of-date schema reaches it, since a field
+  that holds numbers and text has no single ordering class (`order_class.go:56-58`). The
+  kernel changes with this design, and both SQL sort keys then cover numbers only.
+- **D8 — model administration happens on an idle system** (Paul). Unlocking a model,
+  changing its unique keys and importing into it are rare events done while the system is
+  idle; operators ensure that, not the platform. Nothing in this design handles them
+  overlapping writes, searches or cached copies of the model.
 - **D9 — SQLite numbers stay SUPERSET** unless §5.3's measured option proves out. SQLite
   reads a JSON number as int64 or float64, and no comparison over those is exact for every
   storable value (§5.3).
+- **D12 — a unique-key field gains no date or time type after the key is defined.** A
+  write whose schema extension would add one to a key field is refused, as one that would
+  make the field non-scalar is today. This makes every claim token independent of the
+  schema version and of the node that computes it (§4.7).
 
 ## 3. Terms
 
@@ -133,7 +176,7 @@ read-only view of the leaf's expansion, which `PreparedFilter` keeps private tod
 
 - the operator family (unary / compare / between / string op);
 - compare: the numeric sub-conditions (type, value as `Decimal`, op, NotNull), the temporal
-  sub-conditions (type, floored epoch milliseconds, op), the other-type conditions (type,
+  sub-conditions (type, value at full precision as `time.Time`, op), the other-type conditions (type,
   parsed value);
 - between: numeric types and `Decimal` bounds, temporal ranges, string bounds;
 - string op: the operand.
@@ -186,24 +229,37 @@ stored value lies beyond those limits.
 
 ### 4.4 Claim signatures for an EQUALS leaf
 
-A helper beside `ComputeClaims` (`unique_signature.go`) returns, for an EQUALS leaf's
-expansion, the value tokens a stored value equal under the kernel can carry: `s{len}:{v}`
-(length in bytes, as `tokenize`) for a String or Character condition, `b:true|b:false` for
-Boolean, `n:{big.Rat}` for each numeric EQUALS sub-condition. It returns "not usable" —
-the search then takes the ordinary path — when the expansion has a temporal, UUID or TimeUUID
-condition, or when a numeric operand is outside the range in which it can safely build a
-`big.Rat` (stripped coefficient over 64 digits, or stripped exponent beyond a bound the
-builder sets with margin over `canonNum`'s). It never answers "no match" from the bounds:
-`canonNum` checks the exponent as written, so `10e6144` is stored and claimed while
-`1e6145`, the same value, is past ±6144 once stripped. A missing token must never become a
-missed holder. A composite key's
-signature is the product of its fields' token sets, joined as `computeOneClaim` joins them.
+A helper beside `ComputeClaims` (`unique_signature.go`) returns, for an EQUALS leaf's view
+and one field of a key, the value tokens a stored value equal under the kernel carries. A
+string operand is tokenised by the same function `ComputeClaims` uses, with the key's
+recorded date and time types (§4.7), so an operand and a holder of equal value always have
+one token. The view holds the conditions of the operand's type
+only (`LeafView`, `pushdown.go`), so the answer is one token, or one per numeric
+sub-condition:
+
+- a string operand (a String, Character or temporal condition): its token under the key's
+  record —
+  `s{len}:{v}`, or the date token of §4.7;
+- a Boolean condition: `b:true` or `b:false`;
+- each numeric EQUALS sub-condition: `n:{big.Rat}`.
+
+It returns "not usable" — the search then takes the ordinary path — for a UUID condition
+(data fields never declare UUID), when a token cannot be bound on the backend (a PostgreSQL
+text parameter holding U+0000, which `classifyLeaf` already keeps for the kernel), or when a
+numeric operand is outside the range in which it can safely build a `big.Rat` (stripped
+coefficient over 64 digits, or stripped exponent beyond a bound the builder sets with margin
+over `canonNum`'s). It never answers "no match" from the bounds: `canonNum` bounds the
+exponent after subtracting the fraction digits, without stripping zeros
+(`unique_signature.go:184`, `:264-265`), so `10e6144` is stored and claimed while `1e6145`,
+the same value, has to be tokenised by the helper's own wider bound. A missing token must
+never become a missed holder. A composite key's signature is the product of its fields'
+token sets, joined as `computeOneClaim` joins them.
 
 ### 4.5 Contract text and comments
 
 - `doc.go:120-123`: a pushed leaf is EXACT or SUPERSET; a backend skips the re-check only
   for an exact plan; a pushed predicate never under-selects.
-- `spi.UniqueKey`: D8's consequence for search.
+- `spi.UniqueKey`: the recorded date and time types (§4.7).
 - `condition_filter.go:77-80`, `:544-546`, `:578-579` and `search_store.go:110-112`
   describe comparison leaves with empty `Declared` as annihilating to false in
   `evalLeafFilter`, which no longer exists; `Prepare` rejects them (V9). Correct all four.
@@ -217,6 +273,95 @@ Search cases every backend (Cassandra included) inherits:
 - unique-key search cases (§6.5).
 
 SPI release mechanics: mid-milestone, no tag — PR into SPI `main`, cyoda-go pseudo-pins it.
+
+### 4.7 Claim tokens follow the value's type
+
+A claim token is the value a condition compares, so two values `EQUALS` calls equal have
+one token and two it calls different have two. This holds for every type a data field can
+declare; UUID, which only the built-in fields declare, is outside it (the kernel compares a
+UUID ignoring letter case, a token compares bytes).
+
+- a number: `n:{big.Rat}` (unchanged);
+- a boolean: `b:true` / `b:false` (unchanged);
+- a string whose type on the key field is a date or time type T — `StringTypeOf` over the
+  date and time types the key records for the field: `t:{T}:{s}.{n}`, where `{T}` is the
+  type's name written as a literal in the SPI (`ZONED_DATE_TIME`, `LOCAL_DATE`, …, never
+  `DataType.String()`, so a rename cannot change a token), `{s}` the seconds of
+  `TemporalValue.At()` since 1970 rounded toward −∞, and `{n}` its nanoseconds, nine
+  zero-padded digits. `At()` is the instant of a `ZONED_DATE_TIME` and the wall clock read
+  in UTC of a zone-less type. Values of two types never share a token, as `EQUALS` never
+  matches across types;
+- any other string: `s{len}:{v}` (unchanged).
+
+**The record.** `spi.UniqueKey` records, per field, the field's date and time types when the
+key is defined (a new field, parallel to `Fields`; name the builder's), persisted as type
+names, since `DataType` is a bare integer with no JSON form (`cyoda-go-spi/datatype.go:6`)
+and the stores marshal `spi.UniqueKey` whole (`postgres/model_store.go:49`,
+`sqlite/model_store.go:35`). cyoda-go sets it from the schema in `SetUniqueKeys` and again
+whenever an import merges a new schema into an unlocked model that has keys
+(`model/service.go:180-221`); each saves the whole descriptor, so schema, keys and records in
+a row agree. The record lists type names in one canonical order, and an empty record (a field with no
+date or time type) is stored as an empty list, distinct from no record (no `omitempty`;
+`postgres/model_store.go:49` marshals `uniqueKeys` with it). It is required: a key
+definition without one is an internal error (no stored model predates it).
+`ComputeClaims` types each string with it and nothing else, so a plugin needs no schema. The
+SPI change is breaking: a store that builds a `UniqueKey` without the record fails
+`ComputeClaims`. The record's type names are the SPI's own literals, the table the claim
+tokens use, so renaming a `DataType` changes neither stored form.
+
+**Why the types are fixed (D12).** A write extends the schema from its node's cached copy
+(`internal/domain/model/ingest/validate.go:89-188`), and the store folds the change into the
+model. A cached copy can be out of date, so the result of a fold depends on which node
+extended it. Example, field `[LOCAL_DATE]`: one node adds STRING for `"hello"`; a node that
+has not seen that yet adds `ZONED_DATE_TIME` for `"2024-01-01T00:00:00Z"`; the fold gives
+`[LOCAL_DATE, STRING, ZONED_DATE_TIME]`. A zoned string written between the two folds is
+STRING (claimed by bytes) and afterwards a `ZONED_DATE_TIME` (claimed by value): a later
+write of the same instant in another spelling would not collide with it. No rule over the
+live schema avoids this, because nodes disagree about the live schema. With the types fixed
+at the key's definition, the token of a value is a function of the value and the key alone.
+Claims are computed at commit from the store's key definitions, not from a node's cache
+(`postgres/commit_claims.go:79-95`).
+
+**The guard** sits beside the non-scalar one (`ingest/validate.go:138-155`). It looks at the
+date and time types this write's extension adds to a key field, and refuses the write if
+the key does not record one of them. Every write that can extend the schema passes it —
+create, collection create and update, update, processor output (scheduled transitions
+included); PATCH validates strictly and never extends (`entity/service.go:2276-2284`).
+
+It decides on a fresh read of the model, never on the cache alone:
+
+- **Whenever a schema check refuses a write against the cached schema**, the refusal is
+  decided again on a fresh read, and only a refusal on the fresh schema stands. A node whose
+  cache lacks a STRING another node already added would otherwise refuse a value every
+  up-to-date node accepts as text (`schema/admit.go:225-240`), and a 4xx is not retried.
+  This is one rule for every refusal that depends on the schema — the D12 guard, the
+  non-scalar key guard, a change-level violation, strict validation (PATCH) — as typed
+  values already decide a refused condition on a fresh schema (typed-values design §4.6).
+  Refusals that do not depend on the schema (a root that is no object, a field name the
+  path grammar cannot address, `ingest/validate.go:85,104`) read nothing. A refusal that
+  stands costs one model read each time (`RefreshAndGet` skips the cache,
+  `modelcache/factory.go:152-158`); refusals are not a hot path.
+- A failed fresh read is classified as any model read is: `spi.ErrStorageUnavailable` →
+  503 retryable (`common.StorageUnavailable`, `common/errors.go:208-217`); model not found →
+  404 `MODEL_NOT_FOUND`; the client's own timeout → 408 (`common.ClassifyRequestTimeout`);
+  anything else → 500 with a ticket. Never the cached answer. On processor output the error
+  carries `ingest.ErrInternalSchema`, so `processor_output.go:70-73` keeps its class.
+- `ValidateOrExtend` returns the fresh descriptor, so the processor pipeline
+  (`processor_output.go:78`) and the collection loop (`entity/service.go:2028-2033`) do not
+  repeat the stale check per item.
+
+A refusal that stands is 422 `INVALID_UNIQUE_KEY_DEFINITION`, naming the key, the field and
+the type, and saying what the client can do: a model holding data cannot gain the type,
+because unlocking needs an empty model; such a value is accepted as text once the field
+declares STRING. Additions that change no token stay allowed: a numeric type, BOOLEAN,
+NULL, and STRING (a string whose date type is not recorded is claimed by bytes before and
+after STRING is added, because `StringTypeOf` prefers a declared date type,
+`parse_typed.go:56-63`).
+
+On a key field `[LOCAL_DATE]`, `"2024-01-01T00:00:00Z"` is refused (it is no LOCAL_DATE,
+and the key does not compare zoned instants); `"hello"` is accepted as text. Once the field
+declares STRING, a zoned string is admitted as text with no extension, and is claimed and
+compared as text, as on any `[LOCAL_DATE, STRING]` field.
 
 ## 5. Planner design
 
@@ -351,34 +496,82 @@ test that every connection carries the function; otherwise D9 stands.
 
 ### 5.5 What stays SUPERSET or is not pushed
 
-SQLite numbers (§5.3). Not pushed at all: wildcard paths; a data-field leaf whose expansion
-holds a temporal, UUID or TimeUUID condition (the kernel parses the stored string, and no SQL
-over its text is a superset worth pushing: `uuid.Parse` accepts spellings SQL equality does
-not). The decision reads the expansion, not the declared types, so a
-`[ZONED_DATE_TIME, STRING]` field compared with a plain string is a String condition and is
-pushed. SQLite's multi-declared comparison leaves (`sqlite/query_planner.go:355`)
-become eligible under §5.1, since the kind gate separates families.
+SQLite numbers (§5.3). A text leaf on a field that also declares a date or time type, other
+than EQUALS (`LeafView.StoredTextSelectsDates`). Not pushed at all: wildcard paths, negative
+operators (`PlanPushdown`), and a UUID condition on a data field (model discovery never
+declares UUID on a data field, so the API cannot reach it). Date and time conditions are
+pushed (§5.7). `LeafView.ParsesStoredText` is true for both today
+(`cyoda-go-spi/pushdown.go:184-185`) and both planners keep any leaf it marks for the
+kernel; its doc and the two `classifyLeaf`s change so that only the UUID case stays residual
+and a date condition is rendered over the date key.
 
 ### 5.6 Meta fields
 
-- `id`, `state`, `transitionForLatestSave`, `transactionId`: text columns, declared
-  `[String]` (`condition_filter.go:425-451`), NOT NULL; the kernel's bridge treats `""` as
-  present (`filter_match.go:33-46`). EXACT (V10). On PostgreSQL, EQUALS carries the
-  collation of the column's shipped index, so the index stays usable (`entity_id`'s index is
-  `COLLATE "C"`, `000011_entities_model_index_all.up.sql:39`; `entities_state_idx` uses the
-  default, `000019…up.sql:142`, and `state COLLATE "C" = …` was probed to lose it); equality
-  under any deterministic collation is byte equality, so exactness does not depend on it.
-  Ordering ops and BETWEEN carry `COLLATE "C"`.
-- `creationDate`/`lastUpdateTime`: rendered from the expansion — the temporal
-  sub-condition (floored epoch milliseconds `m` and op) for a comparison, the temporal range
-  (`tempRanges`, exclusive or inclusive per op) for BETWEEN — never from
-  `ParseTemporalMillis(f.Value)` or `f.Values[i]`; this fixes the coarse-operand defect
-  (§1) for both shapes. The column is compared raw, without flooring it, as the half-open
-  millisecond interval the kernel's floor implies: `< m` is `c < start(m)`, `<= m` is
-  `c < start(m+1)`, `>= m` is `c >= start(m)`, `> m` is `c >= start(m+1)`, `= m` is
-  `start(m) <= c < start(m+1)`, where `start(m)` is the first instant of millisecond `m`
-  (a timestamptz on PostgreSQL, `1000·m` microseconds on SQLite). This is exact and can use an
-  index.
+- `id`, `state`, `transitionForLatestSave`, `transactionId`: text columns. EXACT. An empty
+  `state`, `transitionForLatestSave` or `transactionId` is an absent value, which every leaf
+  reads as absent (`LeafView.SelectsEmptyText`). On PostgreSQL, EQUALS carries the collation
+  of the column's shipped index, so the index stays usable (`entity_id`'s index is
+  `COLLATE "C"`; `state`'s uses the default, and `state COLLATE "C" = …` was probed to lose
+  it); equality under any deterministic collation is byte equality, so exactness does not
+  depend on it. Ordering ops and BETWEEN carry `COLLATE "C"`.
+- `creationDate`/`lastUpdateTime`: the column holds the stamp at the store's precision
+  (microseconds on PostgreSQL and SQLite), and the operand is compared at full precision
+  through `spi.StoredInstantCondition`, which rounds an operand finer than the column outward
+  (`postgres/query_planner.go:497-503`). EXACT, and served by an index on the column.
+
+### 5.7 Dates in entity data
+
+A date or time condition (`LeafView.Temporal`, `TemporalRanges`) on a data field renders over
+a date key:
+
+    cyoda_date_key(<value at the path>, '<T>')
+
+where `<T>` is the type's name as a SQL literal on both backends, never a bind parameter and
+never the integer enum (an index matches only the identical expression). It is the key of
+the stored value if it is a value of type T, and SQL NULL for anything else:
+another type's value, any non-string, JSON null, an absent path. Keys of type T order as the
+kernel orders values of T (`CompareTemporal`): by `TemporalValue.At()`, the instant of a
+`ZONED_DATE_TIME`, the wall clock read in UTC of a zone-less type, to the nanosecond. Two
+spellings of one value have one key.
+
+- **Condition.** `key <op> $k` for each temporal sub-condition, with its own op; BETWEEN as
+  two bounds, exclusive or inclusive per op. The operand's key is computed in Go from the
+  sub-condition's `At` by one function per plugin, tested against the SQL function over the
+  corpus. A NULL key matches no comparison, so the function is its own kind gate, and the
+  leaf ORs with the other families' conditions as in §5.1.
+- **PostgreSQL.** `cyoda_date_key(v jsonb, t text) RETURNS numeric`, PL/pgSQL, IMMUTABLE
+  PARALLEL SAFE, calling only `pg_catalog` functions, so it can be indexed and survives
+  `REINDEX` and `ANALYZE` under the maintenance search path. Key: `seconds · 10^9 +
+  nanoseconds` since 1970 as `numeric` (years 0000–9999 exceed `bigint`). The parse is the
+  one migration 000021 wrote for `cyoda_date_order`, which `TestDateOrder_ReadsDatesAsTheKernel`
+  already checks against `spi.ParseTemporalSubtype`. Probed on 18.7: such a function builds an
+  index over a column holding dates, numbers and text, `REINDEX` passes with a number stored,
+  the index serves a range as an Index Cond, two spellings of one instant have one key, and a
+  date before 1970 orders first. A review fuzz of 225,029 strings against the six types
+  (1,350,174 pairs, 10,999 of them dates) found no difference between this parse and
+  `ParseTemporalSubtype`.
+- **SQLite.** `cyoda_date_key(data -> '$.p', '<T>')`, a Go function registered DETERMINISTIC
+  and INNOCUOUS on every connection (as `cyoda_date_order` is, `sqlite/sql_functions.go:27-31`),
+  built on `spi.ParseTemporalSubtype`. Key: a BLOB of the seconds with the sign bit turned and
+  the nanoseconds, big-endian, the encoding `sqlDateOrder` uses for a date today. An index on
+  it can only be read or written by a connection that registers the function, which every
+  connection the plugin opens does; the help says so (§11).
+- **Sort.** A data field sorted as a date (`spi.OrderTemporal`) orders by
+  `cyoda_date_key(v, T) [DESC] NULLS LAST`, then by the kernel's text of a value whose key
+  is NULL `[DESC] NULLS LAST`, `COLLATE "C"` on PostgreSQL (the kernel orders values that are no date of T after the
+  dates, by their text, and absent and null last; for a date the second key is NULL, so two
+  spellings of one value tie, as in the kernel), then the entity id. This is the order
+  `cyoda_date_order` gives today, and `cyoda_date_order` is removed on both backends, so one
+  parse serves filter and sort. Probed: with `LIMIT`, PostgreSQL reads the key index in order
+  and sorts only within equal keys (Incremental Sort, Presorted Key).
+- **Class.** SUPERSET to start, the re-check decides. The leaf is EXACT when, for every
+  string `s` and declared set, `cyoda_date_key(s, T)` is non-NULL exactly when
+  `StringTypeOf(s, declared) = T`. The SQL function accepts what `ParseTemporalSubtype(s, T)`
+  accepts (the existing test); what remains to prove is that `ParseTemporalSubtype(s, T)`
+  succeeds only for a string `ClassifyTemporalString` types as T. The review's fuzz found no
+  counter-example over the same set. The builder makes it a property test in the SPI over the
+  corpus and a fuzzed string set; while it holds, the leaf is classified EXACT, and the §8.4
+  differential test checks it on both databases.
 
 ## 6. Unique-key lookup
 
@@ -397,30 +590,34 @@ All of:
 One statement; the EQUALS leaves stay in the WHERE (exact or superset per §5), so the added
 conjunct only changes the access path and needs only be a superset of the matches:
 
-    ( NOT EXISTS (<the model row still defines key k with exactly these fields>)
-      OR entity_id IN (SELECT entity_id FROM unique_claims
-                       WHERE tenant_id = $t AND model_name = $m AND model_version = $v
-                         AND key_id = $k AND signature = ANY($sigs)) )
+    entity_id IN (SELECT entity_id FROM unique_claims
+                  WHERE tenant_id = $t AND model_name = $m AND model_version = $v
+                    AND key_id = $k AND signature = ANY($sigs))
 
-The planner chose `k` from key definitions it read before building the statement. The
-`NOT EXISTS` arm makes the conjunct true if those definitions no longer hold when the
-statement runs, so a stale read can never narrow the result.
+Key fields are matched to filter paths by their parsed hops, not as strings.
 
 ### 6.3 Why claims are a superset of EQUALS matches
 
 Every live entity of a keyed model holds a claim for each key whose fields are present:
 keys are set only on an unlocked model (`internal/domain/model/service.go:592`), a model
 unlocks only when empty (`spi persistence.go:598-599`, `model/service.go:371`), and a write
-whose key value cannot be tokenised is refused (`ErrPartialUniqueKey`). A kernel-equal value
-carries one of §4.4's tokens: string equality is byte equality; numeric equality is
-`Decimal` equality, which is `big.Rat` equality; boolean equality is identity. The one
-exception is a caller breaking D8's rule.
+whose key value cannot be tokenised is refused (`ErrPartialUniqueKey`). A value the kernel
+finds equal to the operand carries the operand's token (§4.4, §4.7): the kernel compares an
+operand only with stored values of its own type (typed values); text equality is byte
+equality; date and time equality is equality of `TemporalValue.At()` within one type, which
+is what the date token encodes, and the stored string has the operand's type under the
+key's recorded types because D12 keeps them equal to the field's date and time types;
+numeric equality is `Decimal` equality, which is `big.Rat` equality; boolean equality is
+identity.
 
 ### 6.4 Per backend and inside a transaction
 
 - **PostgreSQL**: claims are written at commit (`commit_claims.go`), so inside a transaction
-  they lack its own saves. Add `OR entity_id = ANY($written)`, the ids the transaction wrote
-  (`txState.WrittenEntities`, `txstate.go:177-179`). Claims and entities are read in the
+  they lack its own saves. The candidate set adds the ids the transaction wrote
+  (`txState.WrittenEntities`, `txstate.go:177-179`) inside the subquery —
+  `entity_id IN (<claims> UNION ALL SELECT unnest($written::text[]))` — not as an `OR` beside
+  it: PostgreSQL does not turn an `IN` under `OR` into a join, so the `OR` form reads every
+  row of the model (EXPLAIN, 20,000 entities). Claims and entities are read in the
   transaction's REPEATABLE READ snapshot, so they agree. Entities it deleted are dropped by
   `NOT deleted`; entities it moved off the value by the kept EQUALS leaves. The builder
   confirms `WrittenEntities` after a savepoint rollback still covers every id whose row the
@@ -429,8 +626,9 @@ exception is a caller breaking D8's rule.
   `tx.SnapshotTime` (`sqlite/searcher.go:321-322`) while claims hold current holders: a
   value moved by a later commit makes the lookup point at the new holder and miss the
   entity that held it at the snapshot.
-- **memory**: outside a transaction only, with the key definitions, the claim map and the
-  entities read under one hold of the store's read lock (V12). Inside a transaction the same
+- **memory**: outside a transaction only, with the claim map and the entities read under one
+  hold of the store's read lock (V12); the key definitions are the ones the search passes
+  (D8: they change only on an idle system). Inside a transaction the same
   snapshot problem as SQLite applies (`plugins/memory/searcher.go:121`).
 
 ### 6.5 Tests
@@ -439,10 +637,22 @@ Search by key value returns the holder; after the holder is deleted, nothing; af
 moves to another entity, the new holder only; on PostgreSQL inside a transaction, the
 transaction's own uncommitted holder and not an entity it moved off the value or deleted; on
 SQLite and memory inside a transaction where a later commit moved the value, the
-snapshot's holder; numeric key `42` found by `42.0` and `4.2e1`; a `[INTEGER, STRING]` key
-finds `42` and `"42"`; stored `10e6144` found by `1e6145` (lookup not usable, ordinary path);
-an operand of 65+ digits or `1e2000000000` (no error, kernel's answer); composite key fully
-covered; partially covered (no lookup, same result).
+snapshot's holder; numeric key `42` found by `42.0` and `4.2e1`; on `[INTEGER, STRING]`,
+`EQUALS 42` finds the number only and `EQUALS "42"` the text only; a `ZONED_DATE_TIME` key
+found by another spelling of the instant, and a `LOCAL_TIME` key `"10:00"` found by
+`"10:00:00"`; on `[LOCAL_DATE, STRING]`, `"2024-06-01"` found as a date and `"hello"` as
+text; stored `10e6144` found by `1e6145` (the test asserts the row, not the path); an operand of
+65+ digits or `1e2000000000` (no error, kernel's answer); composite key fully covered;
+partially covered (no lookup, same result); an operand holding U+0000 on PostgreSQL (no error, no row).
+
+Claim tokens (§4.7): two spellings of one instant on a `ZONED_DATE_TIME` key are refused as
+a duplicate (409 `UNIQUE_VIOLATION`); on `[LOCAL_DATE, STRING]` two texts that spell one
+zoned instant are two values; a write that would add a date or time type to a key field is
+refused, 422 `INVALID_UNIQUE_KEY_DEFINITION`; a zoned string on a key field the stored
+schema already declares STRING for is accepted as text by a node whose cached schema lacks
+STRING (the fresh re-read); adding STRING, a numeric type or BOOLEAN to a key field is
+accepted; an import merging a date type into an unlocked keyed model updates the record; a
+failed fresh read answers as any model read (503, 404, 408, 500).
 
 ## 7. Operator indexes
 
@@ -453,14 +663,34 @@ expression where an index can match it:
 
 | field type | expression to index | serves |
 |---|---|---|
-| String, Character | `((doc->>'p') COLLATE "C")` | EQUALS, ranges, STARTS_WITH, sort |
+| String | `((doc->>'p') COLLATE "C")` | EQUALS, ranges, STARTS_WITH, sort |
 | numeric | `cyoda_jsonb_numeric(doc->'p')` | EQUALS, ranges |
-| numeric | `cyoda_try_float8(doc->>'p')` (the existing sort expression) | sort |
+| numeric | the numeric sort key (below) | sort |
 | Boolean | `(doc->'p')` | EQUALS |
+| date or time type T | `cyoda_date_key(doc->'p', 'T')` | EQUALS, ranges, sort |
+
+The numeric sort key is a total IMMUTABLE function of `doc->'p'`, calling only `pg_catalog`,
+whose value for a JSON number is the kernel's sort value (`gjson`'s `Float()` of it,
+`order_compare.go:92`) and NULL for anything else; it replaces `cyoda_try_float8` in the
+sort (§1 item 7). For a number: `+Infinity` exactly when `x ≥ 2^1024 − 2^970`, `-Infinity`
+mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `x::numeric::float8`, which on
+18.7 (musl) matched Go's `ParseFloat` at every probed point including halfway cases and
+subnormals (it raises exactly where Go gives ±Inf or 0, hence the thresholds); `-0` and `0`
+compare equal on both sides. The sort renders it `NULLS LAST`, then the kernel's text of a
+value whose key is NULL `COLLATE "C"` (D7), then the entity id — the shape of §5.7's date
+sort. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
 Each with the shipped prefix `(tenant_id, model_name, model_version, …) WHERE NOT deleted`;
-the prefix order is #749's to settle (§11). Probes: the string index served EQUALS, ranges
-and `^@`; the numeric index served ranges and `ORDER BY … LIMIT` (V13, V14).
+the prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
+directions, so a plain index serves an ascending sort and a descending sort needs the same
+expression declared `DESC NULLS LAST` (probed for the date key; the help says it for every
+type). Probes: the string index served EQUALS, ranges and `^@`; the numeric index served
+ranges and `ORDER BY … LIMIT` (V13, V14); the date key served ranges and both sorts (V16).
+
+Each function an index expression names is IMMUTABLE and calls nothing outside
+`pg_catalog`, or resolves its names when it is created (`BEGIN ATOMIC`, as
+`cyoda_jsonb_numeric` does), so the index can be built, re-built and analysed under the
+search path PostgreSQL 17+ uses for maintenance (§1 item 5).
 
 ### 7.2 Doc-once and index use
 
@@ -500,15 +730,61 @@ its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
 `cyoda help crud` recommends `json_extract(data, '$.variantId')`; the string and boolean
 conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
 (§5.3), which that index does not serve; the help names `CAST(json_extract(data, '$.p') AS
-REAL)` for numeric fields.
+REAL)` for numeric filters, `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
+and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
+with the note that only a connection that registers the function can read or write a table
+with such an index (§5.7).
+
+The numeric sort on SQLite renders `cyoda_number_order(data -> '$.p')`, a Go function
+registered DETERMINISTIC and INNOCUOUS on every connection, that returns, for a JSON number,
+`gjson`'s `Float()` of the verbatim text — the kernel's sort value by the kernel's own code —
+and NULL for anything else (name the builder's); then the kernel's text of a value whose key
+is NULL, then the id, as on PostgreSQL. It replaces `CAST(json_extract(..) AS REAL)` in the
+sort, so the SQL order and the in-transaction buffer's `LessByOrder` order are one order.
 
 ### 7.4 Guard
 
 Plan tests in each plugin create the documented indexes and assert they are used for EQUALS,
-a range, STARTS_WITH and a sort where §7.1 says they serve it — a later rewrite cannot
-silently stop index use. They run the statement through the plugin's real execution mode
-(pgx's cached prepared statements), and also under `plan_cache_mode = force_generic_plan`,
-since PostgreSQL may switch a cached statement to its generic plan.
+a range, STARTS_WITH and a sort in both directions where §7.1 says they serve it — a later
+rewrite cannot silently stop index use. They run the statement through the plugin's real
+execution mode (pgx's cached prepared statements), and also under
+`plan_cache_mode = force_generic_plan`, since PostgreSQL may switch a cached statement to
+its generic plan.
+
+A maintenance test on PostgreSQL creates every documented index over a path that holds a
+number, a string, a boolean, null, an object and a date of each type, then runs `REINDEX`
+and `ANALYZE`. A function that calls another by an unqualified name fails it.
+
+### 7.5 An indexed function is part of the stored data
+
+Once an operator indexes `cyoda_date_key`, `cyoda_jsonb_numeric` or a numeric sort key, the
+index holds the function's results; once a model has unique keys, `unique_claims` holds
+claim tokens. Changing what such a function or `ComputeClaims` returns makes the stored
+results wrong without an error: an index scan loses rows, the key lookup misses a holder, a
+duplicate is accepted. `CREATE OR REPLACE FUNCTION` does not rebuild dependent indexes on
+PostgreSQL. On SQLite, and for claim tokens on every backend, the function is Go code in the
+process (`ParseTemporalSubtype`, gjson, Go's `time.Parse` and `strconv.ParseFloat`), so an
+SPI pin, a dependency update or a Go toolchain update can change it.
+
+- Every indexable function is total: it returns a value or NULL for every jsonb value and
+  never raises. A raise would fail every write of that document and every `REINDEX`.
+- A golden test per plugin pins each indexable function's output over the corpus (§8.1),
+  and one in the SPI pins `ComputeClaims`'s tokens over the corpus's numbers, texts and
+  dates. A change to a pinned output fails the test, so it cannot happen unnoticed.
+- Such a change is then a deliberate, breaking change to stored data, and ships with a
+  migration designed with it: for an index, a rebuild of the indexes that depend on the
+  function (PostgreSQL `pg_depend`; SQLite `sqlite_master` entries naming it), stated in the
+  release notes since it locks; for claim tokens, a recompute of every claim of the changed
+  kind, run from Go before any node serves writes, which fails closed — the upgrade stops —
+  if the recomputed tokens collide. Nothing of this is built now; the golden tests are.
+- The maintenance test (§7.4) and the golden tests run on the musl image the repository uses
+  (`postgres:18-alpine`) and on a glibc image (`postgres:18`), since `numeric::float8` may go
+  through the C library's `strtod`.
+- The documented data indexes use `COLLATE "C"`, which has no collation version; nothing in
+  them depends on the database's default collation.
+- `sqlite/sql_functions.go:18-22` says no index uses the plugin's functions, so a database
+  file does not depend on them. That becomes false and is rewritten: a file with such an
+  index needs the function on every connection that writes it.
 
 ## 8. Validation of the logic
 
@@ -526,10 +802,25 @@ admission bounds and bounds ±1 in the last digit (both BIG_DECIMAL bounds),
 `0.<100000 zeros>25e100001` (2.5, which SQLite reads as 0), `10e6144` as a
 stored unique key searched by `1e6145`, `"42"` beside `42`, booleans,
 non-ASCII and 4-byte UTF-8 strings, empty string, absent field, JSON null; temporal meta
-operands `"2024-01-01"`, `"2023"`, and an instant inside a stored millisecond. Every numeric
-operand both as a JSON number and as a quoted string; UUID spellings (upper case, braces,
-`urn:uuid:`) under `[UUID]`.
-Fields declared with each single type and with `[INTEGER, STRING]` and `[LONG, DOUBLE]`.
+operands at full precision, an instant inside a stored microsecond. A quoted number or
+boolean on a number or boolean field is a refused operand (typed values). UUID spellings
+(upper case, braces, `urn:uuid:`) under `[UUID]`.
+Dates in entity data, stored and as operands, for each of the six types: two spellings of
+one value (`Z` and `+00:00`, `+01:00` an hour later, a one-digit hour, `,` for `.`, a
+fraction of 1 to 9 digits and trailing zeros), years 0000 and 9999, dates before 1970,
+29 February in a leap and a common year, an invalid day, hour 24, offset `+24:00`, a
+string of one type on a field of another, a date-shaped string on `[STRING]` and on
+`[LOCAL_DATE, STRING]`, a number and a boolean at a date path; offset minute 60
+(`+00:60`, `+24:60`), `-00:00`, `+0100`, lower-case `t` and `z`, minute or second 60; a
+fraction of 10 or more digits; instants whose UTC year leaves 0000–9999
+(`0000-01-01T00:00:00+01:00`, `9999-12-31T23:59:59-05:00`); `1900-02-29` and `2000-02-29`;
+a zoned date-time without seconds (`…T10:00Z`); `"10:00"` beside `"10:00:00"`. Numbers for
+the sort: `1e400`, `-1e400`, `1e-400` beside ordinary values and an absent field;
+`2^1024 − 2^970` and the value just below it, `2^-1075` and the value just above it,
+`1e-320`; `1.00000000000000011102230246251565404236316680908203124` beside `…126`;
+`167296.634425856245799`; `0.<100000 zeros>25e100001`; `-0`.
+Fields declared with each single type and with `[INTEGER, STRING]`, `[LONG, DOUBLE]`,
+`[LOCAL_DATE, STRING]` and `[LOCAL_DATE, ZONED_DATE_TIME]`.
 
 ### 8.2 Verification points (settled by the logic review, PG 18.7 / SQLite 3.54.1)
 
@@ -550,6 +841,8 @@ Fields declared with each single type and with `[INTEGER, STRING]` and `[LONG, D
 | V13 string index use | true with `COLLATE "C"`; STARTS_WITH via `^@` | EXPLAIN, 50k rows |
 | V14 numeric index use | true for ranges and ORDER BY; stored-column placement required | EXPLAIN |
 | V15 SQLite `json_extract` index use | true; not through `CAST` | EXPLAIN QUERY PLAN |
+| V16 date key index (PostgreSQL) | builds and re-indexes with mixed kinds stored; serves a range; serves an ascending sort, and a descending one from a `DESC NULLS LAST` index (Incremental Sort) | PG 18.7, 20,003 rows |
+| V17 `cyoda_date_order` indexable | false: `CREATE INDEX` fails once a number is stored (maintenance search path) | PG 18.7 |
 
 The review ran on Alpine PostgreSQL (musl), where the default collation also sorts bytewise;
 it says nothing about glibc or ICU defaults, which is why every string comparison carries
@@ -560,17 +853,15 @@ it says nothing about glibc or ICU defaults, which is why every string compariso
 - **Family OR is exact**, given exact sub-conditions: the kernel matches iff a sub-condition
   of the stored value's own family matches, and absent/null never matches a binary op; the
   SQL ORs the same sub-conditions behind gates that fail on NULL.
-- **Claims are a superset of EQUALS matches** (§6.3), and a stale key read cannot narrow
-  (§6.2).
+- **Claims are a superset of EQUALS matches** (§6.3).
 - **The fast path is safe**: only an exact plan takes it; any SUPERSET or residual leaf
   installs the full filter as the residual, as `planQuery` does today
   (`postgres/query_planner.go:154`). `NOT` is never pushed (`dissect`), so no SUPERSET leaf
   is ever inverted into a subset.
 - **Aggregate values**: a conditioned grouped aggregate with an exact plan runs in the native
   `GROUP BY`, so native and Go tally must agree. The tally is the definition: a bucket key is
-  the JSON text of a scalar (`true`, the number as stored, a string's content) and null for
-  anything else, so `5` and `"5"` share a bucket; only JSON numbers within float64 are
-  aggregated. Both SQL backends render exactly that. Sums and averages may differ in the last
+  the value's typed key (typed values §5.1), so `5` and `"5"` are two buckets and `5` and
+  `5.0` one; only JSON numbers within float64 are aggregated. Both SQL backends render exactly that. Sums and averages may differ in the last
   digit; the parity tolerance covers it.
 - **Not verified**: whether schema collapse (e.g. `[LONG, DOUBLE]` to DOUBLE) can leave a
   stored value its declared type does not admit. Admission is rendered regardless, so the
@@ -664,13 +955,22 @@ the same harness:
 - `search_customer_order_by_amount` with and without the documented operator indexes;
 - `iterate_priority_gte_4` and a conditioned grouped aggregate, residual vs exact;
 - every scan statement of the #489 table, for the §7.2 choice;
+- a date range on a data field and a date sort, both directions, with and without the
+  documented date-key index, against today's residual path; the per-row cost of
+  `cyoda_date_key` on a scan without an index (PL/pgSQL), which decides whether the
+  function is rewritten in a cheaper form before release;
 - SQLite: the §5.3 option against the REAL-domain superset;
 - write statements, to confirm no change.
 
 ## 10. Errors and coverage
 
-No new error codes, no API shape change, no status change. Behaviour changes are bug fixes
-(§1.2: rows previously lost are returned) and performance. The codes these paths raise
+No new error codes and no API shape change. Behaviour changes are bug fixes (§1 item 2: rows
+previously lost are returned; §1 item 6: two spellings of one date on a unique key are now a
+duplicate, 409 `UNIQUE_VIOLATION`), one new refusal (D12: a write that would add a date or
+time type to a unique-key field, 422 `INVALID_UNIQUE_KEY_DEFINITION`, the code the non-scalar
+guard answers; on processor output the processor-output rejection), a schema refusal decided
+on a fresh read (a stale node no longer refuses what the fresh schema accepts; a failed read
+answers as any model read), and performance. The codes these paths raise
 (`INVALID_CONDITION`, `INVALID_FIELD_PATH`, `CONDITION_TYPE_MISMATCH`, `SEARCH_RESULT_LIMIT`,
 `GROUP_CARDINALITY_EXCEEDED`) keep their conditions; §4.3 keeps operands beyond `numeric` from
 becoming a 500.
@@ -685,32 +985,66 @@ becoming a 500.
 | BETWEEN with bound `0e2000000000`; `> -5e-16384` keeps `0` | ✓ | ✓ | ✓ | ✓ | — |
 | `creationDate < "2024-01-01"` | ✓ | ✓ | ✓ | ✓ | — |
 | SQLite `ENDS_WITH ""` | ✓ | ✓ | — | ✓ | — |
-| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` | ✓ | ✓ | ✓ | ✓ | — |
+| quoted number: `EQUALS "42"`, `"42.0"`, `GREATER_THAN "42"` (now a 400 refusal before any planner runs) | ✓ | — | ✓ | ✓ | — |
 | UUID spellings under `[UUID]` (API cannot reach it) | ✓ | ✓ | — | — | — |
 | exact plan: no re-check, LIMIT probe, bounded-or-fail unchanged | ✓ | ✓ | ✓ | ✓ | — |
 | conditioned grouped aggregate runs native GROUP BY, same buckets | ✓ | ✓ | ✓ | ✓ | — |
 | polymorphic `[INTEGER, STRING]` EQUALS | ✓ | ✓ | — | ✓ (exists) | — |
 | unique-key lookup §6.5 | ✓ | ✓ | ✓ | ✓ | — |
-| operator index used per §7.1 | — | plan test | — | — | — |
+| date condition on a data field pushed, same rows as the kernel (§5.7) | ✓ | ✓ | ✓ | ✓ | — |
+| date sort, both directions, same order as today (§5.7) | ✓ | ✓ | — | ✓ (exists) | — |
+| unique key: two spellings of one instant refused, 409 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| unique key: date type added to a key field refused, 422 | ✓ | — | ✓ | ✓ | ✓ |
+| unique key: same refusal reached through processor output (the client sees the processor-output rejection, `workflow/processor_output.go:68-76`) | ✓ | — | ✓ | — | — |
+| unique key: collection create/update, per-item 409 and 422 | ✓ | — | ✓ | — | — |
+| unique key: stale cached schema accepts what the fresh schema accepts (fresh re-read) | ✓ (`ValidateOrExtend` with a stale descriptor) | — | — | — | — |
+| unique key: import into an unlocked keyed model updates the record | ✓ | — | ✓ | — | — |
+| numeric sort matches the kernel: beyond and below float64, the thresholds, 20+-digit and long literals, inside a transaction on SQLite (§1 item 7) | ✓ | ✓ | ✓ | ✓ | — |
+| fresh read fails: storage unavailable 503, model deleted 404, client timeout 408 | ✓ | — | — | — | — |
+| numeric sort: a non-number value after the numbers by its text (stale-schema case) | ✓ (kernel) | ✓ | — | — | — |
+| any schema refusal of a write is decided on a fresh read (change level, PATCH strict) | ✓ | — | — | — | — |
+| claim tokens pinned (§7.5) | ✓ (SPI golden) | — | — | — | — |
+| operator index used per §7.1, both sort directions | — | plan test | — | — | — |
+| documented indexes survive REINDEX and ANALYZE (§7.4) | — | maintenance test | — | — | — |
+| date-key index used on SQLite, and a file with one written through the plugin | — | plan test | — | — | — |
+| indexable functions' output pinned (§7.5) | — | golden test | — | — | — |
 
 gRPC: search and grouped stats reach the same `SearchService` and store calls as HTTP; no
-envelope or error class changes, so no new gRPC test (waiver).
+envelope or error class changes, so no new gRPC search test (waiver). An entity write over
+gRPC reaches the same unique-key check and schema guard as HTTP; one gRPC test per new
+trigger asserts the envelope (`Success` false, `Error.Code` `UNIQUE_VIOLATION` and
+`INVALID_UNIQUE_KEY_DEFINITION`).
 
 ## 11. Documentation and follow-ups
 
-- `cyoda help crud`: index guidance per §7.1 and §7.3; `cyoda help search`: results are
+- `cyoda help crud`: index guidance per §7.1 and §7.3, with the date-key expression per
+  date or time type and the `DESC NULLS LAST` form for descending sorts; on SQLite, that a
+  table with a date-key index can be written only through cyoda-go; `cyoda help search`: results are
   identical on every backend (instead of "the kernel is authoritative for every match
   decision"); `cyoda help models`: an EQUALS search covering a whole unique key is served by
   the key.
-- `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations) states clearly,
-  for operators: stop all writes to a model before unlocking it or changing its unique keys;
-  the system does not protect against doing this while a transaction is saving entities of
-  the model; and what follows if it happens (D8): a duplicate key value can be accepted, and
-  a search by the key can miss the entity, until that entity is next saved.
+- `cyoda help models` (unique keys): a key compares values as a condition does — a number
+  by value, a date or time by value within its type, text by bytes; a key field's date and
+  time types are fixed when the key is defined, and a write that would add one is refused
+  (422) — the remedy being that a model holding data cannot gain the type (unlocking needs an
+  empty model), and that such a value is accepted as text once the field declares STRING.
+  Correct any sentence that says or implies keys compare text.
+- `cyoda help crud` and `cyoda help search` (sort): numbers beyond float64 sort as ±Inf and
+  below it as 0 on every backend, if the help states the numeric order at all.
+- `docs/cloud-parity/unique-key-value-equality.md` (Gate 7): key values compare as conditions
+  do, and the D12 refusal; a Cloud ticket ([CaaS]) to match.
+- `cyoda help models` (LIFECYCLE, and the unlock and unique-keys operations): unlocking a
+  model and changing its unique keys are done only on an idle system, and operators ensure
+  it (D8).
 - `docs/cloud-parity/operator-semantics.md` §7: numeric leaves are no longer described as
   superset-by-design on PostgreSQL.
 - SPI comments and contract (§4.5).
-- Cassandra issue: unique-key lookup; adopt `spi.Prepare` and the new conformance cases;
+- Cassandra issue: persist the key's recorded date and time types with the key; the claim
+  tokens change for dates (`ComputeClaims`); Cassandra releases claims by recomputing them
+  from the old document (`internal/store/unique_claims.go`, `computeClaimSets`), so a token
+  change leaves old claims unreleased unless they are migrated (no Cassandra users today,
+  so no migration now); the kernel's numeric-sort change for non-numbers;
+  unique-key lookup; adopt `spi.Prepare` and the new conformance cases;
   two unverified observations — its scan limit `CYODA_CASSANDRA_SEARCH_SCAN_LIMIT`
   contradicts `cyoda help search`, and a point-in-time full scan may drop entities deleted
   after the instant (`search_adapters.go:356-358`).
@@ -718,7 +1052,9 @@ envelope or error class changes, so no new gRPC test (waiver).
 
 ## 12. Left to the builder
 
-SQL helper names; admission as one function per type or one with
-a type argument; the §7.2 placement and the §5.3 option, by measurement; the split into PRs
+SQL helper names and the name of the key's recorded-types field; admission as one function
+per type or one with a type argument; the §7.2 placement, the §5.3 option and the form of
+`cyoda_date_key` on PostgreSQL, by measurement; the numeric sort key's SQL form, provided it
+is total, IMMUTABLE and calls only `pg_catalog`; the proof that decides §5.7's class; the split into PRs
 (the harness rebase is independent and goes first; the bug fixes of §1 item 2 and their tests
 come before the exact plans, the key lookup and the index work that build on them).

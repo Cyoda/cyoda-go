@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -103,5 +104,29 @@ func TestModelStore_SQLite_UniqueKeysLockPreservation(t *testing.T) {
 	// Confirm it's actually locked.
 	if got.State != spi.ModelLocked {
 		t.Errorf("expected LOCKED state, got %v", got.State)
+	}
+}
+
+// TestModelStore_UniqueKeyRecordRoundTrip verifies that a key's date-type
+// record survives a Save/Get cycle as it was saved: an empty set, a set with a
+// type, and no record at all stay three different things.
+func TestModelStore_UniqueKeyRecordRoundTrip(t *testing.T) {
+	store, ctx := setupModelStore(t)
+
+	desc := makeModelDesc("Widget", "1")
+	desc.UniqueKeys = []spi.UniqueKey{
+		{ID: "empty", Fields: []string{"$.a"}, DateTypes: []spi.DateTypeSet{{}}},
+		{ID: "date", Fields: []string{"$.d"}, DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.LocalDate)}},
+		{ID: "absent", Fields: []string{"$.x"}},
+	}
+	if err := store.Save(ctx, desc); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := store.Get(ctx, desc.Ref)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !reflect.DeepEqual(got.UniqueKeys, desc.UniqueKeys) {
+		t.Fatalf("UniqueKeys after Save/Get = %#v; want %#v", got.UniqueKeys, desc.UniqueKeys)
 	}
 }

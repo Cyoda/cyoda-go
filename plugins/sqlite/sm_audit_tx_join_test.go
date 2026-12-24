@@ -305,7 +305,7 @@ func TestAudit_AUniqueViolationAbortDropsStagedEvents(t *testing.T) {
 	ctx := tenantCtx(taskTenantA)
 	as := auditStore(t, fx, ctx)
 	spitest.EnsureLockedModel(t, fx.f, ctx, spi.ModelRef{EntityName: "AuditUVModel", ModelVersion: "1"},
-		spi.UniqueKey{ID: "audit-uv-key", Fields: []string{"$.v"}})
+		spi.UniqueKey{ID: "audit-uv-key", Fields: []string{"$.v"}, DateTypes: []spi.DateTypeSet{{}}})
 
 	aID, aCtx := fx.begin(t, taskTenantA)
 	esA, err := fx.f.EntityStore(aCtx)

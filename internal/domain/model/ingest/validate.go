@@ -17,18 +17,21 @@ import (
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go/internal/cluster/modelcache"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
 // ErrInternalSchema tags schema-processing errors inside ValidateOrExtend
 // that represent internal failures (codec decode/encode, Diff computation,
-// plugin-layer ExtendSchema write) rather than client-contract violations.
-// The handler classifier uses errors.Is to route these to 5xx with a
-// logged ticket. Using a sentinel rather than string-matching the wrap
-// messages makes classification robust to future wording changes — the
-// prior string-match classifier would have silently shifted a renamed
-// "failed to extend schema" to 4xx.
+// plugin-layer ExtendSchema write, a failed fresh read of the model) rather
+// than client-contract violations. The handler classifier uses errors.Is to
+// route these to 5xx with a logged ticket; a failed fresh read carries its own
+// *common.AppError class beside it (404, 503 or 500), which a classifier that
+// passes an AppError through answers. Using a sentinel rather than
+// string-matching the wrap messages makes classification robust to future
+// wording changes — the prior string-match classifier would have silently
+// shifted a renamed "failed to extend schema" to 4xx.
 var ErrInternalSchema = errors.New("internal schema processing failure")
 
 // IncompatibleTypeError is the typed validation failure surfaced when at
@@ -75,9 +78,17 @@ func RequireObjectRoot(parsedData any) error {
 }
 
 // ValidateOrExtend validates parsedData against the model and, when the model's
-// change level permits, extends its schema. It returns desc itself when the
-// write needs no extension, and a copy whose Schema is the extended schema
-// after a successful extension.
+// change level permits, extends its schema. It returns the descriptor the
+// write was decided on when the write needs no extension, and a copy of it
+// whose Schema is the extended schema after a successful extension.
+//
+// desc may come from this node's cache, which can be older than the stored
+// model (another node extended it). So a refusal that depends on the schema is
+// decided again on one fresh read of the model, and only a refusal on the
+// fresh schema stands; when the read is taken, the descriptor returned is the
+// fresh one, so a caller checking several writes does not repeat the stale
+// check. A refusal that does not depend on the schema (a root that is no
+// object, a field name the path grammar cannot address) reads nothing.
 func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.ModelDescriptor, parsedData any) (*spi.ModelDescriptor, error) {
 	// Without this, a null root at TYPE made the model's root nullable and
 	// stored an entity with no data, and any root at STRUCTURAL replaced the
@@ -85,18 +96,43 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 	if err := RequireObjectRoot(parsedData); err != nil {
 		return nil, err
 	}
+	out, refused, err := validateOrExtend(ctx, modelStore, desc, parsedData)
+	if !refused {
+		return out, err
+	}
+	fresh, rErr := readFresh(ctx, modelStore, desc.Ref)
+	if rErr != nil {
+		return nil, rErr
+	}
+	out, _, err = validateOrExtend(ctx, modelStore, fresh, parsedData)
+	return out, err
+}
 
+// readFresh reads the model from storage, past this node's cache. A failed
+// read is classified as any failed model read is (common.ModelReadError), and
+// carries ErrInternalSchema, so processor output keeps that class too.
+func readFresh(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef) (*spi.ModelDescriptor, error) {
+	fresh, err := modelcache.GetFresh(ctx, modelStore, ref)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInternalSchema, common.ModelReadError(ref, err))
+	}
+	return fresh, nil
+}
+
+// validateOrExtend is one attempt of ValidateOrExtend on desc. refused reports
+// that err is a refusal that depends on the schema.
+func validateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.ModelDescriptor, parsedData any) (out *spi.ModelDescriptor, refused bool, err error) {
 	modelNode, err := schema.Unmarshal(desc.Schema)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to unmarshal model schema: %w", ErrInternalSchema, err)
+		return nil, false, fmt.Errorf("%w: failed to unmarshal model schema: %w", ErrInternalSchema, err)
 	}
 
 	if desc.ChangeLevel == "" {
 		errs := schema.Validate(modelNode, parsedData)
 		if len(errs) > 0 {
-			return nil, enrichWithModelRef(ValidationErrorsToError(errs), desc.Ref)
+			return nil, true, enrichWithModelRef(ValidationErrorsToError(errs), desc.Ref)
 		}
-		return desc, nil
+		return desc, false, nil
 	}
 
 	extended, err := schema.Extend(modelNode, parsedData, desc.ChangeLevel)
@@ -106,13 +142,13 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 			// client contract violation with a concrete remedy — rename the
 			// key — so it gets the same 400 VALIDATION_FAILED the explicit
 			// model import answers.
-			return nil, common.Operational(http.StatusBadRequest, common.ErrCodeValidationFailed, err.Error())
+			return nil, false, common.Operational(http.StatusBadRequest, common.ErrCodeValidationFailed, err.Error())
 		}
 		var levelErr *schema.ChangeLevelError
 		if errors.As(err, &levelErr) {
 			// Only a genuine changeLevelError refusal wears this label — its
 			// remedy (raise the configured changeLevel) is specific to it.
-			return nil, fmt.Errorf("change level violation: %w", err)
+			return nil, true, fmt.Errorf("change level violation: %w", err)
 		}
 		var unsupportedErr *schema.UnsupportedValueError
 		if errors.As(err, &unsupportedErr) {
@@ -126,32 +162,37 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 			// strictjson.PreserveNumbers), so this is unreachable today; marking it
 			// here is what keeps it unreachable in the response too, should
 			// that ever change (security review L1).
-			return nil, fmt.Errorf("%w: schema admission failed: %w", ErrInternalSchema, err)
+			return nil, false, fmt.Errorf("%w: schema admission failed: %w", ErrInternalSchema, err)
 		}
 		// Anything else (validation depth exceeded, an internal admit
 		// error) is a different failure with a different remedy; wrapping
 		// it as a "change level violation" would be dishonest about what
 		// went wrong (final review M4).
-		return nil, fmt.Errorf("schema admission failed: %w", err)
+		return nil, false, fmt.Errorf("schema admission failed: %w", err)
 	}
 
-	// Guard: if any unique key field would become non-scalar in the extended
-	// schema, reject the write now. A write may add a kind to a path — a
-	// unique-key leaf gaining an object or array branch — and the unique keys
-	// were valid when declared, so the extension must not silently invalidate
-	// them. The entity service's write doors refuse a non-scalar value at a
-	// keyed field before they get here; data a workflow processor returns is
-	// not key-checked before its extension, so for it this guard is what keeps
-	// a keyed field scalar. The answer is a 422 naming the key, not a write
-	// that leaves the model unable to enforce it.
+	// Guards: the unique keys were valid when declared, so the extension must
+	// not silently invalidate them. A write may add a kind to a path — a
+	// unique-key leaf gaining an object or array branch — or a date or time
+	// type to a key field, which would change how the key compares the
+	// field's strings (CheckKeyDateTypes). The entity service's write doors
+	// refuse a non-scalar value at a keyed field before they get here; data a
+	// workflow processor returns is not key-checked before its extension, so
+	// for it these guards are what keep a keyed field scalar. The answer is a
+	// 422 naming the key, not a write that leaves the model unable to enforce
+	// it.
 	if len(desc.UniqueKeys) > 0 {
-		if vErr := schema.ValidateUniqueKeys(extended, desc.UniqueKeys); vErr != nil {
-			var de *schema.UniqueKeyDefError
-			if errors.As(vErr, &de) {
-				return nil, common.Operational(http.StatusUnprocessableEntity, common.ErrCodeInvalidUniqueKeyDefinition,
-					"schema change would invalidate a composite unique key: "+de.Reason)
+		for _, check := range []func(*schema.ModelNode, []spi.UniqueKey) error{
+			schema.ValidateUniqueKeys, schema.CheckKeyDateTypes,
+		} {
+			if vErr := check(extended, desc.UniqueKeys); vErr != nil {
+				var de *schema.UniqueKeyDefError
+				if errors.As(vErr, &de) {
+					return nil, true, common.Operational(http.StatusUnprocessableEntity, common.ErrCodeInvalidUniqueKeyDefinition,
+						"schema change would invalidate unique key: "+de.Reason)
+				}
+				return nil, false, fmt.Errorf("%w: re-validate unique keys: %w", ErrInternalSchema, vErr)
 			}
-			return nil, fmt.Errorf("%w: re-validate unique keys: %w", ErrInternalSchema, vErr)
 		}
 	}
 
@@ -160,10 +201,10 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 	// every entity write.
 	delta, err := schema.Diff(modelNode, extended)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to compute schema delta: %w", ErrInternalSchema, err)
+		return nil, false, fmt.Errorf("%w: failed to compute schema delta: %w", ErrInternalSchema, err)
 	}
 	if delta == nil {
-		return desc, nil
+		return desc, false, nil
 	}
 	// The caller's next read of this model's schema in the same request must
 	// see the extension, so a copy carrying the extended schema is handed
@@ -172,33 +213,49 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 	// answer an error for a write whose extension is already in the model.
 	extendedRaw, err := schema.Marshal(extended)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to marshal extended schema: %w", ErrInternalSchema, err)
+		return nil, false, fmt.Errorf("%w: failed to marshal extended schema: %w", ErrInternalSchema, err)
 	}
 	// The extension commits on its own, never in the entity transaction on
 	// ctx: once ExtendSchema returns nil it is in the model, whatever then
 	// happens to this write.
 	if err := modelStore.ExtendSchema(ctx, desc.Ref, delta); err != nil {
-		return nil, fmt.Errorf("%w: failed to extend schema: %w", ErrInternalSchema, err)
+		return nil, false, fmt.Errorf("%w: failed to extend schema: %w", ErrInternalSchema, err)
 	}
-	out := *desc
-	out.Schema = extendedRaw
-	return &out, nil
+	extendedDesc := *desc
+	extendedDesc.Schema = extendedRaw
+	return &extendedDesc, false, nil
 }
 
 // ValidateStrict validates parsedData against the model schema WITHOUT
 // extending it. PATCH uses this: a sparse delta must never widen the tenant's
 // model (a stray/typo'd key is rejected, not absorbed). Mirrors the
-// ChangeLevel=="" branch of ValidateOrExtend.
-func ValidateStrict(desc *spi.ModelDescriptor, parsedData any) error {
+// ChangeLevel=="" branch of ValidateOrExtend, and like it decides a refusal
+// again on one fresh read of the model.
+func ValidateStrict(ctx context.Context, modelStore spi.ModelStore, desc *spi.ModelDescriptor, parsedData any) error {
+	refused, err := validateStrict(desc, parsedData)
+	if !refused {
+		return err
+	}
+	fresh, rErr := readFresh(ctx, modelStore, desc.Ref)
+	if rErr != nil {
+		return rErr
+	}
+	_, err = validateStrict(fresh, parsedData)
+	return err
+}
+
+// validateStrict is one attempt of ValidateStrict on desc. refused reports
+// that err is a refusal that depends on the schema.
+func validateStrict(desc *spi.ModelDescriptor, parsedData any) (refused bool, err error) {
 	modelNode, err := schema.Unmarshal(desc.Schema)
 	if err != nil {
-		return fmt.Errorf("%w: failed to unmarshal model schema: %w", ErrInternalSchema, err)
+		return false, fmt.Errorf("%w: failed to unmarshal model schema: %w", ErrInternalSchema, err)
 	}
 	errs := schema.Validate(modelNode, parsedData)
 	if len(errs) > 0 {
-		return enrichWithModelRef(ValidationErrorsToError(errs), desc.Ref)
+		return true, enrichWithModelRef(ValidationErrorsToError(errs), desc.Ref)
 	}
-	return nil
+	return false, nil
 }
 
 // maxRenderedValidationErrors bounds how many ValidationError entries

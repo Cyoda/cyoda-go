@@ -50,8 +50,10 @@ var _ spi.EntityStore = (*entityStore)(nil)
 // No buffer overlay, no spi.MergeBounded, and no tx.OpMu are involved (postgres
 // never populates Buffer/Deletes/DeleteAttribution or any other
 // TransactionState bookkeeping field; Get/GetPage don't take tx.OpMu either).
-// The one tx-specific behaviour Search adds over the committed pushdown
-// is read-set recording — see the TrackingRead block at the end of the function.
+// Search adds two tx-specific behaviours over the committed pushdown: a key
+// lookup also selects the entities the transaction wrote, whose claims it has
+// not committed (keyLookupSQL), and read-set recording — see the TrackingRead
+// block at the end of the function.
 func (s *entityStore) Search(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	if opts.Limit <= 0 {
 		return nil, fmt.Errorf("search: limit must be >= 1, got %d", opts.Limit)
@@ -198,7 +200,8 @@ func (s *entityStore) classifyScanError(err error) error {
 }
 
 // runSearch runs the committed pushdown through q: plan the filter, push the
-// pushable portion to SQL, and — when there is no residual — push the
+// pushable portion to SQL, find the rows through a unique key's claims when the
+// filter covers one (searchPlan), and — when there is no residual — push the
 // limit+1 probe described on Search above. When there is a residual, rows
 // are streamed and post-filtered in Go with no paging: Search raises the
 // moment the running count exceeds the bound. With the context-resolving
@@ -209,36 +212,23 @@ func (s *entityStore) classifyScanError(err error) error {
 // runSearch is ever reached, so the LIMIT pushdown and the overflow checks
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	// Zero-value Filter means "match all".
-	plan, err := planFor(filter)
+	written := func() ([]string, bool) { return s.ownWrites(ctx) }
+	baseQuery, baseArgs, residual, err := s.searchQuery(filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
-	}
-
-	baseQuery, baseArgs, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
-	if err != nil {
-		return nil, fmt.Errorf("Search: %w", err)
-	}
-
-	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
-	// the proof that the matched set does not fit, which bounded-or-fail must
-	// report instead of truncating to limit.
-	if plan.residual == nil {
-		baseQuery += fmt.Sprintf(" LIMIT $%d", len(baseArgs)+1)
-		baseArgs = append(baseArgs, opts.Limit+1)
 	}
 
 	rows, err := q.Query(ctx, baseQuery, baseArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("search query: %w", err)
 	}
-	it := &postgresIter{ctx: ctx, rows: rows, residual: plan.residual}
+	it := &postgresIter{ctx: ctx, rows: rows, residual: residual}
 	defer it.Close()
 
 	var results []*spi.Entity
 
 	// No residual: SQL already applied the limit+1 probe; collect everything.
-	if plan.residual == nil {
+	if residual == nil {
 		for it.Next() {
 			results = append(results, it.Entity())
 		}
@@ -263,6 +253,28 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 		return nil, err
 	}
 	return results, nil
+}
+
+// searchQuery is the statement runSearch runs and the filter its rows are
+// matched against again in Go, nil when the statement decides the filter on
+// its own. written is what searchPlan takes. With no residual the statement
+// asks for limit+1 rows: the extra row is the proof that the matched set does
+// not fit, which bounded-or-fail must report instead of truncating to limit.
+func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
+	// Zero-value Filter means "match all".
+	plan, err := s.searchPlan(filter, opts, written)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if plan.residual == nil {
+		query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
+		args = append(args, opts.Limit+1)
+	}
+	return query, args, plan.residual, nil
 }
 
 // orderByClause builds the SQL ORDER BY from order. Shared by Search

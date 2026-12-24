@@ -134,6 +134,9 @@ func TestClassifyWorkflowError_UniqueViolation409(t *testing.T) {
 	if strings.Contains(appErr.Message, innerText) {
 		t.Errorf("unique violation: Message leaks raw error text: %q", appErr.Message)
 	}
+	if want := "UNIQUE_VIOLATION: a unique key constraint was violated"; appErr.Message != want {
+		t.Errorf("unique violation: Message = %q, want %q", appErr.Message, want)
+	}
 }
 
 // TestClassifyWorkflowError_PartialUniqueKey422 verifies that a workflow error
