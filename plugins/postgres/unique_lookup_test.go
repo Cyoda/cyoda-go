@@ -168,38 +168,39 @@ func TestKeyLookup_SameRowsAsScan(t *testing.T) {
 		order  []spi.OrderSpec
 		want   []string
 		err    error
+		lookup bool // the search reads the key's claims
 	}{
-		{name: "Holder", key: oneKey("code"),
+		{name: "Holder", lookup: true, key: oneKey("code"),
 			steps:  []keyStep{{"a", `{"code":"A"}`}, {"b", `{"code":"B"}`}},
 			filter: keyEq("code", "A", spi.String), want: []string{"a"}},
-		{name: "HolderDeleted", key: oneKey("code"),
+		{name: "HolderDeleted", lookup: true, key: oneKey("code"),
 			steps:  []keyStep{{"a", `{"code":"A"}`}, {"b", `{"code":"B"}`}, {"a", ""}},
 			filter: keyEq("code", "A", spi.String)},
-		{name: "ValueMoved", key: oneKey("code"),
+		{name: "ValueMoved", lookup: true, key: oneKey("code"),
 			steps:  []keyStep{{"a", `{"code":"A"}`}, {"b", `{"code":"B"}`}, {"a", `{"code":"C"}`}, {"b", `{"code":"A"}`}},
 			filter: keyEq("code", "A", spi.String), want: []string{"b"}},
-		{name: "NumberSpelling", key: oneKey("n"),
+		{name: "NumberSpelling", lookup: true, key: oneKey("n"),
 			steps:  []keyStep{{"a", `{"n":42}`}, {"b", `{"n":43}`}},
 			filter: keyEq("n", json.Number("4.2e1"), spi.Integer), want: []string{"a"}},
-		{name: "NumberNotText", key: oneKey("v"),
+		{name: "NumberNotText", lookup: true, key: oneKey("v"),
 			steps:  []keyStep{{"a", `{"v":42}`}, {"b", `{"v":"42"}`}},
 			filter: keyEq("v", json.Number("42"), spi.Integer, spi.String), want: []string{"a"}},
-		{name: "TextNotNumber", key: oneKey("v"),
+		{name: "TextNotNumber", lookup: true, key: oneKey("v"),
 			steps:  []keyStep{{"a", `{"v":42}`}, {"b", `{"v":"42"}`}},
 			filter: keyEq("v", "42", spi.Integer, spi.String), want: []string{"b"}},
-		{name: "ZonedSpelling", key: oneKey("d", spi.ZonedDateTime),
+		{name: "ZonedSpelling", lookup: true, key: oneKey("d", spi.ZonedDateTime),
 			steps:  []keyStep{{"a", `{"d":"2024-01-01T00:00:00Z"}`}, {"b", `{"d":"2024-01-02T00:00:00Z"}`}},
 			filter: keyEq("d", "2024-01-01T01:00:00+01:00", spi.ZonedDateTime), want: []string{"a"}},
-		{name: "LocalTimeSpelling", key: oneKey("d", spi.LocalTime),
+		{name: "LocalTimeSpelling", lookup: true, key: oneKey("d", spi.LocalTime),
 			steps:  []keyStep{{"a", `{"d":"10:00"}`}, {"b", `{"d":"11:00"}`}},
 			filter: keyEq("d", "10:00:00", spi.LocalTime), want: []string{"a"}},
-		{name: "DateAsDate", key: oneKey("d", spi.LocalDate),
+		{name: "DateAsDate", lookup: true, key: oneKey("d", spi.LocalDate),
 			steps:  []keyStep{{"a", `{"d":"2024-06-01"}`}, {"b", `{"d":"hello"}`}},
 			filter: keyEq("d", "2024-06-01", spi.LocalDate, spi.String), want: []string{"a"}},
-		{name: "TextAsText", key: oneKey("d", spi.LocalDate),
+		{name: "TextAsText", lookup: true, key: oneKey("d", spi.LocalDate),
 			steps:  []keyStep{{"a", `{"d":"2024-06-01"}`}, {"b", `{"d":"hello"}`}},
 			filter: keyEq("d", "hello", spi.LocalDate, spi.String), want: []string{"b"}},
-		{name: "WideExponent", key: oneKey("n"),
+		{name: "WideExponent", lookup: true, key: oneKey("n"),
 			steps:  []keyStep{{"a", `{"n":10e6144}`}, {"b", `{"n":1e6144}`}},
 			filter: keyEq("n", json.Number("1e6145"), spi.UnboundInteger), want: []string{"a"}},
 		{name: "SixtyFiveDigits", key: oneKey("n"),
@@ -211,7 +212,7 @@ func TestKeyLookup_SameRowsAsScan(t *testing.T) {
 		{name: "NulOperand", key: oneKey("code"),
 			steps:  []keyStep{{"a", `{"code":"ab"}`}},
 			filter: keyEq("code", "a\x00b", spi.String)},
-		{name: "CompositeCovered", key: composite,
+		{name: "CompositeCovered", lookup: true, key: composite,
 			steps: []keyStep{{"a", `{"a":"1","b":"x"}`}, {"b", `{"a":"1","b":"y"}`}, {"c", `{"a":"2","b":"x"}`}},
 			filter: spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
 				keyEq("a", "1", spi.String), keyEq("b", "x", spi.String)}},
@@ -225,12 +226,12 @@ func TestKeyLookup_SameRowsAsScan(t *testing.T) {
 			steps:  []keyStep{{"a", `{"a":"1","b":"x"}`}, {"b", `{"a":"1","b":"y"}`}},
 			filter: spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{keyEq("a", "1", spi.String)}},
 			limit:  1, err: spi.ErrSearchResultLimitExceeded},
-		{name: "LimitWithOrder", key: oneKey("code"),
+		{name: "LimitWithOrder", lookup: true, key: oneKey("code"),
 			steps:  []keyStep{{"a", `{"code":"A","rank":2}`}, {"b", `{"code":"B","rank":1}`}},
 			filter: keyEq("code", "A", spi.String), limit: 1,
 			order: []spi.OrderSpec{{Path: "rank", Source: spi.SourceData, Kind: spi.OrderNumeric}},
 			want:  []string{"a"}},
-		{name: "KeyAndOtherLeaf", key: oneKey("code"),
+		{name: "KeyAndOtherLeaf", lookup: true, key: oneKey("code"),
 			steps: []keyStep{{"a", `{"code":"A","rank":2}`}, {"b", `{"code":"B","rank":2}`}},
 			filter: spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
 				keyEq("code", "A", spi.String), keyEq("rank", json.Number("3"), spi.Integer)}}},
@@ -275,6 +276,17 @@ func TestKeyLookup_SameRowsAsScan(t *testing.T) {
 			want := []string{}
 			for _, w := range c.want {
 				want = append(want, mref.EntityName+"-"+w)
+			}
+			// Whether the search with the keys reads the claims, so a case
+			// cannot pass because the lookup was never used.
+			keyed := opts
+			keyed.UniqueKeys = []spi.UniqueKey{c.key}
+			q, _, err := postgres.SearchQueryForTest(tenant, c.filter, keyed, nil)
+			if err != nil {
+				t.Fatalf("search query: %v", err)
+			}
+			if got := strings.Contains(q, "unique_claims"); got != c.lookup {
+				t.Errorf("the search reads the claims: %v, want %v", got, c.lookup)
 			}
 			scan := search(nil)
 			lookup := search([]spi.UniqueKey{c.key})

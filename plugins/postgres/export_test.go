@@ -425,6 +425,6 @@ var AdmissionSQLForTest = admissionSQL
 // transaction wrote, nil outside one.
 func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
 	s := &entityStore{tenantID: tenant}
-	q, args, _, err := s.searchQuery(filter, opts, written)
+	q, args, _, err := s.searchQuery(filter, opts, func() ([]string, bool) { return written, true })
 	return q, args, err
 }

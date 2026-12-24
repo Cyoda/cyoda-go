@@ -212,12 +212,7 @@ func (s *entityStore) classifyScanError(err error) error {
 // runSearch is ever reached, so the LIMIT pushdown and the overflow checks
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	// The claims cover a transaction's own writes only through their ids: a
-	// transaction whose writes are not known searches without them.
-	written, known := s.ownWrites(ctx)
-	if !known {
-		opts.UniqueKeys = nil
-	}
+	written := func() ([]string, bool) { return s.ownWrites(ctx) }
 	baseQuery, baseArgs, residual, err := s.searchQuery(filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
@@ -265,7 +260,7 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 // its own. written is what searchPlan takes. With no residual the statement
 // asks for limit+1 rows: the extra row is the proof that the matched set does
 // not fit, which bounded-or-fail must report instead of truncating to limit.
-func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, *spi.PreparedFilter, error) {
+func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
 	plan, err := s.searchPlan(filter, opts, written)
 	if err != nil {

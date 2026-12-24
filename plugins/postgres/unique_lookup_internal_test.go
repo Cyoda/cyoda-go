@@ -47,32 +47,50 @@ func TestKeyLookupSQL(t *testing.T) {
 	})
 
 	// The plan a search runs: the lookup is ANDed with the pushed filter at
-	// the current state, and absent at a point in time.
+	// the current state, and absent at a point in time, without keys, for a
+	// filter that covers no key, and inside a transaction whose writes are not
+	// known. The transaction's writes are read only when the lookup applies.
 	key := spi.UniqueKey{ID: "byCode", Fields: []string{"$.code"}, DateTypes: []spi.DateTypeSet{{}}}
 	filter := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "code", Value: "A", Declared: []spi.DataType{spi.String}}
+	other := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "name", Value: "A", Declared: []spi.DataType{spi.String}}
 	s := &entityStore{tenantID: "t1"}
 	opts := spi.SearchOptions{ModelName: "orders", ModelVersion: "3", UniqueKeys: []spi.UniqueKey{key}}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	pit := opts
+	pit.PointInTime = &at
+	noKeys := opts
+	noKeys.UniqueKeys = nil
 
-	t.Run("Current", func(t *testing.T) {
-		plan, err := s.searchPlan(filter, opts, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(plan.where, "unique_claims") {
-			t.Errorf("a current-state search covering a key does not read its claims: %s", plan.where)
-		}
-	})
-
-	t.Run("PointInTime", func(t *testing.T) {
-		at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-		pit := opts
-		pit.PointInTime = &at
-		plan, err := s.searchPlan(filter, pit, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(plan.where, "unique_claims") {
-			t.Errorf("a point-in-time search reads the claims: %s", plan.where)
-		}
-	})
+	for _, c := range []struct {
+		name   string
+		filter spi.Filter
+		opts   spi.SearchOptions
+		known  bool
+		lookup bool
+		reads  bool // the transaction's writes are read
+	}{
+		{name: "Current", filter: filter, opts: opts, known: true, lookup: true, reads: true},
+		{name: "PointInTime", filter: filter, opts: pit, known: true},
+		{name: "NoKeys", filter: filter, opts: noKeys, known: true},
+		{name: "NoKeyCovered", filter: other, opts: opts, known: true},
+		{name: "WritesUnknown", filter: filter, opts: opts, known: false, reads: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reads := 0
+			written := func() ([]string, bool) {
+				reads++
+				return []string{"e1"}, c.known
+			}
+			plan, err := s.searchPlan(c.filter, c.opts, written)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(plan.where, "unique_claims"); got != c.lookup {
+				t.Errorf("the plan reads the claims: %v, want %v: %s", got, c.lookup, plan.where)
+			}
+			if got := reads > 0; got != c.reads {
+				t.Errorf("the transaction's writes are read: %v, want %v", got, c.reads)
+			}
+		})
+	}
 }

@@ -14,8 +14,10 @@ import (
 // superset of the rows they match.
 //
 // A point-in-time search never uses the lookup: the claims hold the current
-// committed state. written is the ids the transaction wrote, nil outside one.
-func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, written []string) (sqlPlan, error) {
+// committed state. written gives the ids the transaction wrote, nil outside
+// one, and whether they are known; it is called only once the lookup applies,
+// and a search whose transaction's writes are not known does not use it.
+func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
 	plan, err := planFor(filter)
 	if err != nil || opts.PointInTime != nil {
 		return plan, err
@@ -24,10 +26,14 @@ func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, writ
 	if !ok {
 		return plan, nil
 	}
+	ids, known := written()
+	if !known {
+		return plan, nil
+	}
 	counter := len(plan.args)
 	b := &binder{counter: &counter}
 	ref := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
-	plan.and(keyLookupSQL(s.tenantID, ref, l, written, b), b.args)
+	plan.and(keyLookupSQL(s.tenantID, ref, l, ids, b), b.args)
 	return plan, nil
 }
 
