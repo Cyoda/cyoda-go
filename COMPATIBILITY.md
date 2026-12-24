@@ -76,12 +76,17 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261223163333-2a88f917eda7`**, a pseudo-version of `cyoda-go-spi`
-`main` for the `v0.10.0` milestone (it adds the pushdown split for storage
-plugins, typed values in search conditions, sorting and grouped statistics,
-and the async search runner for a store that runs its own jobs, with their
-conformance cases, all breaking; it contains the `v0.9.1` release; the SPI
-CHANGELOG lists each change and its migration).
+`v0.9.2-0.20261224011222-c925d82f6aba`**, a pseudo-version of the
+`cyoda-go-spi` feature branch `feat/typed-claims-key-lookup`
+(cyoda-go-spi#98) for the `v0.10.0` milestone, which moves to `cyoda-go-spi`
+`main` when that PR merges. On top of what `main` has (the pushdown split for
+storage plugins, typed values in search conditions, sorting and grouped
+statistics, and the async search runner for a store that runs its own jobs,
+with their conformance cases, all breaking; it contains the `v0.9.1`
+release), it adds the key's date-type record (`UniqueKey.DateTypes`), typed
+claim tokens for dates, `PlanKeyLookup` and `SearchOptions.UniqueKeys`, and
+the `UniqueSearch` and date-spelling conformance cases, all breaking; the SPI
+CHANGELOG lists each change and its migration.
 This module ships breaking changes without a major
 version: a breaking release is a minor, and its `### Breaking` changelog
 section says what broke (see [Independent version axes](#independent-version-axes)).
