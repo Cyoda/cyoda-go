@@ -3,6 +3,7 @@
 package perf
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -15,21 +16,9 @@ import (
 // $.ref is a STRING field, so its set is empty, not nil.
 func TestUniqueKeysRecordTheDeclaredDateTypes(t *testing.T) {
 	keys := uniqueKeys(modelSpec{Name: "order", Unique: true})
-	if len(keys) != 1 {
-		t.Fatalf("keys = %d, want 1", len(keys))
-	}
-	k := keys[0]
-	if len(k.DateTypes) != len(k.Fields) {
-		t.Fatalf("DateTypes holds %d sets for %d fields", len(k.DateTypes), len(k.Fields))
-	}
-	for i, f := range k.Fields {
-		want := spi.NewDateTypeSet(profileFields[f].Types...)
-		if k.DateTypes[i] == nil || !slices.Equal(k.DateTypes[i], want) {
-			t.Errorf("field %s: DateTypes %#v, want %#v", f, k.DateTypes[i], want)
-		}
-	}
-	if !slices.Equal(k.DateTypes[0], spi.DateTypeSet{}) {
-		t.Errorf("$.ref is a STRING field: want the empty set, got %#v", k.DateTypes[0])
+	want := []spi.UniqueKey{{ID: "ref", Fields: []string{"$.ref"}, DateTypes: []spi.DateTypeSet{{}}}}
+	if !reflect.DeepEqual(keys, want) {
+		t.Fatalf("keys = %#v, want %#v", keys, want)
 	}
 	if _, err := spi.ComputeClaims(keys, []byte(`{"ref":"ORD-1"}`)); err != nil {
 		t.Fatalf("ComputeClaims: %v", err)

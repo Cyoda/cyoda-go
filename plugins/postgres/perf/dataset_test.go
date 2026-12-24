@@ -77,7 +77,10 @@ func latestMigration() (uint, error) {
 const generatorRevision = "2"
 
 // claimSampleDoc is the fixed document whose claims, under the order model's
-// unique keys, stand for the claim format in the digest.
+// unique keys, stand for the claim format in the digest. It must give a value
+// to every field of every unique key the generator writes, in that field's
+// declared type, so that each token format the generator writes is covered;
+// add a field here when a key gains one or a field's type changes.
 const claimSampleDoc = `{"ref":"ORD-0000000001"}`
 
 // sampleClaims derives the claims spi.ComputeClaims gives claimSampleDoc under

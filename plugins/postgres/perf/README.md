@@ -61,10 +61,12 @@ Generation is the slow part, so keep a dataset you will measure again:
 name follows from scenario and tier) on later runs. A run that reuses a
 dataset leaves it in place; only `CYODA_PERF_ACTION=drop` removes it. A
 dataset records its parameters, the plugin migration it was migrated to and
-a SHA-256 of the generator (its SQL, a revision of its Go side and the claims the SPI derives for a sample document, so a change to the claim tokens refuses a dataset made before it). One made
-by another generator or with other parameters is refused, not overwritten,
-and so is one migrated past the plugin's latest migration. One at an older
-migration is brought up to date on reuse: the shape check runs first, in a
+a SHA-256 of the generator (its SQL, a revision of its Go side and the claims
+the SPI derives for a sample document, so a change to the claim tokens refuses
+a dataset made before it). One made by another generator or with other
+parameters is refused, not overwritten, and so is one migrated past the
+plugin's latest migration. One at an older migration is brought up to date on
+reuse: the shape check runs first, in a
 scratch database at the latest migration (a failure refuses the dataset,
 which is left as it was), then the plugin's migrations run on it, its
 migrated tables are checked for columns the bulk rows do not write, the
