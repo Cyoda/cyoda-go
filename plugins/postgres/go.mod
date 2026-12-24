@@ -3,7 +3,7 @@ module github.com/cyoda/cyoda-go/plugins/postgres
 go 1.27.5
 
 require (
-	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224015851-ca37d49ddf68
+	github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224022456-e66c58f8cf2d
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgerrcode v0.0.0-20250907135507-afb5586c32a6
