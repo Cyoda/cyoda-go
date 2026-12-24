@@ -269,7 +269,7 @@ func Internal(message string, err error) *AppError {
 	// would put the sentinel in the answer's unwrap chain, where a caller
 	// classifying an unwrapped conflict would read it again.
 	if err != nil && errors.Is(err, spi.ErrUniqueViolation) {
-		return withDetail(Operational(http.StatusConflict, ErrCodeUniqueViolation, "a composite unique key constraint was violated"), err)
+		return withDetail(Operational(http.StatusConflict, ErrCodeUniqueViolation, "a unique key constraint was violated"), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrPartialUniqueKey) {
 		return withDetail(Operational(http.StatusUnprocessableEntity, ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid"), err)

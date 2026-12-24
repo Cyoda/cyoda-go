@@ -239,6 +239,10 @@ func TestValidateOrExtend_FreshRead(t *testing.T) {
 			if c.wantInText != "" && !strings.Contains(err.Error(), c.wantInText) {
 				t.Errorf("error %q does not name %q", err, c.wantInText)
 			}
+			if prefix := "schema change would invalidate unique key: "; c.wantCode == common.ErrCodeInvalidUniqueKeyDefinition &&
+				!strings.Contains(err.Error(), prefix) {
+				t.Errorf("error %q does not say %q", err, prefix)
+			}
 			if got := errors.Is(err, ErrInternalSchema); got != c.wantInfra {
 				t.Errorf("errors.Is(err, ErrInternalSchema) = %v; want %v", got, c.wantInfra)
 			}

@@ -450,6 +450,9 @@ func TestInternal_UniqueViolation(t *testing.T) {
 	if e.Level != common.LevelOperational {
 		t.Fatalf("level = %v, want Operational", e.Level)
 	}
+	if want := "UNIQUE_VIOLATION: a unique key constraint was violated"; e.Message != want {
+		t.Errorf("message = %q, want %q", e.Message, want)
+	}
 }
 
 // TestInternal_PartialKey verifies that an error wrapping spi.ErrPartialUniqueKey

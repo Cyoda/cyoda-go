@@ -189,7 +189,7 @@ func validateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 				var de *schema.UniqueKeyDefError
 				if errors.As(vErr, &de) {
 					return nil, true, common.Operational(http.StatusUnprocessableEntity, common.ErrCodeInvalidUniqueKeyDefinition,
-						"schema change would invalidate a composite unique key: "+de.Reason)
+						"schema change would invalidate unique key: "+de.Reason)
 				}
 				return nil, false, fmt.Errorf("%w: re-validate unique keys: %w", ErrInternalSchema, vErr)
 			}

@@ -2889,7 +2889,7 @@ func classifyWorkflowError(err error) *common.AppError {
 		return common.Internal("auth context unavailable for dispatch", err)
 	}
 	if errors.Is(err, spi.ErrUniqueViolation) {
-		return common.Operational(http.StatusConflict, common.ErrCodeUniqueViolation, "a composite unique key constraint was violated")
+		return common.Operational(http.StatusConflict, common.ErrCodeUniqueViolation, "a unique key constraint was violated")
 	}
 	if errors.Is(err, spi.ErrPartialUniqueKey) {
 		return common.Operational(http.StatusUnprocessableEntity, common.ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid")

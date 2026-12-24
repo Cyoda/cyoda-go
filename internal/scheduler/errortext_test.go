@@ -54,7 +54,7 @@ func TestRecordedError_AllowList(t *testing.T) {
 		// write gets, never a pnode fault: the doors' text, and no ticket.
 		{"a unique key violation at commit",
 			fmt.Errorf("failed to commit scheduled run: %w", fmt.Errorf("%w: insert unique claims: unique_claims_uq", spi.ErrUniqueViolation)),
-			"UNIQUE_VIOLATION: a composite unique key constraint was violated", true},
+			"UNIQUE_VIOLATION: a unique key constraint was violated", true},
 		{"a partial unique key at commit",
 			fmt.Errorf("failed to commit scheduled run: %w", spi.ErrPartialUniqueKey),
 			"INVALID_UNIQUE_KEY: one or more unique key fields are null or invalid", true},

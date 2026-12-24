@@ -570,7 +570,7 @@ func TestService_RefusedAtCommitWarnLogsItsCause(t *testing.T) {
 	h.fs.with(func() { h.fs.due = []spi.ScheduledTask{dueTask("t1", "task-1")} })
 	h.start(t)
 	eventually(t, "the attempt recorded", func() bool { return len(h.fs.attemptsRecorded()) == 1 })
-	if a := h.fs.attemptsRecorded()[0]; a.Error != "UNIQUE_VIOLATION: a composite unique key constraint was violated" {
+	if a := h.fs.attemptsRecorded()[0]; a.Error != "UNIQUE_VIOLATION: a unique key constraint was violated" {
 		t.Errorf("lastError = %q, want the UNIQUE_VIOLATION text without the store's detail", a.Error)
 	}
 	eventually(t, "the WARN line", func() bool { return strings.Contains(logs.String(), "the task waits for its next attempt") })
