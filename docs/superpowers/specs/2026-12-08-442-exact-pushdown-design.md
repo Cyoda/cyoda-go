@@ -626,8 +626,9 @@ identity.
   `tx.SnapshotTime` (`sqlite/searcher.go:321-322`) while claims hold current holders: a
   value moved by a later commit makes the lookup point at the new holder and miss the
   entity that held it at the snapshot.
-- **memory**: outside a transaction only, with the key definitions, the claim map and the
-  entities read under one hold of the store's read lock (V12). Inside a transaction the same
+- **memory**: outside a transaction only, with the claim map and the entities read under one
+  hold of the store's read lock (V12); the key definitions are the ones the search passes
+  (D8: they change only on an idle system). Inside a transaction the same
   snapshot problem as SQLite applies (`plugins/memory/searcher.go:121`).
 
 ### 6.5 Tests
