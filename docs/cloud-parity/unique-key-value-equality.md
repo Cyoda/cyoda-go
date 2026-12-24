@@ -47,9 +47,7 @@ alone, whichever node computes it.
 
 ## Also
 
-A search with an `EQUALS` condition on every field of a unique key, and no
-other condition on those fields, is served from the key's claims on every
-backend; the matches are the same as without the key.
+Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
 
 Unlocking a model and changing its unique keys are done only on an idle
 system; operators ensure it.

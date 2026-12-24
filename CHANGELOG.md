@@ -106,10 +106,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Added
 
-- **A search covering a whole unique key is served by the key.** A search
-  whose condition is `EQUALS` on every field of a model's unique key, with no
-  other condition on those fields, reads the key's entries on every backend and
-  finds the same entities as before.
+- **A search covering a whole unique key is served by the key.** Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
 
 - **The change history records the transition each version's request named.**
   `GET /entity/{entityId}/changes` (`EntityChangeMeta.transition`), gRPC
@@ -175,8 +172,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 ### Fixed
 
 - **A unique key compares values, not text.** Two spellings of one date or time
-  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`), or of one number,
-  on a key field are now a duplicate (`409 UNIQUE_VIOLATION`).
+  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`) on a key field
+  are now a duplicate (`409 UNIQUE_VIOLATION`).
 - **A node with an out-of-date schema no longer refuses a write the current
   schema accepts.** A refusal that depends on the schema is decided again on a
   fresh read of the model, and only a refusal on the fresh schema stands.
