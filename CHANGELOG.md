@@ -106,6 +106,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Added
 
+- **A search covering a whole unique key is served by the key.** A search
+  whose condition is `EQUALS` on every field of a model's unique key, with no
+  other condition on those fields, reads the key's entries on every backend and
+  finds the same entities as before.
+
 - **The change history records the transition each version's request named.**
   `GET /entity/{entityId}/changes` (`EntityChangeMeta.transition`), gRPC
   `EntityChangesMetadataGetRequest` (`changeMeta.transition`) and the
@@ -122,6 +127,14 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   newest history entry instead of a copy of the submitter in the entity's data.
 
 ### Changed
+
+- **A write that would add a date or time type to a unique-key field is
+  refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its
+  fields' date and time types when it is defined; a model that holds entities
+  cannot gain one, since unlocking a model needs it to be empty. Once the field
+  declares `STRING`, such a value is accepted as text. Unlocking a model and
+  changing its unique keys are done only on an idle system, and operators
+  ensure it.
 
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The functions `cyoda_try_float8` and `cyoda_number_text` catch an exception
@@ -160,6 +173,13 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   columns are now last, so a read that needs no BLOB does not read it.
 
 ### Fixed
+
+- **A unique key compares values, not text.** Two spellings of one date or time
+  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`), or of one number,
+  on a key field are now a duplicate (`409 UNIQUE_VIOLATION`).
+- **A node with an out-of-date schema no longer refuses a write the current
+  schema accepts.** A refusal that depends on the schema is decided again on a
+  fresh read of the model, and only a refusal on the fresh schema stands.
 
 - **PostgreSQL keeps a top-level `_meta` field in entity data.** The engine's
   metadata block used to replace it. A data path under `_meta` now reads the
