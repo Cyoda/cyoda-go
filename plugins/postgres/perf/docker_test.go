@@ -139,12 +139,11 @@ func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 		pc.c = tc
 	}
 	if err != nil {
-		pc.removeIfCreated(ctx, ownerPW)
-		return nil, fmt.Errorf("start container %s: %w", pc.Name, err)
+		err = fmt.Errorf("start container %s: %w", pc.Name, err)
+		return nil, pc.withCleanup(err, pc.removeIfCreated(ctx, ownerPW))
 	}
 	fail := func(err error) (*pgContainer, error) {
-		pc.removeIfCreated(ctx, ownerPW)
-		return nil, err
+		return nil, pc.withCleanup(err, pc.removeIfCreated(ctx, ownerPW))
 	}
 	info, err := tc.Inspect(ctx)
 	if err != nil {
@@ -181,16 +180,31 @@ func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 // removeIfCreated removes the container and volume of a setup that failed,
 // when this run created them (the container carries this run's owner
 // password). A reused container, or one the harness did not make, is left
-// alone.
-func (pc *pgContainer) removeIfCreated(ctx context.Context, ownerPW string) {
+// alone. It returns why they could not be removed, if so.
+func (pc *pgContainer) removeIfCreated(ctx context.Context, ownerPW string) error {
 	if pc.c == nil {
-		return
+		return nil
 	}
 	info, err := pc.c.Inspect(ctx)
-	if err != nil || info.Config.Labels[labelPerf] != "1" || info.Config.Labels[labelOwner] != ownerPW {
-		return
+	if err != nil {
+		return fmt.Errorf("inspect container %s: %w", pc.Name, err)
 	}
-	_ = pc.drop(context.Background())
+	if info.Config.Labels[labelPerf] != "1" || info.Config.Labels[labelOwner] != ownerPW {
+		return nil
+	}
+	if err := pc.drop(context.Background()); err != nil {
+		return fmt.Errorf("remove container %s and volume %s: %w", pc.Name, pc.Volume, err)
+	}
+	return nil
+}
+
+// withCleanup joins a failed removal to the setup error, so the operator
+// learns a container or volume may be left.
+func (pc *pgContainer) withCleanup(err, cleanupErr error) error {
+	if cleanupErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w (cleanup also failed, a container or volume may be left: %v)", err, cleanupErr)
 }
 
 func parseBytes(s string) int64 {
