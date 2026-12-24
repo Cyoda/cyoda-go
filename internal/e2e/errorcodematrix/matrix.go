@@ -109,6 +109,7 @@ var EntityErrorCodeMatrix = map[string][]Cell{
 		// TestUniqueKeys_PartialKeyCreate, TestUniqueKeys_OverBoundNumeric,
 		// TestModelKindBranch_KeyedPathCannotGainAContainer
 		{Status: 422, Code: "INVALID_UNIQUE_KEY"},
+		{Status: 422, Code: "INVALID_UNIQUE_KEY_DEFINITION"},    // TestUniqueKeys_KeyFieldGainsDateType_422
 		{Status: 404, Code: "TRANSACTION_NOT_FOUND"},            // TestCalloutFence_LateCallback: the X-Tx-Token names a transaction that is no longer open
 		{Status: 408, Code: "TRANSACTION_TIMEOUT"},              // TestTransactionControl_WriteOps_TransactionTimeout408/Create
 		{Status: 409, Code: "COMMIT_IN_JOINED_TRANSACTION"},     // TestCallback_CommitBeforeDispatchInJoinedTransaction_Refused
@@ -130,6 +131,7 @@ var EntityErrorCodeMatrix = map[string][]Cell{
 		{Status: 409, Code: "UNIQUE_VIOLATION"},                 // TestUniqueKeys_CollectionIntraBatchDuplicate, TestUniqueKeys_MixedModelBatch
 		{Status: 412, Code: "ENTITY_MODIFIED"},                  // TestCreateCollection_CBDPostSegmentConflict_Is412
 		{Status: 422, Code: "INVALID_UNIQUE_KEY"},               // TestUniqueKeys_CollectionPartialKeyCreate
+		{Status: 422, Code: "INVALID_UNIQUE_KEY_DEFINITION"},    // TestUniqueKeys_CollectionKeyFieldGainsDateType
 		{Status: 400, Code: "WORKFLOW_FAILED"},                  // TestCalloutEndpoints_EveryDoorEveryCode/create-collection/terminal
 		{Status: 408, Code: "TRANSACTION_TIMEOUT"},              // TestTransactionControl_WriteOps_TransactionTimeout408/CreateCollection
 		{Status: 409, Code: "COMMIT_IN_JOINED_TRANSACTION"},     // TestCallback_JoinedCollection_NotChunked
@@ -147,12 +149,13 @@ var EntityErrorCodeMatrix = map[string][]Cell{
 		{Status: 413, Code: "JOINED_RESPONSE_TOO_LARGE"},        // TestCallbackScope_WriteOverResponseCeiling_413Discarded/http
 	},
 	"updateSingleWithLoopback": {
-		{Status: 400, Code: "BAD_REQUEST"},        // unparseable body, or a payload carrying U+0000 (TestEntity_NulInPayload_400)
-		{Status: 400, Code: "VALIDATION_FAILED"},  // data that does not fit the model, e.g. not a JSON object (TestModelExtension_RootStaysAnObject)
-		{Status: 400, Code: "WORKFLOW_FAILED"},    // engine rejected the loopback — e.g. an unevaluable workflow selection criterion (TestWorkflowSelection_UnevaluableCriterionFailsClosedOnEveryDoor)
-		{Status: 409, Code: "UNIQUE_VIOLATION"},   // TestUniqueKeys_UpdateMovesKey
-		{Status: 412, Code: "ENTITY_MODIFIED"},    // TestIfMatch_StaleLoopbackPut412
-		{Status: 422, Code: "INVALID_UNIQUE_KEY"}, // TestUniqueKeys_LoopbackUpdatePartialKey
+		{Status: 400, Code: "BAD_REQUEST"},                   // unparseable body, or a payload carrying U+0000 (TestEntity_NulInPayload_400)
+		{Status: 400, Code: "VALIDATION_FAILED"},             // data that does not fit the model, e.g. not a JSON object (TestModelExtension_RootStaysAnObject)
+		{Status: 400, Code: "WORKFLOW_FAILED"},               // engine rejected the loopback — e.g. an unevaluable workflow selection criterion (TestWorkflowSelection_UnevaluableCriterionFailsClosedOnEveryDoor)
+		{Status: 409, Code: "UNIQUE_VIOLATION"},              // TestUniqueKeys_UpdateMovesKey
+		{Status: 412, Code: "ENTITY_MODIFIED"},               // TestIfMatch_StaleLoopbackPut412
+		{Status: 422, Code: "INVALID_UNIQUE_KEY"},            // TestUniqueKeys_LoopbackUpdatePartialKey
+		{Status: 422, Code: "INVALID_UNIQUE_KEY_DEFINITION"}, // TestUniqueKeys_UpdateKeyFieldGainsDateType
 		// 409 CONFLICT is exempt (universalCrossCuttingCodes)
 		{Status: 404, Code: "ENTITY_NOT_FOUND"},                 // TestE2E_UpdateSingleEntity_StorageFailureIsNotNotFound: a genuine miss is still a 404
 		{Status: 404, Code: "TRANSACTION_NOT_FOUND"},            // TestCalloutFence_LateCallback
@@ -176,6 +179,7 @@ var EntityErrorCodeMatrix = map[string][]Cell{
 		{Status: 409, Code: "UNIQUE_VIOLATION"},                 // TestUniqueKeys_ProcessorRewrite_IfMatchUpdate_409
 		{Status: 412, Code: "ENTITY_MODIFIED"},                  // If-Match mismatch
 		{Status: 422, Code: "INVALID_UNIQUE_KEY"},               // TestUniqueKeys_TransitionUpdatePartialKey
+		{Status: 422, Code: "INVALID_UNIQUE_KEY_DEFINITION"},    // TestUniqueKeys_TransitionUpdateKeyFieldGainsDateType
 		{Status: 408, Code: "TRANSACTION_TIMEOUT"},              // TestTransactionControl_WriteOps_TransactionTimeout408/UpdateSingle
 		{Status: 409, Code: "COMMIT_IN_JOINED_TRANSACTION"},     // TestCallback_CommitBeforeDispatchInJoinedTransaction_Refused
 		{Status: 503, Code: "CALLOUT_FAILED"},                   // TestCalloutEndpoints_EveryDoorEveryCode/update-transition/every-try-used

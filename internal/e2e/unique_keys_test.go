@@ -978,6 +978,30 @@ func TestUniqueKeys_UpdateKeyFieldGainsDateType(t *testing.T) {
 	}
 }
 
+// TestUniqueKeys_TransitionUpdateKeyFieldGainsDateType verifies the refusal on
+// the named-transition update door (PUT /entity/JSON/{id}/{transition}): the
+// entity keeps its data and its state.
+func TestUniqueKeys_TransitionUpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-tr-update-gains-date-type"
+	setupDateKeyModel(t, model)
+	if status, body := importWorkflowE2E(t, model, 1, ukManualTransitionWF(model)); status != http.StatusOK {
+		t.Fatalf("importWorkflow: expected 200, got %d: %s", status, body)
+	}
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create: expected 200, got %d: %s", status, body)
+	}
+	id := extractEntityID(t, body)
+
+	status, body = updateEntityRawTr(t, id, "modify", `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if data := getEntityData(t, id, ""); data["d"] != "2024-01-01" {
+		t.Errorf("the entity changed: %v", data)
+	}
+}
+
 // TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType verifies the refusal on
 // the collection update door: a batch whose second item would add a date type
 // to the key field is refused with 422, and neither entity changes.
