@@ -25,7 +25,7 @@ package e2e_test
 //   Text key, two spellings of a date → both 200
 //   Re-import adds a date type to a keyed field → its spellings collide (409)
 //   Write adds a date type to a key field → 422 INVALID_UNIQUE_KEY_DEFINITION
-//     (create, collection create, update); adding STRING → 200
+//     (create, collection create, update, collection update); adding STRING → 200
 
 import (
 	"encoding/json"
@@ -931,5 +931,39 @@ func TestUniqueKeys_UpdateKeyFieldGainsDateType(t *testing.T) {
 
 	if data := getEntityData(t, id, ""); data["d"] != "2024-01-01" {
 		t.Errorf("the entity changed: %v", data)
+	}
+}
+
+// TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType verifies the refusal on
+// the collection update door: a batch whose second item would add a date type
+// to the key field is refused with 422, and neither entity changes.
+func TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-coll-update-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	ids := make([]string, 2)
+	for i, d := range []string{"2024-01-01", "2024-01-02"} {
+		status, body := createEntityRaw(t, model, 1, fmt.Sprintf(`{"d":%q}`, d))
+		if status != http.StatusOK {
+			t.Fatalf("create d=%s: expected 200, got %d: %s", d, status, body)
+		}
+		ids[i] = extractEntityID(t, body)
+	}
+
+	items, err := json.Marshal([]any{
+		map[string]any{"id": ids[0], "transition": "", "payload": `{"d":"2024-01-03"}`},
+		map[string]any{"id": ids[1], "transition": "", "payload": `{"d":"2024-01-01T00:00:00Z"}`},
+	})
+	if err != nil {
+		t.Fatalf("marshal items: %v", err)
+	}
+	resp := doAuth(t, http.MethodPut, "/api/entity/JSON", string(items))
+	body := readBody(t, resp)
+	assertKeyFieldGainsDateType422(t, resp.StatusCode, body)
+
+	for i, want := range []string{"2024-01-01", "2024-01-02"} {
+		if data := getEntityData(t, ids[i], ""); data["d"] != want {
+			t.Errorf("entity %d changed: %v; want d=%s", i, data, want)
+		}
 	}
 }
