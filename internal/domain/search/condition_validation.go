@@ -72,6 +72,9 @@ func ValidateRequestForModel(ctx context.Context, modelStore spi.ModelStore, ref
 type schemaRead struct {
 	fields    map[string]schema.FieldDescriptor
 	refreshed bool
+	// keys are the model's unique keys as its descriptor stores them; a
+	// direct search hands them to the store.
+	keys []spi.UniqueKey
 }
 
 // validateConditionSequence is [ValidateRequestForModel], reporting whether it
@@ -230,10 +233,11 @@ func validateConditionOn(ctx context.Context, factory spi.StoreFactory, modelRef
 	if err != nil {
 		return schemaRead{}, common.Internal("failed to access model store", err)
 	}
-	if appErr := common.EnsureModelRegistered(ctx, modelStore, modelRef); appErr != nil {
-		return schemaRead{}, appErr
+	desc, getErr := modelStore.Get(ctx, modelRef)
+	if getErr != nil {
+		return schemaRead{}, common.ModelReadError(modelRef, getErr)
 	}
-	return validateConditionSequence(ctx, modelStore, modelRef, cond, nil, nil, func() (map[string]schema.FieldDescriptor, error) {
+	read, err := validateConditionSequence(ctx, modelStore, modelRef, cond, nil, nil, func() (map[string]schema.FieldDescriptor, error) {
 		fields, err := loadFieldsMap(ctx, modelStore, modelRef)
 		if err != nil {
 			// Fail closed: the schema decides whether the condition's paths
@@ -242,4 +246,9 @@ func validateConditionOn(ctx context.Context, factory spi.StoreFactory, modelRef
 		}
 		return fields, nil
 	})
+	if err != nil {
+		return schemaRead{}, err
+	}
+	read.keys = desc.UniqueKeys
+	return read, nil
 }

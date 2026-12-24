@@ -932,6 +932,7 @@ func (s *SearchService) Search(ctx context.Context, modelRef spi.ModelRef, cond 
 		Limit:        opts.Limit,
 		OrderBy:      orderBy,
 		TrackingRead: opts.TrackingRead,
+		UniqueKeys:   read.keys,
 	})
 	if appErr := ClassifyStoreQueryError(sErr); appErr != nil {
 		return nil, appErr
