@@ -60,11 +60,16 @@ Generation is the slow part, so keep a dataset you will measure again:
 `CYODA_PERF_KEEP=1` on the first run, then the same variables (the container
 name follows from scenario and tier) on later runs. A run that reuses a
 dataset leaves it in place; only `CYODA_PERF_ACTION=drop` removes it. A
-dataset is reused only if it was generated with the same parameters, migrated
-to the plugin's current latest migration and made by the same generator SQL
-(its SHA-256 is recorded); otherwise the run is refused, not overwritten, and
-names the difference. Remove it with `CYODA_PERF_ACTION=drop` and generate it
-again.
+dataset records its parameters, the plugin migration it was migrated to and
+a SHA-256 of the generator (its SQL and a revision of its Go side). One made
+by another generator or with other parameters is refused, not overwritten,
+and so is one migrated past the plugin's latest migration. One at an older
+migration is brought up to date on reuse: the plugin's migrations run on it,
+the shape check runs again against the migrated schema (a failure refuses the
+dataset), the harness schema is reinstalled, the database analysed and
+checkpointed, and the new migration recorded; the report's dataset record
+keeps the migration it was generated at. Remove a refused dataset with
+`CYODA_PERF_ACTION=drop` and generate it again.
 
 The harness drives Docker through testcontainers-go with its reaper disabled,
 so a kept dataset survives the run. A sandbox that blocks the Docker socket

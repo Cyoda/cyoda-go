@@ -68,10 +68,17 @@ func latestMigration() (uint, error) {
 	return latest, nil
 }
 
-// generatorDigest is the SHA-256 of the bulk generator's SQL.
+// generatorRevision stands for the Go side of the generator (scheduled tasks,
+// search jobs, claims) in the digest: bump it when that side changes what it
+// writes, so a kept dataset made by the old one is refused.
+const generatorRevision = "2"
+
+// generatorDigest is the SHA-256 of the bulk generator's SQL and of
+// generatorRevision.
 func generatorDigest() string {
 	h := sha256.New()
-	for _, s := range []string{harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL, strings.Join(claimColumns, ",")} {
+	for _, s := range []string{generatorRevision, harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL,
+		strings.Join(claimColumns, ",")} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
@@ -99,22 +106,28 @@ func paramsOf(c Config) (datasetParams, error) {
 	return p, nil
 }
 
-// checkReuse refuses a kept dataset that was not made with want: another
-// plugin schema, another generator, or other parameters.
-func checkReuse(container string, stored, want datasetParams) error {
-	if reflect.DeepEqual(stored, want) {
-		return nil
-	}
+// checkReuse decides whether a kept dataset can be reused for want. A
+// dataset migrated to an older migration than the plugin's latest is reused
+// after migrating it (migrate is true; the caller migrates it and checks the
+// generator against the migrated schema again). One made by another
+// generator, migrated past the plugin's latest, or generated with other
+// parameters is refused.
+func checkReuse(container string, stored, want datasetParams) (migrate bool, err error) {
 	const drop = "; drop it (CYODA_PERF_ACTION=drop) and generate it again, or name another CYODA_PERF_CONTAINER"
-	switch {
-	case stored.MigrationVersion != want.MigrationVersion:
-		return fmt.Errorf("container %s holds a dataset migrated to migration %d; the plugin's migrations are now at %d%s",
-			container, stored.MigrationVersion, want.MigrationVersion, drop)
-	case stored.GeneratorSHA256 != want.GeneratorSHA256:
-		return fmt.Errorf("container %s holds a dataset made by another version of the bulk generator%s", container, drop)
+	if stored.GeneratorSHA256 != want.GeneratorSHA256 {
+		return false, fmt.Errorf("container %s holds a dataset made by another version of the bulk generator%s", container, drop)
 	}
-	got, _ := json.Marshal(stored)
-	return fmt.Errorf("container %s holds a dataset generated with other parameters (%s)%s", container, got, drop)
+	if stored.MigrationVersion > want.MigrationVersion {
+		return false, fmt.Errorf("container %s holds a dataset migrated to migration %d, past the plugin's latest (%d)%s",
+			container, stored.MigrationVersion, want.MigrationVersion, drop)
+	}
+	same := stored
+	same.MigrationVersion = want.MigrationVersion
+	if !reflect.DeepEqual(same, want) {
+		got, _ := json.Marshal(stored)
+		return false, fmt.Errorf("container %s holds a dataset generated with other parameters (%s)%s", container, got, drop)
+	}
+	return stored.MigrationVersion < want.MigrationVersion, nil
 }
 
 // dropAtEnd reports whether the run removes the dataset when it ends: a plain
@@ -137,6 +150,9 @@ type datasetInfo struct {
 	Tables        []tableSize      `json:"tables"`
 	DatabaseBytes int64            `json:"databaseBytes"`
 	Reused        bool             `json:"reused"`
+	// GeneratedAtMigration is the migration the dataset was generated at,
+	// when it was migrated since (Params carries the current one).
+	GeneratedAtMigration uint `json:"generatedAtMigration,omitempty"`
 }
 
 type tableSize struct {
@@ -229,13 +245,19 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	if d, complete, err := readDataset(ctx, conn); err != nil {
 		return nil, err
 	} else if d != nil {
-		if err := checkReuse(pc.Name, d.Params, want); err != nil {
+		migrate, err := checkReuse(pc.Name, d.Params, want)
+		if err != nil {
 			return nil, err
 		}
 		if !complete {
 			return nil, fmt.Errorf("container %s holds an incomplete dataset (an earlier generation stopped); drop it with CYODA_PERF_ACTION=drop", pc.Name)
 		}
-		log("reusing the dataset in %s (generated %s)", pc.Name, d.GeneratedAt.Format(time.RFC3339))
+		if migrate {
+			if err := migrateDataset(ctx, pc, c, conn, dsn, d, want, log); err != nil {
+				return nil, err
+			}
+		}
+		log("reusing the dataset in %s (generated %s, migration %d)", pc.Name, d.GeneratedAt.Format(time.RFC3339), d.Params.MigrationVersion)
 		d.Reused = true
 		return d, nil
 	}
@@ -248,20 +270,10 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 
 	// The gate: the bulk generator runs only if its rows match rows the
 	// plugin's API wrote.
-	sdb, err := prepareShapeDB(ctx, pc, c, 200, log)
+	shape, err := shapeCheck(ctx, pc, c, log)
 	if err != nil {
-		return nil, fmt.Errorf("shape check: %w", err)
+		return nil, err
 	}
-	shape, err := compareShape(ctx, sdb.conn, apiSampleTenant, genSampleTenant)
-	sdb.close()
-	if err != nil {
-		return nil, fmt.Errorf("shape check: %w", err)
-	}
-	if len(shape.Mismatches) > 0 {
-		return nil, fmt.Errorf("shape check failed, the bulk generator is not allowed:\n%s", strings.Join(shape.Mismatches, "\n"))
-	}
-	log("shape check passed: %d version rows and %d current rows match the API-written sample on %d keys",
-		shape.VersionPairs, shape.EntityPairs, shape.ProfileKeys)
 
 	start := time.Now() // realtime: generation duration
 	sess, err := openSession(ctx, dsn, 16)
@@ -351,6 +363,70 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	}
 	log("dataset generated in %.0fs: %s on disk (estimate %s)", info.GenerateSecs, gib(info.DatabaseBytes), gib(est))
 	return info, nil
+}
+
+// shapeCheck runs the generator's gate in a scratch database migrated to the
+// plugin's latest migration: the bulk rows must match rows the plugin's API
+// wrote.
+func shapeCheck(ctx context.Context, pc *pgContainer, c Config, log logf) (shapeResult, error) {
+	sdb, err := prepareShapeDB(ctx, pc, c, 200, log)
+	if err != nil {
+		return shapeResult{}, fmt.Errorf("shape check: %w", err)
+	}
+	shape, err := compareShape(ctx, sdb.conn, apiSampleTenant, genSampleTenant)
+	sdb.close()
+	if err != nil {
+		return shapeResult{}, fmt.Errorf("shape check: %w", err)
+	}
+	if len(shape.Mismatches) > 0 {
+		return shapeResult{}, fmt.Errorf("shape check failed, the bulk generator is not allowed:\n%s", strings.Join(shape.Mismatches, "\n"))
+	}
+	log("shape check passed: %d version rows and %d current rows match the API-written sample on %d keys",
+		shape.VersionPairs, shape.EntityPairs, shape.ProfileKeys)
+	return shape, nil
+}
+
+// migrateDataset brings a kept dataset to the plugin's latest migration:
+// the plugin's migrations, then the shape check against the migrated schema
+// (the generator's rows must still match what the plugin writes), the
+// harness schema again, statistics for what the migrations added, a
+// checkpoint, and the new migration recorded. A failed shape check refuses
+// the dataset.
+func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Conn, dsn string, d *datasetInfo,
+	want datasetParams, log logf) error {
+	log("dataset in %s was migrated to migration %d; migrating it to %d", pc.Name, d.Params.MigrationVersion, want.MigrationVersion)
+	sess, err := openSession(ctx, dsn, 4)
+	if err != nil {
+		return err
+	}
+	err = sess.migrate()
+	sess.close()
+	if err != nil {
+		return fmt.Errorf("migrate the kept dataset: %w", err)
+	}
+	shape, err := shapeCheck(ctx, pc, c, log)
+	if err != nil {
+		return fmt.Errorf("%w\nthe kept dataset in %s no longer matches what the plugin writes; drop it (CYODA_PERF_ACTION=drop) and generate it again", err, pc.Name)
+	}
+	if err := installHarness(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, `ANALYZE`); err != nil {
+		return err
+	}
+	if err := pc.checkpoint(ctx); err != nil {
+		return err
+	}
+	if d.GeneratedAtMigration == 0 {
+		d.GeneratedAtMigration = d.Params.MigrationVersion
+	}
+	d.Params, d.Shape = want, shape
+	pj, _ := json.Marshal(want)
+	ij, _ := json.Marshal(d)
+	if _, err := conn.Exec(ctx, `UPDATE perf_harness.dataset SET params = $1, info = $2 WHERE id = 1`, pj, ij); err != nil {
+		return err
+	}
+	return nil
 }
 
 // describeDataset measures the dataset: table sizes, row counts and the
