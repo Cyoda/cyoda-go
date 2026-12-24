@@ -123,6 +123,20 @@ func TestValidateOrExtend_FreshRead(t *testing.T) {
 			wantInText: "ZONED_DATE_TIME",
 		},
 		{
+			// A key field that gains a container branch is refused on any
+			// schema the cache can lag behind: a schema only grows, so the
+			// fresh one refuses too. What this row shows is that the
+			// refusal is decided on the fresh read, which answers it.
+			name:       "key field made non-scalar: decided on the fresh read, refused",
+			cached:     keyedDesc(t, spi.ChangeLevelStructural, map[string][]schema.DataType{"d": localDate}, schema.LocalDate),
+			fresh:      keyedDesc(t, spi.ChangeLevelStructural, map[string][]schema.DataType{"d": localDateOrString}, schema.LocalDate),
+			data:       map[string]any{"d": map[string]any{"x": "y"}},
+			wantReads:  1,
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   common.ErrCodeInvalidUniqueKeyDefinition,
+			wantInText: "not a known scalar leaf",
+		},
+		{
 			name:      "change-level violation on the cache, field present on the fresh schema: accepted",
 			cached:    keyedDesc(t, spi.ChangeLevelArrayLength, map[string][]schema.DataType{"d": localDate}, schema.LocalDate),
 			fresh:     keyedDesc(t, spi.ChangeLevelArrayLength, map[string][]schema.DataType{"d": localDate, "e": {schema.String}}, schema.LocalDate),
