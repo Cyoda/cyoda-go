@@ -161,6 +161,18 @@ func (s *session) migrate() error {
 	return postgres.Migrate(s.pool)
 }
 
+// isTxControl reports transaction control statements: a write's replay runs
+// inside the harness's own transaction, so they are left out of it.
+func isTxControl(sql string) bool {
+	t := strings.ToLower(strings.TrimSpace(sql))
+	for _, p := range []string{"begin", "commit", "rollback", "savepoint", "release", "start transaction", "end"} {
+		if t == p || strings.HasPrefix(t, p+" ") || strings.HasPrefix(t, p+";") {
+			return true
+		}
+	}
+	return false
+}
+
 // isControlStmt reports statements that are transaction control or session
 // setup rather than work: they are not explained.
 func isControlStmt(sql string) bool {

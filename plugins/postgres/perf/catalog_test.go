@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +34,38 @@ type entry struct {
 	// another entity.
 	Write bool
 	Run   func(ctx context.Context, rep int) error
+	// Remint returns, for the last call of a create, the identities the call
+	// minted (old value to a fresh one): the entity id, the transaction id
+	// and the unique-key values. The replay runs after the call committed
+	// them, and would otherwise meet them. An update or a delete has no
+	// Remint: it targets the entity the call changed, and the committed
+	// version rows carry the call's transaction id, so the commit stamp's
+	// statements meet the rows they met in the call.
+	Remint func() (map[string]string, error)
+	// ConflictArm lists the statements (by their leading SQL) whose ON
+	// CONFLICT arm the call itself takes, so a replay that takes it is not
+	// flagged: an update's entities upsert.
+	ConflictArm []string
+}
+
+// takesConflictArm reports whether the call takes sql's ON CONFLICT arm.
+func (e entry) takesConflictArm(sql string) bool {
+	t := strings.Join(strings.Fields(sql), " ")
+	for _, p := range e.ConflictArm {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// newTimeUUID is a fresh version-1 UUID, as the plugin's id generators make.
+func newTimeUUID() (string, error) {
+	id, err := uuid.NewUUID()
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
 }
 
 // catalogArgs are the values the entries are called with, read from the
@@ -52,10 +85,14 @@ type catalogArgs struct {
 	JobResults int
 	WriteIDs   []string // live entities for update repetitions
 	DeleteIDs  []string // live entities for delete repetitions
+	// UniqueKeys are the model's unique keys: a replayed create claims a
+	// fresh value of each.
+	UniqueKeys []spi.UniqueKey
 }
 
-func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant, model string, asAt time.Time, writes int) (*catalogArgs, error) {
-	a := &catalogArgs{Tenant: tenant, Model: spi.ModelRef{EntityName: model, ModelVersion: "1"}, AsAt: asAt}
+func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec, asAt time.Time, writes int) (*catalogArgs, error) {
+	model := m.Name
+	a := &catalogArgs{Tenant: tenant, Model: spi.ModelRef{EntityName: model, ModelVersion: "1"}, AsAt: asAt, UniqueKeys: uniqueKeys(m)}
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND NOT deleted`,
 		tenant, model).Scan(&a.LiveCount); err != nil {
 		return nil, err
@@ -146,6 +183,8 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 		panic(fmt.Sprintf("catalog conditions: %v", err))
 	}
 	byAmount := []spi.OrderSpec{{Path: "amount", Source: spi.SourceData, Desc: true, Kind: spi.OrderNumeric}}
+	// What the last tx_create call minted, for its Remint.
+	var created createdEntity
 
 	entries := []entry{
 		read("get", "current", func(ctx context.Context, es spi.EntityStore) error {
@@ -245,53 +284,65 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			_, err := es.GetVersionByTransaction(ctx, a.LiveID, a.TxID)
 			return err
 		}),
-		{Name: "tx_update", Group: "write", Write: true, Run: func(ctx context.Context, rep int) error {
-			return inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
-				id := a.WriteIDs[rep%len(a.WriteIDs)]
-				e, err := es.Get(ctx, id)
-				if err != nil {
+		{Name: "tx_update", Group: "write", Write: true, ConflictArm: []string{"INSERT INTO entities "},
+			Run: func(ctx context.Context, rep int) error {
+				_, err := inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
+					id := a.WriteIDs[rep%len(a.WriteIDs)]
+					e, err := es.Get(ctx, id)
+					if err != nil {
+						return err
+					}
+					var data map[string]any
+					if err := json.Unmarshal(e.Data, &data); err != nil {
+						return err
+					}
+					data["amount"] = float64(rep) + 0.5
+					e.Data, _ = json.Marshal(data)
+					e.Meta.State = a.TopStates[rep%len(a.TopStates)]
+					e.Meta.TransitionForLatestSave = "to_" + e.Meta.State
+					e.Meta.ChangeUser, e.Meta.ChangeUserKind = "user-perf", spi.PrincipalUser
+					e.Meta.ChangeExecutor = spi.Principal{ID: "client-perf", Kind: spi.PrincipalService}
+					_, err = es.Save(ctx, e)
 					return err
-				}
-				var data map[string]any
-				if err := json.Unmarshal(e.Data, &data); err != nil {
-					return err
-				}
-				data["amount"] = float64(rep) + 0.5
-				e.Data, _ = json.Marshal(data)
-				e.Meta.State = a.TopStates[rep%len(a.TopStates)]
-				e.Meta.TransitionForLatestSave = "to_" + e.Meta.State
-				e.Meta.ChangeUser, e.Meta.ChangeUserKind = "user-perf", spi.PrincipalUser
-				e.Meta.ChangeExecutor = spi.Principal{ID: "client-perf", Kind: spi.PrincipalService}
-				_, err = es.Save(ctx, e)
+				})
 				return err
-			})
-		}},
-		{Name: "tx_create", Group: "write", Write: true, Run: func(ctx context.Context, rep int) error {
-			return inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
-				src, err := es.Get(ctx, a.LiveID)
-				if err != nil {
+			}},
+		{Name: "tx_create", Group: "write", Write: true,
+			Remint: func() (map[string]string, error) { return remintCreate(created, a.UniqueKeys) },
+			Run: func(ctx context.Context, rep int) error {
+				var c createdEntity
+				var err error
+				if c.id, err = newTimeUUID(); err != nil {
 					return err
 				}
-				var data map[string]any
-				if err := json.Unmarshal(src.Data, &data); err != nil {
+				c.tx, err = inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
+					src, err := es.Get(ctx, a.LiveID)
+					if err != nil {
+						return err
+					}
+					var data map[string]any
+					if err := json.Unmarshal(src.Data, &data); err != nil {
+						return err
+					}
+					data["ref"] = createdRef(c.id)
+					b, _ := json.Marshal(data)
+					_, err = es.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{
+						ID: c.id, TenantID: spi.TenantID(a.Tenant), ModelRef: a.Model, State: a.TopStates[0],
+						ChangeUser: "user-perf", ChangeUserKind: spi.PrincipalUser,
+						ChangeExecutor:          spi.Principal{ID: "client-perf", Kind: spi.PrincipalService},
+						TransitionForLatestSave: "loopback"}, Data: b})
 					return err
-				}
-				id, _ := uuid.NewUUID()
-				data["ref"] = "PERF-" + id.String()
-				b, _ := json.Marshal(data)
-				_, err = es.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{
-					ID: id.String(), TenantID: spi.TenantID(a.Tenant), ModelRef: a.Model, State: a.TopStates[0],
-					ChangeUser: "user-perf", ChangeUserKind: spi.PrincipalUser,
-					ChangeExecutor:          spi.Principal{ID: "client-perf", Kind: spi.PrincipalService},
-					TransitionForLatestSave: "loopback"}, Data: b})
+				})
+				created = c
 				return err
-			})
-		}},
-		{Name: "tx_delete", Group: "write", Write: true, Run: func(ctx context.Context, rep int) error {
-			return inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
-				return es.Delete(ctx, a.DeleteIDs[rep%len(a.DeleteIDs)])
-			})
-		}},
+			}},
+		{Name: "tx_delete", Group: "write", Write: true,
+			Run: func(ctx context.Context, rep int) error {
+				_, err := inTx(tctx(ctx), s(), func(ctx context.Context, es spi.EntityStore) error {
+					return es.Delete(ctx, a.DeleteIDs[rep%len(a.DeleteIDs)])
+				})
+				return err
+			}},
 		{Name: "sched_claim_due", Group: "scheduler", Write: true, Run: func(ctx context.Context, _ int) error {
 			st, err := s().factory.ScheduledTaskStore(ctx)
 			if err != nil {
@@ -374,24 +425,66 @@ func condition(wire string) (spi.Filter, error) {
 }
 
 // inTx runs f in one transaction of the plugin's transaction manager and
-// commits it, as the engine does for a request.
-func inTx(ctx context.Context, s *session, f func(ctx context.Context, es spi.EntityStore) error) error {
+// commits it, as the engine does for a request. It returns the transaction's
+// id.
+func inTx(ctx context.Context, s *session, f func(ctx context.Context, es spi.EntityStore) error) (string, error) {
 	tm, err := s.factory.TransactionManager(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	txID, txCtx, err := tm.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	es, err := s.factory.EntityStore(txCtx)
 	if err != nil {
 		_ = tm.Rollback(txCtx, txID)
-		return err
+		return txID, err
 	}
 	if err := f(txCtx, es); err != nil {
 		_ = tm.Rollback(txCtx, txID)
-		return err
+		return txID, err
 	}
-	return tm.Commit(txCtx, txID)
+	return txID, tm.Commit(txCtx, txID)
+}
+
+// createdEntity is what a create call minted: the entity id and the
+// transaction id.
+type createdEntity struct{ id, tx string }
+
+// createdRef is the unique ref of an entity the create entry makes.
+func createdRef(id string) string { return "PERF-" + id }
+
+// remintCreate maps a create's entity id, transaction id and unique-key
+// values (computed as a committing save does, from the ref) to fresh ones, so
+// the replay inserts a new entity as the call did.
+func remintCreate(c createdEntity, keys []spi.UniqueKey) (map[string]string, error) {
+	if c.id == "" || c.tx == "" {
+		return nil, errors.New("the call recorded no entity or transaction id")
+	}
+	freshTx, err := newTimeUUID()
+	if err != nil {
+		return nil, err
+	}
+	fresh, err := newTimeUUID()
+	if err != nil {
+		return nil, err
+	}
+	subs := map[string]string{c.tx: freshTx, c.id: fresh}
+	claim := func(id string) ([]spi.UniqueClaim, error) {
+		b, _ := json.Marshal(map[string]string{"ref": createdRef(id)})
+		return spi.ComputeClaims(keys, b)
+	}
+	old, err := claim(c.id)
+	if err != nil {
+		return nil, err
+	}
+	now, err := claim(fresh)
+	if err != nil {
+		return nil, err
+	}
+	for i := range old {
+		subs[old[i].Signature] = now[i].Signature
+	}
+	return subs, nil
 }

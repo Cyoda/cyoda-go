@@ -146,6 +146,13 @@ func TestPerf(t *testing.T) {
 	}
 	t.Logf("results: %s", filepath.Join(dir, "results.json"))
 	t.Logf("report:  %s", filepath.Join(dir, "report.md"))
+	// A failed entry is in the report, marked, without timings; the run is
+	// not a pass.
+	for _, e := range r.Results {
+		if e.Failed {
+			t.Errorf("%s/%s %s failed: %s", e.Layout, e.TenantRole, e.Entry, e.MethodError)
+		}
+	}
 }
 
 // measureTenant runs the catalog against one tenant: every entry warm, then
@@ -154,7 +161,7 @@ func TestPerf(t *testing.T) {
 func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Config, mt measuredTenant,
 	asAt time.Time, layout string, rep *int, log logf) ([]entryResult, error) {
 	writes := c.Reps + 1
-	args, err := resolveArgs(ctx, *owner, mt.ID, c.Models[0].Name, asAt, writes*4)
+	args, err := resolveArgs(ctx, *owner, mt.ID, c.Models[0], asAt, writes*4)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +181,7 @@ func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Con
 	entries := buildCatalog(func() *session { return sess }, args)
 	var results []entryResult
 	for _, e := range entries {
-		res := measureWarm(ctx, sess, explainConn, e, c.Reps, rep)
+		res := measureWarm(ctx, explainConn, e, c.Reps, rep)
 		res.Layout, res.Scenario, res.TenantRole, res.Tenant = layout, c.Scenario, mt.Role, mt.ID
 		log("%s/%s %-34s %9.2f ms  (%d statements)%s", layout, mt.Role, e.Name, res.MethodMs, len(res.Statements),
 			errSuffix(res.MethodError))

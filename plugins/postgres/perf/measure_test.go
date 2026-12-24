@@ -30,6 +30,18 @@ type planResult struct {
 	SeqScans    []string `json:"seqScans,omitempty"`
 	Plan        any      `json:"plan,omitempty"`
 	Error       string   `json:"error,omitempty"`
+
+	Serialization     *serialization `json:"serialization,omitempty"`
+	ConflictingTuples float64        `json:"conflictingTuples,omitempty"`
+	ReplayNote        string         `json:"replayNote,omitempty"`
+	PrefixSkipped     int            `json:"prefixSkipped,omitempty"` // earlier statements of the call whose replay failed and was skipped
+}
+
+type serialization struct {
+	TimeMs     float64 `json:"timeMs"`
+	OutputKB   float64 `json:"outputKB"`
+	SharedHit  int64   `json:"sharedHitBlocks"`
+	SharedRead int64   `json:"sharedReadBlocks"`
 }
 
 // stmtResult is one statement a catalog entry issued.
@@ -57,9 +69,12 @@ type entryResult struct {
 	MethodMinMs float64      `json:"methodMinMs"`
 	MethodMaxMs float64      `json:"methodMaxMs"`
 	MethodError string       `json:"methodError,omitempty"`
+	Failed      bool         `json:"failed,omitempty"`
 	Statements  []stmtResult `json:"statements"`
 
-	captured []capturedStmt // the first warm call's statements, for the cold phase
+	captured []capturedStmt   // the first warm call's statements, for the cold phase
+	prefixes [][]capturedStmt // a write's: the statements run before each captured one
+	entry    entry
 }
 
 func median(xs []float64) float64 {
@@ -80,17 +95,42 @@ func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 // one-time caches, such as the tenant's marker key, and is not recorded), one
 // recorded warm-up call (whose statements become the entry's statement list),
 // then reps timed calls, then every statement explained in custom and generic
-// plan mode, reps times each.
-func measureWarm(ctx context.Context, sess *session, explainConn *pgx.Conn, e entry, reps int, rep *int) entryResult {
-	res := entryResult{Entry: e.Name, Group: e.Group, Write: e.Write}
+// plan mode. An entry with a failed call is marked failed and not measured:
+// its timings would be the error path's.
+func measureWarm(ctx context.Context, explainConn *pgx.Conn, e entry, reps int, rep *int) entryResult {
+	res := entryResult{Entry: e.Name, Group: e.Group, Write: e.Write, entry: e}
 	_ = e.Run(ctx, *rep)
 	*rep++
 	warm := &recorder{}
-	if err := e.Run(withRecorder(ctx, warm), *rep); err != nil {
-		res.MethodError = err.Error()
+	fail := func(err error) entryResult {
+		res.Failed, res.MethodError = true, err.Error()
+		return res
 	}
+	err := e.Run(withRecorder(ctx, warm), *rep)
 	*rep++
-	res.captured = workStatements(warm.list())
+	if err != nil {
+		return fail(err)
+	}
+	// A write's statements are replayed after its transaction committed. A
+	// create is replayed as a create: the identities its call minted are
+	// replaced by fresh ones.
+	var subs map[string]string
+	if e.Remint != nil {
+		if subs, err = e.Remint(); err != nil {
+			return fail(fmt.Errorf("fresh identities for the replay: %w", err))
+		}
+	}
+	var ran []capturedStmt // the warm call's statements, transaction control left out
+	for _, s := range warm.list() {
+		if !isTxControl(s.SQL) {
+			s.Args = substitute(s.Args, subs)
+			ran = append(ran, s)
+		}
+	}
+	res.captured = workStatements(ran)
+	if e.Write {
+		res.prefixes = prefixes(ran, res.captured)
+	}
 
 	var wall []float64
 	perStmt := map[string][]float64{}
@@ -100,8 +140,9 @@ func measureWarm(ctx context.Context, sess *session, explainConn *pgx.Conn, e en
 		err := e.Run(withRecorder(ctx, r), *rep)
 		d := time.Since(start) // realtime: method duration measurement
 		*rep++
-		if err != nil && res.MethodError == "" {
-			res.MethodError = err.Error()
+		if err != nil {
+			res.captured, res.prefixes = nil, nil
+			return fail(err)
 		}
 		wall = append(wall, ms(d))
 		sums := map[string]time.Duration{}
@@ -123,13 +164,21 @@ func measureWarm(ctx context.Context, sess *session, explainConn *pgx.Conn, e en
 	for i, s := range res.captured {
 		sr := stmtResult{Index: i + 1, SQL: s.SQL, Calls: calls[s.SQL], ClientMedian: median(perStmt[s.SQL])}
 		for _, mode := range []string{"custom", "generic"} {
-			pr, types := explainStatement(ctx, explainConn, s.SQL, s.Args, mode, reps)
+			pr, types := explainStatement(ctx, explainConn, s, res.prefix(i), mode, reps)
+			flagReplay(&pr, e, s.SQL)
 			sr.ArgTypes = types
 			sr.Plans = append(sr.Plans, pr)
 		}
 		res.Statements = append(res.Statements, sr)
 	}
 	return res
+}
+
+func (r *entryResult) prefix(i int) []capturedStmt {
+	if r.prefixes == nil {
+		return nil
+	}
+	return r.prefixes[i]
 }
 
 // workStatements returns the distinct statements that do work, in first-seen
@@ -147,20 +196,105 @@ func workStatements(all []capturedStmt) []capturedStmt {
 	return out
 }
 
+// prefixes returns, for each work statement, the statements the call ran
+// before its first execution: a write's replay runs them first, so the
+// statement meets the rows its own transaction had written by then.
+func prefixes(ran, work []capturedStmt) [][]capturedStmt {
+	out := make([][]capturedStmt, len(work))
+	for i, w := range work {
+		for j, s := range ran {
+			if s.SQL == w.SQL {
+				out[i] = ran[:j:j]
+				break
+			}
+		}
+	}
+	return out
+}
+
+// substitute returns args with every occurrence of each key of subs replaced
+// by its value, in strings, byte slices (documents) and string arrays. Longer
+// keys are replaced first.
+func substitute(args []any, subs map[string]string) []any {
+	if len(subs) == 0 {
+		return args
+	}
+	keys := make([]string, 0, len(subs))
+	for k := range subs {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return len(b) - len(a) })
+	repl := func(s string) string {
+		for _, k := range keys {
+			s = strings.ReplaceAll(s, k, subs[k])
+		}
+		return s
+	}
+	out := make([]any, len(args))
+	for i, a := range args {
+		switch v := a.(type) {
+		case string:
+			out[i] = repl(v)
+		case []byte:
+			out[i] = []byte(repl(string(v)))
+		case []string:
+			c := make([]string, len(v))
+			for j, x := range v {
+				c[j] = repl(x)
+			}
+			out[i] = c
+		default:
+			out[i] = a
+		}
+	}
+	return out
+}
+
+// flagReplay marks a plan whose replay does not stand for the statement as
+// the call ran it: the replay failed (it shows the plan without ANALYZE), or
+// it took an ON CONFLICT arm the call did not take. Its client time is then
+// the statement's measurement.
+func flagReplay(pr *planResult, e entry, sql string) {
+	switch {
+	case !pr.Analyzed:
+		pr.ReplayNote = "replay failed; use client ms"
+	case pr.ConflictingTuples > 0 && !e.takesConflictArm(sql):
+		pr.ReplayNote = fmt.Sprintf("replay took ON CONFLICT on %.0f row(s), the call did not; use client ms", pr.ConflictingTuples)
+	}
+}
+
 // explainOut is one element of EXPLAIN (FORMAT JSON)'s result.
 type explainOut struct {
 	Plan          map[string]any `json:"Plan"`
 	PlanningTime  float64        `json:"Planning Time"`
 	ExecutionTime float64        `json:"Execution Time"`
+	Serialization map[string]any `json:"Serialization"`
+
+	prefixSkipped int // earlier statements of the call whose replay failed
 }
 
-// explainStatement prepares sql under a fixed name, forces the plan mode and
-// runs EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE with the captured
-// arguments as typed literals, reps times, each inside a savepoint that is
-// rolled back, so a write leaves nothing behind and every repetition sees the
-// same rows. When the replay cannot run (a write whose replay conflicts), the
-// plan is still shown, without ANALYZE.
-func explainStatement(ctx context.Context, conn *pgx.Conn, sql string, args []any, mode string, reps int) (planResult, []string) {
+// The EXPLAIN options. SERIALIZE BINARY sends every result row through the
+// output conversion the wire protocol does, so returned documents are
+// detoasted and their TOAST reads are in the execution time and in the
+// Serialization buffers; without it EXPLAIN ANALYZE discards the rows
+// unread. The timed run carries per-node timing for the plan detail; the
+// repetitions the medians come from run with TIMING OFF, which leaves out the
+// per-node clock reads that inflate row-heavy plans.
+const (
+	explainTimed   = "EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY, FORMAT JSON) "
+	explainUntimed = "EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY, TIMING OFF, FORMAT JSON) "
+)
+
+// explainStatement prepares st under a fixed name, forces the plan mode and
+// explains EXECUTE with st's arguments as typed literals: one timed run, whose
+// plan, buffers and serialization figures are recorded, then reps runs with
+// TIMING OFF, whose execution and planning times give the medians. With reps
+// 0 (the cold measurement) the timed run is the only one and gives the times.
+// Each run is inside a savepoint that is rolled back, so a write leaves
+// nothing behind and every run sees the same rows. prefix, the statements the
+// call ran before st, runs inside the savepoint before each run. When the
+// replay cannot run, the plan is still shown, without ANALYZE.
+func explainStatement(ctx context.Context, conn *pgx.Conn, st capturedStmt, prefix []capturedStmt, mode string, reps int) (planResult, []string) {
 	pr := planResult{Mode: mode}
 	if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
 		pr.Error = err.Error()
@@ -168,64 +302,93 @@ func explainStatement(ctx context.Context, conn *pgx.Conn, sql string, args []an
 	}
 	defer func() {
 		_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
-		_, _ = conn.Exec(context.WithoutCancel(ctx), "DEALLOCATE perf_stmt")
+		_, _ = conn.Exec(context.WithoutCancel(ctx), "DEALLOCATE ALL")
 	}()
-	if _, err := conn.Exec(ctx, "PREPARE perf_stmt AS "+sql); err != nil {
-		pr.Error = "prepare: " + err.Error()
-		return pr, nil
-	}
-	var oids []uint32
-	var types []string
-	if err := conn.QueryRow(ctx, `SELECT parameter_types::oid[], parameter_types::text[] FROM pg_prepared_statements
-		WHERE name = 'perf_stmt'`).Scan(&oids, &types); err != nil {
-		pr.Error = "parameter types: " + err.Error()
-		return pr, nil
-	}
-	lits, err := literals(conn.TypeMap(), oids, types, args)
-	if err != nil {
-		pr.Error = err.Error()
-		return pr, types
-	}
 	cacheMode := "force_custom_plan"
 	if mode == "generic" {
 		cacheMode = "force_generic_plan"
 	}
 	if _, err := conn.Exec(ctx, "SET LOCAL plan_cache_mode = "+cacheMode); err != nil {
 		pr.Error = err.Error()
+		return pr, nil
+	}
+	var pre []string
+	for i, p := range prefix {
+		exec, _, err := prepareExecute(ctx, conn, fmt.Sprintf("perf_pre_%d", i), p)
+		if err != nil {
+			pr.Error = fmt.Sprintf("prefix statement %d: %v", i+1, err)
+			return pr, nil
+		}
+		pre = append(pre, exec)
+	}
+	exec, types, err := prepareExecute(ctx, conn, "perf_stmt", st)
+	if err != nil {
+		pr.Error = err.Error()
 		return pr, types
 	}
-	exec := "EXECUTE perf_stmt"
-	if len(lits) > 0 {
-		exec += "(" + strings.Join(lits, ", ") + ")"
+	out, err := explainOnce(ctx, conn, pre, explainTimed+exec)
+	if err != nil {
+		pr.Error = "analyze: " + err.Error()
+		if out, err2 := explainOnce(ctx, conn, pre, "EXPLAIN (FORMAT JSON) "+exec); err2 == nil {
+			fillPlan(&pr, out)
+		}
+		return pr, types
+	}
+	pr.Analyzed = true
+	fillPlan(&pr, out)
+	if reps == 0 {
+		pr.Runs, pr.MedianExec, pr.MedianPlan = 1, out.ExecutionTime, out.PlanningTime
+		return pr, types
 	}
 	var execs, plans []float64
 	for i := 0; i < reps; i++ {
-		out, err := explainOnce(ctx, conn, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+exec)
+		out, err := explainOnce(ctx, conn, pre, explainUntimed+exec)
 		if err != nil {
 			pr.Error = "analyze: " + err.Error()
-			if out, err2 := explainOnce(ctx, conn, "EXPLAIN (FORMAT JSON) "+exec); err2 == nil {
-				fillPlan(&pr, out)
-			}
+			pr.Analyzed = false
 			return pr, types
 		}
-		pr.Analyzed = true
 		pr.Runs++
 		execs = append(execs, out.ExecutionTime)
 		plans = append(plans, out.PlanningTime)
-		if i == 0 {
-			fillPlan(&pr, out)
-		}
 	}
 	pr.MedianExec, pr.MedianPlan = median(execs), median(plans)
 	return pr, types
 }
 
-func explainOnce(ctx context.Context, conn *pgx.Conn, stmt string) (explainOut, error) {
+// prepareExecute prepares st under name and returns the EXECUTE statement
+// that runs it with st's arguments as literals of the parameter types the
+// server inferred.
+func prepareExecute(ctx context.Context, conn *pgx.Conn, name string, st capturedStmt) (string, []string, error) {
+	if _, err := conn.Exec(ctx, "PREPARE "+name+" AS "+st.SQL); err != nil {
+		return "", nil, fmt.Errorf("prepare: %w", err)
+	}
+	var oids []uint32
+	var types []string
+	if err := conn.QueryRow(ctx, `SELECT parameter_types::oid[], parameter_types::text[] FROM pg_prepared_statements
+		WHERE name = $1`, name).Scan(&oids, &types); err != nil {
+		return "", nil, fmt.Errorf("parameter types: %w", err)
+	}
+	lits, err := literals(conn.TypeMap(), oids, types, st.Args)
+	if err != nil {
+		return "", types, err
+	}
+	exec := "EXECUTE " + name
+	if len(lits) > 0 {
+		exec += "(" + strings.Join(lits, ", ") + ")"
+	}
+	return exec, types, nil
+}
+
+func explainOnce(ctx context.Context, conn *pgx.Conn, prefix []string, stmt string) (explainOut, error) {
 	if _, err := conn.Exec(ctx, "SAVEPOINT perf_rep"); err != nil {
 		return explainOut{}, err
 	}
+	skipped, err := runPrefix(ctx, conn, prefix)
 	var raw []byte
-	err := conn.QueryRow(ctx, stmt).Scan(&raw)
+	if err == nil {
+		err = conn.QueryRow(ctx, stmt).Scan(&raw)
+	}
 	if _, rerr := conn.Exec(ctx, "ROLLBACK TO SAVEPOINT perf_rep"); rerr != nil && err == nil {
 		err = rerr
 	}
@@ -236,7 +399,31 @@ func explainOnce(ctx context.Context, conn *pgx.Conn, stmt string) (explainOut, 
 	if err := json.Unmarshal(raw, &outs); err != nil || len(outs) != 1 {
 		return explainOut{}, fmt.Errorf("decode EXPLAIN output: %v", err)
 	}
+	outs[0].prefixSkipped = skipped
 	return outs[0], nil
+}
+
+// runPrefix runs a write's earlier statements, each in its own savepoint. One
+// whose replay fails (a version insert meeting the row its call committed) is
+// skipped and counted: the committed row it would have written is there.
+func runPrefix(ctx context.Context, conn *pgx.Conn, prefix []string) (int, error) {
+	skipped := 0
+	for _, p := range prefix {
+		if _, err := conn.Exec(ctx, "SAVEPOINT perf_pre"); err != nil {
+			return skipped, err
+		}
+		if _, err := conn.Exec(ctx, p); err != nil {
+			skipped++
+			if _, err := conn.Exec(ctx, "ROLLBACK TO SAVEPOINT perf_pre"); err != nil {
+				return skipped, err
+			}
+			continue
+		}
+		if _, err := conn.Exec(ctx, "RELEASE SAVEPOINT perf_pre"); err != nil {
+			return skipped, err
+		}
+	}
+	return skipped, nil
 }
 
 // literals renders the captured arguments as typed SQL literals, encoded by
@@ -278,15 +465,39 @@ func isEmptyText(a any) bool {
 	return ok && t.Valid && t.String == ""
 }
 
-// fillPlan records the plan's shape and the root node's figures.
+// fillPlan records the plan's shape, the root node's figures, the rows taken
+// by an ON CONFLICT arm and the serialization figures.
 func fillPlan(pr *planResult, out explainOut) {
 	pr.Plan = out.Plan
 	pr.SharedHit = int64(num(out.Plan["Shared Hit Blocks"]))
 	pr.SharedRead = int64(num(out.Plan["Shared Read Blocks"]))
 	pr.Rows = num(out.Plan["Actual Rows"])
+	pr.ConflictingTuples = conflicting(out.Plan)
+	pr.PrefixSkipped = out.prefixSkipped
+	if s := out.Serialization; s != nil {
+		pr.Serialization = &serialization{TimeMs: num(s["Time"]), OutputKB: num(s["Output Volume"]),
+			SharedHit: int64(num(s["Shared Hit Blocks"])), SharedRead: int64(num(s["Shared Read Blocks"]))}
+	}
 	var parts []string
 	walkPlan(out.Plan, 0, &parts, &pr.IndexesUsed, &pr.SeqScans)
 	pr.Summary = strings.Join(parts, " > ")
+}
+
+// conflicting sums the plan's "Conflicting Tuples": rows an INSERT ... ON
+// CONFLICT sent to its conflict arm.
+func conflicting(n map[string]any) float64 {
+	if n == nil {
+		return 0
+	}
+	sum := num(n["Conflicting Tuples"])
+	if kids, ok := n["Plans"].([]any); ok {
+		for _, k := range kids {
+			if m, ok := k.(map[string]any); ok {
+				sum += conflicting(m)
+			}
+		}
+	}
+	return sum
 }
 
 func num(v any) float64 {
@@ -318,6 +529,9 @@ func walkPlan(n map[string]any, depth int, parts, indexes, seqs *[]string) {
 			s += fmt.Sprintf(" loops=%.0f", loops)
 		}
 	}
+	if v, ok := n["Conflicting Tuples"]; ok && num(v) > 0 {
+		s += fmt.Sprintf(" conflicts=%.0f", num(v))
+	}
 	if v, ok := n["Rows Removed by Filter"]; ok && num(v) > 0 {
 		s += fmt.Sprintf(" removed=%.0f", num(v)*max(num(n["Actual Loops"]), 1))
 	}
@@ -331,12 +545,14 @@ func walkPlan(n map[string]any, depth int, parts, indexes, seqs *[]string) {
 	}
 }
 
-// measureCold explains each statement of the entry once, custom plan, right
-// after a restart: shared_buffers are empty; the VM's page cache is empty only
-// with CYODA_PERF_DROP_CACHES.
+// measureCold explains each statement of the entry once, custom plan, timed,
+// right after a restart: shared_buffers are empty; the VM's page cache is
+// empty only with CYODA_PERF_DROP_CACHES. A write's statements run after
+// their prefix, as warm.
 func measureCold(ctx context.Context, explainConn *pgx.Conn, res *entryResult) {
 	for i, s := range res.captured {
-		pr, _ := explainStatement(ctx, explainConn, s.SQL, s.Args, "custom", 1)
+		pr, _ := explainStatement(ctx, explainConn, s, res.prefix(i), "custom", 0)
+		flagReplay(&pr, res.entry, s.SQL)
 		res.Statements[i].Cold = &pr
 	}
 }

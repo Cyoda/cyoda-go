@@ -16,27 +16,7 @@ import (
 // Run by hand: go test -tags perf -run '^TestShapeCheck' -timeout 0 -v .
 func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 	ctx := context.Background()
-	c, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Container = envStr("CYODA_PERF_CONTAINER", "cyoda-perf-shapecheck")
-	pc, err := ensureContainer(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !c.Keep {
-		t.Cleanup(func() {
-			if err := pc.drop(context.Background()); err != nil {
-				t.Errorf("drop container: %v", err)
-			}
-		})
-	}
-	sdb, err := prepareShapeDB(ctx, pc, c, 60, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(sdb.close)
+	_, _, sdb := sampleDB(t, envStr("CYODA_PERF_CONTAINER", "cyoda-perf-shapecheck"), 60)
 
 	res, err := compareShape(ctx, sdb.conn, apiSampleTenant, genSampleTenant)
 	if err != nil {
@@ -136,4 +116,35 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 			t.Logf("caught: %s", got[0])
 		})
 	}
+}
+
+// sampleDB starts a harness container named name (removed when the test ends
+// unless CYODA_PERF_KEEP=1) and prepares the shape check's scratch database in
+// it: perModel entities per model written through the plugin's API as
+// apiSampleTenant, and their bulk twin as genSampleTenant.
+func sampleDB(t *testing.T, name string, perModel int) (Config, *pgContainer, *shapeDB) {
+	t.Helper()
+	ctx := context.Background()
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Container = name
+	pc, err := ensureContainer(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Keep {
+		t.Cleanup(func() {
+			if err := pc.drop(context.Background()); err != nil {
+				t.Errorf("drop container: %v", err)
+			}
+		})
+	}
+	sdb, err := prepareShapeDB(ctx, pc, c, perModel, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sdb.close)
+	return c, pc, sdb
 }

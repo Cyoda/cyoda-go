@@ -149,19 +149,36 @@ sends, so every statement is the plugin's own, including dynamically built
 SQL. For each entry:
 
 - **Method time**: wall time of the call, warm, median of the repetitions,
-  after an unrecorded priming call.
-- **Per statement**: `PREPARE`, then `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-  EXECUTE` with the captured arguments under `plan_cache_mode` forced to
-  custom and to generic, median of the repetitions; plan shape, rows, indexes,
-  sequential scans and shared buffers hit/read. Each execution runs in a
-  savepoint that is rolled back. A write's replay runs after its transaction
-  committed, against the rows as they then are; a replay that cannot run
-  (an insert of a key that now exists) shows the plan without ANALYZE. The
-  pgx-measured time of the statement inside the real call is reported next to
-  it.
-- **Cold**: after a container restart (empty `shared_buffers`), one custom
-  execution of each statement. The Docker VM's page cache survives a restart
-  unless `CYODA_PERF_DROP_CACHES=1`; the report says which.
+  after an unrecorded priming call. An entry with a failed call is marked
+  FAILED in the report and has no timings (they would be the error path's),
+  and the run fails after writing the report.
+- **Per statement**: `PREPARE`, then `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE
+  BINARY) EXECUTE` with the captured arguments under `plan_cache_mode` forced
+  to custom and to generic. `SERIALIZE BINARY` converts every result row as
+  for the wire, so returned documents are fetched from TOAST: without it
+  `EXPLAIN ANALYZE` discards rows unread and leaves out the 2–10 KB TOAST
+  reads. One timed execution gives the plan, its shared buffers hit/read,
+  and the serialization's time, buffers and output volume; the medians of
+  execution and planning time come from the repetitions, run with `TIMING
+  OFF` (per-node clock reads inflate row-heavy plans). The execution time
+  includes serialization. Each execution runs in a savepoint that is rolled
+  back. The pgx-measured time of the statement inside the real call is
+  reported next to it.
+- **Writes** are replayed after their transaction committed. Each statement
+  runs after the statements its call ran before it (inside the same
+  savepoint), so it meets the rows its transaction had written by then. A
+  create is replayed as a create: its entity id, transaction id and
+  unique-key value are replaced by fresh ones. An update or a delete targets
+  the entity the call changed: its version insert meets the committed row
+  and cannot run (the plan is shown without ANALYZE; the later statements run
+  without it, the committed row standing in), and its submit-time insert
+  takes the ON CONFLICT arm the call did not. A delete's replay meets the
+  entity already deleted. The report marks a plan `use client ms` when its
+  replay failed or took an ON CONFLICT arm the call did not (an update's
+  entities upsert takes it in the call too and is not marked).
+- **Cold**: after a container restart (empty `shared_buffers`), one timed
+  custom execution of each statement. The Docker VM's page cache survives a
+  restart unless `CYODA_PERF_DROP_CACHES=1`; the report says which.
 
 ## Candidate layouts
 

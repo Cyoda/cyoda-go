@@ -94,13 +94,27 @@ func markdown(r *runResult) string {
 	}
 
 	p("## Methods (warm, wall time of the plugin call)\n\n")
+	p("An entry with a failed call is marked FAILED and has no timings: they would be the error path's.\n\n")
 	p("| layout | tenant | entry | median ms | min | max | error |\n|---|---|---|---|---|---|---|\n")
 	for _, e := range r.Results {
-		p("| %s | %s | %s | %.2f | %.2f | %.2f | %s |\n", e.Layout, e.TenantRole, e.Entry, e.MethodMs, e.MethodMinMs, e.MethodMaxMs, trunc(e.MethodError, 60))
+		if e.Failed {
+			p("| %s | %s | %s | FAILED | | | %s |\n", e.Layout, e.TenantRole, e.Entry, mdEscape(trunc(e.MethodError, 120)))
+			continue
+		}
+		p("| %s | %s | %s | %.2f | %.2f | %.2f | |\n", e.Layout, e.TenantRole, e.Entry, e.MethodMs, e.MethodMinMs, e.MethodMaxMs)
 	}
-	p("\n## Statements\n\nExecution time is EXPLAIN ANALYZE's, median of the repetitions; buffers are shared hit/read of the first. " +
-		"`client` is the pgx-measured time of the statement inside the warm method calls (median, summed per call).\n\n")
-	p("| layout | tenant | entry | # | plan | median ms | plan ms | hit/read | rows | client ms | plan summary |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
+	p("\n## Statements\n\n" +
+		"`median ms` is EXPLAIN ANALYZE's execution time with SERIALIZE BINARY (result rows converted as for the wire, so returned " +
+		"documents are fetched from TOAST) and TIMING OFF, median of the repetitions; a cold row is one timed execution. " +
+		"`plan ms` is the planning time. `hit/read` are the shared buffers of the plan's nodes, and `ser. hit/read` those of " +
+		"the serialization (the documents' TOAST reads), both from the one timed execution, which also gives `ser. ms` and " +
+		"`out kB` (serialization time, included in the execution time, and output volume). " +
+		"`client` is the pgx-measured time of the statement inside the warm method calls (median, summed per call). " +
+		"A write's statements are replayed after its transaction committed, each after the statements the call ran before it; " +
+		"a create is replayed with a fresh entity id, transaction id and unique-key value. " +
+		"A plan marked `use client ms` did not replay the statement as the call ran it.\n\n")
+	p("| layout | tenant | entry | # | plan | median ms | plan ms | hit/read | ser. ms | ser. hit/read | out kB | rows | client ms | plan summary |\n" +
+		"|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, e := range r.Results {
 		for _, s := range e.Statements {
 			rowsFor := func(pr planResult, label string) {
@@ -108,12 +122,23 @@ func markdown(r *runResult) string {
 				if !pr.Analyzed {
 					exec = "n/a"
 				}
+				ser := []string{"", "", ""}
+				if z := pr.Serialization; z != nil {
+					ser = []string{fmt.Sprintf("%.3f", z.TimeMs), fmt.Sprintf("%d/%d", z.SharedHit, z.SharedRead), fmt.Sprintf("%.0f", z.OutputKB)}
+				}
 				summary := pr.Summary
+				if pr.PrefixSkipped > 0 {
+					summary = fmt.Sprintf("(after %d earlier statement(s) whose replay failed) ", pr.PrefixSkipped) + summary
+				}
 				if pr.Error != "" {
 					summary = "(" + trunc(pr.Error, 80) + ") " + summary
 				}
-				p("| %s | %s | %s | %d | %s | %s | %.3f | %d/%d | %.0f | %.3f | %s |\n", e.Layout, e.TenantRole, e.Entry, s.Index,
-					label, exec, pr.MedianPlan, pr.SharedHit, pr.SharedRead, pr.Rows, s.ClientMedian, mdEscape(trunc(summary, 240)))
+				if pr.ReplayNote != "" {
+					summary = "**" + pr.ReplayNote + "** " + summary
+				}
+				p("| %s | %s | %s | %d | %s | %s | %.3f | %d/%d | %s | %s | %s | %.0f | %.3f | %s |\n", e.Layout, e.TenantRole, e.Entry, s.Index,
+					label, exec, pr.MedianPlan, pr.SharedHit, pr.SharedRead, ser[0], ser[1], ser[2], pr.Rows, s.ClientMedian,
+					mdEscape(trunc(summary, 280)))
 			}
 			for _, pr := range s.Plans {
 				rowsFor(pr, pr.Mode)
