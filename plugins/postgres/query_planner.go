@@ -57,9 +57,8 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 
 // classifyLeaf says how well SQL answers a leaf.
 //
-//   - A leaf that has to parse the stored text (a date, a UUID) is left to the
-//     kernel: several spellings denote one value, and a comparison over the
-//     text misses some of them.
+//   - A UUID leaf on a data field is left to the kernel: several spellings
+//     denote one UUID, and a comparison over the text misses some of them.
 //   - A leaf with a text operand PostgreSQL's text cannot hold is left to the
 //     kernel: bound as a parameter it fails the statement, and it is an
 //     operand like any other, with an answer.
@@ -67,7 +66,9 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 //     (spi.LeafView.StoredTextSelectsDates) selects too many rows.
 //   - Every other leaf is exact. Numbers compare as numeric, which holds every
 //     stored number and, through spi.LimitNumericCondition, every operand;
-//     text compares in byte order.
+//     text compares in byte order; dates and times compare by the date key,
+//     which is a key exactly for the strings the kernel types as the
+//     condition's type, and is the value's instant to the nanosecond.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
 	case l.ParsesStoredText() || !textOperandsBindable(l):
@@ -184,7 +185,7 @@ func (b *binder) bind(v any) string {
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
 // kernel's own reading of the operand and never from the operand as it was
 // sent. The error is a leaf with no SQL — a metadata field with no column, a
-// wildcard path, a condition that has to parse the stored text: it fails the
+// wildcard path, a UUID condition on a data field: it fails the
 // plan rather than falling back to some other reading of the field.
 //
 // Every expression is total: no stored value makes one raise an error,
@@ -203,7 +204,7 @@ func leafSQL(l spi.LeafView, counter *int) (string, []any, error) {
 }
 
 // errNoSQL is a leaf the planner has no SQL for, which fails the plan.
-// classifyLeaf keeps a data leaf that parses the stored text with the kernel.
+// classifyLeaf keeps a UUID leaf on a data field with the kernel.
 // The other such leaf is a path that addresses no single value, which
 // spi.PlanPushdown does not push.
 func errNoSQL(l spi.LeafView, what string) error {
@@ -221,6 +222,10 @@ func errNoSQL(l spi.LeafView, what string) error {
 //
 //	numbers   cyoda_jsonb_numeric(doc->'p')
 //	text      (doc->>'p') COLLATE "C"
+//	dates     cyoda_date_key(doc->'p', 'T'), T the condition's type
+//
+// The date key of a stored value is NULL unless it is a string that is a
+// value of T, so a date condition needs no other test of the kind.
 //
 // Safety invariant: l.Path is interpolated into single-quoted JSON keys, so it
 // has to satisfy the filter-path grammar, which admits no character that could
@@ -273,8 +278,13 @@ func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
 			parts = append(parts, sql)
 		}
 	}
-	if len(l.Temporal) > 0 || len(l.TemporalRanges) > 0 {
-		return "", errNoSQL(l, "a temporal condition")
+	for _, c := range l.Temporal {
+		parts = append(parts, dateKeySQL(value, c.Type)+compareSQL[c.Op]+b.bind(dateKeyArg(c.At)))
+	}
+	for _, r := range l.TemporalRanges {
+		lower, upper := rangeOps(l.Op)
+		key := dateKeySQL(value, r.Type)
+		parts = append(parts, key+compareSQL[lower]+b.bind(dateKeyArg(r.Lo))+" AND "+key+compareSQL[upper]+b.bind(dateKeyArg(r.Hi)))
 	}
 	for _, c := range l.Others {
 		switch v := c.Value.(type) {

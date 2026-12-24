@@ -634,7 +634,7 @@ returned an error is closed instead of going back to the pool.
 
 ## Operational notes and limits
 
-- PostgreSQL 18 is the baseline; 17 is the oldest version that works (the `PARALLEL SAFE` functions `cyoda_try_float8` and `cyoda_number_text` catch an exception, which PostgreSQL allows from 17).
+- PostgreSQL 18 is the baseline; 17 is the oldest version that works (the `PARALLEL SAFE` function `cyoda_try_float8` catches an exception, which PostgreSQL allows from 17).
 - Recommended HA mode: primary + streaming replica with automatic
   failover.
 - Cluster-mode cyoda uses Postgres for durable storage and cyoda's

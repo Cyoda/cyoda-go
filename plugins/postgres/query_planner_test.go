@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
@@ -209,14 +211,73 @@ func TestLeafSQL(t *testing.T) {
 	}
 }
 
+// TestDateLeafSQL: a date or time condition on a data field compares the date
+// key of the stored value as the condition's type with the key of the
+// operand, bound as a numeric. The key is NULL for every other value, so the
+// condition needs no other test of the kind, and the leaf is exact.
+func TestDateLeafSQL(t *testing.T) {
+	const (
+		zoned = `cyoda_date_key(doc->'v', 'ZONED_DATE_TIME')`
+		date  = `cyoda_date_key(doc->'v', 'LOCAL_DATE')`
+		clock = `cyoda_date_key(doc->'v', 'LOCAL_TIME')`
+	)
+	for _, tc := range []struct {
+		name string
+		leaf spi.Filter
+		sql  string
+		keys []string
+	}{
+		{"EQUALS", dataFilter(spi.FilterEq, "v", "2024-01-01T01:00:00+01:00", spi.ZonedDateTime),
+			zoned + ` = $1`, []string{"1704067200000000000"}},
+		{"GREATER_THAN", dataFilter(spi.FilterGt, "v", "2024-01-01T00:00Z", spi.ZonedDateTime),
+			zoned + ` > $1`, []string{"1704067200000000000"}},
+		{"LESS_OR_EQUAL before 1970", dataFilter(spi.FilterLte, "v", "1969-12-31T23:59:59.9Z", spi.ZonedDateTime),
+			zoned + ` <= $1`, []string{"-100000000"}},
+		{"BETWEEN_INCLUSIVE", dataRange(spi.FilterBetweenInclusive, "v", "2024-01-01T00:00:00Z", "2024-01-15T00:00:00Z", spi.ZonedDateTime),
+			zoned + ` >= $1 AND ` + zoned + ` <= $2`, []string{"1704067200000000000", "1705276800000000000"}},
+		{"BETWEEN", dataRange(spi.FilterBetween, "v", "10:00", "12:30:00.5", spi.LocalTime),
+			clock + ` > $1 AND ` + clock + ` < $2`, []string{"36000000000000", "45000500000000"}},
+		{"a date on a date-or-text field", dataFilter(spi.FilterGte, "v", "2024-01-15", spi.LocalDate, spi.String),
+			date + ` >= $1`, []string{"1705276800000000000"}},
+		{"nested path", dataFilter(spi.FilterEq, "a.b", "2024-01-15", spi.LocalDate),
+			`cyoda_date_key(doc->'a'->'b', 'LOCAL_DATE') = $1`, []string{"1705276800000000000"}},
+		{"position", dataFilter(spi.FilterLt, "tags[0]", "2024-01-15", spi.LocalDate),
+			`jsonb_typeof(doc->'tags') = 'array' AND (cyoda_date_key(doc->'tags'->0, 'LOCAL_DATE') < $1)`, []string{"1705276800000000000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := leafViewOf(t, tc.leaf)
+			if got := classifyLeaf(view); got != spi.LeafExact {
+				t.Errorf("classifyLeaf = %v, want LeafExact", got)
+			}
+			counter := 0
+			sql, args, err := leafSQL(view, &counter)
+			if err != nil {
+				t.Fatalf("leafSQL: %v", err)
+			}
+			if sql != tc.sql {
+				t.Errorf("sql\n  got  %s\n  want %s", sql, tc.sql)
+			}
+			var keys []string
+			for _, a := range args {
+				n, ok := a.(pgtype.Numeric)
+				if !ok || !n.Valid || n.Exp != 0 || n.NaN || n.InfinityModifier != pgtype.Finite {
+					t.Fatalf("argument %#v is no whole numeric", a)
+				}
+				keys = append(keys, n.Int.String())
+			}
+			if !reflect.DeepEqual(keys, tc.keys) {
+				t.Errorf("keys = %v, want %v", keys, tc.keys)
+			}
+		})
+	}
+}
+
 // TestClassifyLeaf_Residual: the kernel alone decides a leaf that has to parse
 // the stored text, and a leaf whose operand PostgreSQL cannot take as text.
 func TestClassifyLeaf_Residual(t *testing.T) {
 	const nul = "a\x00b"
 	for name, leaf := range map[string]spi.Filter{
 		"UUID":                        dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType),
-		"temporal EQUALS":             dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate),
-		"temporal BETWEEN":            dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate),
 		"U+0000 in EQUALS":            dataFilter(spi.FilterEq, "v", nul, spi.String),
 		"U+0000 in BETWEEN, lower":    dataRange(spi.FilterBetween, "v", nul, "b", spi.String),
 		"U+0000 in BETWEEN, upper":    dataRange(spi.FilterBetween, "v", "a", nul, spi.String),
@@ -266,10 +327,8 @@ func TestClassifyLeaf_Superset(t *testing.T) {
 func TestLeafSQL_RefusesWhatItCannotRender(t *testing.T) {
 	counter := 0
 	for name, view := range map[string]spi.LeafView{
-		"data temporal":         leafViewOf(t, dataFilter(spi.FilterEq, "v", "2024-01-15", spi.LocalDate)),
-		"data temporal BETWEEN": leafViewOf(t, dataRange(spi.FilterBetween, "v", "2024-01-15", "2024-01-16", spi.LocalDate)),
-		"data UUID":             leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
-		"wildcard path":         {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
+		"data UUID":     leafViewOf(t, dataFilter(spi.FilterEq, "v", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", spi.UUIDType)),
+		"wildcard path": {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData, Path: "tags[*]"},
 		"path outside the grammar": {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData,
 			Path: "a'b"},
 	} {

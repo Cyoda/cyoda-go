@@ -428,3 +428,6 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 	q, args, _, err := s.searchQuery(filter, opts, func() ([]string, bool) { return written, true })
 	return q, args, err
 }
+
+// DateKeyOperandForTest exposes dateKeyOperand to the external postgres_test package.
+var DateKeyOperandForTest = dateKeyOperand
