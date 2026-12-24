@@ -2274,7 +2274,7 @@ func (h *Handler) updateEntityCore(ctx context.Context, input UpdateEntityInput,
 	// Validate the (possibly merged) result. PATCH validates strictly and never
 	// extends the model; PUT may extend per the model's ChangeLevel.
 	if opts.strictValidate {
-		if vErr := ingest.ValidateStrict(desc, parsedData); vErr != nil {
+		if vErr := ingest.ValidateStrict(txCtx, modelStore, desc, parsedData); vErr != nil {
 			return nil, classifyValidateOrExtendErr(vErr)
 		}
 	} else {

@@ -210,3 +210,40 @@ func TestWorkflowProcOutput_EntityRemainsRoundTrippable(t *testing.T) {
 			resp.StatusCode, body)
 	}
 }
+
+// TestProcOutput_KeyFieldGainsDateType asserts that processor output which
+// would add a date or time type to a unique-key field fails the transition as
+// any output the model refuses does: nothing is stored and the model keeps the
+// field as it was.
+func TestProcOutput_KeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-procout-key-date-type"
+	registerRewriter(t, "procout-zoned-key", `{"d":"2024-01-01T00:00:00Z"}`)
+	defer procSvc.Reset()
+
+	importModelWithSample(t, model, 1, `{"d":"2024-01-01"}`)
+	if status, body := setUniqueKeysE2E(t, model, 1, `{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`); status != http.StatusOK {
+		t.Fatalf("setUniqueKeys: %d %s", status, body)
+	}
+	lockModelE2E(t, model, 1)
+	setChangeLevelE2E(t, model, 1, "TYPE")
+	if status, body := importWorkflowE2E(t, model, 1, procOutputWorkflow("procout-zoned-key")); status != http.StatusOK {
+		t.Fatalf("workflow import: %d %s", status, body)
+	}
+	before := exportModelE2E(t, model, 1)
+
+	resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/entity/JSON/%s/1", model), `{"d":"2024-01-01"}`)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status=%d, want 400 — the processor's output adds a date type to a key field; body: %s",
+			resp.StatusCode, body)
+	}
+	assertErrorCode(t, body, "WORKFLOW_FAILED")
+
+	if count := queryDB(t, "test-tenant",
+		"SELECT count(*) FROM entities WHERE model_name = $1 AND NOT deleted", model); count != 0 {
+		t.Errorf("expected no entity after the rejected transition, got %d", count)
+	}
+	if after := exportModelE2E(t, model, 1); fmt.Sprint(before["model"]) != fmt.Sprint(after["model"]) {
+		t.Errorf("the model changed\n before: %v\n after:  %v", before["model"], after["model"])
+	}
+}

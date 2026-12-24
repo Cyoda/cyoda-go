@@ -166,6 +166,9 @@ func classifyBeginErr(err error) *common.AppError {
 // Classification is sentinel-based to keep it robust against wording drift
 // in the wrap strings:
 //
+//   - a *common.AppError in the chain → passed through: a guard's 4xx (such as
+//     the unique-key guards' 422), or the class of a failed fresh read of the
+//     model (404 MODEL_NOT_FOUND, 503 STORAGE_UNAVAILABLE, 500)
 //   - *ingest.IncompatibleTypeError  → 4xx INCOMPATIBLE_TYPE with structured Props
 //     (fieldPath, expectedType, actualType) — Cloud's
 //     FoundIncompatibleTypeWithEntityModelException equivalent

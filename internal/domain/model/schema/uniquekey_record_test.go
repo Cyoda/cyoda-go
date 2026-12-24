@@ -1,7 +1,9 @@
 package schema
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -71,5 +73,60 @@ func TestRecordUniqueKeys(t *testing.T) {
 	got[0].Fields[0] = "$.changed"
 	if in[0].Fields[0] != "$.d" {
 		t.Errorf("result shares Fields with the input")
+	}
+}
+
+func TestCheckKeyDateTypes(t *testing.T) {
+	keys := []spi.UniqueKey{{
+		ID:        "d-key",
+		Fields:    []string{"$.d"},
+		DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(LocalDate)},
+	}}
+	for _, c := range []struct {
+		name     string
+		extended []DataType
+		refused  []DataType // the type the refusal names; empty: accepted
+	}{
+		{"gains a date type", []DataType{LocalDate, ZonedDateTime}, []DataType{ZonedDateTime}},
+		{"gains STRING", []DataType{LocalDate, String}, nil},
+		{"gains INTEGER", []DataType{LocalDate, Integer}, nil},
+		{"gains BOOLEAN", []DataType{LocalDate, Boolean}, nil},
+		{"unchanged", []DataType{LocalDate}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := NewObjectNode()
+			root.SetChild("d", leafOf(c.extended...))
+			err := CheckKeyDateTypes(root, keys)
+			if len(c.refused) == 0 {
+				if err != nil {
+					t.Fatalf("CheckKeyDateTypes = %v; want nil", err)
+				}
+				return
+			}
+			var de *UniqueKeyDefError
+			if !errors.As(err, &de) {
+				t.Fatalf("CheckKeyDateTypes = %v (%T); want a *UniqueKeyDefError", err, err)
+			}
+			for _, want := range []string{`"d-key"`, `"$.d"`, c.refused[0].String(), "STRING", "empty"} {
+				if !strings.Contains(de.Reason, want) {
+					t.Errorf("Reason %q does not name %s", de.Reason, want)
+				}
+			}
+		})
+	}
+}
+
+// A key with no record cannot be checked: that is an internal error, never a
+// refusal answered to the client.
+func TestCheckKeyDateTypes_NoRecord(t *testing.T) {
+	root := NewObjectNode()
+	root.SetChild("d", leafOf(LocalDate))
+	err := CheckKeyDateTypes(root, []spi.UniqueKey{{ID: "d-key", Fields: []string{"$.d"}}})
+	if err == nil {
+		t.Fatal("CheckKeyDateTypes accepted a key with no record")
+	}
+	var de *UniqueKeyDefError
+	if errors.As(err, &de) {
+		t.Fatalf("a key with no record is an internal error, not a refusal: %v", err)
 	}
 }

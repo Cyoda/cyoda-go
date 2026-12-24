@@ -24,6 +24,8 @@ package e2e_test
 //   Date key, same instant respelled → 409 UNIQUE_VIOLATION
 //   Text key, two spellings of a date → both 200
 //   Re-import adds a date type to a keyed field → its spellings collide (409)
+//   Write adds a date type to a key field → 422 INVALID_UNIQUE_KEY_DEFINITION
+//     (create, collection create, update); adding STRING → 200
 
 import (
 	"encoding/json"
@@ -824,5 +826,110 @@ func TestUniqueKeys_CollectionUpdateNonObjectRoot_400(t *testing.T) {
 			continue
 		}
 		assertErrorCode(t, body, "VALIDATION_FAILED")
+	}
+}
+
+// setupDateKeyModel sets up a model whose field d is a LOCAL_DATE under a
+// unique key, at change level TYPE, so a write may add a type to d.
+func setupDateKeyModel(t *testing.T, model string) {
+	t.Helper()
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+	setChangeLevelE2E(t, model, 1, "TYPE")
+}
+
+// listEntitiesE2E returns the entities of model version 1.
+func listEntitiesE2E(t *testing.T, model string) []map[string]any {
+	t.Helper()
+	resp := doAuth(t, http.MethodGet, fmt.Sprintf("/api/entity/%s/1?pageSize=100&pageNumber=0", model), "")
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list %s: expected 200, got %d: %s", model, resp.StatusCode, body)
+	}
+	var entities []map[string]any
+	if err := json.Unmarshal([]byte(body), &entities); err != nil {
+		t.Fatalf("list %s: parse: %v; body: %s", model, err, body)
+	}
+	return entities
+}
+
+// assertKeyFieldGainsDateType422 asserts the refusal of a write that would add
+// ZONED_DATE_TIME to the key field $.d.
+func assertKeyFieldGainsDateType422(t *testing.T, status int, body string) {
+	t.Helper()
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "INVALID_UNIQUE_KEY_DEFINITION")
+	for _, want := range []string{"$.d", "ZONED_DATE_TIME"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refusal does not name %s: %s", want, body)
+		}
+	}
+}
+
+// TestUniqueKeys_KeyFieldGainsDateType_422 verifies that a write which would
+// add a date or time type to a unique-key field is refused, and the model
+// keeps the field as it was.
+func TestUniqueKeys_KeyFieldGainsDateType_422(t *testing.T) {
+	const model = "e2e-uk-gains-date-type"
+	setupDateKeyModel(t, model)
+	before := exportModelE2E(t, model, 1)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if after := exportModelE2E(t, model, 1); fmt.Sprint(before["model"]) != fmt.Sprint(after["model"]) {
+		t.Errorf("the model changed\n before: %v\n after:  %v", before["model"], after["model"])
+	}
+}
+
+// TestUniqueKeys_KeyFieldGainsString_OK verifies that a key field may gain
+// STRING: a value that is no date is accepted as text.
+func TestUniqueKeys_KeyFieldGainsString_OK(t *testing.T) {
+	const model = "e2e-uk-gains-string"
+	setupDateKeyModel(t, model)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"hello"}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", status, body)
+	}
+}
+
+// TestUniqueKeys_CollectionKeyFieldGainsDateType verifies that a collection
+// create in which one item would add a date type to a key field is refused
+// whole: no item is stored.
+func TestUniqueKeys_CollectionKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-coll-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	status, body := collectionCreate(t, []string{
+		collectionItem(model, 1, `{"d":"2024-01-01"}`),
+		collectionItem(model, 1, `{"d":"2024-01-01T00:00:00Z"}`),
+	})
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if entities := listEntitiesE2E(t, model); len(entities) != 0 {
+		t.Errorf("expected no entity after the refused batch, got %d", len(entities))
+	}
+}
+
+// TestUniqueKeys_UpdateKeyFieldGainsDateType verifies the refusal on the
+// update door, and that the entity keeps its data.
+func TestUniqueKeys_UpdateKeyFieldGainsDateType(t *testing.T) {
+	const model = "e2e-uk-update-gains-date-type"
+	setupDateKeyModel(t, model)
+
+	status, body := createEntityRaw(t, model, 1, `{"d":"2024-01-01"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create: expected 200, got %d: %s", status, body)
+	}
+	id := extractEntityID(t, body)
+
+	status, body = updateEntityRaw(t, id, `{"d":"2024-01-01T00:00:00Z"}`)
+	assertKeyFieldGainsDateType422(t, status, body)
+
+	if data := getEntityData(t, id, ""); data["d"] != "2024-01-01" {
+		t.Errorf("the entity changed: %v", data)
 	}
 }
