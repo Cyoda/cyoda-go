@@ -295,9 +295,11 @@ func writeVersionViaAPI(ctx context.Context, s *session, tenant string, v planVe
 }
 
 // armScheduledTasks arms one WAITING scheduled task, through the plugin's
-// scheduled-task store, for a share of tenant's live entities. Due times are
-// spread from a day ago to thirty days ahead, so a few percent are due.
-func armScheduledTasks(ctx context.Context, s *session, conn *pgx.Conn, tenant string, rate float64, seed int64) (int, error) {
+// scheduled-task store, for a share of tenant's live entities, armed at
+// armedAtMs (the dataset's generation instant). Due times are spread from a
+// day before it to thirty days after, so a few percent are due at it; the
+// catalog's claim asks for the tasks due at that instant.
+func armScheduledTasks(ctx context.Context, s *session, conn *pgx.Conn, tenant string, rate float64, seed int64, armedAtMs int64) (int, error) {
 	if rate <= 0 {
 		return 0, nil
 	}
@@ -325,7 +327,7 @@ func armScheduledTasks(ctx context.Context, s *session, conn *pgx.Conn, tenant s
 	if err != nil {
 		return 0, err
 	}
-	now := time.Now().UnixMilli() // realtime: due times are spread around the run's wall clock, which ClaimDue's NowMs also reads
+	now := armedAtMs
 	tctx := tenantCtx(ctx, tenant, "user-sched", "client-sched")
 	for i, t := range targets {
 		due := now - 86_400_000 + int64(float64(31*86_400_000)*frac(seed, int64(i)))
@@ -345,11 +347,17 @@ func armScheduledTasks(ctx context.Context, s *session, conn *pgx.Conn, tenant s
 	return len(targets), nil
 }
 
-// frac is a deterministic uniform [0,1) for the Go side of the generator.
+// frac is a deterministic uniform [0,1) for the Go side of the generator:
+// the splitmix64 finalizer of seed and i. (FNV of their decimal text, used
+// before, barely moves its high bits between neighbouring i.)
 func frac(seed, i int64) float64 {
-	h := fnv.New64a()
-	_, _ = fmt.Fprintf(h, "%d/%d", seed, i)
-	return float64(h.Sum64()>>11) / float64(1<<53)
+	x := uint64(seed)*0x9e3779b97f4a7c15 + uint64(i)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return float64(x>>11) / float64(1<<53)
 }
 
 // createSearchJobs creates finished async-search jobs for tenant through the
@@ -376,6 +384,9 @@ func createSearchJobs(ctx context.Context, s *session, conn *pgx.Conn, tenant, m
 		ids = append(ids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	var jobIDs []string
 	for j := 0; j < jobs; j++ {
 		now := time.Now() // realtime: job creation and finish instants, outside any measured statement

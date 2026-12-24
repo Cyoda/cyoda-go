@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -379,4 +380,41 @@ func scrubDSN(s, dsn string) string {
 		s = strings.ReplaceAll(s, pw, "***")
 	}
 	return s
+}
+
+// otherRunningContainers counts the containers running on the Docker host
+// besides own: work that competes with the measurement for the VM's CPU,
+// memory and disk.
+func otherRunningContainers(ctx context.Context, own string) (int, error) {
+	cli, err := testcontainers.NewDockerClientWithOpts(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("docker client: %w", err)
+	}
+	defer func() { _ = cli.Close() }()
+	cs, err := cli.ContainerList(ctx, client.ContainerListOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("list containers: %w", err)
+	}
+	n := 0
+	for _, c := range cs.Items {
+		if !slices.Contains(c.Names, "/"+own) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// checkpoint writes the dirty pages of a load or a layout change now, so a
+// checkpoint does not run during the measurement. CHECKPOINT needs the
+// superuser (or pg_checkpoint); the owner role has neither.
+func (pc *pgContainer) checkpoint(ctx context.Context) error {
+	admin, err := pc.connectAdmin(ctx, dbName)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = admin.Close(context.Background()) }()
+	if _, err := admin.Exec(ctx, "CHECKPOINT"); err != nil {
+		return fmt.Errorf("checkpoint: %w", err)
+	}
+	return nil
 }

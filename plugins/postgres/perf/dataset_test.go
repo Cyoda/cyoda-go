@@ -83,7 +83,7 @@ func paramsOf(c Config) (datasetParams, error) {
 	if err != nil {
 		return datasetParams{}, err
 	}
-	p := datasetParams{MigrationVersion: mig, GeneratorSHA256: generatorDigest(),Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
+	p := datasetParams{MigrationVersion: mig, GeneratorSHA256: generatorDigest(), Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
 		DeleteRate: c.DeleteRate, RecreateRate: c.RecreateRate, ZipfS: c.ZipfS, Seed: c.Seed,
 		TimelineDays: c.TimelineDays, SchedRate: c.SchedRate,
 		SharedBuffers: c.SharedBuffers, EffectiveCache: c.EffectiveCache}
@@ -131,6 +131,7 @@ type datasetInfo struct {
 	GeneratedAt   time.Time        `json:"generatedAt"`
 	GenerateSecs  float64          `json:"generateSeconds"`
 	EstimateBytes int64            `json:"estimateBytes"`
+	ArmedAtMs     int64            `json:"armedAtMs"` // the instant the scheduled tasks were armed at
 	Shape         shapeResult      `json:"shapeCheck"`
 	Stats         map[string]int64 `json:"stats"`
 	Tables        []tableSize      `json:"tables"`
@@ -310,8 +311,9 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 		return nil, err
 	}
 	armed := 0
+	armedAt := time.Now().UnixMilli() // realtime: the scheduled tasks' due times are spread around the generation instant
 	for _, t := range ids {
-		n, err := armScheduledTasks(ctx, sess, conn, t, c.SchedRate, c.Seed)
+		n, err := armScheduledTasks(ctx, sess, conn, t, c.SchedRate, c.Seed, armedAt)
 		if err != nil {
 			return nil, err
 		}
@@ -331,7 +333,12 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	if _, err := conn.Exec(ctx, `VACUUM (ANALYZE)`); err != nil {
 		return nil, err
 	}
-	info := &datasetInfo{Params: want, T0us: p.T0us, T1us: p.T1us,
+	// The load's dirty pages are written now, not by a checkpoint during
+	// the measurement.
+	if err := pc.checkpoint(ctx); err != nil {
+		return nil, err
+	}
+	info := &datasetInfo{Params: want, T0us: p.T0us, T1us: p.T1us, ArmedAtMs: armedAt,
 		GeneratedAt:   time.Now().UTC(),            // realtime: generation record
 		GenerateSecs:  time.Since(start).Seconds(), // realtime: generation duration
 		EstimateBytes: est, Shape: shape}

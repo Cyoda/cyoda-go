@@ -74,7 +74,7 @@ type catalogArgs struct {
 	Tenant     string
 	Model      spi.ModelRef
 	LiveID     string    // a live entity with history, created before AsAt
-	TxID       string    // the transaction of LiveID's version 2
+	TxID       string    // the transaction of LiveID's version 2, a save
 	Ref        string    // LiveID's unique ref
 	CustomerID string    // LiveID's customer
 	LiveCount  int       // live entities of the model
@@ -88,6 +88,10 @@ type catalogArgs struct {
 	// UniqueKeys are the model's unique keys: a replayed create claims a
 	// fresh value of each.
 	UniqueKeys []spi.UniqueKey
+	// SchedNowMs is the instant the dataset's scheduled tasks were armed at
+	// (their due times are spread around it): the claim asks for the tasks
+	// due then.
+	SchedNowMs int64
 }
 
 func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec, asAt time.Time, writes int) (*catalogArgs, error) {
@@ -102,6 +106,7 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 	}
 	err := conn.QueryRow(ctx, `SELECT e.entity_id, v.transaction_id, e.doc->>'ref', e.doc->'customer'->>'id'
 		  FROM entities e JOIN entity_versions v ON v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id AND v.version = 2
+		       AND v.change_type <> 'DELETED'
 		 WHERE e.tenant_id = $1 AND e.model_name = $2 AND NOT e.deleted AND e.version >= 3 AND e.creation_date < $3
 		 ORDER BY e.entity_id COLLATE "C" OFFSET $4 LIMIT 1`,
 		tenant, model, asAt, a.LiveCount/10).Scan(&a.LiveID, &a.TxID, &a.Ref, &a.CustomerID)
@@ -354,7 +359,7 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			}
 			defer func() { _ = st.RetireOwner(context.WithoutCancel(ctx), owner) }()
 			if _, err := st.ClaimDue(ctx, spi.ClaimRequest{Owner: owner,
-				NowMs:      time.Now().UnixMilli(), // realtime: the scheduler's claim compares due times with its wall clock
+				NowMs:      a.SchedNowMs,
 				StaleAfter: 30 * time.Second, Limit: 100, PerTenantLimit: 100}); err != nil {
 				return err
 			}

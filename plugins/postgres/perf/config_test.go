@@ -229,6 +229,10 @@ func LoadConfig() (Config, error) {
 	if c.VersionsMean < 1 {
 		errs = append(errs, fmt.Errorf("CYODA_PERF_VERSIONS_MEAN must be >= 1"))
 	}
+	if c.Scenario == ScenarioNewTenant && len(c.Overlays) > 0 {
+		errs = append(errs, fmt.Errorf("CYODA_PERF_OVERLAYS: not with the new-tenant scenario: each layout is analysed, "+
+			"which samples the new tenant the scenario keeps unsampled"))
+	}
 	if c.Reps < 1 {
 		errs = append(errs, fmt.Errorf("CYODA_PERF_REPS must be >= 1"))
 	}

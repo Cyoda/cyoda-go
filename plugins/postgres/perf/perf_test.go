@@ -66,6 +66,11 @@ func TestPerf(t *testing.T) {
 	runID := started.Format("20060102T150405Z") + "-" + c.Scenario + "-" + strings.ToLower(c.Tier)
 	r := &runResult{RunID: runID, StartedAt: started, Scenario: c.Scenario, Tier: c.Tier, Container: pc.Name,
 		Reps: c.Reps, Dataset: info}
+	// Other work on the machine competes with the measurement; how much is
+	// recorded, not judged.
+	if r.OtherContainers, err = otherRunningContainers(ctx, pc.Name); err != nil {
+		t.Fatal(err)
+	}
 	switch {
 	case !c.Cold:
 		r.ColdMode = "not measured (CYODA_PERF_COLD=0)"
@@ -86,7 +91,7 @@ func TestPerf(t *testing.T) {
 
 	asAt := time.UnixMicro(info.T0us + (info.T1us-info.T0us)*6/10).UTC()
 	if c.Scenario == ScenarioNewTenant {
-		nt, newAsAt, cleanup, err := loadNewTenant(ctx, pc, owner, c, t.Logf)
+		nt, newAsAt, cleanup, err := loadNewTenant(ctx, pc, owner, c, info.ArmedAtMs, t.Logf)
 		if cleanup != nil {
 			defer cleanup()
 		}
@@ -122,11 +127,14 @@ func TestPerf(t *testing.T) {
 			if _, err := owner.Exec(ctx, "ANALYZE"); err != nil {
 				t.Fatal(err)
 			}
+			if err := pc.checkpoint(ctx); err != nil {
+				t.Fatal(err)
+			}
 			l.ApplySec = time.Since(start).Seconds() // realtime: overlay apply duration
 			t.Logf("layout %s: overlay applied in %.1fs", l.Name, l.ApplySec)
 		}
 		for _, mt := range c.MeasuredTenants() {
-			results, err := measureTenant(ctx, pc, &owner, c, mt, asAt, l.Name, &rep, t.Logf)
+			results, err := measureTenant(ctx, pc, &owner, c, mt, asAt, info.ArmedAtMs, l.Name, &rep, t.Logf)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,6 +145,9 @@ func TestPerf(t *testing.T) {
 				t.Fatalf("revert overlay %s: %v", l.Overlay, err)
 			}
 			if _, err := owner.Exec(ctx, "ANALYZE"); err != nil {
+				t.Fatal(err)
+			}
+			if err := pc.checkpoint(ctx); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -162,12 +173,13 @@ func TestPerf(t *testing.T) {
 // (CYODA_PERF_COLD) every entry's statements again after a restart each.
 // owner is reopened after restarts.
 func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Config, mt measuredTenant,
-	asAt time.Time, layout string, rep *int, log logf) ([]entryResult, error) {
+	asAt time.Time, schedNowMs int64, layout string, rep *int, log logf) ([]entryResult, error) {
 	writes := c.Reps + 1
 	args, err := resolveArgs(ctx, *owner, mt.ID, c.Models[0], asAt, writes*4)
 	if err != nil {
 		return nil, err
 	}
+	args.SchedNowMs = schedNowMs
 	dsn, err := pc.dsn(ctx, ownerRole, dbName)
 	if err != nil {
 		return nil, err
@@ -286,7 +298,7 @@ var newTenantTables = []string{"entities", "entity_versions", "unique_claims", "
 // dataset with autovacuum off on the tenant tables and no ANALYZE, so the
 // planner's statistics have not sampled it. Its history covers the last week.
 // The returned cleanup deletes the tenant and resets autovacuum.
-func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Config, log logf) (map[string]any, time.Time, func(), error) {
+func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Config, armedAtMs int64, log logf) (map[string]any, time.Time, func(), error) {
 	n := max(1, int(float64(c.Entities)*c.NewTenantShare))
 	cleanup := func() {
 		cctx := context.Background()
@@ -349,11 +361,16 @@ func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Conf
 	if _, err := owner.Exec(ctx, `TRUNCATE perf_harness.plan_rows`); err != nil {
 		return nil, time.Time{}, cleanup, err
 	}
-	armed, err := armScheduledTasks(ctx, sess, owner, newTenantID, c.SchedRate, c.Seed)
+	// Armed at the dataset's arm instant, so the claim's due share is the
+	// same for both tenants.
+	armed, err := armScheduledTasks(ctx, sess, owner, newTenantID, c.SchedRate, c.Seed, armedAtMs)
 	if err != nil {
 		return nil, time.Time{}, cleanup, err
 	}
 	if _, err := createSearchJobs(ctx, sess, owner, newTenantID, c.Models[0].Name, c.SearchJobs, 10000); err != nil {
+		return nil, time.Time{}, cleanup, err
+	}
+	if err := pc.checkpoint(ctx); err != nil {
 		return nil, time.Time{}, cleanup, err
 	}
 	var modSinceAnalyze int64

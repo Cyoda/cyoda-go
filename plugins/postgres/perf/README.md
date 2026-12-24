@@ -50,7 +50,7 @@ Every parameter is an environment variable:
 | `CYODA_PERF_EFFECTIVE_CACHE_SIZE` | `1GB` | `effective_cache_size` |
 | `CYODA_PERF_MEMORY` | `2g` | container memory limit; bounds its page cache too |
 | `CYODA_PERF_DISK_BUDGET_GB` / `_RESERVE_GB` | `12` / `4` | largest dataset; free VM disk kept for other work |
-| `CYODA_PERF_OVERLAYS` | none | comma-separated SQL files, one candidate layout each |
+| `CYODA_PERF_OVERLAYS` | none | comma-separated SQL files, one candidate layout each; not with `new-tenant` |
 | `CYODA_PERF_REPS` | `5` | repetitions; results are medians |
 | `CYODA_PERF_COLD` | `1` | measure cold (one restart per catalog entry) |
 | `CYODA_PERF_DROP_CACHES` | `0` | `1` also drops the Docker VM's page cache on each restart; affects every container on the VM |
@@ -77,7 +77,8 @@ blocks the harness.
   small ones. `new-tenant`: the single dataset plus a tenant loaded at run time
   with autovacuum off on `entities`, `entity_versions`, `unique_claims` and
   `scheduled_tasks` and no `ANALYZE`, so the planner's statistics have not
-  sampled it; the run deletes it and resets autovacuum afterwards.
+  sampled it; the run deletes it and resets autovacuum afterwards. It takes
+  no overlays: each layout is analysed, which would sample the tenant.
 - **Models.** Three by default, with 12, 6 and 18 workflow states; states are
   drawn Zipf-skewed, so a few dominate. `order` declares a unique key on
   `$.ref`, so `unique_claims` holds a row per live order.
@@ -92,13 +93,20 @@ blocks the harness.
   loaded in commit-stamp order: `entity_versions` as commits append, `entities`
   by last update (a row is rewritten on every update).
 - **Small tables** are written through the plugin's API: models, scheduled
-  tasks (`ReconcileForEntity`), search jobs and their results.
+  tasks (`ReconcileForEntity`), search jobs and their results. Scheduled tasks
+  are armed at the generation instant, which the dataset records, with due
+  times spread from a day before it to thirty days after; the `ClaimDue`
+  entry asks for the tasks due at that instant, so about one in 31 is due
+  however old the dataset is (a new-tenant tenant is armed at the same
+  instant).
 - **Server.** PostgreSQL 18 with its data on a Docker volume (disk, not tmpfs),
   the schema from the plugin's own migrations (`postgres.Migrate`), connected as
   a non-superuser role that owns the database, as production connects. Small
   `shared_buffers` and a container memory limit make the larger tiers behave
   larger than memory. Autovacuum is on; the fresh load is vacuumed and
-  analysed once, the state a long-running database is in.
+  analysed once, the state a long-running database is in, and checkpointed,
+  as is every layout change and the new tenant's load, so the measurement
+  does not run under a checkpoint's writes.
 
 ## Tiers
 
@@ -204,7 +212,9 @@ reverted after its layout; one without stays applied.
 
 `results.json` holds everything: dataset parameters, sizes and shape-check
 result, settings, and per layout, tenant, entry and statement the timings,
-buffers, plan summaries and full plans. `report.md` is the readable summary
+buffers, plan summaries and full plans, and the number of other containers
+running on the Docker host when the measurement started (work that competes
+with it; a quiet machine has none). `report.md` is the readable summary
 (tier, layout, scenario, statement, plan mode, median ms, buffers, plan).
 
 ## Limits

@@ -14,20 +14,23 @@ import (
 
 // runResult is the machine-readable result of one run (results.json).
 type runResult struct {
-	RunID      string            `json:"runId"`
-	StartedAt  time.Time         `json:"startedAt"`
-	Scenario   string            `json:"scenario"`
-	Tier       string            `json:"tier"`
-	Container  string            `json:"container"`
-	ColdMode   string            `json:"coldMode"`
-	Reps       int               `json:"reps"`
-	Layouts    []layoutInfo      `json:"layouts"`
-	Dataset    *datasetInfo      `json:"dataset"`
-	NewTenant  map[string]any    `json:"newTenant,omitempty"`
-	Settings   map[string]string `json:"settings"`
-	Results    []entryResult     `json:"results"`
-	Notes      []string          `json:"notes,omitempty"`
-	FinishedAt time.Time         `json:"finishedAt"`
+	RunID     string    `json:"runId"`
+	StartedAt time.Time `json:"startedAt"`
+	Scenario  string    `json:"scenario"`
+	Tier      string    `json:"tier"`
+	Container string    `json:"container"`
+	ColdMode  string    `json:"coldMode"`
+	Reps      int       `json:"reps"`
+	// OtherContainers is the number of other containers running on the
+	// Docker host when the measurement started.
+	OtherContainers int               `json:"otherRunningContainers"`
+	Layouts         []layoutInfo      `json:"layouts"`
+	Dataset         *datasetInfo      `json:"dataset"`
+	NewTenant       map[string]any    `json:"newTenant,omitempty"`
+	Settings        map[string]string `json:"settings"`
+	Results         []entryResult     `json:"results"`
+	Notes           []string          `json:"notes,omitempty"`
+	FinishedAt      time.Time         `json:"finishedAt"`
 }
 
 type layoutInfo struct {
@@ -56,8 +59,9 @@ func markdown(r *runResult) string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
 	p("# cyoda-go PostgreSQL perf run %s\n\n", r.RunID)
-	p("Scenario **%s**, tier **%s**, container `%s`, %d repetitions per measurement. Cold: %s.\n\n",
-		r.Scenario, r.Tier, r.Container, r.Reps, r.ColdMode)
+	p("Scenario **%s**, tier **%s**, container `%s`, %d repetitions per measurement. Cold: %s. "+
+		"Other containers running on the Docker host at the start: %d.\n\n",
+		r.Scenario, r.Tier, r.Container, r.Reps, r.ColdMode, r.OtherContainers)
 	if d := r.Dataset; d != nil {
 		p("## Dataset\n\n")
 		reused := ""
