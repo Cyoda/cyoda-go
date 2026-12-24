@@ -42,6 +42,9 @@ func TestNumberOrder_MatchesKernel(t *testing.T) {
 		if i%2 == 1 {
 			x = math.Float64frombits(rng.Uint64() & 0x000fffffffffffff)
 		}
+		if i == 0 {
+			x = math.MaxFloat64
+		}
 		for _, m := range []string{midpointText(x), "-" + midpointText(x)} {
 			if strings.Contains(m, ".") {
 				numbers = append(numbers, m, m+"1", m[:len(m)-1]+string(m[len(m)-1]-1)+"9")
@@ -100,9 +103,14 @@ func TestNumberOrder_MatchesKernel(t *testing.T) {
 }
 
 // midpointText is the exact decimal text of the midpoint between x and the
-// next float64 above it.
+// next float64 above it. Above the largest float64 that is 2^1024, which no
+// float64 holds, and the midpoint is where the sort value becomes +Inf.
 func midpointText(x float64) string {
-	mid := new(big.Rat).Add(new(big.Rat).SetFloat64(x), new(big.Rat).SetFloat64(math.Nextafter(x, math.Inf(1))))
+	next := new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 1024))
+	if up := math.Nextafter(x, math.Inf(1)); !math.IsInf(up, 1) {
+		next.SetFloat64(up)
+	}
+	mid := new(big.Rat).Add(new(big.Rat).SetFloat64(x), next)
 	mid.Quo(mid, big.NewRat(2, 1))
 	places := 0
 	for den := new(big.Int).Set(mid.Denom()); den.BitLen() > 1; den.Rsh(den, 1) {

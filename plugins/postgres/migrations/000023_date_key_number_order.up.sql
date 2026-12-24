@@ -16,7 +16,8 @@
 -- cyoda_date_key(v, t) is the key of the stored value v as a value of the date
 -- or time type t (YEAR, YEAR_MONTH, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
 -- ZONED_DATE_TIME), and NULL for anything else: a string of another type or
--- none, a number, a boolean, an object, an array, JSON null, SQL NULL.
+-- none, a number, a boolean, an object, an array, JSON null, SQL NULL. It is
+-- STRICT: a NULL type gives NULL.
 --
 -- The key is the value's instant in nanoseconds since 1970-01-01T00:00:00Z:
 -- seconds · 10^9 + nanoseconds, the instant of a ZONED_DATE_TIME, the wall
@@ -35,7 +36,7 @@
 -- times the rest of the function; a string that matches has its fields at
 -- known places.
 CREATE FUNCTION cyoda_date_key(v jsonb, t text) RETURNS numeric
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
   s     text;
   y     integer := 1970;

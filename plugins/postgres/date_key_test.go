@@ -115,6 +115,16 @@ func TestDateKey_ReadsDatesAsTheKernel(t *testing.T) {
 			t.Errorf("%d values that are no string have a %s key, want none", keys, typ)
 		}
 	}
+
+	// A value has no key as no type: the key of a date is that of its type.
+	var keys int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(cyoda_date_key(to_jsonb(t), NULL)) FROM unnest($1::text[]) AS t`, texts).Scan(&keys); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if keys != 0 {
+		t.Errorf("%d strings have a key as no type, want none", keys)
+	}
 }
 
 // An index on a key function is built, rebuilt and analysed under the search
@@ -122,7 +132,7 @@ func TestDateKey_ReadsDatesAsTheKernel(t *testing.T) {
 // found only by a qualified name. So each key function is IMMUTABLE and
 // PARALLEL SAFE, and either resolves its names when it is created (BEGIN
 // ATOMIC) or calls none of the plugin's functions.
-func TestDateKey_NoUnqualifiedCalls(t *testing.T) {
+func TestKeyFunctions_IndexableUnderMaintenance(t *testing.T) {
 	pool := newCTPool(t, freshCTDatabase(t), 4, nil)
 	if err := postgres.Migrate(pool); err != nil {
 		t.Fatalf("migrate: %v", err)
