@@ -112,6 +112,12 @@ Before generating, the harness refuses a dataset whose estimate plus 1.5 GiB of
 WAL exceeds `CYODA_PERF_DISK_BUDGET_GB`, or the VM's free space less
 `CYODA_PERF_DISK_RESERVE_GB`.
 
+A run that the disk check refuses, or whose setup fails, removes the container
+and volume it created; a container it reused is left alone. A run also refuses
+a `<name>-data` volume whose container is gone: the volume still holds the
+earlier run's data directory and passwords, which a new container cannot use.
+Remove it with `docker volume rm <name>-data` and run again.
+
 ## The shape check
 
 The bulk rows are set-based SQL (`gensql_test.go`), so they are only as good as
