@@ -77,8 +77,20 @@ type tableSize struct {
 
 // checkBudget refuses a dataset that would not fit: its estimated size plus
 // WAL headroom must fit the budget and the VM's free space less the reserve
-// other work needs.
+// other work needs. A refusal removes the container and volume this run
+// created for the dataset (a reused one is left alone), so a refused run
+// leaves nothing behind.
 func checkBudget(ctx context.Context, pc *pgContainer, c Config, entities int) (int64, error) {
+	est, err := checkBudgetFits(ctx, pc, c, entities)
+	if err != nil && pc.Created {
+		if derr := pc.drop(context.Background()); derr != nil {
+			return est, fmt.Errorf("%w (removing container %s and volume %s also failed: %v)", err, pc.Name, pc.Volume, derr)
+		}
+	}
+	return est, err
+}
+
+func checkBudgetFits(ctx context.Context, pc *pgContainer, c Config, entities int) (int64, error) {
 	est := estimateDatasetBytes(c, entities)
 	need := est + walHeadroomBytes
 	if need > c.DiskBudgetBytes {

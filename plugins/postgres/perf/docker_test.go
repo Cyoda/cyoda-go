@@ -47,6 +47,7 @@ type pgContainer struct {
 	Name    string
 	Volume  string
 	Created bool // this run created it
+	dropped bool // already removed; a second drop is a no-op
 	c       testcontainers.Container
 	image   string
 }
@@ -290,9 +291,18 @@ func dropVMPageCache(ctx context.Context, image string) error {
 	return nil
 }
 
-// drop removes the container and its volume.
+// drop removes the container and its volume. It is idempotent: a run that
+// removed them early (the disk check refusing it) is not failed by its own
+// cleanup.
 func (pc *pgContainer) drop(ctx context.Context) error {
-	return pc.c.Terminate(ctx, testcontainers.RemoveVolumes(pc.Volume))
+	if pc.dropped {
+		return nil
+	}
+	if err := pc.c.Terminate(ctx, testcontainers.RemoveVolumes(pc.Volume)); err != nil {
+		return err
+	}
+	pc.dropped = true
+	return nil
 }
 
 // freeBytes is the free space of the file system the data directory is on:
