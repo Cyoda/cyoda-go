@@ -37,56 +37,72 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 	          AND version >= 3 ORDER BY entity_id LIMIT 1)`
 	cases := []struct {
 		name, sql, want string
+		ddl             bool // a schema change: it touches no row
 	}{
 		{"wrong change_type",
 			`UPDATE entity_versions SET change_type = 'CREATED'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values", false},
 		{"wrong state",
 			`UPDATE entity_versions SET state = state || 'x'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "meta_values", false},
 		{"version document keeps the deleted tombstone's data",
 			`UPDATE entity_versions SET doc = '{}'::jsonb
-			  WHERE tenant_id = 'gen-sample' AND change_type = 'DELETED'`, "doc_null_iff_deleted"},
+			  WHERE tenant_id = 'gen-sample' AND change_type = 'DELETED'`, "doc_null_iff_deleted", false},
 		{"entities transaction_id differs from the last version's",
 			`UPDATE entities SET transaction_id = '00000000-0000-1000-8000-000000000000'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "tx_is_last_version_tx"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "tx_is_last_version_tx", false},
 		{"valid_time differs from transaction_time",
 			`UPDATE entity_versions SET valid_time = valid_time - interval '1 second'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "valid_eq_tx_time"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "valid_eq_tx_time", false},
 		{"creation_date is not the first stamp",
 			`UPDATE entity_versions SET creation_date = transaction_time
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "creation_eq_first_stamp"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "creation_eq_first_stamp", false},
 		{"wall clock after the stamp",
 			`UPDATE entity_versions SET wall_clock_time = transaction_time + interval '1 millisecond'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "wall_before_stamp"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "wall_before_stamp", false},
 		{"stamps out of version order",
 			`UPDATE entity_versions SET transaction_time = transaction_time - interval '400 days',
 			        valid_time = valid_time - interval '400 days'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "stamp_after_prev"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "stamp_after_prev", false},
 		{"version number gap",
 			`UPDATE entities SET version = version + 1 WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + `;
 			 UPDATE entity_versions SET version = version + 1
 			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = (
-			    SELECT max(version) FROM entity_versions WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + `)`, "missing"},
+			    SELECT max(version) FROM entity_versions WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + `)`, "missing", false},
 		{"domain field type changed",
 			`UPDATE entity_versions SET doc = jsonb_set(doc, '{amount}', to_jsonb((doc->>'amount')))
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "domain_md5"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "domain_md5", false},
 		{"current row not the latest version",
 			`UPDATE entities SET doc = jsonb_set(doc, '{priority}', '0')
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "doc_eq_last_version_doc"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "doc_eq_last_version_doc", false},
 		{"last_modified not the last stamp",
 			`UPDATE entities SET last_modified = creation_date
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "last_modified_eq_last_stamp"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "last_modified_eq_last_stamp", false},
 		{"deleted flag disagrees with the change type",
-			`UPDATE entities SET deleted = true WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "deleted"},
+			`UPDATE entities SET deleted = true WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "deleted", false},
 		{"transaction id not a v1 uuid",
 			`UPDATE entity_versions SET transaction_id = 'tx-1'
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "tx_uuid_v1"},
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "tx_uuid_v1", false},
 		{"unique claim missing",
-			`DELETE FROM unique_claims WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "claim"},
+			`DELETE FROM unique_claims WHERE tenant_id = 'gen-sample' AND entity_id = ` + one, "claim", false},
+		// The largest document: a small one stays under the TOAST threshold
+		// and is not compressed however repetitive it is.
 		{"compressed document",
 			`UPDATE entity_versions SET doc = jsonb_set(doc, '{notes}', to_jsonb(repeat('a', length(doc->>'notes'))))
-			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 2`, "doc_compressed"},
+			  WHERE tenant_id = 'gen-sample' AND (entity_id, version) = (
+			    SELECT entity_id, version FROM entity_versions WHERE tenant_id = 'gen-sample' AND doc IS NOT NULL
+			     ORDER BY octet_length(doc::text) DESC, entity_id LIMIT 1)`, "doc_compressed", false},
+		// A column the plugin fills that the bulk rows leave to its default
+		// or NULL: no profile key names it.
+		{"entities column the bulk rows do not write",
+			`ALTER TABLE entities ADD COLUMN perf_probe text`, "entities.perf_probe", true},
+		{"entity_versions column the bulk rows do not write",
+			`ALTER TABLE entity_versions ADD COLUMN perf_probe text NOT NULL DEFAULT ''`, "entity_versions.perf_probe", true},
+		{"unique_claims column the bulk rows do not write",
+			`ALTER TABLE unique_claims ADD COLUMN perf_probe text`, "unique_claims.perf_probe", true},
+		// A tenant table the plugin's writes fill that the generator does not.
+		{"tenant table the API sample has rows in and the bulk tenant has none",
+			`INSERT INTO kv_store (tenant_id, namespace, key, value) VALUES ('api-sample', 'perf', 'probe', '\x00')`, "kv_store", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,7 +115,7 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 			if err != nil {
 				t.Fatalf("corrupt: %v", err)
 			}
-			if tag.RowsAffected() == 0 {
+			if tag.RowsAffected() == 0 && !tc.ddl {
 				t.Fatalf("corruption touched no row")
 			}
 			res, err := compareShape(ctx, tx, apiSampleTenant, genSampleTenant)

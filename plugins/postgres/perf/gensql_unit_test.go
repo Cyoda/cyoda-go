@@ -14,30 +14,6 @@ import (
 var metaColumns = []string{"state", "transition", "change_type", "change_user", "change_user_kind",
 	"change_executor_id", "change_executor_kind", "transaction_id"}
 
-// insertColumns returns the first parenthesised list of stmt, up to its
-// matching close paren.
-func insertColumns(t *testing.T, stmt string) string {
-	t.Helper()
-	i := strings.Index(stmt, "(")
-	if i < 0 {
-		t.Fatalf("no column list in %q", stmt)
-	}
-	depth := 0
-	for j := i; j < len(stmt); j++ {
-		switch stmt[j] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return stmt[i : j+1]
-			}
-		}
-	}
-	t.Fatalf("unbalanced column list in %q", stmt)
-	return ""
-}
-
 func TestGenSQL_WritesMetaColumns(t *testing.T) {
 	for name, tc := range map[string]struct {
 		stmt string
@@ -46,7 +22,7 @@ func TestGenSQL_WritesMetaColumns(t *testing.T) {
 		"entities":        {insertEntitiesSQL, metaColumns},
 		"entity_versions": {insertVersionsSQL, metaColumns},
 	} {
-		list := insertColumns(t, tc.stmt)
+		list := strings.Join(insertColumnList(tc.stmt), ", ")
 		for _, c := range tc.cols {
 			if !regexp.MustCompile(`\b` + c + `\b`).MatchString(list) {
 				t.Errorf("%s insert does not name metadata column %s: %s", name, c, list)

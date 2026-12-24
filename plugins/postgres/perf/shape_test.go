@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -248,6 +249,95 @@ SELECT EXISTS (SELECT 1 FROM entities WHERE tenant_id = $1 AND deleted),
        EXISTS (SELECT 1 FROM unique_claims WHERE tenant_id = $1),
        EXISTS (SELECT 1 FROM entity_versions WHERE tenant_id = $1 AND transition LIKE 'to\_%')`
 
+// unfilledTenantTables are the plugin's tenant tables the generator leaves
+// as the API sample's writes do not: their row counts are not compared.
+//
+//   - submit_times: every API commit records its submit time; the bulk rows
+//     have none, and a dataset's history ends an hour before generation,
+//     beyond the table's retention (README.md, Limits).
+//   - consistency_tenant_keys: the API tenant's first commit registers its
+//     key; a dataset tenant's first measured commit does.
+var unfilledTenantTables = map[string]bool{
+	"submit_times":            true,
+	"consistency_tenant_keys": true,
+}
+
+// unwrittenColumnsSQL lists the writable columns of the tables the bulk
+// generator writes. $1 the tables.
+const unwrittenColumnsSQL = `
+SELECT table_name::text, column_name::text FROM information_schema.columns
+ WHERE table_schema = current_schema() AND table_name = ANY($1) AND is_generated = 'NEVER'
+ ORDER BY table_name, ordinal_position`
+
+// tenantTablesSQL lists the plugin's tables with a tenant_id column.
+const tenantTablesSQL = `
+SELECT table_name::text FROM information_schema.columns
+ WHERE table_schema = current_schema() AND column_name = 'tenant_id'
+ ORDER BY table_name`
+
+// checkCoverage reports a column of a table the bulk generator writes that
+// its rows do not (the plugin may fill it; no profile key would see it), and
+// a tenant table whose row count differs between the two tenants (the
+// plugin's writes fill a table the generator does not).
+func checkCoverage(ctx context.Context, q querier, apiTenant, bulkTenant string) ([]string, error) {
+	var out []string
+	written := bulkColumns()
+	var tables []string
+	for t := range written {
+		tables = append(tables, t)
+	}
+	rows, err := q.Query(ctx, unwrittenColumnsSQL, tables)
+	if err != nil {
+		return nil, fmt.Errorf("table columns: %w", err)
+	}
+	for rows.Next() {
+		var t, col string
+		if err := rows.Scan(&t, &col); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !slices.Contains(written[t], col) {
+			out = append(out, fmt.Sprintf("columns: %s.%s is not written by the bulk rows", t, col))
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	rows, err = q.Query(ctx, tenantTablesSQL)
+	if err != nil {
+		return nil, fmt.Errorf("tenant tables: %w", err)
+	}
+	var tenantTables []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		tenantTables = append(tenantTables, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, t := range tenantTables {
+		if unfilledTenantTables[t] {
+			continue
+		}
+		var a, b int64
+		if err := q.QueryRow(ctx, `SELECT count(*) FILTER (WHERE tenant_id = $1), count(*) FILTER (WHERE tenant_id = $2) FROM `+
+			pgx.Identifier{t}.Sanitize(), apiTenant, bulkTenant).Scan(&a, &b); err != nil {
+			return nil, fmt.Errorf("row count of %s: %w", t, err)
+		}
+		if a != b {
+			out = append(out, fmt.Sprintf("rows: %s has %d rows of the API sample and %d of the bulk tenant", t, a, b))
+		}
+	}
+	return out, nil
+}
+
 // sizeTolerance is the relative difference allowed between the stored sizes
 // of paired documents: their domain parts are equal and their metadata
 // values have equal lengths, so only compression noise remains.
@@ -278,6 +368,11 @@ func compareShape(ctx context.Context, q querier, apiTenant, bulkTenant string) 
 			out = append(out, "coverage: the API sample has no "+name)
 		}
 	}
+	cov, err := checkCoverage(ctx, q, apiTenant, bulkTenant)
+	if err != nil {
+		return res, err
+	}
+	out = append(out, cov...)
 	for qi, query := range []string{versionProfilesSQL, entityProfilesSQL} {
 		rows, err := q.Query(ctx, query, apiTenant, bulkTenant)
 		if err != nil {

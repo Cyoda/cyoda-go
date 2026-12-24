@@ -129,9 +129,14 @@ from the same plan with the bulk SQL. `compareShape` pairs the two tenants'
 rows by model, ref and version and compares 16 keys per version row (the
 metadata columns' values, document key types, the domain digest, identity relations,
 v1-UUID formats, stamp order and relations, version numbering, stored size and
-compression) and the current rows' relations and claims. Any mismatch refuses
-the generation. `TestShapeCheckDetectsWrongBulkRows` shows the check fails on
-16 kinds of wrong bulk row.
+compression) and the current rows' relations and claims. It also refuses a
+column of `entities`, `entity_versions` or `unique_claims` that the bulk SQL
+does not write (a column the plugin fills that the bulk rows would leave to
+its default), and compares the two tenants' row counts in every table with a
+`tenant_id` column, except `submit_times` and `consistency_tenant_keys`,
+which every API commit fills and the bulk rows do not (see Limits). Any
+mismatch refuses the generation. `TestShapeCheckDetectsWrongBulkRows` shows
+the check fails on 20 kinds of wrong bulk row.
 
 ## Measurement
 
@@ -203,5 +208,7 @@ buffers, plan summaries and full plans. `report.md` is the readable summary
   against an empty table.
 - `submit_times` holds only the harness's own commits: the history ends an hour
   before generation, beyond the table's one-hour retention.
+- `consistency_tenant_keys` gets a tenant's row at the tenant's first commit
+  through the plugin, which is the run's first measured write.
 - Write entries change the dataset slightly on every run (a few updated,
   created and deleted entities per repetition).

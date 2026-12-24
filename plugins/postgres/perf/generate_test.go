@@ -169,9 +169,7 @@ func loadClaims(ctx context.Context, conn *pgx.Conn, tenant string, models []mod
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if _, err := conn.CopyFrom(ctx, pgx.Identifier{"unique_claims"},
-			[]string{"tenant_id", "model_name", "model_version", "key_id", "signature", "entity_id"},
-			pgx.CopyFromRows(data)); err != nil {
+		if _, err := conn.CopyFrom(ctx, pgx.Identifier{"unique_claims"}, claimColumns, pgx.CopyFromRows(data)); err != nil {
 			return fmt.Errorf("copy claims: %w", err)
 		}
 	}

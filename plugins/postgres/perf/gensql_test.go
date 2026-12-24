@@ -2,7 +2,10 @@
 
 package perf
 
-import "math"
+import (
+	"math"
+	"strings"
+)
 
 // SQL of the bulk generator. It lives in the perf_harness schema, apart from
 // the plugin's tables, and is dropped with the dataset.
@@ -228,6 +231,36 @@ const insertVersionsSQL = `INSERT INTO entity_versions (tenant_id, entity_id, mo
     FROM perf_harness.plan_rows p
    WHERE p.stamp_us >= $1 AND p.stamp_us < $2 AND p.tenant_id = ANY($3::text[])
    ORDER BY p.stamp_us`
+
+// claimColumns are the unique_claims columns loadClaims writes.
+var claimColumns = []string{"tenant_id", "model_name", "model_version", "key_id", "signature", "entity_id"}
+
+// bulkColumns are the plugin tables the bulk generator writes and the columns
+// it writes in each, read off its INSERT statements.
+func bulkColumns() map[string][]string {
+	return map[string][]string{
+		"entities":        insertColumnList(insertEntitiesSQL),
+		"entity_versions": insertColumnList(insertVersionsSQL),
+		"unique_claims":   claimColumns,
+	}
+}
+
+// insertColumnList returns the column names of an INSERT statement's column
+// list: its first parenthesised list.
+func insertColumnList(stmt string) []string {
+	i := strings.Index(stmt, "(")
+	j := strings.Index(stmt, ")")
+	if i < 0 || j < i {
+		return nil
+	}
+	var out []string
+	for _, c := range strings.Split(stmt[i+1:j], ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
 
 // Disk model of a dataset, calibrated on generated datasets (README.md). Per
 // stored document: its JSON text plus TOAST chunk overhead. Per version row:
