@@ -192,7 +192,7 @@ func TestKeyLookup_SameRowsAsScan(t *testing.T) {
 			// cannot pass because the lookup was never used.
 			keyed := opts
 			keyed.UniqueKeys = []spi.UniqueKey{c.key}
-			q, err := sqlite.CommittedSearchQueryForTest(factory, tenant, c.filter, keyed)
+			q, _, err := sqlite.CommittedSearchQueryForTest(factory, tenant, c.filter, keyed)
 			if err != nil {
 				t.Fatalf("search query: %v", err)
 			}
@@ -262,5 +262,66 @@ func TestKeyLookup_NotInTx(t *testing.T) {
 	}
 	if ids := orderedIDs(got); !reflect.DeepEqual(ids, []string{"a"}) {
 		t.Errorf("in the transaction, X finds %v, want [a] (the snapshot's holder)", ids)
+	}
+}
+
+// TestKeyLookup_UsesClaimsIndex: the statement of a search whose EQUALS
+// leaves cover a unique key reads the key's claims through unique_claims_uq
+// and probes the entities they name by id, both when it is ordered by entity
+// id (idx_entities_model_id serves the order) and when it is
+// late-materialised for another order.
+func TestKeyLookup_UsesClaimsIndex(t *testing.T) {
+	factory, _ := newKeyFactory(t)
+	tenant := spi.TenantID("key-plan-tenant")
+	ctx := testCtx(string(tenant))
+	mref := spi.ModelRef{EntityName: "key-plan", ModelVersion: "1"}
+	key := oneKey("code")
+	spitest.EnsureLockedModel(t, factory, ctx, mref, key)
+	store, err := factory.EntityStore(ctx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		if _, err := store.Save(ctx, &spi.Entity{
+			Meta: spi.EntityMeta{ID: fmt.Sprintf("k-%d", i), ModelRef: mref},
+			Data: []byte(fmt.Sprintf(`{"code":"c-%d","rank":%d}`, i, i)),
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+
+	filter := keyEq("code", "c-7", spi.String)
+	db := sqlite.DBForTest(factory)
+	for name, order := range map[string][]spi.OrderSpec{
+		"EntityIDOrder":    nil,
+		"LateMaterialised": {{Path: "rank", Source: spi.SourceData, Kind: spi.OrderNumeric}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := spi.SearchOptions{ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, Limit: 10,
+				OrderBy: order, UniqueKeys: []spi.UniqueKey{key}}
+			got, err := store.Search(ctx, filter, opts)
+			if err != nil {
+				t.Fatalf("Search: %v", err)
+			}
+			if ids := orderedIDs(got); !reflect.DeepEqual(ids, []string{"k-7"}) {
+				t.Fatalf("Search found %v, want [k-7]", ids)
+			}
+			q, args, err := sqlite.CommittedSearchQueryForTest(factory, tenant, filter, opts)
+			if err != nil {
+				t.Fatalf("search query: %v", err)
+			}
+			plan := explainQueryPlan(t, db, q, args...)
+			t.Logf("plan: %s", plan)
+			// Every column of the index, the signature included, is searched:
+			// a search on a prefix of it would read every claim of the model.
+			if !strings.Contains(plan, "SEARCH unique_claims USING INDEX unique_claims_uq (tenant_id=? AND model_name=? AND model_version=? AND key_id=? AND signature=?)") {
+				t.Errorf("the search does not read unique_claims_uq on all its columns; plan: %s", plan)
+			}
+			// The entities are probed by the ids the claims name, not walked
+			// over the model.
+			if !strings.Contains(plan, "SEARCH entities USING INDEX idx_entities_model_id (tenant_id=? AND model_name=? AND model_version=? AND entity_id=?)") {
+				t.Errorf("the search does not probe entities by id; plan: %s", plan)
+			}
+		})
 	}
 }
