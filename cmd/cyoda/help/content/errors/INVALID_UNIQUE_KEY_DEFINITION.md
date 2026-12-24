@@ -12,7 +12,7 @@ see_also:
 
 ## NAME
 
-INVALID_UNIQUE_KEY_DEFINITION — a model's unique key definition is structurally invalid and cannot be used.
+INVALID_UNIQUE_KEY_DEFINITION — a unique key definition is invalid, or a write would give a key field a date or time type the key did not record.
 
 ## SYNOPSIS
 

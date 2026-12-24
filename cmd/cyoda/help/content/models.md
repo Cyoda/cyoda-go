@@ -155,7 +155,7 @@ Response: `200 OK`, `application/json`, `EntityModelActionResultDto`.
 
 Unlock a model. The model must be `LOCKED` and have zero associated entities. Returns `409 MODEL_HAS_ENTITIES` if entities exist, and `409 MODEL_ALREADY_UNLOCKED` if the model is not locked. The unlocked model keeps every field that entity writes added while it was locked.
 
-Unlock requires that the model has no entities. Unlock only on an idle system; see LIFECYCLE.
+Unlock requires that the model has no entities. Unlock only on an idle system, which operators ensure; see LIFECYCLE.
 
 Response: `200 OK`, `application/json`, `EntityModelActionResultDto`.
 
@@ -189,7 +189,7 @@ Returns `200 OK` with `EntityModelActionResultDto` on success.
 - `422 COMPOSITE_KEY_UNSUPPORTED` — the active storage backend does not support composite unique keys.
 - `422 INVALID_UNIQUE_KEY_DEFINITION` — a key's `id` is empty or missing or duplicated, its `fields` is empty or missing or names a field twice, or a field path references a non-scalar/unknown/array field.
 
-**Comparison.** A key compares values as a search condition does: a number by its value (`1`, `1.0` and `1e0` are one value), a date or time by its value within its type (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"` are one `ZONED_DATE_TIME`), and any other text by its bytes. A value of a different type is a different value: `5` and `"5"` do not collide. A key field's date and time types are those the field has when the key is defined (an import into the unlocked model that adds one takes it into the key as well); a write that would add one later is refused with `422 INVALID_UNIQUE_KEY_DEFINITION`. A model that holds entities cannot gain the type, since unlocking a model needs it to be empty. Once the field declares `STRING`, such a value is accepted as text.
+**Comparison.** A key compares values as a search condition does: a number by its value (`1`, `1.0` and `1e0` are one value), a date or time by its value within its type (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"` are one `ZONED_DATE_TIME`), and any other text by its bytes. A value of a different type is a different value: `5` and `"5"` do not collide. A key field's date and time types are those the field has when the key is defined (an import into the unlocked model that adds one takes it into the key as well); a write that would add one is refused with `422 INVALID_UNIQUE_KEY_DEFINITION`. A model that holds entities cannot gain the type, since unlocking a model needs it to be empty. Once the field declares `STRING`, such a value is accepted as text.
 
 Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key, without reading the model's other entities.
 
