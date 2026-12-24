@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -64,12 +65,46 @@ func disableReaper() {
 	_ = os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true")
 }
 
+// refuseOrphanVolume fails when the dataset's volume exists but its container
+// does not. The volume then holds an initialised data directory: PostgreSQL
+// would skip initdb and keep the earlier run's passwords, not the ones this
+// run is about to set. The harness never removes it on its own.
+func refuseOrphanVolume(ctx context.Context, name, volume string) error {
+	cli, err := testcontainers.NewDockerClientWithOpts(ctx)
+	if err != nil {
+		return fmt.Errorf("docker client: %w", err)
+	}
+	defer func() { _ = cli.Close() }()
+	cs, err := cli.ContainerList(ctx, client.ContainerListOptions{
+		All: true, Filters: make(client.Filters).Add("name", "^/"+name+"$")})
+	if err != nil {
+		return fmt.Errorf("list containers: %w", err)
+	}
+	if len(cs.Items) > 0 {
+		return nil
+	}
+	vs, err := cli.VolumeList(ctx, client.VolumeListOptions{
+		Filters: make(client.Filters).Add("name", volume)})
+	if err != nil {
+		return fmt.Errorf("list volumes: %w", err)
+	}
+	for _, v := range vs.Items {
+		if v.Name == volume {
+			return fmt.Errorf("volume %s exists but container %s does not: the volume was left by an earlier run and keeps that run's passwords, so a new container could not connect to it; remove it with `docker volume rm %s` and run again", volume, name, volume)
+		}
+	}
+	return nil
+}
+
 // ensureContainer starts the dataset's container, creating it and its volume
 // when they do not exist. A container of that name that the harness did not
-// make is refused.
+// make is refused, and so is a volume left without its container.
 func ensureContainer(ctx context.Context, c Config) (*pgContainer, error) {
 	disableReaper()
 	pc := &pgContainer{Name: c.Container, Volume: c.Container + "-data", image: c.Image}
+	if err := refuseOrphanVolume(ctx, pc.Name, pc.Volume); err != nil {
+		return nil, err
+	}
 	superPW, ownerPW := randomSecret(), randomSecret()
 	req := testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
