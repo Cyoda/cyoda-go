@@ -26,11 +26,15 @@ func TestSearch_PassesUniqueKeys(t *testing.T) {
 
 	node := schema.NewObjectNode()
 	node.SetChild("name", schema.NewLeafNode(schema.String))
+	node.SetChild("at", schema.NewLeafNode(schema.ZonedDateTime))
 	raw, err := schema.Marshal(node)
 	if err != nil {
 		t.Fatalf("schema.Marshal: %v", err)
 	}
-	keys := []spi.UniqueKey{{ID: "byName", Fields: []string{"$.name"}, DateTypes: []spi.DateTypeSet{{}}}}
+	keys := []spi.UniqueKey{
+		{ID: "byName", Fields: []string{"$.name"}, DateTypes: []spi.DateTypeSet{{}}},
+		{ID: "byAt", Fields: []string{"$.at"}, DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet(spi.ZonedDateTime)}},
+	}
 	ms, err := base.ModelStore(ctx)
 	if err != nil {
 		t.Fatalf("ModelStore: %v", err)
