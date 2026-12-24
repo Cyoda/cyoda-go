@@ -209,3 +209,23 @@ func TestDateKeyBlob_OrdersAsInstants(t *testing.T) {
 		}
 	}
 }
+
+// A key function reads its argument as JSON text and has a key only for a
+// JSON value of its kind: a text that is no JSON, as a json_extract of a
+// stored string gives, has none, however it begins.
+func TestKeyFunctions_InvalidJSONHasNoKey(t *testing.T) {
+	db := openPlannerDB(t).db
+	for _, text := range []string{"trueX", "fals", "true false", `"abc`, `"abc"x`, "{", "[", "", " ", "garbage", "nul", "1x", `"2024-01-01`, `"2024-01-01"]`} {
+		for _, expr := range []string{
+			"cyoda_string_key(?)", "cyoda_bool_key(?)", "cyoda_number_order(?)", "cyoda_date_key(?, 'LOCAL_DATE')", "cyoda_date_key(?, 'YEAR')",
+		} {
+			var typ string
+			if err := db.QueryRowContext(context.Background(), "SELECT typeof("+expr+")", text).Scan(&typ); err != nil {
+				t.Fatalf("%s of %q: %v", expr, text, err)
+			}
+			if typ != "null" {
+				t.Errorf("%s of %q is a %s, want NULL", expr, text, typ)
+			}
+		}
+	}
+}

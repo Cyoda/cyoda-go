@@ -115,15 +115,15 @@ func dateKeySQL(value string, t spi.DataType) string {
 // dateKeyBlob of its instant (spi.TemporalValue.At); NULL for any other value,
 // and for a type that is no date or time type's name.
 func sqlDateKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
-	if arg[0].Type() == sqlite3.NULL || arg[1].Type() != sqlite3.TEXT {
+	if arg[1].Type() != sqlite3.TEXT {
 		return
 	}
 	t, ok := spi.ParseDataType(arg[1].Text())
 	if !ok {
 		return
 	}
-	v := gjson.Parse(arg[0].Text())
-	if v.Type != gjson.String {
+	v, ok := jsonArg(arg[0])
+	if !ok || v.Type != gjson.String {
 		return
 	}
 	if tv, ok := spi.ParseTemporalSubtype(v.Str, t); ok {
@@ -146,10 +146,7 @@ func sqlNumberOrder(ctx sqlite3.Context, arg ...sqlite3.Value) {
 // sqlStringKey is cyoda_string_key(value): for a JSON string, the string, which
 // SQLite compares by its bytes (BINARY); NULL for any other value.
 func sqlStringKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
-	if arg[0].Type() == sqlite3.NULL {
-		return
-	}
-	if v := gjson.Parse(arg[0].Text()); v.Type == gjson.String {
+	if v, ok := jsonArg(arg[0]); ok && v.Type == gjson.String {
 		ctx.ResultText(v.Str)
 	}
 }
@@ -157,15 +154,31 @@ func sqlStringKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 // sqlBoolKey is cyoda_bool_key(value): for a JSON boolean, 0 for false and 1
 // for true; NULL for any other value.
 func sqlBoolKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
-	if arg[0].Type() == sqlite3.NULL {
+	v, ok := jsonArg(arg[0])
+	if !ok {
 		return
 	}
-	switch gjson.Parse(arg[0].Text()).Type {
+	switch v.Type {
 	case gjson.False:
 		ctx.ResultInt64(0)
 	case gjson.True:
 		ctx.ResultInt64(1)
 	}
+}
+
+// jsonArg reads a function's argument as the JSON value it is the text of.
+// ok is false for NULL and for a text that is no JSON value (a stored string
+// as json_extract gives it, say), which has no key: read leniently, "trueX"
+// would be true and an unterminated "abc a string.
+func jsonArg(arg sqlite3.Value) (v gjson.Result, ok bool) {
+	if arg.Type() == sqlite3.NULL {
+		return gjson.Result{}, false
+	}
+	text := arg.Text()
+	if !gjson.Valid(text) {
+		return gjson.Result{}, false
+	}
+	return gjson.Parse(text), true
 }
 
 // dateKeyBlob is the date key of at: its seconds since 1970 with the sign bit
