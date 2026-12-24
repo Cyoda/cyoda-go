@@ -967,3 +967,31 @@ func TestUniqueKeys_CollectionUpdateKeyFieldGainsDateType(t *testing.T) {
 		}
 	}
 }
+
+// TestUniqueKeys_CollectionDateSpellingDuplicate verifies that two items of
+// one collection create holding the same instant in different spellings are a
+// duplicate: 409 UNIQUE_VIOLATION, and neither is stored.
+func TestUniqueKeys_CollectionDateSpellingDuplicate(t *testing.T) {
+	const model = "e2e-uk-coll-date-spelling"
+	setupUKModelFromSample(t, model, `{"d":"2024-01-01T00:00:00Z"}`,
+		`{"uniqueKeys":[{"id":"d-key","fields":["$.d"]}]}`)
+
+	item := func(d string) string {
+		return collectionItem(model, 1, fmt.Sprintf(`{"d":%q}`, d))
+	}
+	status, body := collectionCreate(t, []string{item("2024-01-01T00:00:00Z"), item("2024-01-01T01:00:00+01:00")})
+	if status != http.StatusConflict {
+		t.Fatalf("same instant in two spellings: expected 409, got %d: %s", status, body)
+	}
+	assertErrorCode(t, body, "UNIQUE_VIOLATION")
+
+	listResp := doAuth(t, http.MethodGet, fmt.Sprintf("/api/entity/%s/1?pageSize=100&pageNumber=0", model), "")
+	listBody := readBody(t, listResp)
+	var entities []map[string]any
+	if err := json.Unmarshal([]byte(listBody), &entities); err != nil {
+		t.Fatalf("list after rollback: parse: %v; body: %s", err, listBody)
+	}
+	if len(entities) != 0 {
+		t.Errorf("expected 0 entities after rollback, got %d", len(entities))
+	}
+}
