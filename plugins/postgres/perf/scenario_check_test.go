@@ -155,3 +155,72 @@ func TestFracIsUniform(t *testing.T) {
 		t.Errorf("due share %.3f, want about 1/31", share)
 	}
 }
+
+// oldAsAtPick is the pick resolveArgs made before it looked at the version
+// visible at the as-at instant: a live entity with history created before it.
+const oldAsAtPick = `SELECT e.entity_id
+	  FROM entities e JOIN entity_versions v ON v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id AND v.version = 2
+	       AND v.change_type <> 'DELETED'
+	 WHERE e.tenant_id = $1 AND e.model_name = $2 AND NOT e.deleted AND e.version >= 3 AND e.creation_date < $3
+	 ORDER BY e.entity_id COLLATE "C" OFFSET $4 LIMIT 1`
+
+// TestResolveArgsPicksAnEntityAliveAtAsAt: the as-at read asks the store for
+// the picked entity as of the instant, and the store answers not-found when the
+// version visible then is a deletion. An entity deleted at the instant and
+// recreated after it is not a pick: the entity the old pick would choose is
+// made one, so the test does not depend on where the offset lands.
+func TestResolveArgsPicksAnEntityAliveAtAsAt(t *testing.T) {
+	ctx := context.Background()
+	c, _, sdb := sampleDB(t, "cyoda-perf-as-at-pick-test", 60)
+	m := c.Models[0]
+	now := time.Now() // realtime: every sample entity was created before now
+	var live int
+	if err := sdb.conn.QueryRow(ctx, `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND NOT deleted`,
+		genSampleTenant, m.Name).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	// The instant is the one of version 3 of the entity the old rule picks at
+	// the present; the entity the old rule picks under that instant is
+	// deleted at it: its version visible then becomes a deletion, which does
+	// not change what the old rule picks.
+	var first, old string
+	var asAt time.Time
+	if err := sdb.conn.QueryRow(ctx, `SELECT entity_id FROM (`+oldAsAtPick+`) o`, genSampleTenant, m.Name, now, live/10).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.conn.QueryRow(ctx, `SELECT valid_time FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2 AND version = 3`,
+		genSampleTenant, first).Scan(&asAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.conn.QueryRow(ctx, `SELECT entity_id FROM (`+oldAsAtPick+`) o`, genSampleTenant, m.Name, asAt, live/10).Scan(&old); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := sdb.conn.Exec(ctx, `UPDATE entity_versions SET change_type = 'DELETED', doc = NULL
+		 WHERE tenant_id = $1 AND entity_id = $2 AND version = (
+		   SELECT version FROM entity_versions WHERE tenant_id = $1 AND entity_id = $2 AND valid_time <= $3
+		    ORDER BY valid_time DESC, transaction_time DESC, version DESC LIMIT 1)`, genSampleTenant, old, asAt)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("delete %s at %v: %v (%d rows)", old, asAt, err, tag.RowsAffected())
+	}
+	tctx := tenantCtx(ctx, genSampleTenant, "user-perf", "client-perf")
+	es, err := sdb.sess.factory.EntityStore(tctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.GetAsAt(tctx, old, asAt); err == nil {
+		t.Fatalf("setup: the store still finds the deleted entity %s at %v", old, asAt)
+	}
+	a, err := resolveArgs(ctx, sdb.conn, genSampleTenant, m, asAt, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.LiveID == old {
+		t.Fatalf("picked %s, deleted at the as-at instant %v", a.LiveID, asAt)
+	}
+	if _, err := es.GetAsAt(tctx, a.LiveID, asAt); err != nil {
+		t.Errorf("GetAsAt of the pick %s at %v: %v", a.LiveID, asAt, err)
+	}
+	if a.CustomerID == "" {
+		t.Errorf("pick %s has no customer", a.LiveID)
+	}
+}

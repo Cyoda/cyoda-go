@@ -77,7 +77,7 @@ func newTimeUUID() (string, error) {
 type catalogArgs struct {
 	Tenant     string
 	Model      spi.ModelRef
-	LiveID     string    // a live entity with history, created before AsAt
+	LiveID     string    // a live entity with history, not deleted at AsAt
 	TxID       string    // the transaction of LiveID's version 2, a save
 	Ref        string    // LiveID's unique ref
 	CustomerID string    // LiveID's customer
@@ -108,12 +108,26 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 	if a.LiveCount == 0 {
 		return nil, fmt.Errorf("tenant %s has no live %s entities", tenant, model)
 	}
-	err := conn.QueryRow(ctx, `SELECT e.entity_id, v.transaction_id, e.doc->>'ref', e.doc->'customer'->>'id'
-		  FROM entities e JOIN entity_versions v ON v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id AND v.version = 2
-		       AND v.change_type <> 'DELETED'
-		 WHERE e.tenant_id = $1 AND e.model_name = $2 AND NOT e.deleted AND e.version >= 3 AND e.creation_date < $3
-		 ORDER BY e.entity_id COLLATE "C" OFFSET $4 LIMIT 1`,
-		tenant, model, asAt, a.LiveCount/10).Scan(&a.LiveID, &a.TxID, &a.Ref, &a.CustomerID)
+	// The as-at read sees the version the store's own rule picks (the latest
+	// by valid_time, then transaction_time, then version, at or before the
+	// instant) and answers not-found when that is a deletion: the pick is an
+	// entity whose version then is not one. Its customer is read there, so the
+	// point-in-time search for it finds it; the generator writes customer.id
+	// into every version's document (gensql_test.go, perf_harness.domain), so
+	// requiring it excludes nothing. The pick is the entry a tenth into the
+	// qualifying set, counted over that set itself.
+	err := conn.QueryRow(ctx, `SELECT entity_id, transaction_id, ref, customer FROM (
+		  SELECT e.entity_id, v.transaction_id, e.doc->>'ref' AS ref, at.doc->'customer'->>'id' AS customer,
+		         row_number() OVER (ORDER BY e.entity_id COLLATE "C") AS rn, count(*) OVER () AS cnt
+		    FROM entities e JOIN entity_versions v ON v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id AND v.version = 2
+		         AND v.change_type <> 'DELETED'
+		    JOIN LATERAL (SELECT a.change_type, a.doc FROM entity_versions a
+		                   WHERE a.tenant_id = e.tenant_id AND a.entity_id = e.entity_id AND a.valid_time <= $3
+		                   ORDER BY a.valid_time DESC, a.transaction_time DESC, a.version DESC LIMIT 1) at
+		         ON at.change_type <> 'DELETED' AND at.doc->'customer'->>'id' IS NOT NULL
+		   WHERE e.tenant_id = $1 AND e.model_name = $2 AND NOT e.deleted AND e.version >= 3) q
+		 WHERE rn = cnt / 10 + 1`,
+		tenant, model, asAt).Scan(&a.LiveID, &a.TxID, &a.Ref, &a.CustomerID)
 	if err != nil {
 		return nil, fmt.Errorf("pick a live entity of %s: %w", tenant, err)
 	}
@@ -162,6 +176,15 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 		return nil, err
 	}
 	return a, nil
+}
+
+// searchOptions are the options a search of the catalog's model is run with,
+// as the search service builds them: the model's unique keys go with every
+// search, a point-in-time one included.
+func searchOptions(a *catalogArgs, limit int, order []spi.OrderSpec, pit *time.Time) spi.SearchOptions {
+	o := spi.SearchOptions{ModelName: a.Model.EntityName, ModelVersion: a.Model.ModelVersion,
+		PointInTime: pit, Limit: limit, OrderBy: order, UniqueKeys: a.UniqueKeys}
+	return o
 }
 
 // buildCatalog returns the entries for one tenant.
@@ -225,17 +248,16 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			return err
 		}),
 		read("search_customer_order_by_amount", "current", func(ctx context.Context, es spi.EntityStore) error {
-			_, err := es.Search(ctx, customerEq, spi.SearchOptions{ModelName: a.Model.EntityName,
-				ModelVersion: a.Model.ModelVersion, Limit: 100, OrderBy: byAmount})
+			_, err := es.Search(ctx, customerEq, searchOptions(a, 100, byAmount, nil))
 			return err
 		}),
 		read("search_rare_state_and_amount", "current", func(ctx context.Context, es spi.EntityStore) error {
-			_, err := es.Search(ctx, rareAndAmount, spi.SearchOptions{ModelName: a.Model.EntityName, ModelVersion: a.Model.ModelVersion, Limit: 1000,
-				OrderBy: []spi.OrderSpec{{Path: "lastUpdateTime", Source: spi.SourceMeta, Desc: true, Kind: spi.OrderTemporal}}})
+			_, err := es.Search(ctx, rareAndAmount, searchOptions(a, 1000,
+				[]spi.OrderSpec{{Path: "lastUpdateTime", Source: spi.SourceMeta, Desc: true, Kind: spi.OrderTemporal}}, nil))
 			return err
 		}),
 		read("search_ref", "current", func(ctx context.Context, es spi.EntityStore) error {
-			_, err := es.Search(ctx, refEq, spi.SearchOptions{ModelName: a.Model.EntityName, ModelVersion: a.Model.ModelVersion, Limit: 10})
+			_, err := es.Search(ctx, refEq, searchOptions(a, 10, nil, nil))
 			return err
 		}),
 		read("stats_by_state", "current", func(ctx context.Context, es spi.EntityStore) error {
@@ -277,8 +299,7 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			return err
 		}),
 		read("pit_search_customer", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
-			_, err := es.Search(ctx, customerEq, spi.SearchOptions{ModelName: a.Model.EntityName,
-				ModelVersion: a.Model.ModelVersion, PointInTime: &asAt, Limit: 100, OrderBy: byAmount})
+			_, err := es.Search(ctx, customerEq, searchOptions(a, 100, byAmount, &asAt))
 			return err
 		}),
 		read("get_as_at", "history", func(ctx context.Context, es spi.EntityStore) error {
