@@ -459,7 +459,7 @@ type orderKey struct{ expr, suffix string }
 //     documented canonical default; for Iterate an empty OrderBy means
 //     "unspecified" per the Iterate doc, and a deterministic order is a
 //     conformant (if stronger-than-required) choice within "unspecified".
-//   - Each requested key gets NULLS LAST so absent/null values sort after real
+//   - Every term gets NULLS LAST so absent/null values sort after real
 //     values regardless of ASC/DESC.
 //   - An entity_id tiebreaker is appended unless the last OrderSpec already
 //     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
@@ -475,15 +475,11 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	}
 	keys := make([]orderKey, 0, len(order)+1)
 	for _, spec := range order {
-		expr, err := orderByFieldExpr(spec, tablePrefix)
+		terms, err := orderByTerms(spec, tablePrefix)
 		if err != nil {
 			return nil, err
 		}
-		suffix := " NULLS LAST"
-		if spec.Desc {
-			suffix = " DESC NULLS LAST"
-		}
-		keys = append(keys, orderKey{expr: expr, suffix: suffix})
+		keys = append(keys, terms...)
 	}
 	// Append entity_id tiebreaker unless the last spec already IS entity_id.
 	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
@@ -492,7 +488,8 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	return keys, nil
 }
 
-// orderByFieldExpr returns the SQL expression for an OrderSpec field.
+// orderByTerms returns the ORDER BY terms of an OrderSpec, each with its
+// direction and NULLS LAST.
 //
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
 // column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
@@ -502,15 +499,38 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // stands for. entity_id is never empty, and descending the empty text is last
 // by itself: there the column stays bare, so that an index can serve it.
 //
-// SourceData → json_extract on the data BLOB, wrapped by Kind: Numeric → CAST
-// AS REAL, Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
-// Temporal → the kernel's own order of the field's dates (dateOrderSQL).
+// A data field sorts as spi.LessByOrder does: its own values first, by the
+// key of its class, then the values of another kind (a stray, which only a
+// stale schema lets in), grouped by kind, then absent and JSON null. The
+// requested direction applies inside each group; the groups keep their order.
+// v is the stored value's JSON text, data -> '$.p':
+//
+//  1. The class's key, NULL for anything but the class's own values:
+//     OrderNumeric  cyoda_number_order(v), the kernel's spi.NumberSortValue;
+//     OrderText     cyoda_string_key(v) COLLATE BINARY, in byte order;
+//     OrderBool     cyoda_bool_key(v);
+//     OrderTemporal cyoda_date_key(v, 'T'), the instant of a value of the
+//     spec's type T.
+//  2. The strays: the rank of the stray's kind by json_type (1 number, 2
+//     string, 3 boolean, 4 object or array) ascending in both directions, then
+//     the stray number by its sort value, the stray string by its bytes and
+//     the stray boolean. Each is NULL for an own value, so two own values
+//     equal on the key (5 and 5.0, two spellings of one date) tie here too,
+//     and a term that is NULL for every value of the field (the own kind's)
+//     is left out.
+//
+// The key is written as an operator indexes it, so an index serves the sort;
+// the strays' terms order only what the key leaves tied or NULL.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
 // (see path_validation.go). Adding a new caller that bypasses Search() re-
 // introduces SQL injection.
-func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
+func orderByTerms(spec spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
+	direction := " NULLS LAST"
+	if spec.Desc {
+		direction = " DESC NULLS LAST"
+	}
 	qualify := func(col string) string {
 		if tablePrefix != "" {
 			return tablePrefix + "." + col
@@ -522,23 +542,61 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 		mf, _ := spi.ResolveMetaField(spec.Path)
 		switch {
 		case err != nil:
-			return "", err
+			return nil, err
 		case mf.Type == spi.ZonedDateTime:
-			return qualify(col), nil
+			col = qualify(col)
 		case spec.Path == "id" || spec.Desc:
-			return qualify(col) + " COLLATE BINARY", nil
+			col = qualify(col) + " COLLATE BINARY"
+		default:
+			col = "NULLIF(" + qualify(col) + ", '') COLLATE BINARY"
 		}
-		return "NULLIF(" + qualify(col) + ", '') COLLATE BINARY", nil
+		return []orderKey{{expr: col, suffix: direction}}, nil
 	}
-	base := fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
+
+	v := fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path)
+	number := "cyoda_number_order(" + v + ")"
+	text := "cyoda_string_key(" + v + ") COLLATE BINARY"
+	boolean := "cyoda_bool_key(" + v + ")"
+	// The rank of each kind of stray, by its name in json_type.
+	ranks := map[string]string{"integer": "1", "real": "1", "text": "2", "true": "3", "false": "3", "object": "4", "array": "4"}
+	strays := []string{number, text, boolean}
+
+	var key string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		return "CAST(" + base + " AS REAL)", nil
-	case spi.OrderTemporal:
-		return dateOrderSQL(fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path), spec.Type, spec.Desc), nil
+		key = number
+		delete(ranks, "integer")
+		delete(ranks, "real")
+		strays = []string{text, boolean}
 	case spi.OrderBool:
-		return base, nil // json_extract yields 0/1 natively
+		key = boolean
+		delete(ranks, "true")
+		delete(ranks, "false")
+		strays = []string{number, text}
+	case spi.OrderTemporal:
+		// The type's name is one of spi.DataType's own. A string that is no
+		// value of the type is a stray.
+		key = dateKeySQL(v, spec.Type)
+		ranks["text"] = "CASE WHEN " + key + " IS NULL THEN 2 END"
+		text = "CASE WHEN " + key + " IS NULL THEN cyoda_string_key(" + v + ") END COLLATE BINARY"
+		strays = []string{number, text, boolean}
 	default: // OrderText (zero value)
-		return base + " COLLATE BINARY", nil
+		key = text
+		delete(ranks, "text")
+		strays = []string{number, boolean}
 	}
+
+	rank := fmt.Sprintf("CASE json_type(%s, '$.%s')", qualify("data"), spec.Path)
+	for _, kind := range []string{"integer", "real", "text", "true", "false", "object", "array"} {
+		if r, ok := ranks[kind]; ok {
+			rank += " WHEN '" + kind + "' THEN " + r
+		}
+	}
+	rank += " END"
+
+	terms := []orderKey{{expr: key, suffix: direction}, {expr: rank, suffix: " NULLS LAST"}}
+	for _, t := range strays {
+		terms = append(terms, orderKey{expr: t, suffix: direction})
+	}
+	return terms, nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
@@ -16,20 +17,38 @@ import (
 )
 
 // SQLite runs in this process, so where SQL has no equal of a kernel rule the
-// statement calls the rule itself, as a function. Both functions below take
+// statement calls the rule itself, as a function. Every function below takes
 // the JSON text of a stored value (data -> path), NULL when it is absent. They
-// are deterministic, and no index or view uses them, so a database file does
-// not depend on them.
+// are registered DETERMINISTIC, so an operator can index an expression over
+// one, and INNOCUOUS, so such an index is usable whatever trusted_schema says.
+// The key functions (cyoda_date_key, cyoda_number_order, cyoda_string_key,
+// cyoda_bool_key) return a value or NULL for every argument, never an error,
+// which would fail every write of a row an index over one covers.
+//
+// A database file with an index over one of them needs the function on every
+// connection that writes the indexed table: SQLite has no copy of a Go
+// function. Every connection this plugin opens registers them (openDB). An
+// index over one holds its results, so a change to what one returns is a
+// change to stored data (TestFunctions_Golden pins them).
 
 // openDB opens a pool whose connections have the functions of this file.
 func openDB(dsn string) (*sql.DB, error) {
 	return driver.Open(dsn, func(c *sqlite3.Conn) error {
 		const flags = sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS
-		if err := c.CreateFunction("cyoda_group_key", 2, flags, sqlGroupKey); err != nil {
-			return fmt.Errorf("create function cyoda_group_key: %w", err)
-		}
-		if err := c.CreateFunction("cyoda_date_order", 3, flags, sqlDateOrder); err != nil {
-			return fmt.Errorf("create function cyoda_date_order: %w", err)
+		for _, f := range []struct {
+			name  string
+			nArg  int
+			apply sqlite3.ScalarFunction
+		}{
+			{"cyoda_group_key", 2, sqlGroupKey},
+			{"cyoda_date_key", 2, sqlDateKey},
+			{"cyoda_number_order", 1, sqlNumberOrder},
+			{"cyoda_string_key", 1, sqlStringKey},
+			{"cyoda_bool_key", 1, sqlBoolKey},
+		} {
+			if err := c.CreateFunction(f.name, f.nArg, flags, f.apply); err != nil {
+				return fmt.Errorf("create function %s: %w", f.name, err)
+			}
 		}
 		return nil
 	})
@@ -83,38 +102,76 @@ func sqlGroupKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 	}
 }
 
-// dateOrderSQL is the sort key, under spi.OrderTemporal, of the value whose
-// JSON text value gives: ordered as bytes in the direction desc says, it is
-// spi.LessByOrder's order on a field of type t.
-func dateOrderSQL(value string, t spi.DataType, desc bool) string {
-	return fmt.Sprintf("cyoda_date_order(%s, %d, %t)", value, int(t), desc)
+// dateKeySQL is the date key of the stored value whose JSON text value gives,
+// as a value of the date or time type t: NULL for anything else. The type is
+// written as its name, a literal, never bound: an index on the key names the
+// literal, and only an identical expression matches it.
+func dateKeySQL(value string, t spi.DataType) string {
+	return fmt.Sprintf("cyoda_date_key(%s, '%s')", value, t)
 }
 
-// sqlDateOrder is cyoda_date_order(value, type, desc): a BLOB, or NULL for an
-// absent value or null. A value that is no date of the type sorts after the
-// dates in both directions, so the first byte, which separates the two, is
-// turned around with the direction. A date follows as its seconds and its
-// nanoseconds, any other value as its text.
-func sqlDateOrder(ctx sqlite3.Context, arg ...sqlite3.Value) {
-	if arg[0].Type() == sqlite3.NULL {
+// sqlDateKey is cyoda_date_key(value, type): for a JSON string that
+// spi.ParseTemporalSubtype reads as a value of the type named type, the
+// dateKeyBlob of its instant (spi.TemporalValue.At); NULL for any other value,
+// and for a type that is no date or time type's name.
+func sqlDateKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
+	if arg[0].Type() == sqlite3.NULL || arg[1].Type() != sqlite3.TEXT {
+		return
+	}
+	t, ok := spi.ParseDataType(arg[1].Text())
+	if !ok {
 		return
 	}
 	v := gjson.Parse(arg[0].Text())
-	if v.Type == gjson.Null {
+	if v.Type != gjson.String {
 		return
 	}
-	date, other := byte(0), byte(1)
-	if arg[2].Bool() {
-		date, other = 1, 0
+	if tv, ok := spi.ParseTemporalSubtype(v.Str, t); ok {
+		ctx.ResultBlob(dateKeyBlob(tv.At()))
 	}
-	if v.Type == gjson.String {
-		if tv, ok := spi.ParseTemporalSubtype(v.Str, spi.DataType(arg[1].Int())); ok {
-			key := append(make([]byte, 0, 13), date)
-			// With the sign bit turned, negative seconds sort first.
-			key = binary.BigEndian.AppendUint64(key, uint64(tv.At().Unix())^(1<<63))
-			ctx.ResultBlob(binary.BigEndian.AppendUint32(key, uint32(tv.At().Nanosecond())))
-			return
-		}
+}
+
+// sqlNumberOrder is cyoda_number_order(value): for a JSON number, the
+// kernel's sort value of its literal as written (spi.NumberSortValue), a REAL
+// that is infinite beyond float64 and never -0; NULL for any other value.
+func sqlNumberOrder(ctx sqlite3.Context, arg ...sqlite3.Value) {
+	if arg[0].Type() == sqlite3.NULL {
+		return
 	}
-	ctx.ResultBlob(append([]byte{other}, v.String()...))
+	if x, ok := spi.NumberSortValue(arg[0].Text()); ok {
+		ctx.ResultFloat(x)
+	}
+}
+
+// sqlStringKey is cyoda_string_key(value): for a JSON string, the string, which
+// SQLite compares by its bytes (BINARY); NULL for any other value.
+func sqlStringKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
+	if arg[0].Type() == sqlite3.NULL {
+		return
+	}
+	if v := gjson.Parse(arg[0].Text()); v.Type == gjson.String {
+		ctx.ResultText(v.Str)
+	}
+}
+
+// sqlBoolKey is cyoda_bool_key(value): for a JSON boolean, 0 for false and 1
+// for true; NULL for any other value.
+func sqlBoolKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
+	if arg[0].Type() == sqlite3.NULL {
+		return
+	}
+	switch gjson.Parse(arg[0].Text()).Type {
+	case gjson.False:
+		ctx.ResultInt64(0)
+	case gjson.True:
+		ctx.ResultInt64(1)
+	}
+}
+
+// dateKeyBlob is the date key of at: its seconds since 1970 with the sign bit
+// turned, so that negative seconds sort first, then its nanoseconds, both
+// big-endian. Compared as bytes, the keys order as the instants do.
+func dateKeyBlob(at time.Time) []byte {
+	key := binary.BigEndian.AppendUint64(make([]byte, 0, 12), uint64(at.Unix())^(1<<63))
+	return binary.BigEndian.AppendUint32(key, uint32(at.Nanosecond()))
 }

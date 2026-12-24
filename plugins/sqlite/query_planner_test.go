@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -135,9 +136,13 @@ func TestLeafSQL(t *testing.T) {
 		{"positional path, number", compareOn("items[2].n", spi.FilterGt, num("1"), spi.Long), spi.LeafSuperset, atLeast, []any{stepsFrom(1, -2)}},
 
 		{"UUID", compareOn("f", spi.FilterEq, uuidText, spi.UUIDType), spi.LeafResidual, "", nil},
-		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafResidual, "", nil},
-		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01-01T00:00:00Z", spi.ZonedDateTime, spi.String), spi.LeafResidual, "", nil},
-		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafResidual, "", nil},
+		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafExact,
+			"cyoda_date_key({raw}, 'ZONED_DATE_TIME') <= ?", []any{hexKey(t, "800000005fee660000000000")}},
+		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01-01T00:00:00Z", spi.ZonedDateTime, spi.String), spi.LeafExact,
+			"cyoda_date_key({raw}, 'ZONED_DATE_TIME') = ?", []any{hexKey(t, "800000006592008000000000")}},
+		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafExact,
+			"cyoda_date_key({raw}, 'LOCAL_DATE') > ? AND cyoda_date_key({raw}, 'LOCAL_DATE') < ?",
+			[]any{hexKey(t, "800000005fee660000000000"), hexKey(t, "8000000061cf998000000000")}},
 
 		// A UUID column holds the canonical spelling, whatever the operand's.
 		{"id", metaOn("id", spi.FilterEq, uuidUpper), spi.LeafExact, "entity_id = ?", []any{uuidText}},
@@ -212,6 +217,84 @@ func TestLeafSQL(t *testing.T) {
 			}
 			if len(args)+len(tc.args) > 0 && !reflect.DeepEqual(args, tc.args) {
 				t.Errorf("args = %#v, want %#v", args, tc.args)
+			}
+		})
+	}
+}
+
+// hexKey is a date key written in hex: the seconds since 1970 with the sign
+// bit turned, then the nanoseconds, big-endian.
+func hexKey(t *testing.T, h string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(h)
+	if err != nil {
+		t.Fatalf("hex %q: %v", h, err)
+	}
+	return b
+}
+
+// TestDateLeafSQL: a date or time condition on a data field compares the date
+// key of the stored value as the condition's type with the key of the
+// operand, bound as a BLOB. The key is NULL for every other value, so the
+// condition needs no other test of the kind, and the leaf is exact.
+func TestDateLeafSQL(t *testing.T) {
+	const (
+		zoned = `cyoda_date_key(data -> '$.v', 'ZONED_DATE_TIME')`
+		date  = `cyoda_date_key(data -> '$.v', 'LOCAL_DATE')`
+		clock = `cyoda_date_key(data -> '$.v', 'LOCAL_TIME')`
+	)
+	for _, tc := range []struct {
+		name string
+		leaf spi.Filter
+		sql  string
+		keys []string
+	}{
+		{"EQUALS", compareOn("v", spi.FilterEq, "2024-01-01T01:00:00+01:00", spi.ZonedDateTime),
+			zoned + ` = ?`, []string{"800000006592008000000000"}},
+		{"GREATER_THAN", compareOn("v", spi.FilterGt, "2024-01-01T00:00Z", spi.ZonedDateTime),
+			zoned + ` > ?`, []string{"800000006592008000000000"}},
+		{"LESS_OR_EQUAL before 1970", compareOn("v", spi.FilterLte, "1969-12-31T23:59:59.9Z", spi.ZonedDateTime),
+			zoned + ` <= ?`, []string{"7fffffffffffffff35a4e900"}},
+		{"BETWEEN_INCLUSIVE", rangeOn("v", spi.FilterBetweenInclusive, "2024-01-01T00:00:00Z", "2024-01-15T00:00:00Z", spi.ZonedDateTime),
+			zoned + ` >= ? AND ` + zoned + ` <= ?`, []string{"800000006592008000000000", "8000000065a4758000000000"}},
+		{"BETWEEN", rangeOn("v", spi.FilterBetween, "10:00", "12:30:00.5", spi.LocalTime),
+			clock + ` > ? AND ` + clock + ` < ?`, []string{"8000000000008ca000000000", "800000000000afc81dcd6500"}},
+		{"a date on a date-or-text field", compareOn("v", spi.FilterGte, "2024-01-15", spi.LocalDate, spi.String),
+			date + ` >= ?`, []string{"8000000065a4758000000000"}},
+		{"nested path", compareOn("a.b", spi.FilterEq, "2024-01-15", spi.LocalDate),
+			`cyoda_date_key(data -> '$.a.b', 'LOCAL_DATE') = ?`, []string{"8000000065a4758000000000"}},
+		{"position", compareOn("tags[0]", spi.FilterLt, "2024-01-15", spi.LocalDate),
+			`cyoda_date_key(data -> '$.tags[0]', 'LOCAL_DATE') < ?`, []string{"8000000065a4758000000000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var view spi.LeafView
+			class := spi.LeafClass(-1)
+			if _, err := spi.PlanPushdown(tc.leaf, func(l spi.LeafView) spi.LeafClass {
+				view, class = l, classifyLeaf(l)
+				return class
+			}); err != nil {
+				t.Fatalf("PlanPushdown: %v", err)
+			}
+			if class != spi.LeafExact {
+				t.Errorf("classifyLeaf = %v, want LeafExact", class)
+			}
+			sql, args, err := leafSQL(view)
+			if err != nil {
+				t.Fatalf("leafSQL: %v", err)
+			}
+			if sql != tc.sql {
+				t.Errorf("sql\n  got  %s\n  want %s", sql, tc.sql)
+			}
+			var keys []string
+			for _, a := range args {
+				b, ok := a.([]byte)
+				if !ok {
+					t.Fatalf("argument %#v is no BLOB", a)
+				}
+				keys = append(keys, hex.EncodeToString(b))
+			}
+			if !reflect.DeepEqual(keys, tc.keys) {
+				t.Errorf("keys = %v, want %v", keys, tc.keys)
 			}
 		})
 	}

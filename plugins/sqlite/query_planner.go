@@ -48,15 +48,17 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 
 // classifyLeaf says how well SQL answers a leaf.
 //
-//   - A leaf that has to parse the stored text (a date, a UUID) is left to the
-//     kernel: several spellings denote one value, and a comparison over the
-//     text misses some of them.
+//   - A UUID leaf on a data field is left to the kernel: several spellings
+//     denote one UUID, and a comparison over the text misses some of them.
 //   - A leaf that tests numbers selects too many rows: the operand has a
 //     margin (numericMarginSteps), and which numbers the declared type admits
 //     is the re-check's to decide.
 //   - A text leaf whose test of the stored text also selects stored dates
 //     (spi.LeafView.StoredTextSelectsDates) selects too many rows.
-//   - Every other leaf is exact. Text compares in byte order on both sides.
+//   - Every other leaf is exact. Text compares in byte order on both sides;
+//     dates and times compare by the date key, which is a key exactly for the
+//     strings the kernel types as the condition's type, and is the value's
+//     instant to the nanosecond.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
 	case l.ParsesStoredText():
@@ -103,8 +105,8 @@ func joinConditions(parts []string, sep string) string {
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
 // kernel's own reading of the operand and never from the operand as it was
 // sent. A stored value is tested only against the conditions of its own JSON
-// kind, so each condition carries a test of the kind and they are joined with
-// OR; a leaf with no condition matches no row.
+// kind, so each condition carries a test of the kind (a date key is its own)
+// and they are joined with OR; a leaf with no condition matches no row.
 //
 // The error is a metadata field with no column: it fails the plan rather than
 // falling back to some other reading of the field.
@@ -140,7 +142,7 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.number(c))
 		}
 		for _, c := range l.Temporal {
-			add(field.instant(c.Op, c.At))
+			add(field.date(c.Type, c.Op, c.At))
 		}
 		for _, c := range l.Others {
 			switch v := c.Value.(type) {
@@ -164,8 +166,8 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.numberWithin(" BETWEEN ? AND ?"), []any{lo, hi})
 		}
 		for _, r := range l.TemporalRanges {
-			from, start := field.instant(lower, r.Lo)
-			to, end := field.instant(upper, r.Hi)
+			from, start := field.date(r.Type, lower, r.Lo)
+			to, end := field.date(r.Type, upper, r.Hi)
 			add(from+" AND "+to, append(start, end...))
 		}
 		if r := l.StringRange; r != nil {
@@ -187,7 +189,7 @@ var compareSQL = map[spi.FilterOp]string{
 type storedField struct {
 	value string // the value
 	kind  string // its JSON type, NULL when absent; "" for a metadata column, whose type is fixed
-	raw   string // a data field's JSON text, a number as it was written
+	raw   string // a data field's JSON text, a number as it was written; "" for a metadata column
 	// absent and present are the presence tests.
 	absent, present string
 	// gate is the test of the stored value that a text condition needs beside
@@ -246,6 +248,17 @@ func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
 		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
 	}
 	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
+}
+
+// date renders a comparison with at, a value of the date or time type t. A
+// data field compares its date key as t (dateKeySQL) with at's: the key is
+// NULL for every stored value that is no value of t, so the comparison needs
+// no test of the kind. A metadata field is an instant column (instant).
+func (f storedField) date(t spi.DataType, op spi.FilterOp, at time.Time) (string, []any) {
+	if f.raw == "" {
+		return f.instant(op, at)
+	}
+	return dateKeySQL(f.raw, t) + compareSQL[op], []any{dateKeyBlob(at)}
 }
 
 // instant renders a comparison of an instant column, which holds whole
