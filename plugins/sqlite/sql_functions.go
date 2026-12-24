@@ -167,9 +167,10 @@ func sqlBoolKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 }
 
 // jsonArg reads a function's argument as the JSON value it is the text of.
-// ok is false for NULL and for a text that is no JSON value (a stored string
-// as json_extract gives it, say), which has no key: read leniently, "trueX"
-// would be true and an unterminated "abc a string.
+// ok is false for NULL and for a text that is not valid JSON, which has no
+// key: read leniently, "trueX" would be true and an unterminated "abc a
+// string. The documented argument, data -> '$.p', always gives the stored
+// JSON value.
 func jsonArg(arg sqlite3.Value) (v gjson.Result, ok bool) {
 	if arg.Type() == sqlite3.NULL {
 		return gjson.Result{}, false

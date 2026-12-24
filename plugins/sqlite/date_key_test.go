@@ -211,8 +211,8 @@ func TestDateKeyBlob_OrdersAsInstants(t *testing.T) {
 }
 
 // A key function reads its argument as JSON text and has a key only for a
-// JSON value of its kind: a text that is no JSON, as a json_extract of a
-// stored string gives, has none, however it begins.
+// JSON value of its kind: a text that is not valid JSON has none, however it
+// begins.
 func TestKeyFunctions_InvalidJSONHasNoKey(t *testing.T) {
 	db := openPlannerDB(t).db
 	for _, text := range []string{"trueX", "fals", "true false", `"abc`, `"abc"x`, "{", "[", "", " ", "garbage", "nul", "1x", `"2024-01-01`, `"2024-01-01"]`} {
