@@ -117,7 +117,9 @@ label: it never starts, or runs a command in, a container it did not make.
 
 ## Tiers
 
-Sizes are entities per model, summed over tenants, three models. The disk
+The tiers model local and small-to-mid installations: 7,500 to 75,000
+entities per model. Sizes are entities per model, summed over tenants, three
+models. The disk
 model (`estimateDatasetBytes`) was calibrated on generated datasets: about
 38 KB per entity on disk (5.5 versions of ~4.6 KB stored documents plus rows and
 indexes); the estimate adds 15%.
@@ -127,6 +129,11 @@ indexes); the estimate adds 15%.
 | S | 7,500 | 22,500 | 0.90 GiB | ~3.6x |
 | M | 25,000 | 75,000 | 3.0 GiB | ~12x |
 | L | 75,000 | 225,000 | 9.0 GiB | ~36x |
+
+What the harness measures holds at these sizes. Plan choices (an index or a
+sequential scan, the join order), the planner's statistics sampling, B-tree
+depth and costs that grow with the table at much larger sizes are outside
+what it measures.
 
 Before generating, the harness refuses a dataset whose estimate plus 1.5 GiB of
 WAL exceeds `CYODA_PERF_DISK_BUDGET_GB`, or the VM's free space less
@@ -229,6 +236,14 @@ default lies in the user's cache directory, which the system may clear: set
 
 ## Limits
 
+- The tiers stop at 75,000 entities per model (see Tiers): plan choices,
+  statistics sampling, B-tree depth and size-dependent costs of much larger
+  installations are outside what the harness measures.
+- The generated tables carry no update bloat: every row is inserted once, in
+  stamp order, then vacuumed, while a long-running database has the dead
+  tuples, page splits and free space of its updates and deletes. Heap and
+  index sizes, and the pages a scan visits, are those of a freshly loaded
+  table.
 - `sm_audit_events` is not generated: the commit stamp's audit update runs
   against an empty table.
 - `submit_times` holds only the harness's own commits: the history ends an hour

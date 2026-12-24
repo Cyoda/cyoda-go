@@ -143,9 +143,9 @@ func (s *session) close() {
 	}
 }
 
-// writer is the principal every harness write is attributed to: an
-// on-behalf-of M2M client acting for a user, the only access model cyoda-go
-// serves.
+// tenantCtx returns ctx carrying the principal of a harness call in tenant:
+// user acting through the M2M client client (on behalf of the user), the
+// only access model cyoda-go serves.
 func tenantCtx(ctx context.Context, tenant, user, client string) context.Context {
 	return spi.WithUserContext(ctx, &spi.UserContext{
 		UserID: user, UserName: user, Kind: spi.PrincipalUser,
