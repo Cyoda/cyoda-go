@@ -609,7 +609,10 @@ Every data-field sort, on both SQL backends and for every class, renders:
 
 The key functions are IMMUTABLE PARALLEL SAFE and total on PostgreSQL and registered
 DETERMINISTIC|INNOCUOUS on SQLite, like the date key, so an operator can index the key
-(§7.1); the tail is never indexed and costs only the rows the key leaves tied or NULL.
+(§7.1); the tail is never indexed. PostgreSQL computes every sort term for every row it
+sorts, so a date sort evaluates the date key up to three times per string row (key, rank,
+stray string); a `LIMIT` read in key-index order pays it only for the rows it reads. The
+harness measures the sort cost with and without an index (§9).
 `spitest.SortSoundness` checks the order against `LessByOrder` on every backend, for every
 class, both directions.
 
