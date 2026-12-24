@@ -244,19 +244,11 @@ func (h *Handler) CreateEntity(ctx context.Context, input CreateEntityInput) (*E
 	// infrastructure errors (5xx) — a schema fold/apply failure or a pgx
 	// connection blip must not masquerade as a missing model.
 	desc, err := modelStore.Get(ctx, ref)
-	if err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound, "model not found")
-		}
-		return nil, common.Internal("failed to load model", err)
+	if err == nil {
+		desc, err = lockedModel(ctx, modelStore, desc)
 	}
-
-	desc, err = lockedModel(ctx, modelStore, desc)
 	if err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound, "model not found")
-		}
-		return nil, common.Internal("failed to load model", err)
+		return nil, common.ModelReadError(ref, err)
 	}
 	if desc == nil {
 		return nil, common.Operational(http.StatusConflict, common.ErrCodeModelNotLocked, "model is not locked")
@@ -945,11 +937,7 @@ func (h *Handler) deleteAllEntitiesOnce(ctx context.Context, entityName string, 
 		return nil, common.Internal("failed to access model store", err)
 	}
 	if _, err := modelStore.Get(txCtx, ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(404, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%d", entityName, modelVersion))
-		}
-		return nil, common.Internal("failed to load model", err)
+		return nil, common.ModelReadError(ref, err)
 	}
 
 	// Count entities before deleting (for the response) without
@@ -1284,11 +1272,7 @@ func (h *Handler) DeleteEntitiesConditional(ctx context.Context, entityName stri
 // registered in modelStore, and a 500 when the lookup itself fails.
 func requireModel(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef) error {
 	if _, err := modelStore.Get(ctx, ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%s", ref.EntityName, ref.ModelVersion))
-		}
-		return common.Internal("failed to load model", err)
+		return common.ModelReadError(ref, err)
 	}
 	return nil
 }
@@ -1982,18 +1966,14 @@ func (h *Handler) CreateEntityCollection(ctx context.Context, items []Collection
 			// errors (5xx) so a schema fold/apply failure does not masquerade
 			// as a missing model for a batch item.
 			desc, err = modelStore.Get(ctx, ref)
-			if err != nil {
-				if errors.Is(err, spi.ErrNotFound) {
-					return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-						fmt.Sprintf("item %d: model not found", i))
-				}
-				return nil, common.Internal(fmt.Sprintf("item %d: failed to load model", i), err)
+			if err == nil {
+				desc, err = lockedModel(ctx, modelStore, desc)
 			}
-			desc, err = lockedModel(ctx, modelStore, desc)
 			if err != nil {
+				// The 404 names the item; a 5xx keeps the cause for the
+				// ticket log, which PrefixItemErr's restatement would drop.
 				if errors.Is(err, spi.ErrNotFound) {
-					return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-						fmt.Sprintf("item %d: model not found", i))
+					return nil, ingest.PrefixItemErr(common.ModelNotFound(ref), i)
 				}
 				return nil, common.Internal(fmt.Sprintf("item %d: failed to load model", i), err)
 			}

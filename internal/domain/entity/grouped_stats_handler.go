@@ -145,10 +145,7 @@ func (h *GroupedStatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !ok {
-		common.WriteError(w, r, common.Operational(
-			http.StatusNotFound, common.ErrCodeModelNotFound,
-			"model not found",
-		))
+		common.WriteError(w, r, common.ModelNotFound(spi.ModelRef{EntityName: entityName, ModelVersion: modelVersion}))
 		return
 	}
 

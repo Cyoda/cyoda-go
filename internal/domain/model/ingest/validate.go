@@ -109,21 +109,12 @@ func ValidateOrExtend(ctx context.Context, modelStore spi.ModelStore, desc *spi.
 }
 
 // readFresh reads the model from storage, past this node's cache. A failed
-// read is classified as an entity write classifies a failed model read: a
-// model that is not found is 404 MODEL_NOT_FOUND, and anything else goes to
-// common.Internal, which answers a storage outage as a retryable 503 and keeps
-// the cause, so the door answers the client's own timeout as 408. The error
+// read is classified as any failed model read is (common.ModelReadError), and
 // carries ErrInternalSchema, so processor output keeps that class too.
 func readFresh(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef) (*spi.ModelDescriptor, error) {
 	fresh, err := modelcache.GetFresh(ctx, modelStore, ref)
 	if err != nil {
-		var appErr *common.AppError
-		if errors.Is(err, spi.ErrNotFound) {
-			appErr = common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound, "model not found")
-		} else {
-			appErr = common.Internal("failed to load model", err)
-		}
-		return nil, fmt.Errorf("%w: %w", ErrInternalSchema, appErr)
+		return nil, fmt.Errorf("%w: %w", ErrInternalSchema, common.ModelReadError(ref, err))
 	}
 	return fresh, nil
 }

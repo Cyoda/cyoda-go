@@ -22,13 +22,13 @@ import (
 )
 
 // classifyGetErr maps ModelStore.Get errors to AppError: genuine not-found
-// → 404 MODEL_NOT_FOUND (via modelNotFound), everything else → 5xx with
+// → 404 MODEL_NOT_FOUND (common.ModelNotFound), everything else → 5xx with
 // the original error preserved in the chain for ticket-correlated logging.
 // Callers pass the per-operation verb (e.g. "export model") for the 5xx
 // message so operators can identify the failing path from the ticket log.
 func classifyGetErr(verb string, entityName string, ver int32, err error) *common.AppError {
 	if errors.Is(err, spi.ErrNotFound) {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 	return common.Internal(fmt.Sprintf("failed to %s", verb), err)
 }
@@ -313,7 +313,7 @@ func (h *Handler) LockModel(ctx context.Context, entityName, modelVersion string
 		return nil, classifyGetErr("lock model", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
@@ -347,7 +347,7 @@ func (h *Handler) UnlockModel(ctx context.Context, entityName, modelVersion stri
 		return nil, classifyGetErr("unlock model", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State != spi.ModelLocked {
@@ -415,7 +415,7 @@ func (h *Handler) DeleteModel(ctx context.Context, entityName, modelVersion stri
 		return classifyGetErr("delete model", entityName, ver, err)
 	}
 	if desc == nil {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
@@ -533,7 +533,7 @@ func (h *Handler) SetChangeLevel(ctx context.Context, entityName, modelVersion, 
 		return classifyGetErr("set change level", entityName, ver, err)
 	}
 	if desc == nil {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	cl, err := spi.ValidateChangeLevel(changeLevel)
@@ -587,7 +587,7 @@ func (h *Handler) SetUniqueKeys(ctx context.Context, entityName, modelVersion st
 		return nil, classifyGetErr("set unique keys", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
