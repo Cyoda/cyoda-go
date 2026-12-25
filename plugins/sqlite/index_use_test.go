@@ -28,9 +28,11 @@ import (
 //
 // The file is the one where the planner is hardest to win: one model holds
 // every row, so the prefix selects them all, several operator indexes exist,
-// and ANALYZE has run. Without the predicate SQLite then reads the whole
-// table and sorts it instead of reading a sort key's index in order. With it,
-// the index matches the statement's deleted = 0 term, and a selective
+// and ANALYZE has run. With every operator index here but without the
+// predicate, SQLite reads the whole table and sorts it for the numeric sort,
+// in both directions, instead of reading iu_number_key in order (the date
+// sorts and the conditions are still served). With the predicate the index
+// matches the statement's deleted = 0 term, and a selective
 // condition on another index still wins over it. SQLite matches a partial
 // index to each term of an OR by that term alone, so the statement repeats
 // deleted = 0 in every OR term it renders: in the numeric condition, whose
@@ -58,6 +60,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	// statement's live-row term.
 	for _, ix := range []struct{ name, expr string }{
 		{"iu_text", `json_extract(data, '$.s')`},
+		{"iu_bool", `json_extract(data, '$.b')`},
 		{"iu_number", `CAST(json_extract(data, '$.n') AS REAL)`},
 		{"iu_number_len", `length(data -> '$.n')`},
 		{"iu_number_key", `cyoda_number_order(data -> '$.n')`},
@@ -77,7 +80,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	entities := func(yield func(*spi.Entity) bool) {
 		for i := range n {
-			data := fmt.Sprintf(`{"s":"s-%05d","n":%d,"d":%q}`, i, i, start.AddDate(0, 0, i).Format(time.DateOnly))
+			data := fmt.Sprintf(`{"s":"s-%05d","n":%d,"d":%q,"b":%t}`, i, i, start.AddDate(0, 0, i).Format(time.DateOnly), i%1000 == 0)
 			state := "common"
 			if i%100 == 0 {
 				state = "rare"
@@ -126,6 +129,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		indexes []string
 	}{
 		{"String EQUALS", eq("s", "s-01234", spi.String), nil, []string{"iu_text"}},
+		{"Boolean EQUALS", eq("b", true, spi.Boolean), nil, []string{"iu_bool"}},
 		{"date EQUALS", eq("d", "2002-01-05", spi.LocalDate), nil, []string{"iu_date"}},
 		{"numeric EQUALS", eq("n", json.Number("1234"), spi.Integer), nil, []string{"iu_number", "iu_number_len"}},
 		{"numeric range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "n",
@@ -151,8 +155,14 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 			// The plan on the connection a search runs on.
 			plan := explainQueryPlan(t, sqlite.ReadDBForTest(factory), query, args...)
 			for _, ix := range c.indexes {
-				if !strings.Contains(plan, "INDEX "+ix+" ") {
-					t.Errorf("the plan does not use %s:\n%s\n%s", ix, query, plan)
+				// A condition searches the index on more than the prefix:
+				// the indexed expression (or, for the state index, the state).
+				used := "INDEX " + ix + " ("
+				if c.filter.Op != "" {
+					used += "tenant_id=? AND model_name=? AND model_version=? AND "
+				}
+				if !strings.Contains(plan, used) {
+					t.Errorf("the plan does not search %s as %q:\n%s\n%s", ix, used, query, plan)
 				}
 			}
 			// A sort the index serves sorts only within equal keys.

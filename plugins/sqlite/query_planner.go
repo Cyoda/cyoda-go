@@ -192,7 +192,7 @@ func leafSQL(l spi.LeafView, rows rowSource) (string, []any, error) {
 			case uuid.UUID: // an id column, which holds the canonical spelling
 				add(field.compare(l.Op, v.String()))
 			case bool: // equality only
-				add(fmt.Sprintf("%s = '%t'", field.kind, v), nil)
+				add(field.boolean(v), nil)
 			}
 		}
 
@@ -291,6 +291,17 @@ func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
 		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
 	}
 	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
+}
+
+// boolean renders equality with v. SQLite reads a JSON boolean as 1 or 0,
+// which is the term an index on the value serves; the test of the kind keeps
+// the number of the same value out.
+func (f storedField) boolean(v bool) string {
+	n := 0
+	if v {
+		n = 1
+	}
+	return fmt.Sprintf("%s = %d AND %s = '%t'", f.value, n, f.kind, v)
 }
 
 // date renders a comparison with at, a value of the date or time type t. A

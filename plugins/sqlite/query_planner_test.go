@@ -115,8 +115,8 @@ func TestLeafSQL(t *testing.T) {
 		{"plain text < on a date-or-text field", compareOn("f", spi.FilterLt, "abc", spi.ZonedDateTime, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} < ?", []any{"abc"}},
 		{"plain text BETWEEN on a date-or-text field", rangeOn("f", spi.FilterBetween, "a", "c", spi.LocalDate, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"a", "c"}},
 
-		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
-		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{T} = 'false'", nil},
+		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{J} = 1 AND {T} = 'true'", nil},
+		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{J} = 0 AND {T} = 'false'", nil},
 
 		{"CONTAINS", compareOn("f", spi.FilterContains, "a%b", spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"a%b"}},
 		{"STARTS_WITH", compareOn("f", spi.FilterStartsWith, "Al", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"Al", "Al"}},
