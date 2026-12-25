@@ -375,15 +375,16 @@ Both sync and async search accept one or more `sort` query parameters. Repeat th
 
 **Meta field allowlist** (only these are accepted with `@`): `state`, `creationDate`, `lastUpdateTime`, `transitionForLatestSave`, `transactionId`, `id`.
 
-**Order semantics:**
+**Order semantics** (the same order on every backend):
 - Strings: byte (lexicographic) order.
-- Numbers: numeric order.
+- Numbers: by the nearest float64. A number beyond the float64 range sorts as an infinity of its sign, and one nearer to 0 than to the smallest float64 sorts as 0. Numbers with one nearest float64 (`5` and `5.0`, `0` and `1e-400`) tie, and the tiebreaker orders them.
 - Booleans: `false` before `true`.
 - A data field whose types are of two kinds among number, boolean and string (for example `[LOCAL_DATE, INTEGER]` or `[INTEGER, STRING]`) has no order and is refused with `400 INVALID_FIELD_PATH`.
 - A data field that declares one date or time type (and possibly null): chronological, at full precision; a `ZONED_DATE_TIME` by its instant.
 - A data field that declares several string types (two date or time types, or a date and `STRING`): byte order of the stored text. Such a field has no single chronological order.
 - Meta dates (`creationDate`, `lastUpdateTime`): chronological, at the precision the entity's metadata reports.
 - The other meta fields (`state`, `transitionForLatestSave`, `transactionId`, `id`) sort as strings.
+- A value of another kind than the order's own values (a string on a number field, a number or a string that is no date of the field's type on a date field) sorts after the own values, whatever the direction. A sort meets one only on a node whose copy of the model is not current (see `cyoda help models`, SCHEMA EXTENSION). Such values are grouped by kind, numbers first, then strings, then booleans, then objects and arrays; inside a group, numbers, strings and booleans sort as above, in the requested direction, and objects and arrays tie, so the tiebreaker orders them.
 - Absent or null values sort last regardless of direction.
 
 **Tiebreaker:** `entity_id` ascending is always appended as the final key.

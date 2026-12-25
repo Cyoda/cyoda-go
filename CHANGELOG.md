@@ -104,6 +104,17 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   comparing text. Migration: store a value to aggregate as a JSON number
   (`7`, not `"7"`).
 
+- **SPI.** A sort orders a data field of every class by one rule
+  (`LessByOrder`): the class's own values first (numbers by
+  `NumberSortValue`, the nearest float64), then values of another kind
+  grouped by JSON kind, then absent and null. The new conformance check
+  `SortSoundness` compares a store's sort with it for every class in both
+  directions; a storage plugin that does not meet it fails its conformance
+  run. `LeafView.ParsesStoredText` is true only for a UUID condition on a data
+  field, so a planner is asked to render date and time conditions on entity
+  data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
+  lists each change.
+
 ### Added
 
 - **A search covering a whole unique key is served by the key.** Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
@@ -122,6 +133,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   the automatic transitions its cascade made after it (the state-machine audit
   records those). With it, the help's segregation-of-duties recipe reads the
   newest history entry instead of a copy of the submitter in the entity's data.
+
+- **Index guidance per field type.** `cyoda help crud` (Index guidance) lists,
+  for PostgreSQL and SQLite, the expression to index for a text, numeric,
+  boolean or date and time field, which uses each serves (`EQUALS`, ranges,
+  `STARTS_WITH`, sort), the shipped prefix every index takes, the predicate
+  (none on PostgreSQL, `WHERE deleted = 0` on SQLite) and the form a
+  descending sort needs on PostgreSQL. On SQLite a database file with an index
+  over cyoda-go's functions (`cyoda_number_order`, `cyoda_date_key`) is
+  written only through cyoda-go.
 
 ### Changed
 
@@ -163,14 +183,41 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   aggregate that names it. Sorts carry keys, not documents. A row the
   statement also returns has its document read once more for the output, on
   PostgreSQL always and on SQLite when no index serves the order. Counts and other
-  statements that need only metadata read no document.
+  statements that need only metadata read no document. On PostgreSQL, over
+  the current state, an expression that an index on `entities` serves reads
+  the stored document instead, so that the index can match it.
 - **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
   columns are now last, so a read that needs no BLOB does not read it.
+- **A date or time condition on entity data is evaluated in the database.**
+  PostgreSQL and SQLite compare a stored date or time by its date key
+  (`cyoda_date_key`), the instant to the nanosecond, so the condition takes
+  part in the database's plan: a search with one can push its limit, a
+  grouped aggregate can count in the store, and an operator index on the key
+  serves the condition and a sort by the field. The matches are unchanged.
+  PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
+  `cyoda_string_key` and `cyoda_bool_key`, and drops `cyoda_date_order` and
+  `cyoda_number_text`.
 
 ### Fixed
 
+- **A numeric sort orders numbers by their nearest float64 on every
+  backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,
+  `-1e400`, 2^1024 − 2^970) and one nearer to 0 than the smallest float64
+  (`1e-400`, 2^-1075) with the absent values, last. SQLite read some long
+  literals otherwise than as their nearest float64: 2^1024 − 2^970, the least
+  number beyond the range, as the largest float64;
+  `1.00000000000000011102230246251565404236316680908203126` as `1`; a number
+  just above 2^-1075 as `0` rather than the smallest subnormal; and
+  `0.<100000 zeros>25e100001`, which is 2.5, as `0`, as the memory backend
+  also did. Every backend now sorts a number by its nearest float64, beyond
+  the range as an infinity of its sign and below it as `0`.
+- **A value of another kind in a sort is ordered the same on every backend.**
+  A sort on a node whose copy of the model is not current can meet a value of
+  another kind than the field's (a string on a number field). It sorts after
+  the field's own values, grouped by kind. PostgreSQL failed a boolean sort
+  over a stored string, and each backend ordered such values its own way.
 - **A unique key compares values, not text.** Two spellings of one date or time
   (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`) on a key field
   are now a duplicate (`409 UNIQUE_VIOLATION`).
