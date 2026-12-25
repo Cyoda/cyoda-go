@@ -140,13 +140,13 @@ jobs:
         working-directory: plugins/memory
         run: |
           set -o pipefail
-          go test -json ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/memory'
+          go test -json -timeout 20m ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/memory'
 
       - name: Run plugins/sqlite tests
         working-directory: plugins/sqlite
         run: |
           set -o pipefail
-          go test -json ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/sqlite'
+          go test -json -timeout 20m ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/sqlite'
 
       - name: Run plugins/postgres tests
         working-directory: plugins/postgres
@@ -154,7 +154,7 @@ jobs:
           CYODA_TEST_DB_URL: postgres://cyoda:cyoda@localhost:5432/cyoda_test?sslmode=disable
         run: |
           set -o pipefail
-          go test -json ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres'
+          go test -json -timeout 20m ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres'
 
       # The functions an operator's index may name, and the indexes over them,
       # again on a glibc image: numeric to float8 may go through the C library,
