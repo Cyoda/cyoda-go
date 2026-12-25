@@ -461,8 +461,9 @@ type orderKey struct{ expr, suffix string }
 //     conformant (if stronger-than-required) choice within "unspecified".
 //   - Every term gets NULLS LAST so absent/null values sort after real
 //     values regardless of ASC/DESC.
-//   - An entity_id tiebreaker is appended unless the last OrderSpec already
-//     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
+//   - The order ends with the entity_id tiebreaker: inside the tail term of a
+//     last data spec (orderByTerms), else appended, unless the last OrderSpec
+//     already resolves to entity_id (Source=SourceMeta, Path="id").
 //   - tablePrefix qualifies column references (e.g., "ev" for the
 //     point-in-time base).
 func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
@@ -473,16 +474,17 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	if len(order) == 0 {
 		return []orderKey{{expr: idCol}}, nil
 	}
-	keys := make([]orderKey, 0, len(order)+1)
-	for _, spec := range order {
-		terms, err := orderByTerms(spec, tablePrefix)
+	keys := make([]orderKey, 0, 2*len(order)+1)
+	for i, spec := range order {
+		terms, err := orderByTerms(spec, tablePrefix, i == len(order)-1)
 		if err != nil {
 			return nil, err
 		}
 		keys = append(keys, terms...)
 	}
-	// Append entity_id tiebreaker unless the last spec already IS entity_id.
-	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
+	// Append the entity_id tiebreaker after a last metadata spec, unless it
+	// already IS entity_id. A last data spec's tail ends with it.
+	if last := order[len(order)-1]; last.Source == spi.SourceMeta && last.Path != "id" {
 		keys = append(keys, orderKey{expr: idCol})
 	}
 	return keys, nil
@@ -503,30 +505,30 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // key of its class, then the values of another kind (a stray, which only a
 // stale schema lets in), grouped by kind, then absent and JSON null. The
 // requested direction applies inside each group; the groups keep their order.
-// v is the stored value's JSON text, data -> '$.p':
+// v is the stored value's JSON text, data -> '$.p'. It renders two terms:
 //
-//  1. The class's key, NULL for anything but the class's own values:
+//  1. The class's key [DESC] NULLS LAST, NULL for anything but the class's
+//     own values:
 //     OrderNumeric  cyoda_number_order(v), the kernel's spi.NumberSortValue;
 //     OrderText     cyoda_string_key(v) COLLATE BINARY, in byte order;
 //     OrderBool     cyoda_bool_key(v);
 //     OrderTemporal cyoda_date_key(v, 'T'), the instant of a value of the
 //     spec's type T.
-//  2. The strays: the rank of the stray's kind by json_type (1 number, 2
-//     string, 3 boolean, 4 object or array) ascending in both directions, then
-//     the stray number by its sort value, the stray string by its bytes and
-//     the stray boolean. Each is NULL for an own value, so two own values
-//     equal on the key (5 and 5.0, two spellings of one date) tie here too,
-//     and a term that is NULL for every value of the field (the own kind's)
-//     is left out.
+//  2. The tail, cyoda_sort_tail(v, class, desc), which orders what the key
+//     leaves tied or NULL: the strays by kind, each kind in the requested
+//     direction, then absent and JSON null. Two own values equal on the key
+//     (5 and 5.0, two spellings of one date) tie on it too. With last set it
+//     ends with the entity id, the terminal tiebreaker, as one term.
 //
-// The key is written as an operator indexes it, so an index serves the sort;
-// the strays' terms order only what the key leaves tied or NULL.
+// The key is written as an operator indexes it. SQLite serves an ORDER BY
+// from an index on the key, sorting only within equal keys, when at most one
+// term follows the key: with more it sorts every row instead.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
 // (see path_validation.go). Adding a new caller that bypasses Search() re-
 // introduces SQL injection.
-func orderByTerms(spec spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
+func orderByTerms(spec spi.OrderSpec, tablePrefix string, last bool) ([]orderKey, error) {
 	direction := " NULLS LAST"
 	if spec.Desc {
 		direction = " DESC NULLS LAST"
@@ -554,49 +556,22 @@ func orderByTerms(spec spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	}
 
 	v := fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path)
-	number := "cyoda_number_order(" + v + ")"
-	text := "cyoda_string_key(" + v + ") COLLATE BINARY"
-	boolean := "cyoda_bool_key(" + v + ")"
-	// The rank of each kind of stray, by its name in json_type.
-	ranks := map[string]string{"integer": "1", "real": "1", "text": "2", "true": "3", "false": "3", "object": "4", "array": "4"}
-	strays := []string{number, text, boolean}
-
-	var key string
+	var key, class string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		key = number
-		delete(ranks, "integer")
-		delete(ranks, "real")
-		strays = []string{text, boolean}
+		key, class = "cyoda_number_order("+v+")", sortClassNumber
 	case spi.OrderBool:
-		key = boolean
-		delete(ranks, "true")
-		delete(ranks, "false")
-		strays = []string{number, text}
+		key, class = "cyoda_bool_key("+v+")", sortClassBoolean
 	case spi.OrderTemporal:
 		// The type's name is one of spi.DataType's own. A string that is no
 		// value of the type is a stray.
-		key = dateKeySQL(v, spec.Type)
-		ranks["text"] = "CASE WHEN " + key + " IS NULL THEN 2 END"
-		text = "CASE WHEN " + key + " IS NULL THEN cyoda_string_key(" + v + ") END COLLATE BINARY"
-		strays = []string{number, text, boolean}
+		key, class = dateKeySQL(v, spec.Type), spec.Type.String()
 	default: // OrderText (zero value)
-		key = text
-		delete(ranks, "text")
-		strays = []string{number, boolean}
+		key, class = "cyoda_string_key("+v+") COLLATE BINARY", sortClassText
 	}
-
-	rank := fmt.Sprintf("CASE json_type(%s, '$.%s')", qualify("data"), spec.Path)
-	for _, kind := range []string{"integer", "real", "text", "true", "false", "object", "array"} {
-		if r, ok := ranks[kind]; ok {
-			rank += " WHEN '" + kind + "' THEN " + r
-		}
+	var id string
+	if last {
+		id = qualify("entity_id")
 	}
-	rank += " END"
-
-	terms := []orderKey{{expr: key, suffix: direction}, {expr: rank, suffix: " NULLS LAST"}}
-	for _, t := range strays {
-		terms = append(terms, orderKey{expr: t, suffix: direction})
-	}
-	return terms, nil
+	return []orderKey{{expr: key, suffix: direction}, {expr: sortTailSQL(v, class, spec.Desc, id)}}, nil
 }

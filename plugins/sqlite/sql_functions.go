@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,8 @@ func openDB(dsn string) (*sql.DB, error) {
 			{"cyoda_number_order", 1, sqlNumberOrder},
 			{"cyoda_string_key", 1, sqlStringKey},
 			{"cyoda_bool_key", 1, sqlBoolKey},
+			{"cyoda_sort_tail", 3, sqlSortTail},
+			{"cyoda_sort_tail", 4, sqlSortTail},
 		} {
 			if err := c.CreateFunction(f.name, f.nArg, flags, f.apply); err != nil {
 				return fmt.Errorf("create function %s: %w", f.name, err)
@@ -164,6 +167,117 @@ func sqlBoolKey(ctx sqlite3.Context, arg ...sqlite3.Value) {
 	case gjson.True:
 		ctx.ResultInt64(1)
 	}
+}
+
+// The classes of a data sort, as cyoda_sort_tail names them. A date sort
+// names its type instead, by the type's name, which is upper case.
+const (
+	sortClassNumber  = "number"
+	sortClassText    = "text"
+	sortClassBoolean = "boolean"
+)
+
+// sortTailSQL is the tail term of a data sort (orderByTerms) over the stored
+// value's JSON text value, for the sort class class in the direction desc;
+// with id set it ends with the row's id, the expression id.
+func sortTailSQL(value, class string, desc bool, id string) string {
+	d := 0
+	if desc {
+		d = 1
+	}
+	if id == "" {
+		return fmt.Sprintf("cyoda_sort_tail(%s, '%s', %d)", value, class, d)
+	}
+	return fmt.Sprintf("cyoda_sort_tail(%s, '%s', %d, %s)", value, class, d, id)
+}
+
+// The groups of the tail, in their order: an own value, which the key
+// orders, then the strays by kind, then absent and JSON null. These are
+// spi.LessByOrder's groups.
+const (
+	tailOwn byte = iota
+	tailNumber
+	tailString
+	tailBool
+	tailComposite
+	tailAbsent
+)
+
+// sqlSortTail is cyoda_sort_tail(value, class, desc[, id]): a BLOB that,
+// compared by its bytes, orders values as spi.LessByOrder orders the values a
+// sort's key leaves tied or NULL. It is the value's group byte (tailOwn ...
+// tailAbsent); for a stray number, string or boolean its value, encoded so
+// that the bytes order as the values do, every byte inverted when desc is 1;
+// then the bytes of id when given. An own value has no more than its group,
+// so two own values tie on it, as on the kernel's key. The string encoding
+// ends in a terminator no prefix of another string has, so id compares only
+// between equal strays. Every argument gives a value: it never fails.
+func sqlSortTail(ctx sqlite3.Context, arg ...sqlite3.Value) {
+	class := arg[1].Text()
+	desc := arg[2].Int() == 1
+	tail := []byte{tailAbsent}
+	if v, ok := jsonArg(arg[0]); ok {
+		tail = sortTailOf(v, class, desc)
+	}
+	if len(arg) == 4 {
+		tail = append(tail, arg[3].RawText()...)
+	}
+	ctx.ResultBlob(tail)
+}
+
+// sortTailOf is the tail of the JSON value v, which is present.
+func sortTailOf(v gjson.Result, class string, desc bool) []byte {
+	var group byte
+	var value []byte
+	switch v.Type {
+	case gjson.Number:
+		if class == sortClassNumber {
+			return []byte{tailOwn}
+		}
+		x, _ := spi.NumberSortValue(v.Raw)
+		bits := math.Float64bits(x)
+		if bits>>63 == 1 {
+			bits = ^bits
+		} else {
+			bits |= 1 << 63
+		}
+		group, value = tailNumber, binary.BigEndian.AppendUint64(nil, bits)
+	case gjson.String:
+		if class == sortClassText {
+			return []byte{tailOwn}
+		}
+		if t, ok := spi.ParseDataType(class); ok {
+			if _, ok := spi.ParseTemporalSubtype(v.Str, t); ok {
+				return []byte{tailOwn}
+			}
+		}
+		for _, c := range []byte(v.Str) {
+			if c == 0 {
+				value = append(value, 0, 0xFF)
+			} else {
+				value = append(value, c)
+			}
+		}
+		group, value = tailString, append(value, 0, 0)
+	case gjson.True, gjson.False:
+		if class == sortClassBoolean {
+			return []byte{tailOwn}
+		}
+		group, value = tailBool, []byte{0}
+		if v.Type == gjson.True {
+			value[0] = 1
+		}
+	case gjson.JSON:
+		return []byte{tailComposite}
+	default: // JSON null
+		return []byte{tailAbsent}
+	}
+	if desc {
+		for i := range value {
+			value[i] = ^value[i]
+		}
+	}
+	return append([]byte{group}, value...)
 }
 
 // jsonArg reads a function's argument as the JSON value it is the text of.

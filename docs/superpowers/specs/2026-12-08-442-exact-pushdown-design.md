@@ -607,6 +607,13 @@ Every data-field sort, on both SQL backends and for every class, renders:
    - the stray boolean `[DESC] NULLS LAST`;
 3. the entity id.
 
+On SQLite, items 2 and 3 are one term, `cyoda_sort_tail(v, class, desc, entity_id)`: a
+BLOB of the kind group, the stray's value encoded so that its bytes order as the value in
+the requested direction, then the id; for a sort with more than one key, every key's tail
+but the last omits the id. The order is the one above. SQLite reads an ORDER BY from an
+index on the key, sorting only within equal keys, when at most one term follows the key;
+with the tail's four terms and the id it sorts every row.
+
 The key functions are IMMUTABLE PARALLEL SAFE and total on PostgreSQL and registered
 DETERMINISTIC|INNOCUOUS on SQLite, like the date key, so an operator can index the key
 (§7.1); the tail is never indexed. PostgreSQL computes every sort term for every row it
@@ -725,8 +732,11 @@ every probed point including halfway cases and subnormals (it raises exactly whe
 long negative subnormal midpoints toward 0, so the key converts the magnitude, and negation
 is exact. The key is never `-0`: every zero is `+0`, as `NumberSortValue` gives. The sort renders it in §5.8's shape. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
-Each with the shipped prefix `(tenant_id, model_name, model_version, …) WHERE NOT deleted`;
-the prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
+Each with the shipped prefix `(tenant_id, model_name, model_version, …)` and no `WHERE`
+clause: PostgreSQL collects statistics on an index expression only for an index without a
+predicate, and without them a range with one bound is estimated at a third of the rows and
+not served from the index. The plugin also recognises an index whose predicate is exactly
+`NOT deleted`. The prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
 directions, so a plain index serves an ascending sort and a descending sort needs the same
 expression declared `DESC NULLS LAST` (probed for the date key; the help says it for every
 type). Probes: the string index served EQUALS, ranges and `^@`; the numeric index served
@@ -772,8 +782,9 @@ its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
 
 ### 7.3 SQLite
 
-`cyoda help crud` recommends `json_extract(data, '$.variantId')`; the string and boolean
-conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
+`cyoda help crud` recommends `json_extract(data, '$.variantId')`, after the prefix
+`(tenant_id, model_name, model_version, …)` as on PostgreSQL, for every SQLite form below;
+the string and boolean conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
 (§5.3), which that index does not serve; the help names `CAST(json_extract(data, '$.p') AS
 REAL)` for numeric filters, `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
 and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
