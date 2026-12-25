@@ -158,7 +158,7 @@ func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, ord
 	base := func(projection string) (string, []any) {
 		return `SELECT ` + projection + `
 		        FROM entities
-		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`,
+		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND ` + liveRowTerm,
 			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
 	}
 	keys, err := orderKeys(order, "")
@@ -303,7 +303,7 @@ func sortEntitiesByOrder(ctx context.Context, rows []*spi.Entity, order []spi.Or
 // tx.OpMu before the sql.DB query — identical to Save/GetPage in this package.
 func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionState, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	modelRef := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, versionRows)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}

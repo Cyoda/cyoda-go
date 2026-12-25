@@ -57,7 +57,7 @@ const SearchResultsChunkSizeForTest = searchResultsChunkSize
 // searchCommitted runs, with a limit no test reaches.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenantID spi.TenantID, model spi.ModelRef, filter spi.Filter, pit *time.Time) (ids []string, exact bool, err error) {
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: tenantID, tm: f.tm, cfg: f.cfg}
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, rowsAt(pit))
 	if err != nil {
 		return nil, false, err
 	}

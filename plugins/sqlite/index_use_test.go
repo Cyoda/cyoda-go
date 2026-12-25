@@ -31,10 +31,10 @@ import (
 // and ANALYZE has run. Without the predicate SQLite then reads the whole
 // table and sorts it instead of reading a sort key's index in order. With it,
 // the index matches the statement's deleted = 0 term, and a selective
-// condition on another index still wins over it. The numeric condition's
-// pair of indexes carries no predicate: the condition is an OR of two terms,
-// one per index, and SQLite matches a partial index to an OR term by that
-// term alone, which does not hold deleted = 0.
+// condition on another index still wins over it. SQLite matches a partial
+// index to each term of an OR by that term alone, so the statement repeats
+// deleted = 0 in every OR term it renders: in the numeric condition, whose
+// two terms are served by two indexes, and in an OR of conditions.
 func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index-use.db")
 	open := func(t *testing.T) *sqlite.StoreFactory {
@@ -55,16 +55,15 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	// computes their keys on a plugin connection.
 	db := sqlite.DBForTest(factory)
 	// The documented forms: the shipped prefix, the expression, and the
-	// statement's live-row term where SQLite can match it.
-	const live = " WHERE deleted = 0"
-	for _, ix := range []struct{ name, expr, predicate string }{
-		{"iu_text", `json_extract(data, '$.s')`, live},
-		{"iu_number", `CAST(json_extract(data, '$.n') AS REAL)`, ""},
-		{"iu_number_len", `length(data -> '$.n')`, ""},
-		{"iu_number_key", `cyoda_number_order(data -> '$.n')`, live},
-		{"iu_date", `cyoda_date_key(data -> '$.d', 'LOCAL_DATE')`, live},
+	// statement's live-row term.
+	for _, ix := range []struct{ name, expr string }{
+		{"iu_text", `json_extract(data, '$.s')`},
+		{"iu_number", `CAST(json_extract(data, '$.n') AS REAL)`},
+		{"iu_number_len", `length(data -> '$.n')`},
+		{"iu_number_key", `cyoda_number_order(data -> '$.n')`},
+		{"iu_date", `cyoda_date_key(data -> '$.d', 'LOCAL_DATE')`},
 	} {
-		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s)%s`, ix.name, ix.expr, ix.predicate)
+		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s) WHERE deleted = 0`, ix.name, ix.expr)
 		if _, err := db.Exec(def); err != nil {
 			t.Fatalf("%s: %v", def, err)
 		}
@@ -131,6 +130,8 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		{"numeric EQUALS", eq("n", json.Number("1234"), spi.Integer), nil, []string{"iu_number", "iu_number_len"}},
 		{"numeric range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "n",
 			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, nil, []string{"iu_number", "iu_number_len"}},
+		{"String EQUALS or date EQUALS", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{
+			eq("s", "s-01234", spi.String), eq("d", "2002-01-05", spi.LocalDate)}}, nil, []string{"iu_text", "iu_date"}},
 		{"date range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "d",
 			Values: []any{"2002-01-01", "2002-01-10"}, Declared: []spi.DataType{spi.LocalDate}}, nil, []string{"iu_date"}},
 		{"numeric sort ascending", spi.Filter{}, by("n", spi.OrderNumeric, 0, false), []string{"iu_number_key"}},

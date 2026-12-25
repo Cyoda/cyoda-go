@@ -203,7 +203,7 @@ func TestLeafSQL(t *testing.T) {
 			if tc.want == "" {
 				return
 			}
-			got, args, err := leafSQL(view)
+			got, args, err := leafSQL(view, versionRows)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -278,7 +278,7 @@ func TestDateLeafSQL(t *testing.T) {
 			if class != spi.LeafExact {
 				t.Errorf("classifyLeaf = %v, want LeafExact", class)
 			}
-			sql, args, err := leafSQL(view)
+			sql, args, err := leafSQL(view, versionRows)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -336,7 +336,7 @@ func TestPlanFor_Groups(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planFor(tc.filter)
+			plan, err := planFor(tc.filter, versionRows)
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
@@ -376,7 +376,7 @@ func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 	}
 	for name, f := range refused {
 		t.Run(name, func(t *testing.T) {
-			if plan, err := planFor(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			if plan, err := planFor(f, currentRows); !errors.Is(err, spi.ErrUnevaluableLeaf) {
 				t.Errorf("planFor = %+v, %v; want ErrUnevaluableLeaf", plan, err)
 			}
 		})
@@ -399,11 +399,11 @@ func TestCommittedSearchQuery_LimitOnlyWithoutResidual(t *testing.T) {
 		{"superset plan", compareOn("k", spi.FilterEq, json.Number("5"), spi.Integer), false},
 		{"residual plan", compareOn("k", spi.FilterNe, "v", spi.String), false},
 	} {
-		plan, err := planFor(tc.filter)
-		if err != nil {
-			t.Fatalf("%s: planFor: %v", tc.name, err)
-		}
 		for _, pit := range []*time.Time{nil, &at} {
+			plan, err := planFor(tc.filter, rowsAt(pit))
+			if err != nil {
+				t.Fatalf("%s: planFor: %v", tc.name, err)
+			}
 			_, args, err := s.committedSearchQuery(plan, spi.SearchOptions{ModelName: "M", ModelVersion: "1", Limit: 776, PointInTime: pit})
 			if err != nil {
 				t.Fatalf("%s: committedSearchQuery: %v", tc.name, err)
@@ -593,5 +593,45 @@ func TestNumericBounds_InfinityBindsAsANumber(t *testing.T) {
 		if loType != "real" || hiType != "real" || !within {
 			t.Errorf("%s between -Inf (%s) and +Inf (%s) is %v, want true between two reals", stored, loType, hiType, within)
 		}
+	}
+}
+
+// TestPlanFor_LiveRowTermInEveryOrTerm: a condition rendered for the current
+// rows repeats the statement's live-row term in every OR term, so that SQLite,
+// which matches a partial index to each OR term by that term alone, can serve
+// the term from an operator index that carries the term as its predicate. A
+// condition rendered for the versions, which have no such term, is unchanged.
+func TestPlanFor_LiveRowTermInEveryOrTerm(t *testing.T) {
+	number := compareOn("n", spi.FilterEq, json.Number("5"), spi.Integer)
+	text := compareOn("s", spi.FilterEq, "v", spi.String)
+	for _, tc := range []struct {
+		name             string
+		filter           spi.Filter
+		current, version string
+	}{
+		{"numeric condition", number,
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0)",
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? OR length(data -> '$.n') > 1000)"},
+		{"OR of conditions", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{text, compareOn("t", spi.FilterEq, "w", spi.String)}},
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0",
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?)"},
+		{"no OR", text,
+			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?",
+			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, r := range []struct {
+				rows rowSource
+				want string
+			}{{currentRows, tc.current}, {versionRows, tc.version}} {
+				plan, err := planFor(tc.filter, r.rows)
+				if err != nil {
+					t.Fatalf("planFor: %v", err)
+				}
+				if plan.where != r.want {
+					t.Errorf("where for %+v:\n  got  %s\n  want %s", r.rows, plan.where, r.want)
+				}
+			}
+		})
 	}
 }

@@ -791,14 +791,16 @@ and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
 with the note that only a connection that registers the function can read or write a table
 with such an index (§5.7).
 
-Every SQLite form but the numeric filter pair carries `WHERE deleted = 0`, the live-row term
-of every current-state statement (Search, Iterate, grouped statistics): the partial predicate
-lets the planner match the index to the statement's live-row term on an analysed file. Without
-it, on a file where one model holds every row and `ANALYZE` has run, SQLite reads the whole
-table and sorts it rather than read a sort key's index, once a second operator index exists.
-The numeric filter pair carries no predicate: SQLite matches a partial index to each term of
-an OR by that term alone, which does not hold `deleted = 0`, so a partial pair serves no
-numeric condition.
+Every SQLite form carries `WHERE deleted = 0`, the live-row term of every current-state
+statement (Search, Iterate, grouped statistics): the partial predicate lets the planner match
+the index to the statement's live-row term on an analysed file. Without it, on a file where
+one model holds every row and `ANALYZE` has run, SQLite reads the whole table and sorts it
+rather than read a sort key's index, once a second operator index exists. SQLite matches a
+partial index to each term of an OR by that term alone, so a condition rendered for the
+current state repeats `deleted = 0` in every OR term: the two terms of a numeric condition,
+each served by one of the pair, and the terms of an OR of conditions or of a field's declared
+types. A condition rendered for `entity_versions` (a point in time, a transaction's snapshot)
+has no such term and is unchanged.
 
 The numeric sort on SQLite renders `cyoda_number_order(data -> '$.p')`, a Go function
 registered DETERMINISTIC and INNOCUOUS on every connection, that returns, for a JSON number,
