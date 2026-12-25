@@ -169,7 +169,7 @@ jobs:
           CYODA_TEST_PG_IMAGE: postgres:18
         run: |
           set -o pipefail
-          go test -count=1 -json -run '^(TestIndexUse_DocumentedExpressions|TestIndexMaintenance_RebuildAndAnalyze|TestFunctions_Golden)$' . | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres' -must-pass 'TestIndexUse_DocumentedExpressions,TestIndexMaintenance_RebuildAndAnalyze,TestFunctions_Golden'
+          go test -count=1 -json -run '^(TestIndexUse_DocumentedExpressions|TestIndexMaintenance_RebuildAndAnalyze|TestFunctions_Golden|TestNumberOrder_MatchesKernel)$' . | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres' -must-pass 'TestIndexUse_DocumentedExpressions,TestIndexMaintenance_RebuildAndAnalyze,TestFunctions_Golden,TestNumberOrder_MatchesKernel'
 
   # Hygiene: each module must be independently buildable with workspace mode off.
   # Ensures plugin modules' go.mod files declare all dependencies — the workspace

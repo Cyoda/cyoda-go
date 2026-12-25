@@ -131,12 +131,11 @@ func filterReadsData(f spi.Filter) bool {
 }
 
 // printedPath is the field at path in doc as pg_get_indexdef prints it: as
-// jsonb, or with text set, as text.
+// jsonb, or with text set, as text. The path is one the renderer has already
+// parsed (validateFilterPaths and validateOrderSpecs refuse any other at the
+// search boundary), so it parses here.
 func printedPath(path string, text bool) string {
-	hops, err := spi.ParseFilterPath(path)
-	if err != nil {
-		return ""
-	}
+	hops, _ := spi.ParseFilterPath(path)
 	steps := pathAccessors(hops)
 	e := "doc"
 	for i, step := range steps {

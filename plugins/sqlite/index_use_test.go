@@ -64,6 +64,8 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		{"iu_number", `CAST(json_extract(data, '$.n') AS REAL)`},
 		{"iu_number_len", `length(data -> '$.n')`},
 		{"iu_number_key", `cyoda_number_order(data -> '$.n')`},
+		{"iu_text_key", `cyoda_string_key(data -> '$.s') COLLATE BINARY`},
+		{"iu_bool_key", `cyoda_bool_key(data -> '$.b')`},
 		{"iu_date", `cyoda_date_key(data -> '$.d', 'LOCAL_DATE')`},
 	} {
 		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s) WHERE deleted = 0`, ix.name, ix.expr)
@@ -140,6 +142,10 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 			Values: []any{"2002-01-01", "2002-01-10"}, Declared: []spi.DataType{spi.LocalDate}}, nil, []string{"iu_date"}},
 		{"numeric sort ascending", spi.Filter{}, by("n", spi.OrderNumeric, 0, false), []string{"iu_number_key"}},
 		{"numeric sort descending", spi.Filter{}, by("n", spi.OrderNumeric, 0, true), []string{"iu_number_key"}},
+		{"text sort ascending", spi.Filter{}, by("s", spi.OrderText, 0, false), []string{"iu_text_key"}},
+		{"text sort descending", spi.Filter{}, by("s", spi.OrderText, 0, true), []string{"iu_text_key"}},
+		{"boolean sort ascending", spi.Filter{}, by("b", spi.OrderBool, 0, false), []string{"iu_bool_key"}},
+		{"boolean sort descending", spi.Filter{}, by("b", spi.OrderBool, 0, true), []string{"iu_bool_key"}},
 		{"date sort ascending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, false), []string{"iu_date"}},
 		{"date sort descending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, true), []string{"iu_date"}},
 		// A selective condition on the state index still wins over the sort
@@ -181,12 +187,17 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		})
 	}
 
-	t.Run("control: a connection without the function cannot write", func(t *testing.T) {
+	t.Run("control: a connection without the function cannot write but reads", func(t *testing.T) {
 		plain, err := driver.Open("file:" + path)
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
 		defer plain.Close()
+		// It still reads the table: a statement that names no such function
+		// does not need one, whatever the table's indexes use.
+		if _, err := plain.Exec(`SELECT count(*) FROM entities`); err != nil {
+			t.Errorf("read without the function: %v", err)
+		}
 		// The driver panics when the error's offset, which here points into
 		// the index definition, lies beyond the statement's text, so the
 		// statement is longer than that offset.

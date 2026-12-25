@@ -274,7 +274,7 @@ func exactSQL(t *testing.T, l spi.LeafView) (string, []any) {
 	return "(" + strings.Join(parts, ") OR (") + ")", nil
 }
 
-// supersetSQL is the leaf as the plugin renders it today for the current
+// supersetSQL is the leaf as the plugin renders it for the current
 // state (query_planner.go, storedField.number and numberWithin): the REAL
 // domain, bounds two binary64 steps outside the operand, a long literal
 // always a candidate, the live-row term in each OR term.

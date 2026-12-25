@@ -589,8 +589,8 @@ cyoda-go uses an index on one of these expressions when it is a valid, ready btr
 
 **Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. cyoda-go creates no index on entity data. A direct search and grouped statistics outside a transaction and without `pointInTime` can use an index on one of the expressions below for the uses listed for it. Inside a transaction a read merges the transaction's snapshot of the entity versions with its own writes, and an async search reads at a point in time, so these indexes serve neither. Write the expression as shown, with the field's path in place of `p` (a nested field is `'$.order.p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with `WHERE deleted = 0`. Every read these indexes serve carries that term, and SQLite matches the index to the read through it: without it, on a file where one model holds every row and `ANALYZE` has run, SQLite reads the whole table and sorts it for a numeric sort instead of reading the index.
 
-- `STRING`: `json_extract(data, '$.p')` for `EQUALS` and ranges.
-- `BOOLEAN`: `json_extract(data, '$.p')` for `EQUALS`.
+- `STRING`: `json_extract(data, '$.p')` for `EQUALS` and ranges; `cyoda_string_key(data -> '$.p') COLLATE BINARY` for a sort.
+- `BOOLEAN`: `json_extract(data, '$.p')` for `EQUALS`; `cyoda_bool_key(data -> '$.p')` for a sort.
 - A numeric type: two indexes, `CAST(json_extract(data, '$.p') AS REAL)` and `length(data -> '$.p')`, for `EQUALS` and ranges; `cyoda_number_order(data -> '$.p')` for a sort.
 - A date or time type `T`: `cyoda_date_key(data -> '$.p', 'T')` for `EQUALS`, ranges and a sort.
 
@@ -608,7 +608,7 @@ ON entities (tenant_id, model_name, model_version, length(data -> '$.amount'))
 WHERE deleted = 0;
 ```
 
-`cyoda_number_order` and `cyoda_date_key` are cyoda-go's own functions: every connection cyoda-go opens has them, and no other program's connection does. A connection without them cannot create an index over them, and cannot write the `entities` table once such an index exists: the `sqlite3` shell answers `no such function` or `unknown function`. So a database file with such an index is written only through cyoda-go.
+`cyoda_string_key`, `cyoda_bool_key`, `cyoda_number_order` and `cyoda_date_key` are cyoda-go's own functions: every connection cyoda-go opens has them, and no other program's connection does. A connection without them cannot create an index over them, and cannot write the `entities` table once such an index exists: the `sqlite3` shell answers `no such function` or `unknown function`. So a database file with such an index is written only through cyoda-go.
 
 **Memory backend cost.** The snapshot walk is `O(tenant entities)`, not `O(model entities)` — the underlying map is keyed `tenantID → entityID → versions` and is not partitioned by model. A tenant with many models pays a constant per-request walk cost proportional to all their entities, even when querying one model. Relevant for operators running memory-backed deployments with many models per tenant.
 

@@ -569,7 +569,7 @@ spellings of one value have one key.
   and INNOCUOUS on every connection (as `cyoda_date_order` is, `sqlite/sql_functions.go:27-31`),
   built on `spi.ParseTemporalSubtype`. Key: a BLOB of the seconds with the sign bit turned and
   the nanoseconds, big-endian, the encoding `sqlDateOrder` uses for a date today. An index on
-  it can only be read or written by a connection that registers the function, which every
+  it can only be written by a connection that registers the function, which every
   connection the plugin opens does; the help says so (§11).
 - **Sort.** A data field sorted as a date (`spi.OrderTemporal`) orders by
   `cyoda_date_key(v, T) [DESC] NULLS LAST`, then the stray tail of §5.8, then the entity id
@@ -791,7 +791,7 @@ as, with `json_type(data, '$.p') = 'true'` (`'false'`) beside it to keep the num
 REAL)` with `length(data -> '$.p')` beside it for numeric filters (the conjunct ORs the two,
 §5.3), `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
 and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
-with the note that only a connection that registers the function can read or write a table
+with the note that only a connection that registers the function can write a table
 with such an index (§5.7).
 
 Every SQLite form carries `WHERE deleted = 0`, the live-row term of every current-state

@@ -107,12 +107,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **SPI.** A sort orders a data field of every class by one rule
   (`LessByOrder`): the class's own values first (numbers by
   `NumberSortValue`, the nearest float64), then values of another kind
-  grouped by JSON kind, then absent and null. The new conformance check
+  grouped by JSON kind, then absent and null. The new `spitest` check
   `SortSoundness` compares a store's sort with it for every class in both
-  directions; a storage plugin that does not meet it fails its conformance
-  run. `LeafView.ParsesStoredText` is true only for a UUID condition on a data
-  field, so a planner is asked to render date and time conditions on entity
-  data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
+  directions; a storage plugin calls it from a test of its own, outside the
+  standard conformance run. `LeafView.ParsesStoredText` is true only for a
+  UUID condition on a data field, so a planner is asked to render date and time
+  conditions on entity data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
   lists each change.
 
 ### Added

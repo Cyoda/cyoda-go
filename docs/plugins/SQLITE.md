@@ -14,9 +14,10 @@ Search predicate pushdown to SQL, for `EQUALS`, the ordering operators,
 entity data SQL answers the condition alone; a date or time compares by its
 date key (`cyoda_date_key`), the instant to the nanosecond. On numbers SQL
 selects a slightly wider range, and the filter kernel re-checks those rows in
-Go. So it does for a text operand under any operator but `EQUALS` on a field
-that also declares a date or time type: SQL compares the stored text, which
-also selects the stored dates, and the kernel drops them. Every other operator, a `NOT`, a `[*]` path and a UUID comparison on a
+Go. The kernel also re-checks the rows of a text operand under any operator
+but `EQUALS` on a field that also declares a date or time type: SQL compares
+the stored text, which also selects the stored dates, and the kernel drops
+them. Every other operator, a `NOT`, a `[*]` path and a UUID comparison on a
 data field are left to the kernel.
 
 ## Concurrency model
