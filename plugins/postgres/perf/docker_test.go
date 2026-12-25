@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -259,12 +260,41 @@ func (pc *pgContainer) waitReady(ctx context.Context) error {
 	deadline := time.Now().Add(2 * time.Minute) // realtime: container start-up wait
 	for {
 		if _, err := pc.exec(ctx, "psql", "-U", "postgres", "-h", "127.0.0.1", "-qtAc", "SELECT 1"); err == nil {
-			return nil
+			return pc.waitPublished(ctx, deadline)
 		}
 		if time.Now().After(deadline) { // realtime: container start-up wait
 			return fmt.Errorf("container %s not ready after 2m", pc.Name)
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// waitPublished waits until the host port is published and accepts a TCP
+// connection on loopback. The server can answer inside the container before
+// Docker reports the port mapping (after a start, MappedPort may fail with
+// "port not found"), so readiness inside the container does not make a later
+// dsn() safe; this does.
+func (pc *pgContainer) waitPublished(ctx context.Context, deadline time.Time) error {
+	var last error
+	for {
+		port, err := pc.c.MappedPort(ctx, "5432/tcp")
+		if err == nil {
+			var conn net.Conn
+			conn, err = (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", port.Port()))
+			if err == nil {
+				_ = conn.Close()
+				return nil
+			}
+		}
+		last = err
+		if time.Now().After(deadline) { // realtime: container start-up wait
+			return fmt.Errorf("container %s: host port 5432 not published on 127.0.0.1 after 2m: %w", pc.Name, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 
