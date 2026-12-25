@@ -485,5 +485,17 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 	return q, args, err
 }
 
+// SearchQueryOnPoolForTest is the statement and arguments Search runs outside
+// a transaction for filter and opts in tenant, with the indexes on entities
+// read from f's database, as Search reads them.
+func SearchQueryOnPoolForTest(ctx context.Context, f *StoreFactory, tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{tenantID: tenant}
+	root := func() (docRoot, error) {
+		return s.currentRoot(ctx, f.pool, opts.PointInTime != nil, filter, opts.OrderBy)
+	}
+	q, args, _, err := s.searchQuery(root, filter, opts, func() ([]string, bool) { return nil, true })
+	return q, args, err
+}
+
 // DateKeyOperandForTest exposes dateKeyOperand to the external postgres_test package.
 var DateKeyOperandForTest = dateKeyOperand

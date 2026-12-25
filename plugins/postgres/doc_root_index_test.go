@@ -45,34 +45,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	}
 	// Copies of the first with other regions, so an index on the region is the
 	// selective one the planner prefers.
-	var cols []string
-	rows, err := pool.Query(bg, `SELECT column_name FROM information_schema.columns
-		WHERE table_schema = current_schema() AND table_name = 'entities' AND is_generated = 'NEVER'
-		ORDER BY ordinal_position`)
-	if err != nil {
-		t.Fatalf("columns: %v", err)
-	}
-	for rows.Next() {
-		var c string
-		if err := rows.Scan(&c); err != nil {
-			t.Fatalf("scan column: %v", err)
-		}
-		cols = append(cols, c)
-	}
-	rows.Close()
-	selects := make([]string, len(cols))
-	for i, c := range cols {
-		switch c {
-		case "entity_id":
-			selects[i] = `'dri-copy-' || i`
-		case "doc":
-			selects[i] = `jsonb_build_object('region', 'x-' || i, 'amount', i)`
-		default:
-			selects[i] = c
-		}
-	}
-	exec(t, fmt.Sprintf(`INSERT INTO entities (%s) SELECT %s FROM entities, generate_series(1, 500) i WHERE tenant_id = '%s' AND entity_id = 'dri-0'`,
-		strings.Join(cols, ", "), strings.Join(selects, ", "), tenant))
+	copyEntityRows(t, pool, tenant, "dri-0", 500, `'dri-copy-' || i`, `jsonb_build_object('region', 'x-' || i, 'amount', i)`)
 	exec(t, "ANALYZE entities")
 	// withIndex runs body while the index def exists on entities.
 	withIndex := func(t *testing.T, def string, body func()) {

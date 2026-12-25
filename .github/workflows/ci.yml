@@ -156,6 +156,20 @@ jobs:
           set -o pipefail
           go test -json ./... | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres'
 
+      # The functions an operator's index may name, and the indexes over them,
+      # again on a glibc image: numeric to float8 may go through the C library,
+      # and the service above is musl. CYODA_TEST_DB_URL is unset, so the suite
+      # starts a container from CYODA_TEST_PG_IMAGE. -count=1 because the test
+      # cache does not see that variable: TestMain reads it before the cache
+      # starts recording what a test reads.
+      - name: Run plugins/postgres index tests on glibc PostgreSQL
+        working-directory: plugins/postgres
+        env:
+          CYODA_TEST_PG_IMAGE: postgres:18
+        run: |
+          set -o pipefail
+          go test -count=1 -json -run '^(TestIndexUse_DocumentedExpressions|TestIndexMaintenance_RebuildAndAnalyze|TestFunctions_Golden)$' . | "$RUNNER_TEMP/testreport" -must-run 'plugins/postgres'
+
   # Hygiene: each module must be independently buildable with workspace mode off.
   # Ensures plugin modules' go.mod files declare all dependencies — the workspace
   # silently patches over missing requires, which would break downstream consumers
