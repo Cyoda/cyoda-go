@@ -254,27 +254,65 @@ func (pc *pgContainer) exec(ctx context.Context, cmd ...string) (string, error) 
 	return strings.TrimSpace(string(out)), nil
 }
 
-// waitReady waits until the server answers a query. pg_isready alone can pass
-// while the image's init script runs its temporary server.
+const (
+	publishWait     = 15 * time.Second // the host port normally appears within about a second of a start
+	publishAttempts = 3                // starts tried before the harness gives up on Docker publishing the port
+	readyBudget     = 6 * time.Minute  // bounds waitReady as a whole, restarts included
+)
+
+// waitReady waits until the container is usable from the host: the server
+// answers a query (pg_isready alone can pass while the image's init script runs
+// its temporary server) and the host port is published and accepts a TCP
+// connection. Docker Desktop occasionally starts a container without
+// publishing its ephemeral port, and then never does; waiting does not help,
+// only another start does. So when the port is not published within
+// publishWait, the container is stopped and started again, up to
+// publishAttempts starts in all.
 func (pc *pgContainer) waitReady(ctx context.Context) error {
-	deadline := time.Now().Add(2 * time.Minute) // realtime: container start-up wait
-	for {
-		if _, err := pc.exec(ctx, "psql", "-U", "postgres", "-h", "127.0.0.1", "-qtAc", "SELECT 1"); err == nil {
-			return pc.waitPublished(ctx, deadline)
+	overall := time.Now().Add(readyBudget) // realtime: container start-up wait
+	for attempt := 1; ; attempt++ {
+		if err := pc.waitServer(ctx, overall); err != nil {
+			return err
 		}
-		if time.Now().After(deadline) { // realtime: container start-up wait
-			return fmt.Errorf("container %s not ready after 2m", pc.Name)
+		err := pc.waitPublished(ctx, publishWait)
+		if err == nil {
+			return nil
 		}
-		time.Sleep(500 * time.Millisecond)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt >= publishAttempts || time.Now().After(overall) { // realtime: container start-up wait
+			return fmt.Errorf("container %s: Docker did not publish its host port 5432 on 127.0.0.1 after %d starts: %w", pc.Name, attempt, err)
+		}
+		if err := pc.stopStart(ctx, false); err != nil {
+			return err
+		}
 	}
 }
 
-// waitPublished waits until the host port is published and accepts a TCP
-// connection on loopback. The server can answer inside the container before
-// Docker reports the port mapping (after a start, MappedPort may fail with
-// "port not found"), so readiness inside the container does not make a later
-// dsn() safe; this does.
-func (pc *pgContainer) waitPublished(ctx context.Context, deadline time.Time) error {
+// waitServer waits until the server in the container answers a query.
+func (pc *pgContainer) waitServer(ctx context.Context, deadline time.Time) error {
+	for {
+		if _, err := pc.exec(ctx, "psql", "-U", "postgres", "-h", "127.0.0.1", "-qtAc", "SELECT 1"); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) { // realtime: container start-up wait
+			return fmt.Errorf("container %s not ready after %s", pc.Name, readyBudget)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// waitPublished waits up to d for the host port to be published and to accept
+// a TCP connection on loopback. A container can answer inside before Docker
+// reports the mapping (MappedPort fails with "port not found"), so readiness
+// inside the container does not make a later dsn() safe.
+func (pc *pgContainer) waitPublished(ctx context.Context, d time.Duration) error {
+	deadline := time.Now().Add(d) // realtime: container start-up wait
 	var last error
 	for {
 		port, err := pc.c.MappedPort(ctx, "5432/tcp")
@@ -288,7 +326,7 @@ func (pc *pgContainer) waitPublished(ctx context.Context, deadline time.Time) er
 		}
 		last = err
 		if time.Now().After(deadline) { // realtime: container start-up wait
-			return fmt.Errorf("container %s: host port 5432 not published on 127.0.0.1 after 2m: %w", pc.Name, last)
+			return fmt.Errorf("host port not published within %s: %w", d, last)
 		}
 		select {
 		case <-ctx.Done():
@@ -330,6 +368,15 @@ func (pc *pgContainer) connectAdmin(ctx context.Context, database string) (*pgx.
 // restart stops and starts the container, which empties shared_buffers. The
 // Docker VM's page cache survives it unless dropCaches is set.
 func (pc *pgContainer) restart(ctx context.Context, dropCaches bool) error {
+	if err := pc.stopStart(ctx, dropCaches); err != nil {
+		return err
+	}
+	return pc.waitReady(ctx)
+}
+
+// stopStart stops the container (dropping the VM page cache between, if asked)
+// and starts it again, without waiting for it.
+func (pc *pgContainer) stopStart(ctx context.Context, dropCaches bool) error {
 	timeout := time.Minute
 	if err := pc.c.Stop(ctx, &timeout); err != nil {
 		return err
@@ -339,10 +386,7 @@ func (pc *pgContainer) restart(ctx context.Context, dropCaches bool) error {
 			return err
 		}
 	}
-	if err := pc.c.Start(ctx); err != nil {
-		return err
-	}
-	return pc.waitReady(ctx)
+	return pc.c.Start(ctx)
 }
 
 // dropVMPageCache empties the Docker VM's page cache from a privileged

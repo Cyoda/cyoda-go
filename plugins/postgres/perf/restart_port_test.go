@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-// TestRestartPublishesThePortBeforeItReturns is a regression smoke check for
-// the port-publication wait in waitReady: after restart returns, the host port
-// accepts a connection and the next dsn() resolves. The race it guards (Docker
-// reporting the mapping after the server is ready inside) was observed once in
-// a measuring run and did not reproduce in 180 restarts on the code without
-// the wait, so this test cannot go RED.
+// TestRestartPublishesThePortBeforeItReturns is a smoke check of the readiness
+// contract: after restart returns, the host port is published and accepts a
+// connection, so the next dsn() resolves. Docker Desktop's real failure (a
+// start that leaves the ephemeral port unpublished for good, cured only by
+// another start, which waitReady then performs) cannot be induced, so this
+// test cannot go RED and does not exercise the retry.
 func TestRestartPublishesThePortBeforeItReturns(t *testing.T) {
 	ctx := context.Background()
 	c, err := LoadConfig()
