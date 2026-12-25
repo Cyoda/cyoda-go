@@ -297,7 +297,7 @@ func (pc *pgContainer) waitServer(ctx context.Context, deadline time.Time) error
 			return nil
 		}
 		if time.Now().After(deadline) { // realtime: container start-up wait
-			return fmt.Errorf("container %s not ready after %s", pc.Name, readyBudget)
+			return fmt.Errorf("container %s not ready within the %s start-up budget (shared by all starts of this wait)", pc.Name, readyBudget)
 		}
 		select {
 		case <-ctx.Done():
