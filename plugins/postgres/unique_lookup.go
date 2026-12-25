@@ -18,7 +18,7 @@ import (
 // one, and whether they are known; it is called only once the lookup applies,
 // and a search whose transaction's writes are not known does not use it.
 func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
 	if err != nil || opts.PointInTime != nil {
 		return plan, err
 	}

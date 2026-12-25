@@ -33,20 +33,25 @@ type sqlPlan struct {
 	metaWhere, docWhere string
 	args                []any
 	residual            *spi.PreparedFilter
+	// root is the document root of the statement the plan is for, which
+	// where is rendered over; reads is which of root's documents where reads.
+	root  docRoot
+	reads docReads
 }
 
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
-// and renders its pushed part. Every read that takes a filter plans through
-// it. The zero Filter matches everything and gives the zero plan.
+// and renders its pushed part over root, the document root of the statement
+// the plan is for (statementRoot). Every read that takes a filter plans
+// through it. The zero Filter matches everything and gives a plan with no SQL.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error
 // (spi.ErrUnevaluableLeaf), whatever the rest of it would push.
-func planFor(filter spi.Filter) (sqlPlan, error) {
+func planFor(filter spi.Filter, root docRoot) (sqlPlan, error) {
 	push, err := spi.PlanPushdown(filter, classifyLeaf)
 	if err != nil {
 		return sqlPlan{}, err
 	}
-	plan := sqlPlan{residual: push.Residual}
+	plan := sqlPlan{residual: push.Residual, root: root}
 	if push.Pushed != nil {
 		if err := plan.setWhere(*push.Pushed); err != nil {
 			return sqlPlan{}, err
@@ -96,37 +101,33 @@ func textOperandsBindable(l spi.LeafView) bool {
 	})
 }
 
-// setWhere renders the pushed tree into where, metaWhere and docWhere. The
-// top-level conjuncts are rendered in order with one placeholder counter, so
-// the three strings share args' numbering.
+// setWhere renders the pushed tree into where, metaWhere and docWhere, over
+// p.root. The top-level conjuncts are rendered in order with one placeholder
+// counter, so the three strings share args' numbering. A conjunct belongs to
+// docWhere when its rendering read a document.
 func (p *sqlPlan) setWhere(pushed spi.PushNode) error {
 	argCounter := 0
+	conjuncts, group := pushed.Children, true
 	if pushed.Leaf != nil || pushed.Op != spi.FilterAnd {
-		sql, args, err := nodeSQL(pushed, &argCounter)
-		if err != nil {
-			return err
-		}
-		p.where, p.args = sql, args
-		if readsDocument(sql) {
-			p.docWhere = sql
-		} else {
-			p.metaWhere = sql
-		}
-		return nil
+		conjuncts, group = []spi.PushNode{pushed}, false
 	}
 	var all, meta, doc []string
-	for _, c := range pushed.Children {
-		sql, args, err := nodeSQL(c, &argCounter)
+	for _, c := range conjuncts {
+		d := &docReader{root: p.root}
+		sql, args, err := nodeSQL(c, d, &argCounter)
 		if err != nil {
 			return err
 		}
 		p.args = append(p.args, args...)
-		part := "(" + sql + ")"
-		all = append(all, part)
-		if readsDocument(sql) {
-			doc = append(doc, part)
+		p.reads = p.reads.or(d.reads)
+		if group {
+			sql = "(" + sql + ")"
+		}
+		all = append(all, sql)
+		if d.reads.any() {
+			doc = append(doc, sql)
 		} else {
-			meta = append(meta, part)
+			meta = append(meta, sql)
 		}
 	}
 	p.where = strings.Join(all, " AND ")
@@ -136,16 +137,16 @@ func (p *sqlPlan) setWhere(pushed spi.PushNode) error {
 }
 
 // nodeSQL renders a pushed tree: a leaf's condition, or a group's children in
-// parentheses, joined with its operator. counter is the number of the last
-// placeholder written, shared by the whole statement.
-func nodeSQL(n spi.PushNode, counter *int) (string, []any, error) {
+// parentheses, joined with its operator. d reads the document; counter is the
+// number of the last placeholder written, shared by the whole statement.
+func nodeSQL(n spi.PushNode, d *docReader, counter *int) (string, []any, error) {
 	if n.Leaf != nil {
-		return leafSQL(*n.Leaf, counter)
+		return leafSQL(*n.Leaf, d, counter)
 	}
 	parts := make([]string, len(n.Children))
 	var args []any
 	for i, c := range n.Children {
-		sql, childArgs, err := nodeSQL(c, counter)
+		sql, childArgs, err := nodeSQL(c, d, counter)
 		if err != nil {
 			return "", nil, err
 		}
@@ -184,19 +185,22 @@ func (b *binder) bind(v any) string {
 
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
 // kernel's own reading of the operand and never from the operand as it was
-// sent. The error is a leaf with no SQL — a metadata field with no column, a
-// wildcard path, a UUID condition on a data field: it fails the
-// plan rather than falling back to some other reading of the field.
+// sent, reading the document through d. The error is a leaf with no SQL — a
+// metadata field with no column, a wildcard path, a UUID condition on a data
+// field: it fails the plan rather than falling back to some other reading of
+// the field.
 //
 // Every expression is total: no stored value makes one raise an error,
 // whatever order PostgreSQL evaluates the conditions in.
-func leafSQL(l spi.LeafView, counter *int) (string, []any, error) {
+func leafSQL(l spi.LeafView, d *docReader, counter *int) (string, []any, error) {
 	b := &binder{counter: counter}
-	render := dataLeafSQL
+	var sql string
+	var err error
 	if l.Source == spi.SourceMeta {
-		render = metaLeafSQL
+		sql, err = metaLeafSQL(l, b)
+	} else {
+		sql, err = dataLeafSQL(l, d, b)
 	}
-	sql, err := render(l, b)
 	if err != nil {
 		return "", nil, err
 	}
@@ -211,18 +215,25 @@ func errNoSQL(l spi.LeafView, what string) error {
 	return fmt.Errorf("no SQL for %s on field %q", what, l.Path)
 }
 
-// dataLeafSQL renders a leaf over a field of the entity's data.
+// dataLeafSQL renders a leaf over a field of the entity's data, reading the
+// document through d.
 //
 // A stored value is tested only against the conditions of its own JSON kind,
 // so each condition carries a test of the kind and they are joined with OR; a
 // leaf with no condition matches no row.
 //
-// Each reading of the field is written one way in every condition, which is
-// the way an index on it is declared:
+// Each reading of the field that an index can serve is written one way in
+// every condition, which is the way an index on it is declared, and over the
+// root an index can match (docReader.indexed):
 //
-//	numbers   cyoda_jsonb_numeric(doc->'p')
-//	text      (doc->>'p') COLLATE "C"
+//	numbers   cyoda_jsonb_numeric(doc->'p'), compared with an operand
+//	text      (doc->>'p') COLLATE "C", under EQUALS, a range and STARTS_WITH
+//	booleans  doc->'p', under EQUALS
 //	dates     cyoda_date_key(doc->'p', 'T'), T the condition's type
+//
+// Every other reading — the test of the kind, a number's admission, CONTAINS,
+// ENDS_WITH, presence and the array test of a position — reads the
+// decompressed document (docReader.whole).
 //
 // The date key of a stored value is NULL unless it is a string that is a
 // value of T, so a date condition needs no other test of the kind.
@@ -232,7 +243,7 @@ func errNoSQL(l spi.LeafView, what string) error {
 // end the literal. spi.PlanPushdown refuses any other path,
 // validateFilterPaths does at the Search() boundary (path_validation.go), and
 // so does the parse here.
-func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
+func dataLeafSQL(l spi.LeafView, d *docReader, b *binder) (string, error) {
 	hops, err := spi.ParseFilterPath(l.Path)
 	if err != nil {
 		return "", err
@@ -240,34 +251,31 @@ func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
 	if pathAccessors(hops) == nil {
 		return "", errNoSQL(l, "a path that addresses no single value")
 	}
-	value := jsonbExtractJSONB("doc", l.Path)
-	text := jsonbExtractText("doc", l.Path)
+	value := func(root string) string { return jsonbExtractJSONB(root, l.Path) }
+	text := func(root string) string { return "(" + jsonbExtractText(root, l.Path) + `) COLLATE "C"` }
+	isText := func() string { return "jsonb_typeof(" + value(d.whole()) + ") = 'string'" }
 
 	// A path that ends in a "[N]" subscript addresses an element of an array
 	// and nothing of any other value, but PostgreSQL's -> with an integer
 	// returns a scalar itself. Testing the value under the last subscript is
 	// enough: a scalar that an earlier one returned is no array either, and
 	// has no field.
-	array := arrayUnderLastSubscript(hops)
+	position := len(hops[len(hops)-1].Subs) > 0
 	if l.Kind == spi.LeafUnary {
+		present := jsonbExtractText(d.whole(), l.Path)
 		switch {
-		case l.Op == spi.FilterIsNull && array == "":
-			return text + " IS NULL", nil
+		case l.Op == spi.FilterIsNull && !position:
+			return present + " IS NULL", nil
 		case l.Op == spi.FilterIsNull:
-			return "jsonb_typeof(" + array + ") <> 'array' OR " + text + " IS NULL", nil
-		case array == "":
-			return text + " IS NOT NULL", nil
+			return "jsonb_typeof(" + arrayUnderLastSubscript(d.whole(), hops) + ") <> 'array' OR " + present + " IS NULL", nil
+		case !position:
+			return present + " IS NOT NULL", nil
 		}
-		return "jsonb_typeof(" + array + ") = 'array' AND (" + text + " IS NOT NULL)", nil
+		return "jsonb_typeof(" + arrayUnderLastSubscript(d.whole(), hops) + ") = 'array' AND (" + present + " IS NOT NULL)", nil
 	}
 
 	var parts []string
-	number := "cyoda_jsonb_numeric(" + value + ")"
-	stored := storedText{
-		gate:     "jsonb_typeof(" + value + ") = 'string'",
-		equals:   "(" + text + `) COLLATE "C"`,
-		ordering: "(" + text + `) COLLATE "C"`,
-	}
+	number := fieldNumber{d: d, path: l.Path}
 	for _, c := range l.Numeric {
 		if sql, ok := numericConditionSQL(number, c, b); ok {
 			parts = append(parts, sql)
@@ -279,27 +287,40 @@ func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
 		}
 	}
 	for _, c := range l.Temporal {
-		parts = append(parts, dateKeySQL(value, c.Type)+compareSQL[c.Op]+b.bind(dateKeyArg(c.At)))
+		parts = append(parts, dateKeySQL(value(d.indexed()), c.Type)+compareSQL[c.Op]+b.bind(dateKeyArg(c.At)))
 	}
 	for _, r := range l.TemporalRanges {
 		lower, upper := rangeOps(l.Op)
-		key := dateKeySQL(value, r.Type)
+		key := dateKeySQL(value(d.indexed()), r.Type)
 		parts = append(parts, key+compareSQL[lower]+b.bind(dateKeyArg(r.Lo))+" AND "+key+compareSQL[upper]+b.bind(dateKeyArg(r.Hi)))
+	}
+	// indexedText is the stored text under EQUALS, a range and STARTS_WITH.
+	indexedText := func() storedText {
+		t := text(d.indexed())
+		return storedText{gate: isText(), equals: t, ordering: t}
 	}
 	for _, c := range l.Others {
 		switch v := c.Value.(type) {
 		case string:
-			parts = append(parts, stored.compare(l.Op, v, b))
+			parts = append(parts, indexedText().compare(l.Op, v, b))
 		case bool: // equality only
-			parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", value, v))
+			parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", value(d.indexed()), v))
 		default:
 			return "", errNoSQL(l, fmt.Sprintf("a %s condition", c.Type))
 		}
 	}
 	if r := l.StringRange; r != nil {
-		parts = append(parts, stored.between(l.Op, *r, b))
+		parts = append(parts, indexedText().between(l.Op, *r, b))
 	}
 	if l.Kind == spi.LeafStringOp {
+		stored := storedText{gate: isText()}
+		switch {
+		case l.Operand == "": // the test of the kind alone
+		case l.Op == spi.FilterStartsWith:
+			stored.ordering = text(d.indexed())
+		default:
+			stored.ordering = text(d.whole())
+		}
 		parts = append(parts, stored.contains(l.Op, l.Operand, b))
 	}
 
@@ -307,20 +328,17 @@ func dataLeafSQL(l spi.LeafView, b *binder) (string, error) {
 		return "FALSE", nil
 	}
 	sql := joinConditions(parts, " OR ")
-	if array != "" {
-		sql = "jsonb_typeof(" + array + ") = 'array' AND (" + sql + ")"
+	if position {
+		sql = "jsonb_typeof(" + arrayUnderLastSubscript(d.whole(), hops) + ") = 'array' AND (" + sql + ")"
 	}
 	return sql, nil
 }
 
-// arrayUnderLastSubscript is the SQL of the value that the last subscript of a
-// path is applied to, or "" when the path ends in a name.
-func arrayUnderLastSubscript(hops []spi.PathHop) string {
-	if len(hops[len(hops)-1].Subs) == 0 {
-		return ""
-	}
+// arrayUnderLastSubscript is the SQL of the value in the document root that
+// the last subscript of a path is applied to. The path ends in a subscript.
+func arrayUnderLastSubscript(root string, hops []spi.PathHop) string {
 	steps := pathAccessors(hops)
-	return "doc->" + strings.Join(steps[:len(steps)-1], "->")
+	return root + "->" + strings.Join(steps[:len(steps)-1], "->")
 }
 
 // metaLeafSQL renders a leaf over a metadata column. spi.Prepare gives a
@@ -460,33 +478,52 @@ func (s storedText) contains(op spi.FilterOp, operand string, b *binder) string 
 // within them: jsonb keeps numbers as numeric and refuses any other.
 var numericLimits = spi.NumericLimits{IntegerDigits: 131072, FractionDigits: 16383}
 
+// fieldNumber is the number of a data field, read through d: NULL for
+// anything but a JSON number.
+type fieldNumber struct {
+	d    *docReader
+	path string
+}
+
+// compared is the number as a comparison with an operand reads it, over the
+// root an index on cyoda_jsonb_numeric can match.
+func (n fieldNumber) compared() string {
+	return "cyoda_jsonb_numeric(" + jsonbExtractJSONB(n.d.indexed(), n.path) + ")"
+}
+
+// admitted is the test that the declared type t admits the number, which no
+// index serves, over the decompressed document.
+func (n fieldNumber) admitted(t spi.DataType) string {
+	return admissionSQL(func() string { return "cyoda_jsonb_numeric(" + jsonbExtractJSONB(n.d.whole(), n.path) + ")" }, t)
+}
+
 // numericBoundSQL renders "number op v", with the operand brought within
 // numeric's limits: PostgreSQL raises an error on a numeric beyond them. The
 // condition has to have an outcome other than spi.NumericNever.
-func numericBoundSQL(number string, c spi.LimitedCondition, b *binder) string {
+func numericBoundSQL(n fieldNumber, c spi.LimitedCondition, b *binder) string {
 	if c.Outcome == spi.NumericAlways {
-		return number + " IS NOT NULL"
+		return n.compared() + " IS NOT NULL"
 	}
-	return number + compareSQL[c.Op] + b.bind(c.Value.ExponentString()) + "::numeric"
+	return n.compared() + compareSQL[c.Op] + b.bind(c.Value.ExponentString()) + "::numeric"
 }
 
 // numericConditionSQL renders one numeric condition: the comparison, and the
-// test that the declared type admits the stored number. number is NULL for
-// anything but a number, which no comparison with it selects. ok is false when
-// the condition matches no number.
-func numericConditionSQL(number string, c spi.NumericSubCondition, b *binder) (sql string, ok bool) {
+// test that the declared type admits the stored number. The number is NULL
+// for anything but a number, which no comparison with it selects. ok is false
+// when the condition matches no number.
+func numericConditionSQL(n fieldNumber, c spi.NumericSubCondition, b *binder) (sql string, ok bool) {
 	limited := spi.LimitNumericCondition(c.Op, c.Value, numericLimits)
 	if limited.Outcome == spi.NumericNever {
 		return "", false
 	}
-	return numericBoundSQL(number, limited, b) + " AND " + admissionSQL(number, c.Type), true
+	return numericBoundSQL(n, limited, b) + " AND " + n.admitted(c.Type), true
 }
 
 // numericRangeSQL renders a range over numbers: both bounds, and the test that
 // one of the declared types admits the stored number. ok is false when the
 // range holds no number, which is decided before either bound is bound: a
 // parameter the statement does not name fails it.
-func numericRangeSQL(number string, op spi.FilterOp, r spi.NumericRange, b *binder) (sql string, ok bool) {
+func numericRangeSQL(n fieldNumber, op spi.FilterOp, r spi.NumericRange, b *binder) (sql string, ok bool) {
 	lower, upper := rangeOps(op)
 	lo := spi.LimitNumericCondition(lower, r.Lo, numericLimits)
 	hi := spi.LimitNumericCondition(upper, r.Hi, numericLimits)
@@ -495,9 +532,9 @@ func numericRangeSQL(number string, op spi.FilterOp, r spi.NumericRange, b *bind
 	}
 	admitted := make([]string, len(r.Types))
 	for i, t := range r.Types {
-		admitted[i] = admissionSQL(number, t)
+		admitted[i] = n.admitted(t)
 	}
-	return numericBoundSQL(number, lo, b) + " AND " + numericBoundSQL(number, hi, b) +
+	return numericBoundSQL(n, lo, b) + " AND " + numericBoundSQL(n, hi, b) +
 		" AND (" + strings.Join(admitted, " OR ") + ")", true
 }
 
@@ -596,37 +633,39 @@ func pathAccessors(hops []spi.PathHop) []string {
 	return steps
 }
 
-// admissionSQL renders, as a SQL boolean, whether the numeric value expr is
-// admitted by the declared numeric type t. The rule and every bound come from
-// spi.NumericAdmissionOf; no bound is written here. A type with no numeric
-// admission is never admitted.
+// admissionSQL renders, as a SQL boolean, whether the numeric value expr()
+// is admitted by the declared numeric type t. The rule and every bound come
+// from spi.NumericAdmissionOf; no bound is written here. A type with no
+// numeric admission is never admitted. expr is called only when the test
+// reads the value: UNBOUND_DECIMAL and a type with no admission do not.
 //
-// expr is interpolated into the SQL text, once per test, and must be a SQL
+// expr() is interpolated into the SQL text, once per test, and must be a SQL
 // expression of type numeric that the caller built from a validated path
 // (for example cyoda_jsonb_numeric over a path expression the planner has
 // already checked). Nothing taken from a request may reach expr except through
 // such a path expression. For a type with a test, a NULL expr yields NULL, which
 // a WHERE clause treats as not admitted; UNBOUND_DECIMAL renders TRUE, so the
 // caller excludes a NULL value itself.
-func admissionSQL(expr string, t spi.DataType) string {
+func admissionSQL(expr func() string, t spi.DataType) string {
 	a, ok := spi.NumericAdmissionOf(t)
-	if !ok {
+	switch {
+	case !ok:
 		return "FALSE"
+	case !a.Whole && !a.Bounded && a.MaxDigits <= 0:
+		return "TRUE"
 	}
+	e := expr()
 	var tests []string
 	if a.Whole {
-		tests = append(tests, "("+expr+") = trunc("+expr+")")
+		tests = append(tests, "("+e+") = trunc("+e+")")
 	}
 	if a.Bounded {
-		tests = append(tests, "("+expr+") BETWEEN '"+a.Min.ExponentString()+"'::numeric AND '"+a.Max.ExponentString()+"'::numeric")
+		tests = append(tests, "("+e+") BETWEEN '"+a.Min.ExponentString()+"'::numeric AND '"+a.Max.ExponentString()+"'::numeric")
 	}
 	if a.MaxDigits > 0 {
 		tests = append(tests,
-			"scale(trim_scale("+expr+")) <= "+strconv.Itoa(a.MaxScale),
-			"cyoda_numeric_digits("+expr+") <= "+strconv.Itoa(a.MaxDigits))
-	}
-	if len(tests) == 0 {
-		return "TRUE"
+			"scale(trim_scale("+e+")) <= "+strconv.Itoa(a.MaxScale),
+			"cyoda_numeric_digits("+e+") <= "+strconv.Itoa(a.MaxDigits))
 	}
 	return "(" + strings.Join(tests, " AND ") + ")"
 }

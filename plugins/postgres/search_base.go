@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"regexp"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -139,21 +138,24 @@ func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time
 
 // entityScanQuery is the statement Search and Iterate run: the model's
 // entities, current (pit == nil) or as of *pit, with the plan's pushed filter
-// and the order's ORDER BY. The row is entityColumnList's, in its order.
+// and the order's ORDER BY. plan is rendered over the statement's root,
+// statementRoot(pit != nil). The row is entityColumnList's, in its order.
 // Placeholders: the base's ($1 tenant, $2 entity name, $3 model version, $4
 // instant at a point in time), then the filter's.
 func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time.Time, plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
-	orderBy, err := orderByClause(order)
+	d := &docReader{root: plan.root}
+	orderBy, err := orderByClause(order, d)
 	if err != nil {
 		return "", nil, err
 	}
+	reads := plan.reads.or(d.reads)
 	query, args := s.searchBaseQuery(entityName, modelVersion, pit)
 	switch {
-	case readsDocument(plan.where) || readsDocument(orderBy):
+	case reads.any():
 		// The stored document is the output column; the statement evaluates
 		// the decompressed one. A sort therefore carries the stored value
 		// (for an out-of-line document, a pointer) and the computed keys.
-		query = docOnceScanQuery(entityMetaColumnList+", stored_doc", pit != nil, plan, len(args))
+		query = docOnceScanQuery(entityMetaColumnList+", stored_doc", pit != nil, plan, reads.decompressed, len(args))
 	case plan.where != "":
 		query += " AND (" + shiftPlaceholders(plan.where, len(args)) + ")"
 	}
@@ -161,11 +163,70 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 	return query + orderBy, args, nil
 }
 
-// readsDocument reports whether a SQL fragment names the document column.
-func readsDocument(sql string) bool { return docColumnRE.MatchString(sql) }
+// docRoot names the document for the fragments of one statement, which read
+// it through a docReader. The statement's shape chooses it (statementRoot).
+//
+// stored is the stored column of the entities table. An expression an index
+// can match reads it — the expressions cyoda help crud tells an operator to
+// index — so that an index on the table serves the condition or the sort. It
+// is "" where no index on the table serves the statement and the stored column
+// is not in scope: at a point in time.
+//
+// decompressed is the document decompressed once per row (decompressedDoc),
+// which every other expression reads. The two are one jsonb value, so an
+// expression gives the same result over either.
+type docRoot struct {
+	stored, decompressed string
+}
 
-// docColumnRE matches the document column as a whole word.
-var docColumnRE = regexp.MustCompile(`(?i)\bdoc\b`)
+// statementRoot is the document root of a statement over the current state
+// (pit false) or at an instant.
+//
+// Over the current state the index-matchable expressions read e.stored_doc
+// and the rest doc, both in the entities-level WHERE and ORDER BY
+// (docOnceScanQuery). At an instant every expression reads doc at the level of
+// the derived table latest, where the entities row is not in scope and no
+// index on it serves the read anyway.
+func statementRoot(pit bool) docRoot {
+	if pit {
+		return docRoot{decompressed: "doc"}
+	}
+	return docRoot{stored: "e.stored_doc", decompressed: "doc"}
+}
+
+// docReads is which of a root's two documents a fragment reads.
+type docReads struct {
+	stored, decompressed bool
+}
+
+func (r docReads) any() bool { return r.stored || r.decompressed }
+
+func (r docReads) or(o docReads) docReads {
+	return docReads{stored: r.stored || o.stored, decompressed: r.decompressed || o.decompressed}
+}
+
+// docReader names the document for the fragments it renders, over root, and
+// records which of its two documents they read.
+type docReader struct {
+	root  docRoot
+	reads docReads
+}
+
+// indexed is the document an index-matchable expression reads: the stored
+// column where it is in scope, else the decompressed document.
+func (d *docReader) indexed() string {
+	if d.root.stored == "" {
+		return d.whole()
+	}
+	d.reads.stored = true
+	return d.root.stored
+}
+
+// whole is the document every other expression reads: the decompressed one.
+func (d *docReader) whole() string {
+	d.reads.decompressed = true
+	return d.root.decompressed
+}
 
 // decompressedDoc is the expression that reads a stored document once and
 // yields it whole. jsonb_concat with an empty object returns its first
@@ -183,15 +244,20 @@ func decompressedDoc(stored string) string { return "jsonb_concat(" + stored + "
 
 // docOnceScanQuery is the model's rows, current or at the instant ($4),
 // filtered by plan, with each row's document read once: `stored_doc` is the
-// stored column and `doc` the decompressed value every filter, sort, group and
-// aggregate expression of the statement reads. cols is the projection, over
-// the bare column names of entityColumnList with stored_doc in place of doc.
-// baseArgs is the number of placeholders the base consumes; the filter's are
-// shifted past them.
+// stored column and `doc` the decompressed value the statement's filter, sort,
+// group and aggregate expressions read where no index serves them. cols is the
+// projection, over the bare column names of entityColumnList with stored_doc
+// in place of doc. baseArgs is the number of placeholders the base consumes;
+// the filter's are shifted past them.
 //
-// Current-state: a function lateral decompresses each candidate row. It stays
-// parallel-safe (a lateral subquery would not), and the conjuncts on metadata
-// columns are applied at the entities scan, below it.
+// Current-state: the entities row is e, whose stored_doc the index-matchable
+// expressions read (statementRoot), so an index on the table can match them.
+// When decompress is set, a function lateral decompresses each candidate row
+// into d.doc. It stays parallel-safe (a lateral subquery would not), and the
+// conjuncts that read no decompressed value — those on metadata columns and
+// the index-matchable ones — are applied at the entities scan, below it.
+// Without decompress no expression reads the decompressed value and there is
+// no lateral.
 //
 // At an instant: the decompression sits inside the version lateral, after the
 // liveness filter and plan.metaWhere, behind OFFSET 0 so the planner neither
@@ -201,11 +267,15 @@ func decompressedDoc(stored string) string { return "jsonb_concat(" + stored + "
 // metaWhere's unqualified columns resolve to the version row y, never to the
 // entity's current row e, because every metaFieldColumn column is a column of
 // versionMetaColumnList (TestMetaFieldColumns_AreVersionColumns).
-func docOnceScanQuery(cols string, pit bool, plan sqlPlan, baseArgs int) string {
+func docOnceScanQuery(cols string, pit bool, plan sqlPlan, decompress bool, baseArgs int) string {
 	if !pit {
 		q := `SELECT ` + cols + `
-		             FROM (SELECT ` + entityMetaColumnList + `, deleted, doc AS stored_doc FROM entities) e
-		             CROSS JOIN LATERAL ` + decompressedDoc("e.stored_doc") + ` AS d(doc)
+		             FROM (SELECT ` + entityMetaColumnList + `, deleted, doc AS stored_doc FROM entities) e`
+		if decompress {
+			q += `
+		             CROSS JOIN LATERAL ` + decompressedDoc("e.stored_doc") + ` AS d(doc)`
+		}
+		q += `
 		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 		if plan.where != "" {
 			q += " AND (" + shiftPlaceholders(plan.where, baseArgs) + ")"

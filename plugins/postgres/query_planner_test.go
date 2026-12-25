@@ -54,6 +54,10 @@ func leafViewOf(t *testing.T, leaf spi.Filter) spi.LeafView {
 	return view
 }
 
+// atInstant reads the document as a point-in-time statement does: every
+// expression over doc.
+func atInstant() *docReader { return &docReader{root: statementRoot(true)} }
+
 // num is a JSON number operand, as the condition parser gives it.
 func num(s string) json.Number { return json.Number(s) }
 
@@ -64,7 +68,7 @@ func TestLeafSQL(t *testing.T) {
 		s  = `(doc->>'v') COLLATE "C"`
 		gs = `jsonb_typeof(doc->'v') = 'string' AND `
 	)
-	admits := func(d spi.DataType) string { return admissionSQL(n, d) }
+	admits := func(d spi.DataType) string { return admissionSQL(func() string { return n }, d) }
 	const ten, later = "2024-01-15T10:00:00Z", "2024-01-15T10:00:01.000002Z"
 	// Half a microsecond after ten.
 	const between = "2024-01-15T10:00:00.0000005Z"
@@ -194,7 +198,7 @@ func TestLeafSQL(t *testing.T) {
 				t.Errorf("classifyLeaf = %v, want LeafExact", got)
 			}
 			counter := 0
-			sql, args, err := leafSQL(view, &counter)
+			sql, args, err := leafSQL(view, atInstant(), &counter)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -250,7 +254,7 @@ func TestDateLeafSQL(t *testing.T) {
 				t.Errorf("classifyLeaf = %v, want LeafExact", got)
 			}
 			counter := 0
-			sql, args, err := leafSQL(view, &counter)
+			sql, args, err := leafSQL(view, atInstant(), &counter)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -291,7 +295,7 @@ func TestClassifyLeaf_Residual(t *testing.T) {
 			if got := classifyLeaf(leafViewOf(t, leaf)); got != spi.LeafResidual {
 				t.Errorf("classifyLeaf = %v, want LeafResidual", got)
 			}
-			plan, err := planFor(leaf)
+			plan, err := planFor(leaf, statementRoot(true))
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
@@ -315,7 +319,7 @@ func TestClassifyLeaf_Superset(t *testing.T) {
 		if got := classifyLeaf(leafViewOf(t, leaf)); got != spi.LeafSuperset {
 			t.Errorf("%s: classifyLeaf = %v, want LeafSuperset", name, got)
 		}
-		plan, err := planFor(leaf)
+		plan, err := planFor(leaf, statementRoot(true))
 		if err != nil || plan.where == "" || plan.residual == nil {
 			t.Errorf("%s: plan = %q, residual %t, %v; want SQL and a residual", name, plan.where, plan.residual != nil, err)
 		}
@@ -332,7 +336,7 @@ func TestLeafSQL_RefusesWhatItCannotRender(t *testing.T) {
 		"path outside the grammar": {Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceData,
 			Path: "a'b"},
 	} {
-		if sql, _, err := leafSQL(view, &counter); err == nil {
+		if sql, _, err := leafSQL(view, atInstant(), &counter); err == nil {
 			t.Errorf("%s: leafSQL = %q, want an error", name, sql)
 		}
 	}
@@ -386,7 +390,7 @@ func TestPlanFor(t *testing.T) {
 		{name: "the empty OR in an AND", filter: group(spi.FilterAnd, state, group(spi.FilterOr)), where: stateSQL(1), metaWhere: stateSQL(1), args: []any{"s"}, residual: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planFor(tc.filter)
+			plan, err := planFor(tc.filter, statementRoot(true))
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
@@ -427,7 +431,7 @@ func TestPlanFor_RefusesAnUnevaluableFilter(t *testing.T) {
 			"in AND": {Op: spi.FilterAnd, Children: []spi.Filter{state, f}},
 			"in OR":  {Op: spi.FilterOr, Children: []spi.Filter{state, f}},
 		} {
-			if plan, err := planFor(filter); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			if plan, err := planFor(filter, statementRoot(true)); !errors.Is(err, spi.ErrUnevaluableLeaf) {
 				t.Errorf("%s, %s: planFor = %q, %v; want spi.ErrUnevaluableLeaf", name, shape, plan.where, err)
 			}
 		}
@@ -446,13 +450,13 @@ func TestPlanFor_MetaFieldWithoutAColumn(t *testing.T) {
 			"alone":  leaf,
 			"in AND": {Op: spi.FilterAnd, Children: []spi.Filter{{Op: spi.FilterIsNull, Path: "state", Source: spi.SourceMeta}, leaf}},
 		} {
-			if plan, err := planFor(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			if plan, err := planFor(f, statementRoot(true)); !errors.Is(err, spi.ErrUnevaluableLeaf) {
 				t.Errorf("planFor(meta %q, %s) = %q, %v; want spi.ErrUnevaluableLeaf", path, shape, plan.where, err)
 			}
 		}
 		counter := 0
 		view := spi.LeafView{Kind: spi.LeafUnary, Op: spi.FilterIsNull, Source: spi.SourceMeta, Path: path}
-		if sql, _, err := leafSQL(view, &counter); !errors.Is(err, spi.ErrInvalidFilterPath) {
+		if sql, _, err := leafSQL(view, atInstant(), &counter); !errors.Is(err, spi.ErrInvalidFilterPath) {
 			t.Errorf("leafSQL(meta %q) = %q, %v; want spi.ErrInvalidFilterPath", path, sql, err)
 		}
 	}

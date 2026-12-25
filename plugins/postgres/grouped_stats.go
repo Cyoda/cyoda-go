@@ -101,7 +101,7 @@ func (s *entityStore) Iterate(
 	}
 
 	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
 	if err != nil {
 		return nil, fmt.Errorf("Iterate: %w", err)
 	}
@@ -389,7 +389,7 @@ func (s *entityStore) GroupedAggregate(
 		return nil, err
 	}
 	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
 	if err != nil {
 		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
@@ -541,12 +541,14 @@ func isAggregateOverflow(err error) bool {
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
-// the response path of each group key. plan carries no residual.
+// the response path of each group key. plan carries no residual and is
+// rendered over the statement's root, statementRoot(opts.PointInTime != nil).
 func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.GroupExpr, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
+	d := &docReader{root: plan.root}
 	groupExprs := make([]string, len(groupBy))
 	groupPaths := make([]string, len(groupBy))
 	for i, g := range groupBy {
-		expr, path, err := groupExprToSQL(g)
+		expr, path, err := groupExprToSQL(g, d)
 		if err != nil {
 			return "", nil, nil, err
 		}
@@ -557,7 +559,7 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 	aggFormats := make([]string, len(opts.Aggregations))
 	aggArgs := make([]string, len(opts.Aggregations))
 	for i, a := range opts.Aggregations {
-		format, arg, err := aggregateExprToSQL(a)
+		format, arg, err := aggregateExprToSQL(a, d)
 		if err != nil {
 			return "", nil, nil, err
 		}
@@ -566,10 +568,10 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 
 	args := groupedBaseArgs(tenant, model.EntityName, model.ModelVersion, opts.PointInTime)
 	var q string
-	if len(aggArgs) == 0 && !readsDocument(strings.Join(groupExprs, " ")) && !readsDocument(plan.where) {
-		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
+	if reads := plan.reads.or(d.reads); reads.any() {
+		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, reads.decompressed, len(args))
 	} else {
-		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, len(args))
+		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
 	}
 	args = append(args, plan.args...)
 	// Cardinality detection: select one over the cap so we can detect
@@ -598,7 +600,7 @@ func groupedBaseArgs(tenant, modelName, modelVersion string, pointInTime *time.T
 
 // groupedMetaQuery is GroupedAggregate's statement, up to (not including) its
 // LIMIT, for a request that reads no document: no aggregates, and neither a
-// group expression nor the filter names doc. It runs over the current-state
+// group expression nor the filter reads one. It runs over the current-state
 // table or the point-in-time base that projects no document, so the plan reads
 // none.
 //
@@ -638,11 +640,12 @@ func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int)
 
 // groupedDocOnceQuery is GroupedAggregate's statement, up to (not including)
 // its LIMIT, for a request that reads the document. The inner query reads
-// each row's document once (docOnceScanQuery) and projects only scalars: the
-// group keys gk_i and the aggregate arguments ag_j. The grouping above it,
-// sorted or hashed, therefore never carries a document. OFFSET 0 keeps the
-// planner from pulling the inner query up into the grouping.
-func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, plan sqlPlan, baseArgs int) string {
+// each row's document once (docOnceScanQuery, which decompresses it when
+// decompress is set) and projects only scalars: the group keys gk_i and the
+// aggregate arguments ag_j. The grouping above it, sorted or hashed, therefore
+// never carries a document. OFFSET 0 keeps the planner from pulling the inner
+// query up into the grouping.
+func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, plan sqlPlan, decompress bool, baseArgs int) string {
 	inner := make([]string, 0, len(groupExprs)+len(aggArgs))
 	outer := make([]string, 0, len(groupExprs)+1+len(aggArgs))
 	keys := make([]string, 0, len(groupExprs))
@@ -657,7 +660,7 @@ func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, pla
 		outer = append(outer, fmt.Sprintf(aggFormats[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
 	}
 	q := "SELECT " + strings.Join(outer, ", ") +
-		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, baseArgs) + " OFFSET 0) g"
+		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, decompress, baseArgs) + " OFFSET 0) g"
 	if len(keys) > 0 {
 		q += " GROUP BY " + strings.Join(keys, ", ")
 	}
@@ -676,11 +679,12 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 // as defence-in-depth — a malformed path surfaces as a validation error
 // rather than malformed SQL.
 //
-// A data path groups by the jsonb value. jsonb equality is the kernel's
+// A data path groups by the jsonb value of the decompressed document, read
+// through d: no index serves a grouping. jsonb equality is the kernel's
 // equality of keys but for dates: it compares numbers by value (5, 5.0), texts
 // by their characters, and never two kinds. An object, an array and a JSON null
 // are NULL, as an absent value is.
-func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
+func groupExprToSQL(g spi.GroupExpr, d *docReader) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
 		// The state column, which both bases expose.
@@ -689,7 +693,7 @@ func groupExprToSQL(g spi.GroupExpr) (string, string, error) {
 		if err := validateJSONPath(g.Path); err != nil {
 			return "", "", err
 		}
-		value := jsonbExtractJSONB("doc", g.Path)
+		value := jsonbExtractJSONB(d.whole(), g.Path)
 		return fmt.Sprintf("CASE WHEN jsonb_typeof(%[1]s) IN ('string','number','boolean') THEN %[1]s END", value), g.Path, nil
 	default:
 		return "", "", fmt.Errorf("%w: unknown kind %d", ErrInvalidGroupExpr, g.Kind)
@@ -719,15 +723,19 @@ var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 // number too small for float8 is 0: cyoda_try_float8 is NULL for it, as for one
 // that is too large, and the two lie on either side of 1.
 //
+// The argument reads the decompressed document through d: no index serves an
+// aggregate.
+//
 // Safety invariant: a.Field is re-validated at the SQL boundary even though
 // the caller validates it.
-func aggregateExprToSQL(a spi.AggregateExpr) (format, arg string, err error) {
+func aggregateExprToSQL(a spi.AggregateExpr, d *docReader) (format, arg string, err error) {
 	if err := validateJSONPath(a.Field); err != nil {
 		return "", "", err
 	}
-	value := jsonbExtractJSONB("doc", a.Field)
+	root := d.whole()
+	value := jsonbExtractJSONB(root, a.Field)
 	arg = fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' THEN COALESCE(cyoda_try_float8(%s), CASE WHEN abs(cyoda_jsonb_numeric(%s)) < 1 THEN 0 END) END",
-		value, jsonbExtractText("doc", a.Field), value)
+		value, jsonbExtractText(root, a.Field), value)
 	switch a.Op {
 	case spi.AggSum:
 		return "SUM(%[1]s)", arg, nil

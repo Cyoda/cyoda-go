@@ -14,11 +14,14 @@ import (
 )
 
 // A statement that evaluates the document (a data condition, a data sort key,
-// a data group key or an aggregate) reads each row's stored document once: it
-// selects the stored column once, as stored_doc, decompresses it once with
-// jsonb_concat(stored_doc, '{}'), and every path read is on that decompressed
-// value. PostgreSQL reads a compressed or out-of-line document again for every
-// expression that names it, so a statement naming it N times reads it N times.
+// a data group key or an aggregate) reads each row's stored document once
+// where no index serves the read: it selects the stored column once, as
+// stored_doc, decompresses it once with jsonb_concat(stored_doc, '{}'), and
+// every such path read is on that decompressed value. PostgreSQL reads a
+// compressed or out-of-line document again for every expression that names
+// it, so a statement naming it N times reads it N times. Over the current
+// state an expression an index can match reads the stored column instead,
+// e.stored_doc, so that an index on the entities table can serve it.
 var (
 	storedDocColumn  = regexp.MustCompile(`\bdoc AS stored_doc\b`)
 	decompressDoc    = regexp.MustCompile(`jsonb_concat\(\w+\.stored_doc, '\{\}'::jsonb\)`)
@@ -27,13 +30,23 @@ var (
 	docPathRead      = regexp.MustCompile(`^\s*->`)
 	storedDocPath    = regexp.MustCompile(`\bstored_doc\s*->`)
 
+	// indexedStoredRead is a read of the stored column in one of the
+	// expressions an index can match: a numeric comparison, a date key, a sort
+	// key, the text under COLLATE "C", or a boolean under EQUALS.
+	indexedStoredRead = regexp.MustCompile(
+		`(cyoda_jsonb_numeric|cyoda_date_key|cyoda_number_order|cyoda_string_key|cyoda_bool_key)\(e\.stored_doc(->('\w+'|\d+))+` +
+			`|\(e\.stored_doc(->('\w+'|\d+))*->>('\w+'|\d+)\) COLLATE "C"` +
+			`|e\.stored_doc(->('\w+'|\d+))+ = '(true|false)'::jsonb`)
+
 	docPathReadAnywhere = regexp.MustCompile(`\bdoc\s*->`)
 	storedDocOutput     = regexp.MustCompile(`(^|\.)(stored_)?doc$`)
 )
 
 // assertDocumentReadOnce fails unless sql selects the stored document once,
-// decompresses it once, and reads every path from the decompressed value.
-func assertDocumentReadOnce(t *testing.T, sql string) {
+// decompresses it once, and reads every path from the decompressed value but
+// for the index-matchable reads of the stored column, which only a
+// current-state statement (current) makes.
+func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
 	t.Helper()
 	if n := len(storedDocColumn.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is selected %d times, want once (doc AS stored_doc):\n%s", n, sql)
@@ -41,8 +54,11 @@ func assertDocumentReadOnce(t *testing.T, sql string) {
 	if n := len(decompressDoc.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is decompressed %d times, want once (jsonb_concat(stored_doc, '{}')):\n%s", n, sql)
 	}
-	if storedDocPath.MatchString(sql) {
-		t.Errorf("a path is read from the stored document instead of the decompressed one:\n%s", sql)
+	if !current && indexedStoredRead.MatchString(sql) {
+		t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+	}
+	if storedDocPath.MatchString(indexedStoredRead.ReplaceAllString(sql, "")) {
+		t.Errorf("a path no index serves is read from the stored document instead of the decompressed one:\n%s", sql)
 	}
 	rest := decompressedName.ReplaceAllString(storedDocColumn.ReplaceAllString(sql, ""), "")
 	for _, loc := range docWord.FindAllStringIndex(rest, -1) {
@@ -105,7 +121,7 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		"GroupedStats/data keys and aggregates/current":    grouped(nil),
 		"GroupedStats/data keys and aggregates/asAt":       grouped(&at),
 	} {
-		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql) })
+		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql, strings.HasSuffix(name, "/current")) })
 	}
 
 	// At an instant the metadata conjuncts apply inside the version lateral,
@@ -230,7 +246,9 @@ var (
 // TestDocumentOnce_Plans checks the plans of the statements that evaluate the
 // document, on seeded data:
 //   - the document is decompressed in exactly one plan node;
-//   - no filter, sort key or group key reads a path from the stored column;
+//   - at a point in time no filter, sort key or group key reads a path from the
+//     stored column (over the current state the index-matchable ones do, which
+//     TestDocumentReferencedOnce pins);
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
@@ -321,10 +339,14 @@ func TestDocumentOnce_Plans(t *testing.T) {
 			if n := decompressions(root); n != 1 {
 				t.Errorf("the plan evaluates jsonb_concat %d times, want once:\n%s", n, raw)
 			}
+			current := strings.HasSuffix(name, "/current")
 			walkPlan(root, func(n planNode) {
+				// Over the current state the index-matchable expressions read
+				// the stored column, as TestDocumentReferencedOnce pins in the
+				// SQL; the plan prints them with the SQL functions inlined.
 				for _, c := range n.conditions() {
 					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {
-						if !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
+						if !current && !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
 							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
 						}
 					}

@@ -277,7 +277,8 @@ func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, wri
 	return query, args, plan.residual, nil
 }
 
-// orderByClause builds the SQL ORDER BY from order. Shared by Search
+// orderByClause builds the SQL ORDER BY from order, reading the document
+// through d. Shared by Search
 // (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
 // are the same []spi.OrderSpec type.
 //
@@ -299,7 +300,7 @@ func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, wri
 // entity_id and other bare column names resolve against the entities table
 // (current-state) or the `latest` derived table (point-in-time), both of
 // which expose entityColumnList in their outer SELECT.
-func orderByClause(order []spi.OrderSpec) (string, error) {
+func orderByClause(order []spi.OrderSpec, d *docReader) (string, error) {
 	if len(order) == 0 {
 		// COLLATE "C": byte-order semantics, consistent with @id sort key and
 		// sqlite/memory paths; guards against nondeterministic ICU DB collation.
@@ -307,7 +308,7 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 	}
 	clauses := make([]string, 0, len(order)+1)
 	for _, spec := range order {
-		terms, err := orderByTerms(spec)
+		terms, err := orderByTerms(spec, d)
 		if err != nil {
 			return "", err
 		}
@@ -351,12 +352,14 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 //     two spellings of one date) tie here too, and a term that is NULL for
 //     every value of the field (the own kind's) is left out.
 //
-// The key is written as an operator indexes it, so an index serves the sort;
-// the strays' terms order only what the key leaves tied or NULL.
+// The key is written as an operator indexes it, over the root an index can
+// match (docReader.indexed), so an index serves the sort; the strays' terms
+// order only what the key leaves tied or NULL, and read the decompressed
+// document (docReader.whole).
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
-func orderByTerms(spec spi.OrderSpec) ([]string, error) {
+func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
 	direction := " NULLS LAST"
 	if spec.Desc {
 		direction = " DESC NULLS LAST"
@@ -375,36 +378,38 @@ func orderByTerms(spec spi.OrderSpec) ([]string, error) {
 		return []string{col + direction}, nil
 	}
 
-	v := jsonbExtractJSONB("doc", spec.Path)
-	number := numberOrderSQL(v)
-	text := "cyoda_string_key(" + v + `) COLLATE "C"`
-	boolean := "cyoda_bool_key(" + v + ")"
+	// v is the field in the decompressed document, which the strays read; the
+	// key reads it over the root an index can match.
+	v := jsonbExtractJSONB(d.whole(), spec.Path)
+	indexed := func() string { return jsonbExtractJSONB(d.indexed(), spec.Path) }
+	text := func(value string) string { return "cyoda_string_key(" + value + `) COLLATE "C"` }
+	boolean := func(value string) string { return "cyoda_bool_key(" + value + ")" }
 	// The rank of each kind of stray, and its terms, by the kind's name in
 	// jsonb_typeof.
 	ranks := map[string]string{"number": "1", "string": "2", "boolean": "3", "object": "4", "array": "4"}
-	strays := []string{number, text, boolean}
 
 	var key string
+	var strays []string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		key = number
+		key = numberOrderSQL(indexed())
 		delete(ranks, "number")
-		strays = []string{text, boolean}
+		strays = []string{text(v), boolean(v)}
 	case spi.OrderBool:
-		key = boolean
+		key = boolean(indexed())
 		delete(ranks, "boolean")
-		strays = []string{number, text}
+		strays = []string{numberOrderSQL(v), text(v)}
 	case spi.OrderTemporal:
 		// The type's name is one of spi.DataType's own. A string that is no
 		// value of the type is a stray.
-		key = dateKeySQL(v, spec.Type)
-		ranks["string"] = "CASE WHEN " + key + " IS NULL THEN 2 END"
-		text = "CASE WHEN " + key + " IS NULL THEN cyoda_string_key(" + v + `) END COLLATE "C"`
-		strays = []string{number, text, boolean}
+		key = dateKeySQL(indexed(), spec.Type)
+		notOwn := "CASE WHEN " + dateKeySQL(v, spec.Type) + " IS NULL THEN "
+		ranks["string"] = notOwn + "2 END"
+		strays = []string{numberOrderSQL(v), notOwn + "cyoda_string_key(" + v + `) END COLLATE "C"`, boolean(v)}
 	default: // OrderText (zero value)
-		key = text
+		key = text(indexed())
 		delete(ranks, "string")
-		strays = []string{number, boolean}
+		strays = []string{numberOrderSQL(v), boolean(v)}
 	}
 
 	rank := "CASE jsonb_typeof(" + v + ")"

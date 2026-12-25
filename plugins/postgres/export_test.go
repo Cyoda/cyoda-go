@@ -203,7 +203,7 @@ var PITBaseQueryForTest = pitBaseQueryTemplate
 // exact. The plan and the statement are the ones Search runs, without its
 // LIMIT.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(at != nil))
 	if err != nil {
 		return nil, false, err
 	}
@@ -387,7 +387,7 @@ func GroupedDataPathQueryForTest(pit bool) string {
 // run for filter and order, current-state (at == nil) or as of *at, built by
 // the production builder.
 func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(at != nil))
 	if err != nil {
 		return "", nil, err
 	}
@@ -399,7 +399,7 @@ func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Ti
 // for the given grouping, aggregates and filter, current-state (at == nil) or
 // as of *at, built by the production builder.
 func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, statementRoot(at != nil))
 	if err != nil {
 		return "", nil, err
 	}
@@ -417,8 +417,11 @@ func testInstant(pit bool) *time.Time {
 	return &t
 }
 
-// AdmissionSQLForTest exposes admissionSQL to the external postgres_test package.
-var AdmissionSQLForTest = admissionSQL
+// AdmissionSQLForTest is admissionSQL of the expression expr, for the external
+// postgres_test package.
+func AdmissionSQLForTest(expr string, t spi.DataType) string {
+	return admissionSQL(func() string { return expr }, t)
+}
 
 // SearchQueryForTest is the statement and arguments Search runs for filter
 // and opts in tenant, built by the production builder; written is the ids a
