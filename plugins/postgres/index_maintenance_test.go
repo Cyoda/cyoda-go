@@ -71,7 +71,7 @@ func TestIndexMaintenance_RebuildAndAnalyze(t *testing.T) {
 		}
 	}
 	for i, c := range columns {
-		exec(t, fmt.Sprintf(`CREATE INDEX im_%d ON entities (tenant_id, model_name, model_version, %s) WHERE NOT deleted`, i, c))
+		exec(t, fmt.Sprintf(`CREATE INDEX im_%d ON entities (tenant_id, model_name, model_version, %s)`, i, c))
 	}
 	exec(t, "REINDEX TABLE entities")
 	exec(t, "ANALYZE entities")

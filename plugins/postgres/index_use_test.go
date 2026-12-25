@@ -61,19 +61,22 @@ func copyEntityRows(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, src s
 
 // explainCached is the plan of the statement query as the plugin runs it:
 // through pgx's statement cache, which prepares it on the connection. It runs
-// the statement once, finds the statement pgx prepared, and explains an
-// execution of it with args. Under plan_cache_mode = force_generic_plan that
-// is the statement's generic plan.
-func explainCached(t *testing.T, conn *pgx.Conn, query string, args []any) string {
+// the statement runs times, finds the statement pgx prepared, and explains
+// the next execution of it with args: after five, PostgreSQL may have
+// switched the statement to its generic plan, and under plan_cache_mode =
+// force_generic_plan it has.
+func explainCached(t *testing.T, conn *pgx.Conn, query string, args []any, runs int) string {
 	t.Helper()
 	bg := context.Background()
-	rows, err := conn.Query(bg, query, args...)
-	if err != nil {
-		t.Fatalf("run the statement: %v", err)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		t.Fatalf("run the statement: %v", err)
+	for range runs {
+		rows, err := conn.Query(bg, query, args...)
+		if err != nil {
+			t.Fatalf("run the statement: %v", err)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("run the statement: %v", err)
+		}
 	}
 	var name string
 	var types []uint32
@@ -103,12 +106,14 @@ func explainCached(t *testing.T, conn *pgx.Conn, query string, args []any) strin
 }
 
 // TestIndexUse_DocumentedExpressions: an index an operator creates on a
-// documented expression, with the shipped prefix and predicate, is recognised
-// by the plugin and chosen by the planner for EQUALS, a range between two
-// bounds, STARTS_WITH and a sort in either direction, as the expression
-// serves them. It is, both in the plan PostgreSQL makes for a cached
-// statement's first executions and in its generic plan, which it may switch
-// to.
+// documented expression, after the shipped prefix, is recognised by the
+// plugin and chosen by the planner for every use it serves: EQUALS, a range
+// with one bound or two, STARTS_WITH, and a sort in either direction. The
+// statement runs through pgx's statement cache more often than PostgreSQL
+// plans it afresh before it may switch to the generic plan, and the plan of
+// the next execution reads the index. The generic plan, forced, reads it too
+// for every use but a range with one bound, whose selectivity a plan without
+// the bound cannot know.
 func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	factory, closeFactory, err := openClockFactory(nil)
 	if err != nil {
@@ -141,7 +146,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		'b', i % 1000 = 0,
 		'd', to_char(date '2000-01-01' + i, 'YYYY-MM-DD'))`)
 
-	// Every documented index, with the shipped prefix and predicate.
+	// Every documented index, after the shipped prefix.
 	indexes := []struct{ name, column string }{
 		{"iu_text", `((doc->>'s') COLLATE "C")`},
 		{"iu_text_key", `(cyoda_string_key(doc->'s') COLLATE "C")`},
@@ -157,7 +162,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	}
 	bg := context.Background()
 	for _, ix := range indexes {
-		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s) WHERE NOT deleted`, ix.name, ix.column)
+		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s)`, ix.name, ix.column)
 		if _, err := pool.Exec(bg, def); err != nil {
 			t.Fatalf("%s: %v", def, err)
 		}
@@ -172,6 +177,10 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	by := func(path string, kind spi.OrderKind, typ spi.DataType, desc bool) []spi.OrderSpec {
 		return []spi.OrderSpec{{Path: path, Source: spi.SourceData, Kind: kind, Type: typ, Desc: desc}}
 	}
+	str := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "s", v, spi.String) }
+	num := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "n", json.Number(v), spi.Integer) }
+	day := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "d", v, spi.LocalDate) }
+	textIx, numberIx, dateIx := []string{"iu_text"}, []string{"iu_number"}, []string{"iu_date", "iu_date_desc"}
 	cases := []struct {
 		name   string
 		filter spi.Filter
@@ -179,23 +188,38 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		// index is the index the plan reads; a condition may be served by
 		// either direction of the date key.
 		index []string
+		// openBound is a range with one bound, which the generic plan does
+		// not serve.
+		openBound bool
 	}{
-		{"String EQUALS", dataLeaf(spi.FilterEq, "s", "s-01234", spi.String), nil, []string{"iu_text"}},
+		{"String greater than", str(spi.FilterGt, "s-19990"), nil, textIx, true},
+		{"String at least", str(spi.FilterGte, "s-19990"), nil, textIx, true},
+		{"String less than", str(spi.FilterLt, "s-00010"), nil, textIx, true},
+		{"String at most", str(spi.FilterLte, "s-00010"), nil, textIx, true},
+		{"numeric greater than", num(spi.FilterGt, "19990"), nil, numberIx, true},
+		{"numeric at least", num(spi.FilterGte, "19990"), nil, numberIx, true},
+		{"numeric less than", num(spi.FilterLt, "10"), nil, numberIx, true},
+		{"numeric at most", num(spi.FilterLte, "10"), nil, numberIx, true},
+		{"date after", day(spi.FilterGt, "2054-09-01"), nil, dateIx, true},
+		{"date at or after", day(spi.FilterGte, "2054-09-01"), nil, dateIx, true},
+		{"date before", day(spi.FilterLt, "2000-01-10"), nil, dateIx, true},
+		{"date at or before", day(spi.FilterLte, "2000-01-10"), nil, dateIx, true},
+		{"String EQUALS", dataLeaf(spi.FilterEq, "s", "s-01234", spi.String), nil, textIx, false},
 		{"String range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "s",
-			Values: []any{"s-01000", "s-01010"}, Declared: []spi.DataType{spi.String}}, nil, []string{"iu_text"}},
-		{"String STARTS_WITH", dataLeaf(spi.FilterStartsWith, "s", "s-0123", spi.String), nil, []string{"iu_text"}},
+			Values: []any{"s-01000", "s-01010"}, Declared: []spi.DataType{spi.String}}, nil, textIx, false},
+		{"String STARTS_WITH", dataLeaf(spi.FilterStartsWith, "s", "s-0123", spi.String), nil, textIx, false},
 		{"numeric range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "n",
-			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, nil, []string{"iu_number"}},
-		{"Boolean EQUALS", dataLeaf(spi.FilterEq, "b", true, spi.Boolean), nil, []string{"iu_bool"}},
-		{"date range", date(spi.FilterBetweenInclusive, "2010-01-01", "2010-01-10"), nil, []string{"iu_date", "iu_date_desc"}},
-		{"numeric sort ascending", spi.Filter{}, by("n", spi.OrderNumeric, 0, false), []string{"iu_number_key"}},
-		{"numeric sort descending", spi.Filter{}, by("n", spi.OrderNumeric, 0, true), []string{"iu_number_desc"}},
-		{"text sort ascending", spi.Filter{}, by("s", spi.OrderText, 0, false), []string{"iu_text_key"}},
-		{"text sort descending", spi.Filter{}, by("s", spi.OrderText, 0, true), []string{"iu_text_desc"}},
-		{"Boolean sort ascending", spi.Filter{}, by("b", spi.OrderBool, 0, false), []string{"iu_bool_key"}},
-		{"Boolean sort descending", spi.Filter{}, by("b", spi.OrderBool, 0, true), []string{"iu_bool_desc"}},
-		{"date sort ascending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, false), []string{"iu_date"}},
-		{"date sort descending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, true), []string{"iu_date_desc"}},
+			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, nil, numberIx, false},
+		{"Boolean EQUALS", dataLeaf(spi.FilterEq, "b", true, spi.Boolean), nil, []string{"iu_bool"}, false},
+		{"date range", date(spi.FilterBetweenInclusive, "2010-01-01", "2010-01-10"), nil, dateIx, false},
+		{"numeric sort ascending", spi.Filter{}, by("n", spi.OrderNumeric, 0, false), []string{"iu_number_key"}, false},
+		{"numeric sort descending", spi.Filter{}, by("n", spi.OrderNumeric, 0, true), []string{"iu_number_desc"}, false},
+		{"text sort ascending", spi.Filter{}, by("s", spi.OrderText, 0, false), []string{"iu_text_key"}, false},
+		{"text sort descending", spi.Filter{}, by("s", spi.OrderText, 0, true), []string{"iu_text_desc"}, false},
+		{"Boolean sort ascending", spi.Filter{}, by("b", spi.OrderBool, 0, false), []string{"iu_bool_key"}, false},
+		{"Boolean sort descending", spi.Filter{}, by("b", spi.OrderBool, 0, true), []string{"iu_bool_desc"}, false},
+		{"date sort ascending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, false), []string{"iu_date"}, false},
+		{"date sort descending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, true), []string{"iu_date_desc"}, false},
 	}
 
 	conn, err := pool.Acquire(bg)
@@ -213,6 +237,9 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 			t.Fatalf("SET plan_cache_mode: %v", err)
 		}
 		for _, c := range cases {
+			if mode == "force_generic_plan" && c.openBound {
+				continue
+			}
 			t.Run(mode+"/"+c.name, func(t *testing.T) {
 				opts := spi.SearchOptions{ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, OrderBy: c.order, Limit: 10}
 				query, args, err := postgres.SearchQueryOnPoolForTest(bg, factory, tenant, c.filter, opts)
@@ -222,7 +249,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 				if !strings.Contains(query, "e.stored_doc->") {
 					t.Errorf("the plugin does not recognise %s: no expression reads the stored column:\n%s", c.index, query)
 				}
-				plan := explainCached(t, conn.Conn(), query, args)
+				plan := explainCached(t, conn.Conn(), query, args, 6)
 				if !slices.ContainsFunc(c.index, func(name string) bool {
 					return strings.Contains(plan, fmt.Sprintf(`"Index Name": "%s"`, name))
 				}) {
