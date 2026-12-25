@@ -37,6 +37,7 @@ func TestSearch_DateRangeOnDataField(t *testing.T) {
 		{"LESS_THAN", `"1970-01-01T00:00:00Z"`, []string{pre1970}},
 		{"GREATER_THAN", `"1969-07-20T20:17:40Z"`, []string{utc, offset, later}},
 		{"LESS_OR_EQUAL", `"2024-01-01T01:00:00+01:00"`, []string{pre1970, utc, offset}},
+		{"GREATER_OR_EQUAL", `"2024-06-01T00:00:00.000000001Z"`, []string{later}},
 		{"GREATER_THAN", `"2024-06-01T00:00:00Z"`, []string{later}},
 		{"BETWEEN", `["1969-07-20T20:17:40Z", "2024-06-01T00:00:00.000000001Z"]`, []string{utc, offset}},
 		{"BETWEEN_INCLUSIVE", `["1969-07-20T21:17:40+01:00", "2024-01-01T00:00:00Z"]`, []string{pre1970, utc, offset}},
