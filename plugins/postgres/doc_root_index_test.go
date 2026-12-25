@@ -172,6 +172,43 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 			want(t, sql, storedNumber, `(cyoda_jsonb_numeric(doc->'amount')) = trunc(cyoda_jsonb_numeric(doc->'amount'))`)
 		})
 	})
+	// Every other form an index serves, each with an index of its own: the
+	// matcher recognises the index column as PostgreSQL prints it.
+	flag := dataLeaf(spi.FilterEq, "flag", true, spi.Boolean)
+	when := spi.Filter{Op: spi.FilterBetween, Source: spi.SourceData, Path: "when",
+		Values: []any{"2024-01-01", "2024-12-31"}, Declared: []spi.DataType{spi.LocalDate}}
+	by := func(path string, kind spi.OrderKind, typ spi.DataType) []spi.OrderSpec {
+		return []spi.OrderSpec{{Path: path, Source: spi.SourceData, Kind: kind, Type: typ}}
+	}
+	for _, c := range []struct {
+		name, def string
+		filter    spi.Filter
+		order     []spi.OrderSpec
+		stored    string
+	}{
+		{"boolean EQUALS", `(doc->'flag')`, flag, nil,
+			`e.stored_doc->'flag' = 'true'::jsonb`},
+		{"boolean sort key", `cyoda_bool_key(doc->'flag')`, spi.Filter{}, by("flag", spi.OrderBool, 0),
+			`ORDER BY cyoda_bool_key(e.stored_doc->'flag')`},
+		{"text sort key", `cyoda_string_key(doc->'region') COLLATE "C"`, spi.Filter{}, by("region", spi.OrderText, 0),
+			`ORDER BY cyoda_string_key(e.stored_doc->'region') COLLATE "C"`},
+		{"date key condition", `cyoda_date_key(doc->'when', 'LOCAL_DATE')`, when, nil,
+			`cyoda_date_key(e.stored_doc->'when', 'LOCAL_DATE') > $`},
+		{"date sort key", `cyoda_date_key(doc->'when', 'LOCAL_DATE')`, spi.Filter{}, by("when", spi.OrderTemporal, spi.LocalDate),
+			`ORDER BY cyoda_date_key(e.stored_doc->'when', 'LOCAL_DATE')`},
+		{"nested path", `((doc->'a'->>'b') COLLATE "C")`, dataLeaf(spi.FilterEq, "a.b", "x", spi.String), nil,
+			`(e.stored_doc->'a'->>'b') COLLATE "C" = $`},
+		{"array position", `((doc->'tags'->>0) COLLATE "C")`, dataLeaf(spi.FilterEq, "tags[0]", "x", spi.String), nil,
+			`(e.stored_doc->'tags'->>0) COLLATE "C" = $`},
+		{"nested numeric path", `cyoda_jsonb_numeric(doc->'a'->'n')`, dataLeaf(spi.FilterGte, "a.n", json.Number("1"), spi.Integer), nil,
+			`cyoda_jsonb_numeric(e.stored_doc->'a'->'n') >= $`},
+	} {
+		t.Run("matching index: "+c.name, func(t *testing.T) {
+			withIndex(t, prefix+c.def+`) WHERE NOT deleted`, func() {
+				want(t, statement(t, nil, c.filter, c.order), c.stored)
+			})
+		})
+	}
 	for name, def := range map[string]string{
 		"another path":      prefix + `((doc->>'city') COLLATE "C")) WHERE NOT deleted`,
 		"another collation": prefix + `(doc->>'region')) WHERE NOT deleted`,
@@ -240,5 +277,38 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestDocRoot_IndexDroppedDuringLookup: an index dropped after the statement's
+// snapshot was taken is still listed in pg_index for it, while PostgreSQL no
+// longer prints its columns. The lookup skips it, and the search goes on
+// without it.
+func TestDocRoot_IndexDroppedDuringLookup(t *testing.T) {
+	factory, tm, _ := setupSearchTx(t, map[string]string{
+		"e1": `{"city":"Berlin"}`,
+		"e2": `{"city":"Munich"}`,
+	})
+	pool := postgres.PoolForTest(factory)
+	bg := context.Background()
+	if _, err := pool.Exec(bg, `CREATE INDEX doc_root_dropped ON entities (((doc->>'city') COLLATE "C"))`); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+	// The transaction takes its snapshot when it begins, before the drop,
+	// and holds no lock on entities that the drop waits for.
+	_, txCtx := beginGuarded(t, tm, ctxWithTenant("searchtx-tenant"))
+	if _, err := pool.Exec(bg, `DROP INDEX doc_root_dropped`); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	store, err := factory.EntityStore(txCtx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+	got, err := store.Search(txCtx, dataLeaf(spi.FilterEq, "city", "Berlin", spi.String), searchTxOpts())
+	if err != nil {
+		t.Fatalf("Search after an index was dropped: %v", err)
+	}
+	if ids := idsOf(got); len(ids) != 1 || ids[0] != "e1" {
+		t.Errorf("Search = %v, want [e1]", ids)
 	}
 }

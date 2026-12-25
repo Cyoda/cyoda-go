@@ -203,11 +203,15 @@ var PITBaseQueryForTest = pitBaseQueryTemplate
 // exact. The plan and the statement are the ones Search runs, without its
 // LIMIT.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
-	plan, err := planFor(filter, statementRoot(at != nil))
+	s := &entityStore{tenantID: tenant}
+	root, err := s.currentRoot(ctx, f.pool, at != nil, filter, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	s := &entityStore{tenantID: tenant}
+	plan, err := planFor(filter, root)
+	if err != nil {
+		return nil, false, err
+	}
 	query, args, err := s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, nil)
 	if err != nil {
 		return nil, false, err
@@ -393,7 +397,7 @@ func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Ti
 // EntityScanQueryEveryIndexForTest is EntityScanQueryForTest's statement
 // where an index on entities serves every index-matchable expression.
 func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	return entityScanQueryOver(everyIndex(statementRoot(at != nil)), tenant, model, at, filter, order)
+	return entityScanQueryOver(everyIndex(at != nil), tenant, model, at, filter, order)
 }
 
 // EntityScanQueryOnPoolForTest is EntityScanQueryForTest's statement with the
@@ -416,10 +420,19 @@ func entityScanQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, 
 	return s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, order)
 }
 
-// everyIndex is root where an index on entities serves every index-matchable
-// expression.
-func everyIndex(root docRoot) docRoot {
-	root.served = func(indexable) bool { return true }
+// fixedRoot is a root searchPlan takes that is r.
+func fixedRoot(r docRoot) func() (docRoot, error) {
+	return func() (docRoot, error) { return r, nil }
+}
+
+// everyIndex is the root of a statement over the current state (pit false)
+// where an index on entities serves every index-matchable expression, or of
+// one at an instant, where no index is consulted.
+func everyIndex(pit bool) docRoot {
+	root := statementRoot(pit)
+	if !pit {
+		root.served = func(indexable) bool { return true }
+	}
 	return root
 }
 
@@ -435,7 +448,7 @@ func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *t
 // statement where an index on entities serves every index-matchable
 // expression.
 func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	return groupedAggregateQueryOver(everyIndex(statementRoot(at != nil)), tenant, model, at, groupBy, aggs, filter)
+	return groupedAggregateQueryOver(everyIndex(at != nil), tenant, model, at, groupBy, aggs, filter)
 }
 
 func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
@@ -468,7 +481,7 @@ func AdmissionSQLForTest(expr string, t spi.DataType) string {
 // transaction wrote, nil outside one.
 func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
 	s := &entityStore{tenantID: tenant}
-	q, args, _, err := s.searchQuery(statementRoot(opts.PointInTime != nil), filter, opts, func() ([]string, bool) { return written, true })
+	q, args, _, err := s.searchQuery(fixedRoot(statementRoot(opts.PointInTime != nil)), filter, opts, func() ([]string, bool) { return written, true })
 	return q, args, err
 }
 

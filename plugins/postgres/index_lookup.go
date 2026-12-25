@@ -67,19 +67,22 @@ func (cs indexColumns) serves(e indexable) bool {
 // entities table the session resolves, as the statements do. An index counts
 // when it is a valid, ready btree, the column has its type's default operator
 // class, and it has no predicate or only NOT deleted, which every statement
-// over the current state has. The statement takes no parameter and names no
-// value from a request.
-const indexColumnsQuery = `SELECT pg_get_indexdef(i.indexrelid, k.n, false), COALESCE(co.collname, ''),
+// over the current state has. An index dropped after the statement's snapshot
+// is still listed, but pg_get_indexdef no longer prints it, and it is left
+// out. The statement takes no parameter and names no value from a request.
+const indexColumnsQuery = `SELECT def.printed, COALESCE(co.collname, ''),
        (i.indoption[k.n - 1] & 1) <> 0, (i.indoption[k.n - 1] & 2) <> 0
   FROM pg_index i
   JOIN pg_class ic ON ic.oid = i.indexrelid
   JOIN pg_am am ON am.oid = ic.relam AND am.amname = 'btree'
   CROSS JOIN LATERAL generate_series(1, i.indnkeyatts) AS k(n)
+  CROSS JOIN LATERAL pg_get_indexdef(i.indexrelid, k.n, false) AS def(printed)
   JOIN pg_opclass opc ON opc.oid = i.indclass[k.n - 1] AND opc.opcdefault
   LEFT JOIN pg_collation co ON co.oid = i.indcollation[k.n - 1]
  WHERE i.indrelid = 'entities'::regclass
    AND i.indisvalid AND i.indisready AND i.indislive
    AND i.indkey[k.n - 1] = 0
+   AND def.printed IS NOT NULL
    AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(NOT deleted)')`
 
 // indexColumnsOn reads the expression key columns of the indexes on entities

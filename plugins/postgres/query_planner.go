@@ -41,7 +41,7 @@ type sqlPlan struct {
 
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
 // and renders its pushed part over root, the document root of the statement
-// the plan is for (statementRoot). Every read that takes a filter plans
+// the plan is for (currentRoot). Every read that takes a filter plans
 // through it. The zero Filter matches everything and gives a plan with no SQL.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error

@@ -139,10 +139,10 @@ func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time
 
 // entityScanQuery is the statement Search and Iterate run: the model's
 // entities, current (pit == nil) or as of *pit, with the plan's pushed filter
-// and the order's ORDER BY. plan is rendered over the statement's root,
-// statementRoot(pit != nil). The row is entityColumnList's, in its order.
-// Placeholders: the base's ($1 tenant, $2 entity name, $3 model version, $4
-// instant at a point in time), then the filter's.
+// and the order's ORDER BY, rendered over plan's root. The row is
+// entityColumnList's, in its order. Placeholders: the base's ($1 tenant, $2
+// entity name, $3 model version, $4 instant at a point in time), then the
+// filter's.
 func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time.Time, plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
 	d := &docReader{root: plan.root}
 	orderBy, err := orderByClause(order, d)
@@ -169,14 +169,14 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 // entityStore.currentRoot).
 //
 // stored is the stored column of the entities table, which an expression an
-// index on the table serves reads, so that the index can match it. It is ""
-// where the stored column is not in scope: at a point in time, where no index
-// on the table serves the statement.
+// index on the table serves reads, so that the index can match it.
 //
 // served reports whether an index on entities serves an index-matchable
-// expression (indexColumns.serves); nil where none does. An expression no
-// index serves reads the decompressed document like every other: read from
-// the stored column, it would detoast the document again for every row tested.
+// expression (indexColumns.serves); nil where none does, and at a point in
+// time, where the stored column is not in scope and stored is "". An
+// expression no index serves reads the decompressed document like every
+// other: read from the stored column, it would detoast the document again for
+// every row tested.
 //
 // decompressed is the document decompressed once per row (decompressedDoc).
 // The two are one jsonb value, so an expression gives the same result over
@@ -237,7 +237,7 @@ type docReader struct {
 // indexed renders an index-matchable expression: over the stored column
 // where an index serves it, else over the decompressed document.
 func (d *docReader) indexed(e indexable) string {
-	if d.root.stored != "" && d.root.served != nil && d.root.served(e) {
+	if d.root.served != nil && d.root.served(e) {
 		d.reads.stored = true
 		return e.render(d.root.stored)
 	}

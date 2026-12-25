@@ -550,8 +550,8 @@ func isAggregateOverflow(err error) bool {
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
-// the response path of each group key. plan carries no residual and is
-// rendered over the statement's root, statementRoot(opts.PointInTime != nil).
+// the response path of each group key. plan carries no residual, and the
+// statement is rendered over its root.
 func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.GroupExpr, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
 	d := &docReader{root: plan.root}
 	groupExprs := make([]string, len(groupBy))
