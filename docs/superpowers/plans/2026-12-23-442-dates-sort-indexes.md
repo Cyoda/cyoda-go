@@ -24,7 +24,7 @@
 
 ## Test-running policy
 
-As Plan 2: T0 one test per RED/GREEN; T1 one module once per task (log to the scratchpad); T2 named parity scenarios per backend; `internal/e2e` with a selector for the task's tests only; T3 `make test` once in Task 8; CI is the full suite. The harness runs by hand only (`cd plugins/postgres/perf && go test -tags perf -run '^TestPerf$' -timeout 0 -v . > <scratchpad>/perf-<run>.log 2>&1`); measurement steps say which statements and tiers. Reviewers run no suites and no harness.
+As Plan 2: T0 one test per RED/GREEN; T1 one module once per task (log to the scratchpad); T2 named parity scenarios per backend; `internal/e2e` with a selector for the task's tests only; T3 `make test` once in Task 8; CI is the full suite. The harness runs by hand only (`cd plugins/postgres/perf && go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v . > <scratchpad>/perf-<run>.log 2>&1`); measurement steps say which statements and tiers. Reviewers run no suites and no harness.
 
 ## Review Focus
 

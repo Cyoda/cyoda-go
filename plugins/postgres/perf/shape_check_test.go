@@ -13,8 +13,9 @@ import (
 // fails on each deliberately wrong bulk row. Each corruption runs in a
 // transaction that is rolled back, so they do not stack.
 //
-// Run by hand: go test -tags perf -run '^TestShapeCheck' -timeout 0 -v .
+// Run by hand: go test -tags perf -run '^TestShapeCheck' -count=1 -timeout 0 -v .
 func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
+	requireExplicitCount(t)
 	ctx := context.Background()
 	_, _, sdb := sampleDB(t, envStr("CYODA_PERF_CONTAINER", "cyoda-perf-shapecheck"), 60)
 
