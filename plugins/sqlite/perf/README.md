@@ -80,10 +80,20 @@ Each three ways:
   kept in front of the function, so an index on the REAL value can serve it
   and the function runs only on candidates.
 
-Each in two layouts: no operator index, then the indexes `cyoda help crud`
-documents for numeric conditions (`CAST(json_extract(data, '$.p') AS REAL)`
-and `length(data -> '$.p')`, after the shipped prefix, `WHERE deleted = 0`),
-followed by `ANALYZE`.
+The stand-in renders a BETWEEN as two calls of the function, one per bound,
+so the function-alone search reads and parses the stored number twice for
+every row. A one-call range form would roughly halve that, which would narrow
+the search comparison without an index (296-299 against 230-240 ms) in the
+option's favour; it cannot change the comparison with the indexes, where no
+index serves the function and the superset arm calls it only on the ~800
+candidates.
+
+Each in two layouts: no operator index, then the operator indexes for numeric
+conditions in their documented form: on `entities`, the shipped prefix
+`(tenant_id, model_name, model_version, ...)`, then
+`CAST(json_extract(data, '$.p') AS REAL)` and, in a second index,
+`length(data -> '$.p')`, each with `WHERE deleted = 0`, for `amount` and for
+`priority`, followed by `ANALYZE`.
 
 Before timing, every arm is called once and its answer compared with the
 plugin's (the same entity ids; the same buckets, counts exact, sums within
@@ -120,12 +130,14 @@ Every arm returned the plugin's answer in both runs.
   without an index its max is below the plugin's min in run 1 (292 vs 329) and
   its median is lower in both runs. Behind the superset range the gain is
   smaller, and beyond noise only in run 1 without an index.
-- **Grouped aggregate:** no gain. The native `GROUP BY` costs what the
-  plugin's iterate-and-tally costs: the ranges overlap in every layout and run,
-  and the medians differ by less than 5% except once (run 1 with the indexes,
-  894 against 634, where the plugin's own range is 581-1765). Grouping in
-  SQL calls the group key and reads `amount` through JSON for every matching
-  row, which is the work the Go tally does.
+- **Grouped aggregate:** no gain beyond noise; inconclusive at this load.
+  Without an index the ranges overlap and the medians differ by less than 5%.
+  With the indexes the superset-and-function arm has a lower floor in both
+  runs, min 474 / 489 ms against the plugin's 581 / 586 (about 17% lower;
+  medians 614 / 498 against 894 / 603), but the ranges overlap (max 1,440 /
+  844 against 1,765 / 1,475). Grouping in SQL still calls the group key and
+  reads `amount` through JSON for every matching row, which is the work the
+  Go tally does.
 - **Search:** without an index the exact function alone is slower (median
   296-299 against 230-240; not beyond the plugin's max, which one slow
   repetition sets). With the documented indexes it regresses beyond noise:
@@ -135,6 +147,6 @@ Every arm returned the plugin's answer in both runs.
   every candidate in Go where the plugin re-checks the same candidates after
   reading them.
 
-The option is not adopted: the aggregate does not gain and the plain search
-regresses. D9 stands: SQLite numeric conditions stay a REAL-domain superset
+The option is not adopted: the plain search regresses beyond noise, which
+alone fails the adoption rule, and the aggregate shows no gain beyond noise. D9 stands: SQLite numeric conditions stay a REAL-domain superset
 with the re-check in Go, and the plugin registers no comparison function.

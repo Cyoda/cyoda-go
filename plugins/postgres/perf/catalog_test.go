@@ -301,18 +301,12 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model, regionSumAmount, spi.Filter{}, sumAmount)
 			return err
 		}),
-		// A conditioned grouped aggregate. Where the store has an exact SQL
-		// form of the condition, it groups natively; where it declines
-		// (spi.ErrAggregationNotPushdownable), the engine iterates the
-		// condition and tallies in Go, which iterate_priority_gte_4 measures
-		// on its own. The entry does what the engine does, so a store that
-		// declines is measured on the path it takes.
+		// A conditioned grouped aggregate, grouped natively: the plugin has an
+		// exact SQL form of the numeric condition. A store that declined it
+		// (spi.ErrAggregationNotPushdownable) would fail the entry.
 		read("stats_region_sum_amount_priority_gte_4", "current", func(ctx context.Context, es spi.EntityStore) error {
 			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model, regionSumAmount, priorityGte, sumAmount)
-			if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
-				return err
-			}
-			return tallyRegionSumAmount(ctx, es, a.Model, priorityGte)
+			return err
 		}),
 		// The iteration a conditioned grouped aggregate falls back to when the
 		// store has no exact SQL form of the condition, drained.
@@ -483,28 +477,6 @@ var profileFields = map[string]spi.FieldDescriptor{
 	"$.priority":    {Path: "$.priority", Types: []spi.DataType{spi.Integer}},
 	"$.region":      {Path: "$.region", Types: []spi.DataType{spi.String}},
 	"$.dueDate":     {Path: "$.dueDate", Types: []spi.DataType{spi.LocalDate}},
-}
-
-// tallyRegionSumAmount is the engine's streaming tally of the conditioned
-// grouped aggregate: iterate the condition, group by region, sum amount.
-func tallyRegionSumAmount(ctx context.Context, es spi.EntityStore, model spi.ModelRef, f spi.Filter) error {
-	it, err := es.Iterate(ctx, model, f, spi.IterateOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
-	sums := map[string]float64{}
-	for it.Next() {
-		var d struct {
-			Region string  `json:"region"`
-			Amount float64 `json:"amount"`
-		}
-		if err := json.Unmarshal(it.Entity().Data, &d); err != nil {
-			return err
-		}
-		sums[d.Region] += d.Amount
-	}
-	return it.Err()
 }
 
 // condition translates a condition in the API's wire syntax to the plugin's

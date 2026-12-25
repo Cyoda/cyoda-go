@@ -498,8 +498,9 @@ func stats(ms []float64) (lo, med, hi float64) {
 // it is (the REAL-domain superset, re-checked in Go; the aggregate declined
 // and tallied from the iteration, as the engine does), the option's exact
 // function alone, and the option's function behind the superset's range, which
-// an index on the REAL value can serve. Each layout measures them without and
-// then with the indexes the help documents for numeric conditions.
+// an index on the REAL value can serve. It measures them without operator
+// indexes, then with the numeric condition's indexes in their documented form
+// (the shipped prefix, the REAL value or the literal's length, deleted = 0).
 func TestNumericOption(t *testing.T) {
 	if !explicitCountGiven(os.Args) {
 		t.Fatal("run with -count=1: go test may replay a cached result as if this run had measured")
