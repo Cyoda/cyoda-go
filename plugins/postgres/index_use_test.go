@@ -108,12 +108,12 @@ func explainCached(t *testing.T, conn *pgx.Conn, query string, args []any, runs 
 // TestIndexUse_DocumentedExpressions: an index an operator creates on a
 // documented expression, after the shipped prefix, is recognised by the
 // plugin and chosen by the planner for every use it serves: EQUALS, a range
-// with one bound or two, STARTS_WITH, and a sort in either direction. The
-// statement runs through pgx's statement cache more often than PostgreSQL
-// plans it afresh before it may switch to the generic plan, and the plan of
-// the next execution reads the index. The generic plan, forced, reads it too
-// for every use but a range with one bound, whose selectivity a plan without
-// the bound cannot know.
+// with one bound or two, STARTS_WITH, and a sort in either direction, which
+// it serves without sorting every row. The statement runs through pgx's
+// statement cache more often than PostgreSQL plans it afresh before it may
+// switch to the generic plan, and the plan of the next execution reads the
+// index. The generic plan, forced, reads it too for every use but a range
+// with one bound, whose selectivity a plan without the bound cannot know.
 func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	factory, closeFactory, err := openClockFactory(nil)
 	if err != nil {
@@ -205,6 +205,8 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		{"date before", day(spi.FilterLt, "2000-01-10"), nil, dateIx, true},
 		{"date at or before", day(spi.FilterLte, "2000-01-10"), nil, dateIx, true},
 		{"String EQUALS", dataLeaf(spi.FilterEq, "s", "s-01234", spi.String), nil, textIx, false},
+		{"numeric EQUALS", num(spi.FilterEq, "1234"), nil, numberIx, false},
+		{"date EQUALS", day(spi.FilterEq, "2010-01-05"), nil, dateIx, false},
 		{"String range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "s",
 			Values: []any{"s-01000", "s-01010"}, Declared: []spi.DataType{spi.String}}, nil, textIx, false},
 		{"String STARTS_WITH", dataLeaf(spi.FilterStartsWith, "s", "s-0123", spi.String), nil, textIx, false},
@@ -254,6 +256,12 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 					return strings.Contains(plan, fmt.Sprintf(`"Index Name": "%s"`, name))
 				}) {
 					t.Errorf("the planner does not use %s:\n%s\n%s", c.index, query, plan)
+				}
+				// A sort reads the key's index in order: no Sort node sorts
+				// every row. An Incremental Sort orders only the rows equal on
+				// the key, by the tail and the id, so it is the served shape.
+				if c.order != nil && strings.Contains(plan, `"Node Type": "Sort"`) {
+					t.Errorf("the plan sorts every row:\n%s\n%s", query, plan)
 				}
 			})
 		}
