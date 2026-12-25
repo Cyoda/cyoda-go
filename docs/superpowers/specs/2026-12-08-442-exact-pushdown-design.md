@@ -611,7 +611,7 @@ On SQLite, items 2 and 3 are one term, `cyoda_sort_tail(v, class, desc, entity_i
 BLOB of the kind group, the stray's value encoded so that its bytes order as the value in
 the requested direction, then the id; for a sort with more than one key, every key's tail
 but the last omits the id. The order is the one above. The tail is one term so that SQLite
-can read the order from the key's index; with the multi-term tail it sorted every row.
+can read the order from the key's index; a multi-term tail makes SQLite sort every row.
 
 The key functions are IMMUTABLE PARALLEL SAFE and total on PostgreSQL and registered
 DETERMINISTIC|INNOCUOUS on SQLite, like the date key, so an operator can index the key
@@ -783,7 +783,10 @@ its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
 
 `cyoda help crud` recommends `json_extract(data, '$.variantId')`, after the prefix
 `(tenant_id, model_name, model_version, …)` as on PostgreSQL, for every SQLite form below;
-the string and boolean conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
+the string and boolean conjuncts keep that form (V15): a string conjunct compares
+`json_extract(data, '$.p')` with the operand, and a Boolean EQUALS renders
+`json_extract(data, '$.p') = 1` (`= 0` for false), the value SQLite reads a JSON boolean
+as, with `json_type(data, '$.p') = 'true'` (`'false'`) beside it to keep the number out. A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
 (§5.3), which that index does not serve; the help names `CAST(json_extract(data, '$.p') AS
 REAL)` with `length(data -> '$.p')` beside it for numeric filters (the conjunct ORs the two,
 §5.3), `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
@@ -794,8 +797,10 @@ with such an index (§5.7).
 Every SQLite form carries `WHERE deleted = 0`, the live-row term of every current-state
 statement (Search, Iterate, grouped statistics): the partial predicate lets the planner match
 the index to the statement's live-row term on an analysed file. Without it, on a file where
-one model holds every row and `ANALYZE` has run, SQLite reads the whole table and sorts it
-rather than read a sort key's index, once a second operator index exists. SQLite matches a
+one model holds every row, `ANALYZE` has run and the documented indexes exist, SQLite reads
+the whole table and sorts it for a numeric sort in either direction rather than read
+`cyoda_number_order`'s index; on that file the date sorts and the conditions are served
+without it. SQLite matches a
 partial index to each term of an OR by that term alone, so a condition rendered for the
 current state repeats `deleted = 0` in every OR term: the two terms of a numeric condition,
 each served by one of the pair, and the terms of an OR of conditions or of a field's declared

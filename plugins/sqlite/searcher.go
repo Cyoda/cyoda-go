@@ -522,7 +522,7 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 //
 // The key is written as an operator indexes it. The tail is one term so that
 // SQLite can read the order from the key's index, sorting only within equal
-// keys; with a tail of several terms it sorted every row.
+// keys; a tail of several terms makes SQLite sort every row.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary

@@ -98,6 +98,9 @@ func TestSortTail_OrdersAsTheKernel(t *testing.T) {
 						}
 						return 0
 					})
+					if len(got) != len(want) {
+						t.Fatalf("%s\nSQL gave %d rows, want %d", query, len(got), len(want))
+					}
 					if !slices.Equal(got, want) {
 						for i := range got {
 							if got[i] != want[i] {
