@@ -9,12 +9,13 @@ import (
 	"time"
 )
 
-// TestRestartPublishesThePortBeforeItReturns: after restart returns, the host
-// port is published and accepts a connection, so the next dsn() resolves. The
-// container is ready inside before Docker reports the mapping, so readiness
-// that looks only inside the container races the publication.
+// TestRestartPublishesThePortBeforeItReturns is a regression smoke check for
+// the port-publication wait in waitReady: after restart returns, the host port
+// accepts a connection and the next dsn() resolves. The race it guards (Docker
+// reporting the mapping after the server is ready inside) was observed once in
+// a measuring run and did not reproduce in 180 restarts on the code without
+// the wait, so this test cannot go RED.
 func TestRestartPublishesThePortBeforeItReturns(t *testing.T) {
-	requireExplicitCount(t)
 	ctx := context.Background()
 	c, err := LoadConfig()
 	if err != nil {

@@ -20,12 +20,11 @@ From this directory:
 # run generated is dropped at the end unless CYODA_PERF_KEEP=1.
 go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
 
-# -count=1 is required: without it go test may replay a cached result of an
-# earlier run as if this one had measured, and TestPerf and TestShapeCheck refuse to run.
-
 # The generator's gate on its own.
 go test -tags perf -run '^TestShapeCheck' -count=1 -timeout 0 -v .
 ```
+
+`-count=1` is required: without it go test may replay a cached result of an earlier run as if this one had measured, so `TestPerf` and `TestShapeCheck` refuse to run.
 
 Every parameter is an environment variable:
 
