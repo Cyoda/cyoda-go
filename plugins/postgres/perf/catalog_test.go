@@ -211,10 +211,23 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 		{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_THAN","value":9000}]}`, a.RareState))
 	refEq, errRef := condition(fmt.Sprintf(`{"type":"simple","jsonPath":"$.ref","operatorType":"EQUALS","value":%q}`, a.Ref))
 	priorityGte, errPriority := condition(`{"type":"simple","jsonPath":"$.priority","operatorType":"GREATER_OR_EQUAL","value":4}`)
-	if err := errors.Join(errCustomer, errRare, errRef, errPriority); err != nil {
+	// A date range and a text range that each match about 1% of the live
+	// entities (7 of the 730 days dueDate spans; 50 of the 5,000 customers).
+	// Their limit is above the matches, so a scan no index serves reads every
+	// live entity: the two differ in the reading each row is tested by, the
+	// date key or the stored text.
+	dueRange, errDue := condition(`{"type":"simple","jsonPath":"$.dueDate","operatorType":"BETWEEN_INCLUSIVE","value":["2026-03-01","2026-03-07"]}`)
+	customerRange, errCustomerRange := condition(`{"type":"simple","jsonPath":"$.customer.id","operatorType":"BETWEEN_INCLUSIVE","value":["C-004950","C-004999"]}`)
+	if err := errors.Join(errCustomer, errRare, errRef, errPriority, errDue, errCustomerRange); err != nil {
 		panic(fmt.Sprintf("catalog conditions: %v", err))
 	}
 	byAmount := []spi.OrderSpec{{Path: "amount", Source: spi.SourceData, Desc: true, Kind: spi.OrderNumeric}}
+	byDue := func(desc bool) []spi.OrderSpec {
+		return []spi.OrderSpec{{Path: "dueDate", Source: spi.SourceData, Desc: desc, Kind: spi.OrderTemporal, Type: spi.LocalDate}}
+	}
+	regionSumAmount := []spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}}
+	sumAmount := spi.GroupedAggregationsOptions{MaxBuckets: 1000,
+		Aggregations: []spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}}
 	// What the last tx_create call minted, for its Remint.
 	var created createdEntity
 
@@ -260,22 +273,49 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			_, err := es.Search(ctx, refEq, searchOptions(a, 10, nil, nil))
 			return err
 		}),
+		read("search_customer_range", "current", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Search(ctx, customerRange, searchOptions(a, 1000, nil, nil))
+			return err
+		}),
+		read("search_due_range", "current", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Search(ctx, dueRange, searchOptions(a, 1000, nil, nil))
+			return err
+		}),
+		// A search fails when more entities match than its limit, so a sort
+		// is measured over the matches of a condition: the date range, sorted
+		// by the date in each direction.
+		read("search_due_range_order_asc", "current", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Search(ctx, dueRange, searchOptions(a, 1000, byDue(false), nil))
+			return err
+		}),
+		read("search_due_range_order_desc", "current", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Search(ctx, dueRange, searchOptions(a, 1000, byDue(true), nil))
+			return err
+		}),
 		read("stats_by_state", "current", func(ctx context.Context, es spi.EntityStore) error {
 			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model,
 				[]spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{}, spi.GroupedAggregationsOptions{MaxBuckets: 1000})
 			return err
 		}),
 		read("stats_region_sum_amount", "current", func(ctx context.Context, es spi.EntityStore) error {
-			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model,
-				[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}}, spi.Filter{},
-				spi.GroupedAggregationsOptions{MaxBuckets: 1000,
-					Aggregations: []spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}})
+			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model, regionSumAmount, spi.Filter{}, sumAmount)
 			return err
 		}),
-		// A grouped aggregate with a condition other than a presence check is
-		// not pushed down (only IS NULL / IS NOT NULL leaves are exact); the
-		// engine then iterates the model and aggregates in Go. This is that
-		// iteration, drained.
+		// A conditioned grouped aggregate. Where the store has an exact SQL
+		// form of the condition, it groups natively; where it declines
+		// (spi.ErrAggregationNotPushdownable), the engine iterates the
+		// condition and tallies in Go, which iterate_priority_gte_4 measures
+		// on its own. The entry does what the engine does, so a store that
+		// declines is measured on the path it takes.
+		read("stats_region_sum_amount_priority_gte_4", "current", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model, regionSumAmount, priorityGte, sumAmount)
+			if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+				return err
+			}
+			return tallyRegionSumAmount(ctx, es, a.Model, priorityGte)
+		}),
+		// The iteration a conditioned grouped aggregate falls back to when the
+		// store has no exact SQL form of the condition, drained.
 		read("iterate_priority_gte_4", "current", func(ctx context.Context, es spi.EntityStore) error {
 			it, err := es.Iterate(ctx, a.Model, priorityGte, spi.IterateOptions{})
 			if err != nil {
@@ -442,6 +482,29 @@ var profileFields = map[string]spi.FieldDescriptor{
 	"$.amount":      {Path: "$.amount", Types: []spi.DataType{spi.Double}},
 	"$.priority":    {Path: "$.priority", Types: []spi.DataType{spi.Integer}},
 	"$.region":      {Path: "$.region", Types: []spi.DataType{spi.String}},
+	"$.dueDate":     {Path: "$.dueDate", Types: []spi.DataType{spi.LocalDate}},
+}
+
+// tallyRegionSumAmount is the engine's streaming tally of the conditioned
+// grouped aggregate: iterate the condition, group by region, sum amount.
+func tallyRegionSumAmount(ctx context.Context, es spi.EntityStore, model spi.ModelRef, f spi.Filter) error {
+	it, err := es.Iterate(ctx, model, f, spi.IterateOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+	sums := map[string]float64{}
+	for it.Next() {
+		var d struct {
+			Region string  `json:"region"`
+			Amount float64 `json:"amount"`
+		}
+		if err := json.Unmarshal(it.Entity().Data, &d); err != nil {
+			return err
+		}
+		sums[d.Region] += d.Amount
+	}
+	return it.Err()
 }
 
 // condition translates a condition in the API's wire syntax to the plugin's
