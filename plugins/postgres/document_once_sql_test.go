@@ -114,15 +114,25 @@ var (
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
 	at := time.Unix(0, 0)
+	// Over the current state every statement is built where an index serves
+	// every index-matchable expression, which then reads the stored column, and
+	// ", no index" where none does.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
-		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, pit, filter, order)
+		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", docOnceModel, pit, filter, order)
+		if err != nil {
+			t.Fatalf("entity scan query: %v", err)
+		}
+		return q
+	}
+	unserved := func(filter spi.Filter, order []spi.OrderSpec) string {
+		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, nil, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return q
 	}
 	grouped := func(pit *time.Time) string {
-		q, _, err := postgres.GroupedAggregateQueryForTest("t", docOnceModel, pit,
+		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", docOnceModel, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}, {Kind: spi.GroupExprState}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}, {Op: spi.AggAvg, Field: "priority", Alias: "p"}},
 			dataLeaf(spi.FilterNotNull, "amount", nil, spi.Double))
@@ -132,14 +142,16 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		return q
 	}
 	for name, sql := range map[string]string{
-		"Search/two data leaves, data sort/current":        scan(twoDataLeaves, byAmount, nil),
-		"Search/two data leaves, data sort/asAt":           scan(twoDataLeaves, byAmount, &at),
-		"Search/metadata and data leaf, meta sort/current": scan(stateAndAmount, byLastUpdate, nil),
-		"Search/metadata and data leaf, meta sort/asAt":    scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/data leaf, default order/current":         scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
-		"Iterate/data sort only/asAt":                      scan(spi.Filter{}, byAmount, &at),
-		"GroupedStats/data keys and aggregates/current":    grouped(nil),
-		"GroupedStats/data keys and aggregates/asAt":       grouped(&at),
+		"Search/two data leaves, data sort/current":           scan(twoDataLeaves, byAmount, nil),
+		"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
+		"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
+		"Search/two data leaves, data sort/asAt":              scan(twoDataLeaves, byAmount, &at),
+		"Search/metadata and data leaf, meta sort/current":    scan(stateAndAmount, byLastUpdate, nil),
+		"Search/metadata and data leaf, meta sort/asAt":       scan(stateAndAmount, byLastUpdate, &at),
+		"Iterate/data leaf, default order/current":            scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
+		"Iterate/data sort only/asAt":                         scan(spi.Filter{}, byAmount, &at),
+		"GroupedStats/data keys and aggregates/current":       grouped(nil),
+		"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
 	} {
 		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql, strings.HasSuffix(name, "/current")) })
 	}
@@ -394,15 +406,17 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		// over the stored column, written over doc.
 		indexed []string
 	}
+	// The statements are built where an index serves every index-matchable
+	// expression: the plan check is of the shape, not of index use.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
-		q, args, err := postgres.EntityScanQueryForTest(tenant, mref, pit, filter, order)
+		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, mref, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return stmt{q, args, true, nil}
 	}
 	grouped := func(pit *time.Time) stmt {
-		q, args, err := postgres.GroupedAggregateQueryForTest(tenant, mref, pit,
+		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, mref, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 		if err != nil {

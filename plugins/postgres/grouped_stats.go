@@ -101,7 +101,12 @@ func (s *entityStore) Iterate(
 	}
 
 	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
-	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
+	// The catalog of indexes is read through s.q, as any current-state read.
+	root, err := s.currentRoot(ctx, s.q, opts.PointInTime != nil, filter, opts.OrderBy)
+	if err != nil {
+		return nil, fmt.Errorf("Iterate: %w", err)
+	}
+	plan, err := planFor(filter, root)
 	if err != nil {
 		return nil, fmt.Errorf("Iterate: %w", err)
 	}
@@ -389,7 +394,11 @@ func (s *entityStore) GroupedAggregate(
 		return nil, err
 	}
 	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
+	root, err := s.currentRoot(ctx, s.q, opts.PointInTime != nil, filter, nil)
+	if err != nil {
+		return nil, fmt.Errorf("GroupedAggregate: %w", err)
+	}
+	plan, err := planFor(filter, root)
 	if err != nil {
 		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}

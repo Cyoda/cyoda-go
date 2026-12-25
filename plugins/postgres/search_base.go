@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -164,34 +165,55 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 }
 
 // docRoot names the document for the fragments of one statement, which read
-// it through a docReader. The statement's shape chooses it (statementRoot).
+// it through a docReader. The statement's shape chooses it (statementRoot,
+// entityStore.currentRoot).
 //
-// stored is the stored column of the entities table. An expression an index
-// can match reads it — the expressions cyoda help crud tells an operator to
-// index — so that an index on the table serves the condition or the sort. It
-// is "" where no index on the table serves the statement and the stored column
-// is not in scope: at a point in time.
+// stored is the stored column of the entities table, which an expression an
+// index on the table serves reads, so that the index can match it. It is ""
+// where the stored column is not in scope: at a point in time, where no index
+// on the table serves the statement.
 //
-// decompressed is the document decompressed once per row (decompressedDoc),
-// which every other expression reads. The two are one jsonb value, so an
-// expression gives the same result over either.
+// served reports whether an index on entities serves an index-matchable
+// expression (indexColumns.serves); nil where none does. An expression no
+// index serves reads the decompressed document like every other: read from
+// the stored column, it would detoast the document again for every row tested.
+//
+// decompressed is the document decompressed once per row (decompressedDoc).
+// The two are one jsonb value, so an expression gives the same result over
+// either.
 type docRoot struct {
 	stored, decompressed string
+	served               func(indexable) bool
 }
 
 // statementRoot is the document root of a statement over the current state
-// (pit false) or at an instant.
-//
-// Over the current state the index-matchable expressions read e.stored_doc
-// and the rest doc, both in the entities-level WHERE and ORDER BY
-// (docOnceScanQuery). At an instant every expression reads doc at the level of
-// the derived table latest, where the entities row is not in scope and no
-// index on it serves the read anyway.
+// (pit false) that no index on entities serves, or of one at an instant. Every
+// expression reads doc: over the current state the document decompressed in
+// the entities-level FROM (docOnceScanQuery), at an instant the one at the
+// level of the derived table latest, where the entities row is not in scope.
 func statementRoot(pit bool) docRoot {
 	if pit {
 		return docRoot{decompressed: "doc"}
 	}
 	return docRoot{stored: "e.stored_doc", decompressed: "doc"}
+}
+
+// currentRoot is the document root of a statement with filter and order: at an
+// instant (pit set) statementRoot's, and over the current state one whose
+// index-matchable expressions read e.stored_doc where an index on entities
+// serves them, which it reads through q. A statement that reads no data field
+// has no expression an index serves, and reads no catalog.
+func (s *entityStore) currentRoot(ctx context.Context, q Querier, pit bool, filter spi.Filter, order []spi.OrderSpec) (docRoot, error) {
+	root := statementRoot(pit)
+	if pit || !readsDataField(filter, order) {
+		return root, nil
+	}
+	cols, err := indexColumnsOn(ctx, q)
+	if err != nil {
+		return docRoot{}, err
+	}
+	root.served = cols.serves
+	return root, nil
 }
 
 // docReads is which of a root's two documents a fragment reads.
@@ -212,14 +234,14 @@ type docReader struct {
 	reads docReads
 }
 
-// indexed is the document an index-matchable expression reads: the stored
-// column where it is in scope, else the decompressed document.
-func (d *docReader) indexed() string {
-	if d.root.stored == "" {
-		return d.whole()
+// indexed renders an index-matchable expression: over the stored column
+// where an index serves it, else over the decompressed document.
+func (d *docReader) indexed(e indexable) string {
+	if d.root.stored != "" && d.root.served != nil && d.root.served(e) {
+		d.reads.stored = true
+		return e.render(d.root.stored)
 	}
-	d.reads.stored = true
-	return d.root.stored
+	return e.render(d.whole())
 }
 
 // whole is the document every other expression reads: the decompressed one.
@@ -250,12 +272,12 @@ func decompressedDoc(stored string) string { return "jsonb_concat(" + stored + "
 // in place of doc. baseArgs is the number of placeholders the base consumes;
 // the filter's are shifted past them.
 //
-// Current-state: the entities row is e, whose stored_doc the index-matchable
-// expressions read (statementRoot), so an index on the table can match them.
+// Current-state: the entities row is e, whose stored_doc the expressions an
+// index on the table serves read (currentRoot), so the index can match them.
 // When decompress is set, a function lateral decompresses each candidate row
 // into d.doc. It stays parallel-safe (a lateral subquery would not), and the
 // conjuncts that read no decompressed value — those on metadata columns and
-// the index-matchable ones — are applied at the entities scan, below it.
+// those an index serves — are applied at the entities scan, below it.
 // Without decompress no expression reads the decompressed value and there is
 // no lateral.
 //

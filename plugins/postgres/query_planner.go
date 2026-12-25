@@ -223,8 +223,8 @@ func errNoSQL(l spi.LeafView, what string) error {
 // leaf with no condition matches no row.
 //
 // Each reading of the field that an index can serve is written one way in
-// every condition, which is the way an index on it is declared, and over the
-// root an index can match (docReader.indexed):
+// every condition, which is the way an index on it is declared, over the
+// stored column where an index on entities serves it (docReader.indexed):
 //
 //	numbers   cyoda_jsonb_numeric(doc->'p'), compared with an operand
 //	text      (doc->>'p') COLLATE "C", under EQUALS, a range and STARTS_WITH
@@ -287,16 +287,16 @@ func dataLeafSQL(l spi.LeafView, d *docReader, b *binder) (string, error) {
 		}
 	}
 	for _, c := range l.Temporal {
-		parts = append(parts, dateKeySQL(value(d.indexed()), c.Type)+compareSQL[c.Op]+b.bind(dateKeyArg(c.At)))
+		parts = append(parts, d.indexed(dateKeyAt(l.Path, c.Type))+compareSQL[c.Op]+b.bind(dateKeyArg(c.At)))
 	}
 	for _, r := range l.TemporalRanges {
 		lower, upper := rangeOps(l.Op)
-		key := dateKeySQL(value(d.indexed()), r.Type)
+		key := d.indexed(dateKeyAt(l.Path, r.Type))
 		parts = append(parts, key+compareSQL[lower]+b.bind(dateKeyArg(r.Lo))+" AND "+key+compareSQL[upper]+b.bind(dateKeyArg(r.Hi)))
 	}
 	// indexedText is the stored text under EQUALS, a range and STARTS_WITH.
 	indexedText := func() storedText {
-		t := text(d.indexed())
+		t := d.indexed(textAt(l.Path))
 		return storedText{gate: isText(), equals: t, ordering: t}
 	}
 	for _, c := range l.Others {
@@ -304,7 +304,7 @@ func dataLeafSQL(l spi.LeafView, d *docReader, b *binder) (string, error) {
 		case string:
 			parts = append(parts, indexedText().compare(l.Op, v, b))
 		case bool: // equality only
-			parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", value(d.indexed()), v))
+			parts = append(parts, fmt.Sprintf("%s = '%t'::jsonb", d.indexed(jsonbAt(l.Path)), v))
 		default:
 			return "", errNoSQL(l, fmt.Sprintf("a %s condition", c.Type))
 		}
@@ -317,7 +317,7 @@ func dataLeafSQL(l spi.LeafView, d *docReader, b *binder) (string, error) {
 		switch {
 		case l.Operand == "": // the test of the kind alone
 		case l.Op == spi.FilterStartsWith:
-			stored.ordering = text(d.indexed())
+			stored.ordering = d.indexed(textAt(l.Path))
 		default:
 			stored.ordering = text(d.whole())
 		}
@@ -487,9 +487,7 @@ type fieldNumber struct {
 
 // compared is the number as a comparison with an operand reads it, over the
 // root an index on cyoda_jsonb_numeric can match.
-func (n fieldNumber) compared() string {
-	return "cyoda_jsonb_numeric(" + jsonbExtractJSONB(n.d.indexed(), n.path) + ")"
-}
+func (n fieldNumber) compared() string { return n.d.indexed(numberAt(n.path)) }
 
 // admitted is the test that the declared type t admits the number, which no
 // index serves, over the decompressed document.

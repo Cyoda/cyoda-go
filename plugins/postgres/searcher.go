@@ -213,7 +213,11 @@ func (s *entityStore) classifyScanError(err error) error {
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	written := func() ([]string, bool) { return s.ownWrites(ctx) }
-	baseQuery, baseArgs, residual, err := s.searchQuery(filter, opts, written)
+	root, err := s.currentRoot(ctx, q, opts.PointInTime != nil, filter, opts.OrderBy)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
+	}
+	baseQuery, baseArgs, residual, err := s.searchQuery(root, filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -255,14 +259,15 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	return results, nil
 }
 
-// searchQuery is the statement runSearch runs and the filter its rows are
-// matched against again in Go, nil when the statement decides the filter on
-// its own. written is what searchPlan takes. With no residual the statement
-// asks for limit+1 rows: the extra row is the proof that the matched set does
-// not fit, which bounded-or-fail must report instead of truncating to limit.
-func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
+// searchQuery is the statement runSearch runs, rendered over root
+// (currentRoot), and the filter its rows are matched against again in Go, nil
+// when the statement decides the filter on its own. written is what
+// searchPlan takes. With no residual the statement asks for limit+1 rows: the
+// extra row is the proof that the matched set does not fit, which
+// bounded-or-fail must report instead of truncating to limit.
+func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
-	plan, err := s.searchPlan(filter, opts, written)
+	plan, err := s.searchPlan(root, filter, opts, written)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -352,8 +357,8 @@ func orderByClause(order []spi.OrderSpec, d *docReader) (string, error) {
 //     two spellings of one date) tie here too, and a term that is NULL for
 //     every value of the field (the own kind's) is left out.
 //
-// The key is written as an operator indexes it, over the root an index can
-// match (docReader.indexed), so an index serves the sort; the strays' terms
+// The key is written as an operator indexes it, over the stored column where
+// an index on entities serves it (docReader.indexed); the strays' terms
 // order only what the key leaves tied or NULL, and read the decompressed
 // document (docReader.whole).
 //
@@ -379,9 +384,8 @@ func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
 	}
 
 	// v is the field in the decompressed document, which the strays read; the
-	// key reads it over the root an index can match.
+	// key reads the stored column where an index on entities serves it.
 	v := jsonbExtractJSONB(d.whole(), spec.Path)
-	indexed := func() string { return jsonbExtractJSONB(d.indexed(), spec.Path) }
 	text := func(value string) string { return "cyoda_string_key(" + value + `) COLLATE "C"` }
 	boolean := func(value string) string { return "cyoda_bool_key(" + value + ")" }
 	// The rank of each kind of stray, and its terms, by the kind's name in
@@ -392,22 +396,22 @@ func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
 	var strays []string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		key = numberOrderSQL(indexed())
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
 		delete(ranks, "number")
 		strays = []string{text(v), boolean(v)}
 	case spi.OrderBool:
-		key = boolean(indexed())
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
 		delete(ranks, "boolean")
 		strays = []string{numberOrderSQL(v), text(v)}
 	case spi.OrderTemporal:
 		// The type's name is one of spi.DataType's own. A string that is no
 		// value of the type is a stray.
-		key = dateKeySQL(indexed(), spec.Type)
+		key = d.indexed(dateKeyAt(spec.Path, spec.Type).sorted(spec.Desc))
 		notOwn := "CASE WHEN " + dateKeySQL(v, spec.Type) + " IS NULL THEN "
 		ranks["string"] = notOwn + "2 END"
 		strays = []string{numberOrderSQL(v), notOwn + "cyoda_string_key(" + v + `) END COLLATE "C"`, boolean(v)}
 	default: // OrderText (zero value)
-		key = text(indexed())
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
 		delete(ranks, "string")
 		strays = []string{numberOrderSQL(v), boolean(v)}
 	}

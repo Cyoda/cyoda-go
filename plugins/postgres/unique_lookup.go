@@ -7,9 +7,9 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// searchPlan is the plan of a search: the filter's (planFor), and, when its
-// EQUALS leaves cover one of opts.UniqueKeys (spi.PlanKeyLookup) at the
-// current state, the key lookup ANDed with it (keyLookupSQL). The filter's
+// searchPlan is the plan of a search over root: the filter's (planFor), and,
+// when its EQUALS leaves cover one of opts.UniqueKeys (spi.PlanKeyLookup) at
+// the current state, the key lookup ANDed with it (keyLookupSQL). The filter's
 // conditions stay, so the lookup changes only how rows are found: it selects a
 // superset of the rows they match.
 //
@@ -17,8 +17,8 @@ import (
 // committed state. written gives the ids the transaction wrote, nil outside
 // one, and whether they are known; it is called only once the lookup applies,
 // and a search whose transaction's writes are not known does not use it.
-func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
-	plan, err := planFor(filter, statementRoot(opts.PointInTime != nil))
+func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
+	plan, err := planFor(filter, root)
 	if err != nil || opts.PointInTime != nil {
 		return plan, err
 	}

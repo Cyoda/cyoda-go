@@ -385,9 +385,30 @@ func GroupedDataPathQueryForTest(pit bool) string {
 
 // EntityScanQueryForTest is the statement and arguments Search and Iterate
 // run for filter and order, current-state (at == nil) or as of *at, built by
-// the production builder.
+// the production builder, where no index on entities serves an expression.
 func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	plan, err := planFor(filter, statementRoot(at != nil))
+	return entityScanQueryOver(statementRoot(at != nil), tenant, model, at, filter, order)
+}
+
+// EntityScanQueryEveryIndexForTest is EntityScanQueryForTest's statement
+// where an index on entities serves every index-matchable expression.
+func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(everyIndex(statementRoot(at != nil)), tenant, model, at, filter, order)
+}
+
+// EntityScanQueryOnPoolForTest is EntityScanQueryForTest's statement with the
+// indexes on entities read from f's database, as Search reads them.
+func EntityScanQueryOnPoolForTest(ctx context.Context, f *StoreFactory, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	s := &entityStore{tenantID: tenant}
+	root, err := s.currentRoot(ctx, f.pool, at != nil, filter, order)
+	if err != nil {
+		return "", nil, err
+	}
+	return entityScanQueryOver(root, tenant, model, at, filter, order)
+}
+
+func entityScanQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	plan, err := planFor(filter, root)
 	if err != nil {
 		return "", nil, err
 	}
@@ -395,11 +416,30 @@ func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Ti
 	return s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, order)
 }
 
+// everyIndex is root where an index on entities serves every index-matchable
+// expression.
+func everyIndex(root docRoot) docRoot {
+	root.served = func(indexable) bool { return true }
+	return root
+}
+
 // GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
 // for the given grouping, aggregates and filter, current-state (at == nil) or
-// as of *at, built by the production builder.
+// as of *at, built by the production builder, where no index on entities
+// serves an expression.
 func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	plan, err := planFor(filter, statementRoot(at != nil))
+	return groupedAggregateQueryOver(statementRoot(at != nil), tenant, model, at, groupBy, aggs, filter)
+}
+
+// GroupedAggregateQueryEveryIndexForTest is GroupedAggregateQueryForTest's
+// statement where an index on entities serves every index-matchable
+// expression.
+func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(everyIndex(statementRoot(at != nil)), tenant, model, at, groupBy, aggs, filter)
+}
+
+func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	plan, err := planFor(filter, root)
 	if err != nil {
 		return "", nil, err
 	}
@@ -428,7 +468,7 @@ func AdmissionSQLForTest(expr string, t spi.DataType) string {
 // transaction wrote, nil outside one.
 func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
 	s := &entityStore{tenantID: tenant}
-	q, args, _, err := s.searchQuery(filter, opts, func() ([]string, bool) { return written, true })
+	q, args, _, err := s.searchQuery(statementRoot(opts.PointInTime != nil), filter, opts, func() ([]string, bool) { return written, true })
 	return q, args, err
 }
 

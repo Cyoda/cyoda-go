@@ -447,14 +447,18 @@ transaction wrote, which would roughly double a transaction's write volume
 and end `entity_versions`' append-only property.
 
 A statement that evaluates a document decompresses it once per row for the
-expressions no index can serve, however many there are; a row it also
-returns has its document read once more for the output. Over the current
-state, an expression an index on `entities` can match — a text, number,
-boolean or date condition's comparison, or a sort's key — reads the stored
-`doc` column instead, so that such an index serves it; where the statement scans
-rows without one, each such expression reads the stored document again. At a
-point in time every expression reads the decompressed document. A statement
-that needs only metadata reads no document. The state index is
+expressions no index serves, however many there are; a row it also returns
+has its document read once more for the output. Over the current state, an
+expression that an index on `entities` serves — a text, number, boolean or
+date condition's comparison, or a sort's key — reads the stored `doc` column
+instead, so that the index can match it. Such an index is a valid, ready
+btree index on `entities` that has the expression as a key column, with its
+collation and default operator class, no predicate other than `NOT deleted`,
+and for a sort key an order a scan of it gives. The plugin reads the
+catalog for every such statement and caches nothing, so an index created or
+dropped is seen by the next statement. At a point in time every expression
+reads the decompressed document. A statement that needs only metadata reads
+no document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
 

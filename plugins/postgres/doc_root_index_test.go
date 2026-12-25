@@ -1,0 +1,244 @@
+package postgres_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go/plugins/postgres"
+)
+
+// TestDocRoot_StoredOnlyWithIndex: over the current state an index-matchable
+// expression reads the stored column only when a valid, ready btree index on
+// entities has it as a key column, with its collation, no predicate but NOT
+// deleted, and for a sort key an order a scan of the index gives. Without one
+// it reads the document decompressed once per row, as every other expression
+// does. At an instant no index is consulted.
+func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
+	factory := setupEntityTest(t)
+	tenant := spi.TenantID("doc-root-index")
+	mref := spi.ModelRef{EntityName: "doc-root-index", ModelVersion: "1"}
+	ctx := ctxWithTenant(tenant)
+	lockModels(t, factory, ctx, mref)
+	store, err := factory.EntityStore(ctx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+	// Two entities with one region, so a unique index on it cannot be built.
+	for i := 0; i < 2; i++ {
+		data := fmt.Sprintf(`{"region":"r-1","amount":%d}`, i)
+		if _, err := store.Save(ctx, &spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("dri-%d", i), ModelRef: mref}, Data: []byte(data)}); err != nil {
+			t.Fatalf("Save(%d): %v", i, err)
+		}
+	}
+	pool := postgres.PoolForTest(factory)
+	bg := context.Background()
+	exec := func(t *testing.T, q string) {
+		t.Helper()
+		if _, err := pool.Exec(bg, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// Copies of the first with other regions, so an index on the region is the
+	// selective one the planner prefers.
+	var cols []string
+	rows, err := pool.Query(bg, `SELECT column_name FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'entities' AND is_generated = 'NEVER'
+		ORDER BY ordinal_position`)
+	if err != nil {
+		t.Fatalf("columns: %v", err)
+	}
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatalf("scan column: %v", err)
+		}
+		cols = append(cols, c)
+	}
+	rows.Close()
+	selects := make([]string, len(cols))
+	for i, c := range cols {
+		switch c {
+		case "entity_id":
+			selects[i] = `'dri-copy-' || i`
+		case "doc":
+			selects[i] = `jsonb_build_object('region', 'x-' || i, 'amount', i)`
+		default:
+			selects[i] = c
+		}
+	}
+	exec(t, fmt.Sprintf(`INSERT INTO entities (%s) SELECT %s FROM entities, generate_series(1, 500) i WHERE tenant_id = '%s' AND entity_id = 'dri-0'`,
+		strings.Join(cols, ", "), strings.Join(selects, ", "), tenant))
+	exec(t, "ANALYZE entities")
+	// withIndex runs body while the index def exists on entities.
+	withIndex := func(t *testing.T, def string, body func()) {
+		t.Helper()
+		exec(t, "CREATE INDEX doc_root_ix ON entities "+def)
+		defer exec(t, "DROP INDEX doc_root_ix")
+		exec(t, "ANALYZE entities")
+		body()
+	}
+	statement := func(t *testing.T, at *time.Time, filter spi.Filter, order []spi.OrderSpec) string {
+		t.Helper()
+		sql, _, err := postgres.EntityScanQueryOnPoolForTest(bg, factory, tenant, mref, at, filter, order)
+		if err != nil {
+			t.Fatalf("entity scan query: %v", err)
+		}
+		return sql
+	}
+
+	region := dataLeaf(spi.FilterEq, "region", "r-1", spi.String)
+	amount := dataLeaf(spi.FilterGte, "amount", json.Number("1"), spi.Integer)
+	const (
+		storedText   = `(e.stored_doc->>'region') COLLATE "C" = $`
+		wholeText    = `(doc->>'region') COLLATE "C" = $`
+		storedNumber = `cyoda_jsonb_numeric(e.stored_doc->'amount') >= $`
+		storedKey    = `ORDER BY cyoda_number_order(e.stored_doc->'amount')`
+		wholeKey     = `ORDER BY cyoda_number_order(doc->'amount')`
+		prefix       = `(tenant_id, model_name, model_version, `
+	)
+	byAmount := func(desc bool) []spi.OrderSpec {
+		return []spi.OrderSpec{{Path: "amount", Source: spi.SourceData, Desc: desc, Kind: spi.OrderNumeric}}
+	}
+	want := func(t *testing.T, sql string, contains ...string) {
+		t.Helper()
+		for _, c := range contains {
+			if !strings.Contains(sql, c) {
+				t.Errorf("missing %s:\n%s", c, sql)
+			}
+		}
+	}
+	noStored := func(t *testing.T, sql string) {
+		t.Helper()
+		if strings.Contains(sql, "e.stored_doc->") {
+			t.Errorf("an expression no index serves reads the stored column:\n%s", sql)
+		}
+	}
+
+	t.Run("no index", func(t *testing.T) {
+		sql := statement(t, nil, region, byAmount(false))
+		want(t, sql, wholeText, wholeKey)
+		noStored(t, sql)
+	})
+	t.Run("matching index", func(t *testing.T) {
+		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
+			sql := statement(t, nil, region, nil)
+			want(t, sql, storedText, `jsonb_typeof(doc->'region') = 'string'`)
+			// The statement as rendered is one the planner serves from it.
+			conn, err := pool.Acquire(bg)
+			if err != nil {
+				t.Fatalf("acquire: %v", err)
+			}
+			defer conn.Release()
+			if _, err := conn.Exec(bg, "SET enable_seqscan = off"); err != nil {
+				t.Fatalf("SET: %v", err)
+			}
+			defer func() { _, _ = conn.Exec(bg, "RESET enable_seqscan") }()
+			_, args, err := postgres.EntityScanQueryOnPoolForTest(bg, factory, tenant, mref, nil, region, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan string
+			if err := conn.QueryRow(bg, "EXPLAIN (FORMAT JSON) "+sql, args...).Scan(&plan); err != nil {
+				t.Fatalf("EXPLAIN: %v", err)
+			}
+			if !strings.Contains(plan, `"Index Name": "doc_root_ix"`) {
+				t.Errorf("the planner does not use the index:\n%s", plan)
+			}
+		})
+	})
+	t.Run("matching index, at an instant", func(t *testing.T) {
+		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
+			at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+			sql := statement(t, &at, region, nil)
+			want(t, sql, wholeText)
+			if strings.Contains(sql, "e.stored_doc") {
+				t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+			}
+		})
+	})
+	t.Run("an index without the prefix or predicate", func(t *testing.T) {
+		withIndex(t, `(((doc->>'region') COLLATE "C"))`, func() {
+			want(t, statement(t, nil, region, nil), storedText)
+		})
+	})
+	t.Run("matching numeric index; the admission stays decompressed", func(t *testing.T) {
+		withIndex(t, prefix+`cyoda_jsonb_numeric(doc->'amount')) WHERE NOT deleted`, func() {
+			sql := statement(t, nil, amount, nil)
+			want(t, sql, storedNumber, `(cyoda_jsonb_numeric(doc->'amount')) = trunc(cyoda_jsonb_numeric(doc->'amount'))`)
+		})
+	})
+	for name, def := range map[string]string{
+		"another path":      prefix + `((doc->>'city') COLLATE "C")) WHERE NOT deleted`,
+		"another collation": prefix + `(doc->>'region')) WHERE NOT deleted`,
+		"another predicate": prefix + `((doc->>'region') COLLATE "C")) WHERE NOT deleted AND tenant_id = 'x'`,
+		"another method":    `USING hash (((doc->>'region') COLLATE "C"))`,
+		"another opclass":   prefix + `((doc->>'region') COLLATE "C") text_pattern_ops) WHERE NOT deleted`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			withIndex(t, def, func() {
+				sql := statement(t, nil, region, nil)
+				want(t, sql, wholeText)
+				noStored(t, sql)
+			})
+		})
+	}
+	t.Run("an invalid index", func(t *testing.T) {
+		// A unique index over two equal values fails, and CONCURRENTLY leaves
+		// it behind, not valid.
+		if _, err := pool.Exec(bg, `CREATE UNIQUE INDEX CONCURRENTLY doc_root_ix ON entities `+prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`); err == nil {
+			t.Fatal("the unique index was built over two equal values")
+		}
+		defer exec(t, "DROP INDEX doc_root_ix")
+		var valid bool
+		if err := pool.QueryRow(bg, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'doc_root_ix'::regclass`).Scan(&valid); err != nil || valid {
+			t.Fatalf("indisvalid = %v, %v; want an invalid index", valid, err)
+		}
+		sql := statement(t, nil, region, nil)
+		want(t, sql, wholeText)
+		noStored(t, sql)
+	})
+	t.Run("a ready index that is not valid", func(t *testing.T) {
+		// The state a CREATE INDEX CONCURRENTLY that fails in its validation
+		// phase leaves, set directly.
+		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
+			exec(t, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'doc_root_ix'::regclass`)
+			var ready, valid bool
+			if err := pool.QueryRow(bg, `SELECT indisready, indisvalid FROM pg_index WHERE indexrelid = 'doc_root_ix'::regclass`).Scan(&ready, &valid); err != nil || !ready || valid {
+				t.Fatalf("indisready = %v, indisvalid = %v, %v; want a ready index that is not valid", ready, valid, err)
+			}
+			sql := statement(t, nil, region, nil)
+			want(t, sql, wholeText)
+			noStored(t, sql)
+		})
+	})
+	for name, c := range map[string]struct {
+		def    string
+		desc   bool
+		stored bool
+	}{
+		"ascending sort, ascending index":                     {`cyoda_number_order(doc->'amount'))`, false, true},
+		"descending sort, ascending index":                    {`cyoda_number_order(doc->'amount'))`, true, false},
+		"descending sort, descending index with NULLS LAST":   {`cyoda_number_order(doc->'amount') DESC NULLS LAST)`, true, true},
+		"descending sort, descending index with NULLS FIRST":  {`cyoda_number_order(doc->'amount') DESC)`, true, false},
+		"descending sort, ascending index with NULLS FIRST":   {`cyoda_number_order(doc->'amount') NULLS FIRST)`, true, true},
+		"ascending sort, descending index with NULLS FIRST":   {`cyoda_number_order(doc->'amount') DESC)`, false, true},
+		"ascending sort, a key of another class on the field": {`cyoda_bool_key(doc->'amount'))`, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withIndex(t, prefix+c.def+` WHERE NOT deleted`, func() {
+				sql := statement(t, nil, spi.Filter{}, byAmount(c.desc))
+				if c.stored {
+					want(t, sql, storedKey)
+				} else {
+					want(t, sql, wholeKey)
+					noStored(t, sql)
+				}
+			})
+		})
+	}
+}
