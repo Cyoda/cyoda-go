@@ -19,11 +19,22 @@ import (
 )
 
 // TestIndexUse_DocumentedExpressions: an index an operator creates on an
-// expression the help documents, after the shipped prefix, serves the
-// condition or sort it is documented for,
-// and a database file with an index over one of the plugin's functions is
-// written and read through the plugin's connections, every one of which
-// registers the function. A connection without it cannot write the table.
+// expression the help documents, after the shipped prefix and with the
+// statement's live-row term as its predicate, serves the condition or sort it
+// is documented for, and a database file with an index over one of the
+// plugin's functions is written and read through the plugin's connections,
+// every one of which registers the function. A connection without it cannot
+// write the table.
+//
+// The file is the one where the planner is hardest to win: one model holds
+// every row, so the prefix selects them all, several operator indexes exist,
+// and ANALYZE has run. Without the predicate SQLite then reads the whole
+// table and sorts it instead of reading a sort key's index in order. With it,
+// the index matches the statement's deleted = 0 term, and a selective
+// condition on another index still wins over it. The numeric condition's
+// pair of indexes carries no predicate: the condition is an OR of two terms,
+// one per index, and SQLite matches a partial index to an OR term by that
+// term alone, which does not hold deleted = 0.
 func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index-use.db")
 	open := func(t *testing.T) *sqlite.StoreFactory {
@@ -43,14 +54,17 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	// The indexes exist before the entities are written, so every write
 	// computes their keys on a plugin connection.
 	db := sqlite.DBForTest(factory)
-	// The documented forms, each after the shipped prefix.
-	for _, def := range []string{
-		`CREATE INDEX iu_text ON entities (tenant_id, model_name, model_version, json_extract(data, '$.s'))`,
-		`CREATE INDEX iu_number ON entities (tenant_id, model_name, model_version, CAST(json_extract(data, '$.n') AS REAL))`,
-		`CREATE INDEX iu_number_len ON entities (tenant_id, model_name, model_version, length(data -> '$.n'))`,
-		`CREATE INDEX iu_number_key ON entities (tenant_id, model_name, model_version, cyoda_number_order(data -> '$.n'))`,
-		`CREATE INDEX iu_date ON entities (tenant_id, model_name, model_version, cyoda_date_key(data -> '$.d', 'LOCAL_DATE'))`,
+	// The documented forms: the shipped prefix, the expression, and the
+	// statement's live-row term where SQLite can match it.
+	const live = " WHERE deleted = 0"
+	for _, ix := range []struct{ name, expr, predicate string }{
+		{"iu_text", `json_extract(data, '$.s')`, live},
+		{"iu_number", `CAST(json_extract(data, '$.n') AS REAL)`, ""},
+		{"iu_number_len", `length(data -> '$.n')`, ""},
+		{"iu_number_key", `cyoda_number_order(data -> '$.n')`, live},
+		{"iu_date", `cyoda_date_key(data -> '$.d', 'LOCAL_DATE')`, live},
 	} {
+		def := fmt.Sprintf(`CREATE INDEX %s ON entities (tenant_id, model_name, model_version, %s)%s`, ix.name, ix.expr, ix.predicate)
 		if _, err := db.Exec(def); err != nil {
 			t.Fatalf("%s: %v", def, err)
 		}
@@ -59,27 +73,23 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
 	}
-	// The model searched, and another as large, so the prefix selects. With
-	// one model holding every row and statistics that say so, SQLite may read
-	// the whole table and sort it rather than read the key's index in order.
-	other := spi.ModelRef{EntityName: "index-use-other", ModelVersion: "1"}
-	spitest.EnsureLockedModel(t, factory, ctx, other)
+	// One model holds every row; one entity in a hundred is in state rare.
 	const n = 2000
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	entities := func(model spi.ModelRef, prefix string) iter.Seq[*spi.Entity] {
-		return func(yield func(*spi.Entity) bool) {
-			for i := range n {
-				data := fmt.Sprintf(`{"s":"s-%05d","n":%d,"d":%q}`, i, i, start.AddDate(0, 0, i).Format(time.DateOnly))
-				if !yield(&spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("%s%d", prefix, i), ModelRef: model}, Data: []byte(data)}) {
-					return
-				}
+	entities := func(yield func(*spi.Entity) bool) {
+		for i := range n {
+			data := fmt.Sprintf(`{"s":"s-%05d","n":%d,"d":%q}`, i, i, start.AddDate(0, 0, i).Format(time.DateOnly))
+			state := "common"
+			if i%100 == 0 {
+				state = "rare"
+			}
+			if !yield(&spi.Entity{Meta: spi.EntityMeta{ID: fmt.Sprintf("iu-%d", i), ModelRef: ref, State: state}, Data: []byte(data)}) {
+				return
 			}
 		}
 	}
-	for model, prefix := range map[spi.ModelRef]string{ref: "iu-", other: "other-"} {
-		if _, err := store.SaveAll(ctx, entities(model, prefix)); err != nil {
-			t.Fatalf("SaveAll with the indexes present: %v", err)
-		}
+	if _, err := store.SaveAll(ctx, iter.Seq[*spi.Entity](entities)); err != nil {
+		t.Fatalf("SaveAll with the indexes present: %v", err)
 	}
 	if _, err := db.Exec("ANALYZE"); err != nil {
 		t.Fatalf("ANALYZE: %v", err)
@@ -109,6 +119,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	eq := func(path string, v any, typ spi.DataType) spi.Filter {
 		return spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: path, Value: v, Declared: []spi.DataType{typ}}
 	}
+	rare := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "rare"}
 	for _, c := range []struct {
 		name    string
 		filter  spi.Filter
@@ -116,6 +127,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		indexes []string
 	}{
 		{"String EQUALS", eq("s", "s-01234", spi.String), nil, []string{"iu_text"}},
+		{"date EQUALS", eq("d", "2002-01-05", spi.LocalDate), nil, []string{"iu_date"}},
 		{"numeric EQUALS", eq("n", json.Number("1234"), spi.Integer), nil, []string{"iu_number", "iu_number_len"}},
 		{"numeric range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "n",
 			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, nil, []string{"iu_number", "iu_number_len"}},
@@ -125,6 +137,9 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		{"numeric sort descending", spi.Filter{}, by("n", spi.OrderNumeric, 0, true), []string{"iu_number_key"}},
 		{"date sort ascending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, false), []string{"iu_date"}},
 		{"date sort descending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, true), []string{"iu_date"}},
+		// A selective condition on the state index still wins over the sort
+		// key's index: the predicate makes that index usable, not forced.
+		{"rare state, numeric sort", rare, by("n", spi.OrderNumeric, 0, false), []string{"idx_entities_state"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			opts := spi.SearchOptions{ModelName: ref.EntityName, ModelVersion: ref.ModelVersion, OrderBy: c.order, Limit: 10}
@@ -140,7 +155,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 				}
 			}
 			// A sort the index serves sorts only within equal keys.
-			if c.order != nil && strings.Contains(plan, "USE TEMP B-TREE FOR ORDER BY") {
+			if c.order != nil && c.filter.Op == "" && strings.Contains(plan, "USE TEMP B-TREE FOR ORDER BY") {
 				t.Errorf("the plan sorts every row:\n%s\n%s", query, plan)
 			}
 			// The search runs on a reader connection with the indexes.
@@ -161,10 +176,10 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 			t.Fatalf("open: %v", err)
 		}
 		defer plain.Close()
-		// The driver panics when the error's offset, here into the index
-		// definition, lies beyond the statement's text: the statement is
-		// longer than that offset.
-		_, err = plain.Exec(`UPDATE entities SET data = jsonb_set(data, '$.n', 7) WHERE tenant_id = 'index-use' AND entity_id = 'iu-1'`)
+		// The driver panics when the error's offset, which here points into
+		// the index definition, lies beyond the statement's text, so the
+		// statement is longer than that offset.
+		_, err = plain.Exec(`UPDATE entities SET data = jsonb_set(data, '$.n', 7) WHERE tenant_id = 'index-use' AND entity_id = 'iu-1' AND deleted = 0`)
 		if err == nil || !strings.Contains(err.Error(), "unknown function: cyoda_number_order") {
 			t.Fatalf("write without the function: %v; want unknown function cyoda_number_order", err)
 		}

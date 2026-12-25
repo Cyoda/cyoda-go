@@ -520,9 +520,9 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 //     (5 and 5.0, two spellings of one date) tie on it too. With last set it
 //     ends with the entity id, the terminal tiebreaker, as one term.
 //
-// The key is written as an operator indexes it. SQLite serves an ORDER BY
-// from an index on the key, sorting only within equal keys, when at most one
-// term follows the key: with more it sorts every row instead.
+// The key is written as an operator indexes it. The tail is one term so that
+// SQLite can read the order from the key's index, sorting only within equal
+// keys; with a tail of several terms it sorted every row.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary

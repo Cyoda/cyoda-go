@@ -610,9 +610,8 @@ Every data-field sort, on both SQL backends and for every class, renders:
 On SQLite, items 2 and 3 are one term, `cyoda_sort_tail(v, class, desc, entity_id)`: a
 BLOB of the kind group, the stray's value encoded so that its bytes order as the value in
 the requested direction, then the id; for a sort with more than one key, every key's tail
-but the last omits the id. The order is the one above. SQLite reads an ORDER BY from an
-index on the key, sorting only within equal keys, when at most one term follows the key;
-with the tail's four terms and the id it sorts every row.
+but the last omits the id. The order is the one above. The tail is one term so that SQLite
+can read the order from the key's index; with the multi-term tail it sorted every row.
 
 The key functions are IMMUTABLE PARALLEL SAFE and total on PostgreSQL and registered
 DETERMINISTIC|INNOCUOUS on SQLite, like the date key, so an operator can index the key
@@ -733,7 +732,7 @@ long negative subnormal midpoints toward 0, so the key converts the magnitude, a
 is exact. The key is never `-0`: every zero is `+0`, as `NumberSortValue` gives. The sort renders it in §5.8's shape. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
 Each with the shipped prefix `(tenant_id, model_name, model_version, …)` and no `WHERE`
-clause: PostgreSQL collects statistics on an index expression only for an index without a
+clause: PostgreSQL uses statistics on an index expression only for an index without a
 predicate, and without them a range with one bound is estimated at a third of the rows and
 not served from the index. The plugin also recognises an index whose predicate is exactly
 `NOT deleted`. The prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
@@ -786,10 +785,20 @@ its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
 `(tenant_id, model_name, model_version, …)` as on PostgreSQL, for every SQLite form below;
 the string and boolean conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
 (§5.3), which that index does not serve; the help names `CAST(json_extract(data, '$.p') AS
-REAL)` for numeric filters, `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
+REAL)` with `length(data -> '$.p')` beside it for numeric filters (the conjunct ORs the two,
+§5.3), `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
 and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
 with the note that only a connection that registers the function can read or write a table
 with such an index (§5.7).
+
+Every SQLite form but the numeric filter pair carries `WHERE deleted = 0`, the live-row term
+of every current-state statement (Search, Iterate, grouped statistics): the partial predicate
+lets the planner match the index to the statement's live-row term on an analysed file. Without
+it, on a file where one model holds every row and `ANALYZE` has run, SQLite reads the whole
+table and sorts it rather than read a sort key's index, once a second operator index exists.
+The numeric filter pair carries no predicate: SQLite matches a partial index to each term of
+an OR by that term alone, which does not hold `deleted = 0`, so a partial pair serves no
+numeric condition.
 
 The numeric sort on SQLite renders `cyoda_number_order(data -> '$.p')`, a Go function
 registered DETERMINISTIC and INNOCUOUS on every connection, that returns, for a JSON number,
