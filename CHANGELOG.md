@@ -197,8 +197,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   grouped aggregate can count in the store, and an operator index on the key
   serves the condition and a sort by the field. The matches are unchanged.
   PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
-  `cyoda_string_key` and `cyoda_bool_key`, and drops `cyoda_date_order` and
-  `cyoda_number_text`.
+  `cyoda_string_key` and `cyoda_bool_key`.
 
 ### Fixed
 

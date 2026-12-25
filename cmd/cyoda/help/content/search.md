@@ -377,7 +377,7 @@ Both sync and async search accept one or more `sort` query parameters. Repeat th
 
 **Order semantics** (the same order on every backend):
 - Strings: byte (lexicographic) order.
-- Numbers: by the nearest float64. A number beyond the float64 range sorts as an infinity of its sign, and one nearer to 0 than to the smallest float64 sorts as 0. Numbers with one nearest float64 (`5` and `5.0`, `0` and `1e-400`) tie, and the tiebreaker orders them.
+- Numbers: by the nearest float64, a value halfway between two float64s by the one with an even last digit. A number of magnitude 2^1024 − 2^970 or more sorts as an infinity of its sign, and one of magnitude 2^-1075 or less sorts as 0. Numbers with one nearest float64 (`5` and `5.0`, `0` and `1e-400`) tie, and the tiebreaker orders them.
 - Booleans: `false` before `true`.
 - A data field whose types are of two kinds among number, boolean and string (for example `[LOCAL_DATE, INTEGER]` or `[INTEGER, STRING]`) has no order and is refused with `400 INVALID_FIELD_PATH`.
 - A data field that declares one date or time type (and possibly null): chronological, at full precision; a `ZONED_DATE_TIME` by its instant.
@@ -397,7 +397,7 @@ Both sync and async search accept one or more `sort` query parameters. Repeat th
 
 Async search results use page-number pagination: `pageNumber=0` is the first page, `offset = pageNumber * pageSize`. `pageNumber` and `pageSize` are both string-encoded integers in query parameters.
 
-Synchronous search neither paginates nor truncates: the matched set must fit within `limit` or the request fails `400 SEARCH_RESULT_LIMIT`. Any result set larger than that — including an ordered top-N over a large model (`sort` plus a small `limit`) — belongs on the async path, which snapshots the full result set and pages over it.
+Synchronous search neither paginates nor truncates: the matched set must fit within `limit` or the request fails `400 SEARCH_RESULT_LIMIT`. Any result set larger than that — including an ordered top-N over a large model (`sort` plus a small `limit`) — belongs on the async path, which snapshots the full result set and pages over it. An async search reads at a point in time, so no operator index serves its condition or its sort (see `cyoda help crud`, Index guidance).
 
 ## ERRORS
 
