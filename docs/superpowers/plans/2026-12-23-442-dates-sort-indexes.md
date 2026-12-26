@@ -223,3 +223,33 @@ As Plan 2: T0 one test per RED/GREEN; T1 one module once per task (log to the sc
 
 **Verification for both:** the new/changed tests by name; `cd plugins/postgres && go test ./... > /private/tmp/claude-501/s/939237651686/scratchpad/t10-pg.log 2>&1` (Docker is available; it takes ~7 min); `go test ./cmd/cyoda/... ./internal/platformclock/...`; go vet in root and plugins/postgres; gofmt; `go mod tidy -diff` in touched modules.
 **Commits:** one per task: `perf(postgres): the index lookup is cached per node for 60 seconds` and `fix(cli): a command that panics exits 1`.
+
+---
+
+### Task 12: `scripts/perf.sh` runs the PostgreSQL perf harness and prints a summary (Paul, 2026-12-26: option A, wrapped as a script)
+
+**Why:** the harness (`plugins/postgres/perf/`, build tag `perf`, `TestPerf`) writes `report.md` and `results.json` to a run directory and prints only progress lines and the two paths. Paul wants one command that runs it and prints the test metadata and the performance results.
+
+**Behaviour (decided):**
+1. **Summary written by the harness.** At the end of every `TestPerf` run, the harness writes `summary.md` next to `report.md` and `results.json` (0600, in the same 0700 run directory), rendered from the same `runResult` as the report:
+   - **Metadata:** run id, build (the git commit and whether the tree is dirty, if the harness can read it cheaply without shelling out per entry; otherwise omit — do not add a dependency), scenario, tier, repetitions, cold/warm and whether the VM page cache was dropped, number of other containers on the Docker host, PostgreSQL server version, dataset (entities per model, models, live entities, versions, size on disk, generated or reused, shape check result), and the overlays measured.
+   - **Timings:** one row per catalog entry and tenant, one column group per layout (median ms, with min–max). With two or more layouts, add the ratio of each layout's median to the first layout's ("current"). FAILED entries are shown as FAILED. Keep it readable in an 80–120-column terminal; no plans or buffers (those stay in report.md).
+   - **Last lines:** the paths of `report.md` and `results.json`.
+   - Logging the summary path with `t.Logf` like the other two paths. Do not print the summary from Go with fmt/os.Stdout (the project logs with slog; the script prints the file).
+2. **The script** `scripts/perf.sh` (bash, `set -euo pipefail`, shellcheck clean: CI lints every `scripts/*.sh`):
+   - Usage: `scripts/perf.sh [-t S|M|L] [-s single|many-small|one-large|new-tenant] [-o overlay.sql[,overlay.sql…]] [-r reps] [-k] [-a run|generate|drop]` and `-h`. Flags map to `CYODA_PERF_TIER`, `CYODA_PERF_SCENARIO`, `CYODA_PERF_OVERLAYS` (paths relative to the caller's directory or to `plugins/postgres/perf/` — resolve to absolute paths before passing), `CYODA_PERF_REPS`, `CYODA_PERF_KEEP=1`, `CYODA_PERF_ACTION`. Every other `CYODA_PERF_*` variable already in the environment passes through unchanged. A flag overrides the same variable from the environment.
+   - Runs from any working directory inside the repo (finds the repo root with `git rev-parse --show-toplevel`, runs `go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .` in `plugins/postgres/perf`).
+   - Writes the full `go test` output to a log file in the run's output area (or a temp file whose path it prints), and shows the progress lines on the terminal as it runs (tee is fine).
+   - On success prints the summary file (found from the harness's logged path, not by guessing the newest directory). On failure exits non-zero, prints the log path and the last lines that explain the failure, and prints the summary too if one was written.
+   - `-a drop` and `-a generate` print no summary (there is none); say what happened.
+   - Exit codes: 0 success; 1 harness failure; 2 usage error.
+3. **Docs:** `plugins/postgres/perf/README.md` "Running it" leads with the script (keep the raw `go test` form as the underlying command); the README's statement that no Makefile target or workflow refers to the harness stays true (the script is not run by CI; shellcheck only lints it). CONTRIBUTING.md: one line where performance or manual tooling is mentioned, if such a place exists; otherwise none. No issue numbers in shipped files.
+
+**Tests (TDD):**
+- Go unit test (build tag `perf`, in the existing `report_unit_test.go` style): the summary rendered from a fixed `runResult` with two layouts and one FAILED entry contains the metadata lines, the ratio column and FAILED, and no plan text. RED first.
+- A script test `scripts/perf_test.sh` in the style of `scripts/check-spi-pin-sync_test.sh`: argument parsing and env mapping without running the harness. Make the script testable by its own design (e.g. a `--print-env` or dry-run flag that prints the variables and the command it would run, and exits 0) — that is a user-facing feature, not a hook; document it in `-h`. Cover: defaults, each flag, env passthrough, flag overriding env, overlay path resolution, unknown flag → exit 2.
+- One real end-to-end run on tier S: `scripts/perf.sh -t S -o overlays/documented-indexes.sql` with a container name of your own (`CYODA_PERF_CONTAINER=cyoda-perf-task12-s`), then `scripts/perf.sh -t S -a drop` with the same name. Check Docker VM free disk first (`docker system df`; the harness refuses on its own if short). Paste the printed summary into the report file. Do NOT touch any other container, and never `cyoda-perf-single-m`/`-l`.
+
+**Verification:** the new tests; `bash scripts/perf_test.sh`; `shellcheck scripts/perf.sh scripts/perf_test.sh` if shellcheck is installed (say if not); `cd plugins/postgres && go vet -tags perf ./perf/ && go test -tags perf -run 'Unit|Summary' ./perf/` (whatever the non-Docker unit tests are named — check the README); gofmt.
+
+**Commit:** `perf: scripts/perf.sh runs the PostgreSQL harness and prints a summary`.
