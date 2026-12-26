@@ -26,11 +26,11 @@ Global flags `--help` (or `-h`) and `--version` (or `-v`) are recognized in plac
 
 An argument cyoda does not recognise is an error: an unknown subcommand or flag (the server has no flags), or an argument given to a subcommand or global flag that takes none. cyoda then prints `cyoda: unknown command "<arg>"` (or the matching message for a flag or an extra argument) and the usage summary to stderr, and exits `2` without loading any configuration or starting a server.
 
-Any command that fails with an internal error exits `1`.
+A command that fails with an internal error on the goroutine that runs it, a panic included, exits `1`. A panic on another goroutine, one the command starts (`serve` starts its servers and background tasks on goroutines of their own), that the goroutine does not recover ends the process with Go's status `2` (see `cyoda help cli serve`).
 
 ## SUBCOMMANDS
 
-- `cyoda` or `cyoda serve` — start the API server. See `cyoda help cli serve`. Exit codes: `0` clean shutdown after SIGINT/SIGTERM; `1` startup failure (configuration validation, OTel init, port bind, backend connect); `2` an argument after `serve` other than a lone `-h` / `--help`, or a hard exit forced by a second signal.
+- `cyoda` or `cyoda serve` — start the API server. See `cyoda help cli serve`. Exit codes: `0` clean shutdown after SIGINT/SIGTERM; `1` startup failure (configuration validation, OTel init, port bind, backend connect); `2` an argument after `serve` other than a lone `-h` / `--help`, a hard exit forced by a second signal, or a panic that a goroutine `serve` starts does not recover.
 - `cyoda init [--force]` — Write a starter user config enabling sqlite. See `cyoda help cli init`. Exit codes: `0` success or idempotent no-op; `1` I/O error; `2` bad flags or arguments.
 - `cyoda health` — Probe `/readyz` on the admin listener. See `cyoda help cli health`. Exit codes: `0` readyz returned 200; `1` connection error, non-200 status, or `CYODA_ADMIN_PORT` is not a port number; `2` any argument other than a lone `-h` / `--help`.
 - `cyoda migrate [--timeout <duration>]` — Run schema migrations for the configured backend and exit. See `cyoda help cli migrate`. Exit codes: `0` success or no-op (memory/sqlite); `1` runtime error (bad config, DB unreachable, migration failure, timeout); `2` bad flags or arguments.

@@ -71,8 +71,8 @@ func main() {
 // goroutine that runs c is a runtime error: it is logged at ERROR with the
 // command's name, without the arguments, and the code is 1. Unrecovered, it
 // would exit with Go's status 2, the code of a usage error, and print a
-// goroutine trace. Goroutines a command starts are not covered: serve's
-// servers recover a request's panic at the HTTP and gRPC boundaries.
+// goroutine trace. Goroutines a command starts are not covered: a panic one of
+// them does not recover still ends the process with status 2.
 func runCommand(c command, args []string) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
