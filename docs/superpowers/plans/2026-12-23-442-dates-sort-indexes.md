@@ -195,3 +195,31 @@ As Plan 2: T0 one test per RED/GREEN; T1 one module once per task (log to the sc
 **Verification:** the new tests by name; `go test ./cmd/cyoda/...`; `cd plugins/sqlite && go test ./...` (log to scratchpad); `go vet` in root and plugins/sqlite; `go mod tidy -diff` in both.
 
 **Commit:** `feat(cli): cyoda index runs one SQLite index statement with cyoda-go's functions`.
+
+---
+
+### Task 10: the PostgreSQL index lookup is cached per node and refreshed every 60 seconds (Paul's ruling 1A, 2026-12-26)
+
+**Why:** `currentRoot` (plugins/postgres/search_base.go:206) reads the catalog (`indexColumnsOn`, plugins/postgres/index_lookup.go:90) on every current-state statement that reads a data field: 0.6–1.5 ms per search. The answer only picks which of two copies of the same document an expression reads, so a stale answer changes speed, never rows. Operators create and drop indexes rarely; Paul accepted that a new or dropped index takes effect within 60 seconds.
+
+**Behaviour (decided):**
+- One cached `indexColumns` per store factory (per database and schema the factory's sessions resolve; the catalog holds no tenant data, so tenants share it). Not per entityStore/tenant.
+- A cached answer younger than 60 seconds is used without a catalog read. The first statement that finds it older (or absent) reads the catalog and replaces it; concurrent statements do not each read it (one refresh at a time; others use the answer being replaced or wait for the refresh — pick the simpler correct one and say why).
+- A failed catalog read fails the statement exactly as today (no stale fallback is added or removed silently — keep today's error behaviour for the reading statement).
+- The 60-second interval is a constant (no env var). The time read is real time and carries `// realtime: <reason>` (see .claude/rules/time-reads.md; internal/platformclock/time_reads_test.go enforces it).
+- Rows returned never depend on the cache: the existing soundness suites (`TestPushdownSoundness_EveryIndex`, `TestPostgres_SortSoundness_EveryIndex`) and the index-use tests must still pass. Where an existing test creates or drops an index after the factory has already answered a lookup, make the test correct without a test hook (e.g. open a fresh factory after the DDL, or create indexes before the first search) — never add an exported knob, a package-level var or an interval parameter for tests (project rule: no test hooks in production code; caching is a non-functional property, reviewed not unit-tested). If you believe a hook is unavoidable, stop and report.
+- Update every sentence that says the lookup runs per statement / nothing is cached: the comment at index_lookup.go:11-19, `cmd/cyoda/help/content/crud.md` (Index guidance: say a created or dropped index is used by searches within 60 seconds), `docs/plugins/POSTGRES.md`, the spec `docs/superpowers/specs/2026-12-08-442-exact-pushdown-design.md` §7.2, CHANGELOG. Grep for "per statement", "every statement", "Nothing is cached", "next statement" across those and help/docs to catch every phrasing. Present tense, no history, no issue numbers in shipped files.
+
+### Task 11: every `cyoda` command turns a panic into exit 1 (Paul, 2026-12-26: "I would expect that to be the norm")
+
+**Why:** the SQLite driver (ncruces go-sqlite3 v0.37.0) can panic instead of returning an error when SQLite reports an error inside an index definition (e.g. `cyoda index "REINDEX …"` on a file with an index over a function this binary lacks). An unrecovered panic exits with Go's status 2, which collides with the CLI's "misuse" exit code, and dumps a goroutine trace. Recovering at the command dispatcher makes this the norm for every command, not a special case in `cyoda index`.
+
+**Behaviour (decided):**
+- `main` (cmd/cyoda/main.go:60) runs the resolved command through one function that recovers a panic raised on the command's goroutine: logs it with slog at ERROR (the panic value and the command name; no credentials can be in it, but do not print request data either) and returns exit code 1. Make it a small function taking the command (or its run func) and args so it is testable without a hook.
+- `serve`'s server goroutines are not covered (their own recovery already exists at the gRPC/HTTP boundaries); state that in a comment, not in help.
+- Help: the EXIT STATUS sections of cli topics that list codes say 1 for a runtime error; check that "a panic" needs no separate sentence (it is a runtime error). No help change unless a sentence becomes untrue.
+- Tests, RED first: (a) unit: a command whose run panics → exit 1 and an ERROR log line; a normal command's code passes through. (b) integration in cmd/cyoda (or wherever runIndex's tests live): a real driver panic — create a SQLite file whose index uses a function registered only on the creating connection (see the reproduction at /Users/paul/.claude/projects/-Users-paul-go-projects-cyoda-light-cyoda-go/handoff-2026-12-07/ncruces-panic-repro/main.go), then run the `index` command's run path through the dispatcher with `REINDEX <that index>` → exit 1, no crash. Confirm on the unfixed code that this panics (RED). If the real trigger cannot be reached through the command (e.g. the schema check refuses the file first), say so and keep the unit test only.
+- Do not upgrade the driver.
+
+**Verification for both:** the new/changed tests by name; `cd plugins/postgres && go test ./... > /private/tmp/claude-501/s/939237651686/scratchpad/t10-pg.log 2>&1` (Docker is available; it takes ~7 min); `go test ./cmd/cyoda/... ./internal/platformclock/...`; go vet in root and plugins/postgres; gofmt; `go mod tidy -diff` in touched modules.
+**Commits:** one per task: `perf(postgres): the index lookup is cached per node for 60 seconds` and `fix(cli): a command that panics exits 1`.
