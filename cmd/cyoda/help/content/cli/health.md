@@ -43,7 +43,7 @@ The Helm chart does not run this command: its `readinessProbe` sends an HTTP GET
 ## EXIT CODES
 
 - `0` — Server responded HTTP 200. Instance is ready.
-- `1` — Connection failed, timed out, or server returned a non-200 status; or `CYODA_ADMIN_PORT` is not a port number (1–65535), in which case no probe is sent.
+- `1` — Connection failed, timed out, or server returned a non-200 status; `CYODA_ADMIN_PORT` is not a port number (1–65535), in which case no probe is sent; or an internal error.
 - `2` — An argument was given. No probe is sent.
 
 ## EXAMPLES

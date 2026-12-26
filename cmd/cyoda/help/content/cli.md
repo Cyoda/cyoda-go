@@ -26,6 +26,8 @@ Global flags `--help` (or `-h`) and `--version` (or `-v`) are recognized in plac
 
 An argument cyoda does not recognise is an error: an unknown subcommand or flag (the server has no flags), or an argument given to a subcommand or global flag that takes none. cyoda then prints `cyoda: unknown command "<arg>"` (or the matching message for a flag or an extra argument) and the usage summary to stderr, and exits `2` without loading any configuration or starting a server.
 
+Any command that fails with an internal error exits `1`.
+
 ## SUBCOMMANDS
 
 - `cyoda` or `cyoda serve` — start the API server. See `cyoda help cli serve`. Exit codes: `0` clean shutdown after SIGINT/SIGTERM; `1` startup failure (configuration validation, OTel init, port bind, backend connect); `2` an argument after `serve` other than a lone `-h` / `--help`, or a hard exit forced by a second signal.

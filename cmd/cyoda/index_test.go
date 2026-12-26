@@ -160,15 +160,23 @@ func TestIndexCommand_DriverPanicExits1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	// One connection: writable_schema is a setting of the connection.
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("connection: %v", err)
+	}
 	for _, stmt := range []string{
 		`CREATE INDEX ` + name + ` ON entities (tenant_id, model_name, model_version, entity_id, abs(deleted))`,
 		`PRAGMA writable_schema = ON`,
 		`UPDATE sqlite_schema SET sql = replace(sql, 'abs(', 'no_such_function(') WHERE name = '` + name + `'`,
 		`PRAGMA writable_schema = OFF`,
 	} {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := conn.ExecContext(context.Background(), stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close the connection: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)

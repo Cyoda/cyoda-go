@@ -57,7 +57,7 @@ Its success log records the statement's kind and duration, not the statement.
 ## EXIT CODES
 
 - `0` — The statement ran; for `PRAGMA integrity_check`, the report is `ok`. Also `-h` / `--help` (the usage goes to stderr).
-- `1` — Runtime error: a backend other than sqlite, no database file, the file in use, a schema of another version or a dirty migration state, the statement's failure, a `PRAGMA integrity_check` report other than `ok`, or the timeout.
+- `1` — Runtime error: a backend other than sqlite, no database file, the file in use, a schema of another version or a dirty migration state, the statement's failure, a `PRAGMA integrity_check` report other than `ok`, the timeout, or an internal error.
 - `2` — Flag-parse error, a number of arguments other than one, or a statement of another kind or followed by a second statement.
 
 ## EXAMPLES
