@@ -73,7 +73,7 @@ func TestConsistencyTime_DocumentedGrantsSuffice(t *testing.T) {
 	owner, role, _ := newDocumentedGrantsRole(t)
 	const tenant spi.TenantID = "ct-role-tenant"
 	ctx := ctxWithTenant(tenant)
-	f := postgres.NewStoreFactory(role)
+	f := postgres.NewStoreFactoryForTest(t, role)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	tm := ctTM(t, f, ctx)
 
@@ -150,7 +150,7 @@ func TestConsistencyTime_PlantedOverloadsAreNeverCalled(t *testing.T) {
 				t.Fatalf("plant the overloads as the role: %v", err)
 			}
 
-			f := postgres.NewStoreFactory(owner)
+			f := postgres.NewStoreFactoryForTest(t, owner)
 			f.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant)
 			tm := ctTM(t, f, ctx)
@@ -269,7 +269,7 @@ func TestConsistencyTime_PlantedDomainOverloadsAreNeverCalled(t *testing.T) {
 		t.Fatalf("plant the domain and overloads: %v", err)
 	}
 
-	f := postgres.NewStoreFactory(owner)
+	f := postgres.NewStoreFactoryForTest(t, owner)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	ctx := ctxWithTenant(ctTenant)
 	tm := ctTM(t, f, ctx)

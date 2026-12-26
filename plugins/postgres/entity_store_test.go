@@ -38,7 +38,7 @@ func setupEntityTestWithTM(t *testing.T) (*postgres.StoreFactory, *postgres.Tran
 
 	uuids := newTestUUIDGenerator()
 	tm := postgres.NewTransactionManager(pool, uuids)
-	factory := postgres.NewStoreFactoryWithTMForTest(pool, tm)
+	factory := postgres.NewStoreFactoryWithTMForTest(t, pool, tm)
 	return factory, tm
 }
 
@@ -52,7 +52,7 @@ func setupEntityTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	return postgres.NewStoreFactory(pool)
+	return postgres.NewStoreFactoryForTest(t, pool)
 }
 
 // lockModels creates each ref LOCKED, without unique keys, for ctx's tenant,

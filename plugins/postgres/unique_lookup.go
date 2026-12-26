@@ -13,23 +13,19 @@ import (
 // conditions stay, so the lookup changes only how rows are found: it selects a
 // superset of the rows they match.
 //
-// The plan is rendered over root(), the statement's document root
+// The plan is rendered over root, the statement's document root
 // (currentRoot). Rows the lookup finds are read by id, which no index on the
 // document serves, so with the lookup the plan reads the decompressed document
-// only and root is not called.
+// only.
 //
 // A point-in-time search never uses the lookup: the claims hold the current
 // committed state. written gives the ids the transaction wrote, nil outside
 // one, and whether they are known; it is called only once the lookup applies,
 // and a search whose transaction's writes are not known does not use it.
-func (s *entityStore) searchPlan(root func() (docRoot, error), filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
+func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
 	l, ids, ok := s.keyLookup(filter, opts, written)
 	if !ok {
-		r, err := root()
-		if err != nil {
-			return sqlPlan{}, err
-		}
-		return planFor(filter, r)
+		return planFor(filter, root)
 	}
 	plan, err := planFor(filter, statementRoot(false))
 	if err != nil {

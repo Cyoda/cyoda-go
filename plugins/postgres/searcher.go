@@ -213,8 +213,7 @@ func (s *entityStore) classifyScanError(err error) error {
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	written := func() ([]string, bool) { return s.ownWrites(ctx) }
-	root := func() (docRoot, error) { return s.currentRoot(ctx, q, opts.PointInTime != nil, filter, opts.OrderBy) }
-	baseQuery, baseArgs, residual, err := s.searchQuery(root, filter, opts, written)
+	baseQuery, baseArgs, residual, err := s.searchQuery(s.currentRoot(opts.PointInTime != nil), filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -262,7 +261,7 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 // searchPlan takes. With no residual the statement asks for limit+1 rows: the
 // extra row is the proof that the matched set does not fit, which
 // bounded-or-fail must report instead of truncating to limit.
-func (s *entityStore) searchQuery(root func() (docRoot, error), filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
+func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
 	plan, err := s.searchPlan(root, filter, opts, written)
 	if err != nil {

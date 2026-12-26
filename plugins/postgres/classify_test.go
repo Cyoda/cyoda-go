@@ -285,7 +285,7 @@ func newAbortFixture(t *testing.T, idle time.Duration) *abortFixture {
 	}))
 	migrateSharedSchema(t)
 	tm := NewTransactionManager(pool, newTestUUIDGenerator())
-	f := newStoreFactoryWithKeys(pool, defaultStoreConfig(), tm.keys)
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), tm.keys)
 	f.setTransactionManager(tm)
 	return &abortFixture{tm: tm, q: f.querier(), pool: pool}
 }
@@ -301,7 +301,7 @@ func newStatementCeilingFixture(t *testing.T, limit time.Duration) *abortFixture
 	}))
 	migrateSharedSchema(t)
 	tm := NewTransactionManager(pool, newTestUUIDGenerator())
-	f := newStoreFactoryWithKeys(pool, defaultStoreConfig(), tm.keys)
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), tm.keys)
 	f.setTransactionManager(tm)
 	return &abortFixture{tm: tm, q: f.querier(), pool: pool}
 }

@@ -455,12 +455,13 @@ instead, so that the index can match it. Such an index is a valid, ready
 btree index on `entities` that has the expression as a key column, with its
 collation and default operator class, no predicate other than `NOT deleted`,
 and for a sort key an order a scan of it gives. The store factory reads the
-catalog for such a statement and keeps the answer for 60 seconds, which its
-statements use in between, so an index created or dropped is used, or no
-longer used, within 60 seconds. A statement in a transaction reads the
-catalog outside the transaction's snapshot, which can predate the index. The
-answer chooses which of two copies of one document an expression reads,
-never the rows a statement returns. The operator indexes `cyoda help crud`
+catalog when it is created, and again every 60 seconds outside any
+transaction; statements use its latest answer and never read the catalog
+themselves. So an index created or dropped is used, or no longer used, by
+searches and grouped statistics within 60 seconds. A failed read when the
+factory is created fails its creation; a failed later read keeps the previous
+answer and is logged at WARN. The answer chooses which of two copies of one
+document an expression reads, never the rows a statement returns. The operator indexes `cyoda help crud`
 documents (Index guidance — postgres) have the prefix `(tenant_id,
 model_name, model_version)` and no predicate: PostgreSQL keeps statistics on
 an index expression only for an index without one, and without them a range

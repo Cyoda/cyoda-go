@@ -170,6 +170,9 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	if _, err := pool.Exec(bg, "ANALYZE entities"); err != nil {
 		t.Fatalf("ANALYZE: %v", err)
 	}
+	// A factory reads which indexes exist when it is created: this one sees
+	// the indexes above.
+	indexed := postgres.NewStoreFactoryForTest(t, pool)
 
 	date := func(op spi.FilterOp, values ...any) spi.Filter {
 		return spi.Filter{Op: op, Source: spi.SourceData, Path: "d", Values: values, Declared: []spi.DataType{spi.LocalDate}}
@@ -244,7 +247,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 			}
 			t.Run(mode+"/"+c.name, func(t *testing.T) {
 				opts := spi.SearchOptions{ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, OrderBy: c.order, Limit: 10}
-				query, args, err := postgres.SearchQueryOnPoolForTest(bg, factory, tenant, c.filter, opts)
+				query, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, c.filter, opts)
 				if err != nil {
 					t.Fatalf("statement: %v", err)
 				}

@@ -39,13 +39,16 @@ func newSaturatedFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFa
 	t.Helper()
 	tm, pool := newTestTxManager(t, withMaxConns(1), withAcquireTimeout(acquire))
 	ctx := ctxWithTenant("self-wrap-tenant")
+	// Created before the only connection is taken: the factory reads the
+	// indexes on entities when it is created.
+	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(t, pool, acquire)
 
 	// The guard hands the only connection back before the fixture's schema
 	// cleanup runs; that cleanup acquires from this same pool and would
 	// otherwise block.
 	_, _ = beginGuarded(t, tm, ctx)
 
-	return postgres.NewStoreFactoryWithAcquireTimeoutForTest(pool, acquire), ctx
+	return f, ctx
 }
 
 // --- a schema extension's connection from the model pool ---------------------
@@ -55,7 +58,7 @@ func newSaturatedFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFa
 // slot but no connection.
 func newSaturatedModelPoolFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFactory, context.Context) {
 	t.Helper()
-	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(newTestPool(t), acquire)
+	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(t, newMigratedTestPool(t), acquire)
 	f.SetApplyFunc(func(base []byte, _ []spi.SchemaDelta) ([]byte, error) { return base, nil })
 	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
 

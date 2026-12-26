@@ -36,7 +36,7 @@ func newBacklogStore(t *testing.T) (*pgxpool.Pool, *postgres.StoreFactory, spi.S
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
 	sts, err := f.ScheduledTaskStore(context.Background())

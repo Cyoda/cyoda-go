@@ -111,7 +111,10 @@ func TestPostgresStoreFactory_Close(t *testing.T) {
 		t.Fatalf("failed to create pool: %v", err)
 	}
 
-	factory := postgres.NewStoreFactory(pool)
+	if err := postgres.Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	if err := factory.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
@@ -121,11 +124,8 @@ func TestPostgresStoreFactory_Close(t *testing.T) {
 // AsyncSearchStore can be obtained without a UserContext in the context.
 // This is required because app.go calls AsyncSearchStore(context.Background())
 // at startup — before any request arrives.
-// This test does NOT need a real postgres — it only tests the factory method.
 func TestPostgresStoreFactory_AsyncSearchStore_NoTenantContext(t *testing.T) {
-	// Create factory with nil pool — we only test that the factory method
-	// does not fail on context.Background(), not that the store works.
-	factory := postgres.NewStoreFactory(nil)
+	factory := setupEntityTest(t)
 
 	// Must NOT error with context.Background() (no tenant)
 	store, err := factory.AsyncSearchStore(context.Background())
@@ -138,8 +138,7 @@ func TestPostgresStoreFactory_AsyncSearchStore_NoTenantContext(t *testing.T) {
 }
 
 func TestPostgresStoreFactory_NoTenantReturnsError(t *testing.T) {
-	pool := newTestPool(t)
-	factory := postgres.NewStoreFactory(pool)
+	factory := setupEntityTest(t)
 
 	ctx := context.Background()
 	_, err := factory.EntityStore(ctx)

@@ -19,7 +19,7 @@ func TestPGSearchStore_LivenessSurvivesAnExhaustedMainPool(t *testing.T) {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(factory) })
 

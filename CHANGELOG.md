@@ -197,8 +197,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   statements that need only metadata read no document. On PostgreSQL, over
   the current state, an expression that an index on `entities` serves reads
   the stored document instead, so that the index can match it. Each node
-  keeps its answer of which indexes exist for 60 seconds, so an index
-  created or dropped is used, or no longer used, within 60 seconds.
+  reads which indexes exist when it starts and every 60 seconds after, so an
+  index created or dropped is used, or no longer used, by searches and
+  grouped statistics within 60 seconds.
 - **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB

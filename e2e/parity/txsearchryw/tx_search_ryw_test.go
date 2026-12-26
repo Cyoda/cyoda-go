@@ -63,7 +63,10 @@ func backends(t *testing.T) []backend {
 			name: "postgres",
 			open: func(t *testing.T) (spi.StoreFactory, context.Context, func()) {
 				// Shared pool; a unique tenant per open isolates scenarios.
-				f := postgres.NewStoreFactory(pgPool)
+				f, err := postgres.NewStoreFactory(context.Background(), pgPool)
+				if err != nil {
+					t.Fatalf("postgres factory: %v", err)
+				}
 				f.InitTransactionManager(common.NewDefaultUUIDGenerator())
 				return f, tenantCtx(uuid.NewString()), func() {}
 			},

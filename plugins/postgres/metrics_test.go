@@ -22,8 +22,8 @@ import (
 // symbols reached here through the export_test.go idiom the rest of this
 // plugin already uses (RegisterPoolMetricsForTest, MeterNameForTest).
 func TestRegisterPoolMetrics_ReportsPoolStat(t *testing.T) {
-	pool := newTestPool(t)
-	f := postgres.NewStoreFactory(pool)
+	pool := newMigratedTestPool(t)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	postgres.SchedulerPoolForTest(t, f) // opens the scheduler and heartbeat pools
 	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
 	postgres.ModelPoolForTest(t, f) // opens the model pool

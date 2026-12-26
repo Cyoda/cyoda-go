@@ -754,15 +754,15 @@ index serves, read the decompressed value. On a scan without an index such a pre
 from the stored column would decompress the document once more per row it tests.
 
 Whether a matching index exists is read from the catalog (`indexColumnsQuery`,
-`plugins/postgres/index_lookup.go`). The store factory keeps the answer for 60 seconds, for
-every tenant (the catalog holds no tenant data): a statement that finds it older reads the
-catalog and replaces it, while concurrent statements use the older answer rather than wait,
-since a waiting statement can hold the connection the reader needs. Before the first answer
-each statement reads the catalog. A statement in a caller's transaction reads the catalog
-through `committedQuerier`, outside its REPEATABLE READ snapshot, which can predate an index.
-A failed read fails the statement. An index created or dropped is used, or no longer used,
-within 60 seconds; the answer only picks which of two copies of one document an expression
-reads, so a stale answer changes speed, never rows.
+`plugins/postgres/index_lookup.go`) by the store factory, for every tenant (the catalog holds
+no tenant data). The factory reads it when it is created, after the migrations; a failed read
+fails the factory's creation, as an unreachable database does. Then a goroutine of the
+factory reads it again every 60 seconds, on a pooled connection outside any transaction, and
+stops when the factory closes. A failed refresh keeps the previous answer and is logged at
+WARN. A statement only loads the latest answer: it never reads the catalog, waits for a read
+or fails because of one. An index created or dropped is used, or no longer used, by searches
+and grouped statistics within 60 seconds; the answer only picks which of two copies of one
+document an expression reads, so an older answer changes speed, never rows.
 
 Criterion: the harness's scan statements do not regress beyond noise against the #489
 numbers, and an operator index is used whenever PostgreSQL's planner would choose it.
@@ -1033,7 +1033,7 @@ the same harness:
   time and never uses it);
 - `search_customer_order_by_amount` with and without the documented operator indexes;
 - `iterate_priority_gte_4` and a conditioned grouped aggregate, residual vs exact;
-- every scan statement of the #489 table, for the §7.2 choice;
+- every scan statement of the #489 table, against §7.2's criterion;
 - a date range on a data field and a date sort, both directions, with and without the
   documented date-key index, against today's residual path; the per-row cost of
   `cyoda_date_key` on a scan without an index (PL/pgSQL), which decides whether the
@@ -1132,7 +1132,7 @@ trigger asserts the envelope (`Success` false, `Error.Code` `UNIQUE_VIOLATION` a
 ## 12. Left to the builder
 
 SQL helper names and the name of the key's recorded-types field; admission as one function
-per type or one with a type argument; the §7.2 placement, the §5.3 option and the form of
+per type or one with a type argument; the §5.3 option and the form of
 `cyoda_date_key` on PostgreSQL, by measurement; the numeric sort key's SQL form, provided it
 is total, IMMUTABLE and calls only `pg_catalog`; the proof that decides §5.7's class; the split into PRs
 (the harness rebase is independent and goes first; the bug fixes of §1 item 2 and their tests

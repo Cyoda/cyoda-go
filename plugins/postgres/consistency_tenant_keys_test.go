@@ -198,12 +198,12 @@ func TestTenantKeys_OneCachePerFactory(t *testing.T) {
 		wire func(pool *pgxpool.Pool) *postgres.StoreFactory
 	}{
 		{"InitTransactionManager", func(pool *pgxpool.Pool) *postgres.StoreFactory {
-			f := postgres.NewStoreFactory(pool)
+			f := postgres.NewStoreFactoryForTest(t, pool)
 			f.InitTransactionManager(newTestUUIDGenerator())
 			return f
 		}},
 		{"NewStoreFactoryWithTMForTest", func(pool *pgxpool.Pool) *postgres.StoreFactory {
-			return postgres.NewStoreFactoryWithTMForTest(pool,
+			return postgres.NewStoreFactoryWithTMForTest(t, pool,
 				postgres.NewTransactionManager(pool, newTestUUIDGenerator()))
 		}},
 	} {
@@ -305,7 +305,7 @@ func TestTenantKeys_TornLookupCommitIsRetryable(t *testing.T) {
 			}
 			proxy := newTearProxy(t, u.Host)
 			u.Host = proxy.ln.Addr().String()
-			f := postgres.NewStoreFactory(newCTPool(t, u.String(), 2, nil))
+			f := postgres.NewStoreFactoryForTest(t, newCTPool(t, u.String(), 2, nil))
 			f.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant) // a tenant with no key yet
 

@@ -22,7 +22,7 @@ func setupSearchTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
 	return f
 }

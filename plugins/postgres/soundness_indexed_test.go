@@ -66,7 +66,15 @@ func sortColumns(p indexedPath) []string {
 // half are bare.
 func openIndexedFactory(t testing.TB, columns []string) *postgres.StoreFactory {
 	t.Helper()
-	factory, closeFactory, err := openClockFactory(nil)
+	var ddl []string
+	for i, c := range columns {
+		def := fmt.Sprintf(`CREATE INDEX soundness_ix_%d ON entities (%s)`, i, c)
+		if i%2 == 1 {
+			def = fmt.Sprintf(`CREATE INDEX soundness_ix_%d ON entities (tenant_id, model_name, model_version, %s) WHERE NOT deleted`, i, c)
+		}
+		ddl = append(ddl, def)
+	}
+	factory, closeFactory, err := openClockFactory(nil, ddl...)
 	if err != nil {
 		t.Fatalf("open factory: %v", err)
 	}
@@ -75,16 +83,6 @@ func openIndexedFactory(t testing.TB, columns []string) *postgres.StoreFactory {
 			t.Errorf("close factory: %v", err)
 		}
 	})
-	pool := postgres.PoolForTest(factory)
-	for i, c := range columns {
-		def := fmt.Sprintf(`CREATE INDEX soundness_ix_%d ON entities (%s)`, i, c)
-		if i%2 == 1 {
-			def = fmt.Sprintf(`CREATE INDEX soundness_ix_%d ON entities (tenant_id, model_name, model_version, %s) WHERE NOT deleted`, i, c)
-		}
-		if _, err := pool.Exec(context.Background(), def); err != nil {
-			t.Fatalf("%s: %v", def, err)
-		}
-	}
 	return factory
 }
 
@@ -116,7 +114,7 @@ func TestPushdownSoundness_EveryIndex(t *testing.T) {
 	seen := map[string]bool{}
 	candidates := h.Candidates
 	h.Candidates = func(ctx context.Context, model spi.ModelRef, f spi.Filter, pit *time.Time) ([]string, bool, error) {
-		sql, _, err := postgres.EntityScanQueryOnPoolForTest(ctx, factory, tenant, model, pit, f, nil)
+		sql, _, err := postgres.EntityScanQueryOnFactoryForTest(factory, tenant, model, pit, f, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -160,7 +158,7 @@ func TestPostgres_SortSoundness_EveryIndex(t *testing.T) {
 			}
 			for _, spec := range specs {
 				spec.Source, spec.Path, spec.Desc = spi.SourceData, path, desc
-				sql, _, err := postgres.EntityScanQueryOnPoolForTest(context.Background(), factory, tenant, model, nil, spi.Filter{}, []spi.OrderSpec{spec})
+				sql, _, err := postgres.EntityScanQueryOnFactoryForTest(factory, tenant, model, nil, spi.Filter{}, []spi.OrderSpec{spec})
 				if err != nil {
 					t.Fatalf("statement: %v", err)
 				}

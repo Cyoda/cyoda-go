@@ -137,7 +137,7 @@ func TestNonTxCompareAndSave_SetsTenantGUCForRLS(t *testing.T) {
 	}
 	t.Cleanup(probePool.Close)
 
-	probeStore, err := postgres.NewStoreFactory(probePool).EntityStore(ctx)
+	probeStore, err := postgres.NewStoreFactoryForTest(t, probePool).EntityStore(ctx)
 	if err != nil {
 		t.Fatalf("probe EntityStore: %v", err)
 	}

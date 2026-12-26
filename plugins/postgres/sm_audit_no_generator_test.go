@@ -23,7 +23,7 @@ func TestSMAuditStore_Record_NoGenerator(t *testing.T) {
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
 
 	// No InitTransactionManager call: the factory has no generator.
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	ctx := ctxWithTenant("sm-tenant-no-gen")
 	store, err := factory.StateMachineAuditStore(ctx)
 	if err != nil {

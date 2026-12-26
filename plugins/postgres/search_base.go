@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"context"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -198,31 +197,16 @@ func statementRoot(pit bool) docRoot {
 	return docRoot{stored: "e.stored_doc", decompressed: "doc"}
 }
 
-// currentRoot is the document root of a statement with filter and order: at an
-// instant (pit set) statementRoot's, and over the current state one whose
-// index-matchable expressions read e.stored_doc where an index on entities
-// serves them, which the factory's indexLookup answers. A statement that reads
-// no data field has no expression an index serves, and needs no answer.
-//
-// A read of the catalog goes through q, the querier of the statement, except
-// in a caller's transaction. That one reads the catalog in the snapshot it
-// took when it began, in which an index created since does not exist, and the
-// answer is kept for every statement of the factory: the read goes through
-// committedQuerier, which takes a snapshot of its own.
-func (s *entityStore) currentRoot(ctx context.Context, q Querier, pit bool, filter spi.Filter, order []spi.OrderSpec) (docRoot, error) {
+// currentRoot is the document root of a statement: at an instant (pit set)
+// statementRoot's, and over the current state one whose index-matchable
+// expressions read e.stored_doc where an index on entities serves them, by the
+// factory's latest answer (indexLookup).
+func (s *entityStore) currentRoot(pit bool) docRoot {
 	root := statementRoot(pit)
-	if pit || !readsDataField(filter, order) {
-		return root, nil
+	if !pit {
+		root.served = s.indexes.columns().serves
 	}
-	if spi.GetTransaction(ctx) != nil {
-		q = s.committedQuerier()
-	}
-	cols, err := s.indexes.columns(ctx, q)
-	if err != nil {
-		return docRoot{}, err
-	}
-	root.served = cols.serves
-	return root, nil
+	return root
 }
 
 // docReads is which of a root's two documents a fragment reads.

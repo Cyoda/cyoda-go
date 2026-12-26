@@ -15,6 +15,22 @@ func newTestPool(t *testing.T) *pgxpool.Pool {
 	return newTestPoolSized(t, 5)
 }
 
+// newMigratedTestPool is newTestPool with the schema reset and migrated, and
+// dropped when the test ends: a store factory reads the indexes on entities
+// when it is created.
+func newMigratedTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := newTestPool(t)
+	if err := postgres.DropSchemaForTest(pool); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	if err := postgres.Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
+	return pool
+}
+
 // newTestPoolSized is newTestPool with the pool ceiling under the caller's
 // control, so a test can make connection scarcity reachable.
 func newTestPoolSized(t *testing.T, maxConns int32) *pgxpool.Pool {

@@ -242,7 +242,7 @@ func TestExtendSchema_SetsTenantGUCForRLS(t *testing.T) {
 	}
 	t.Cleanup(probePool.Close)
 
-	factory := NewStoreFactory(probePool)
+	factory := newTestStoreFactory(t, probePool, defaultStoreConfig(), newTenantKeys())
 	factory.SetApplyFunc(setUnionApplyFunc)
 	t.Cleanup(factory.closeModelPool)
 	ms, err := factory.ModelStore(fx.ctx)

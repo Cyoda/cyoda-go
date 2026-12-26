@@ -52,7 +52,11 @@ func (p *plugin) NewFactory(
 		return nil, err
 	}
 
-	factory := newStoreFactory(pool, cfg, spi.ApplyFactoryOptions(opts).Clock())
+	factory, err := newStoreFactory(ctx, pool, cfg, spi.ApplyFactoryOptions(opts).Clock())
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("postgres: %w", err)
+	}
 	if err := factory.openSchedulerPools(ctx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
@@ -72,5 +76,6 @@ func (p *plugin) NewFactory(
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	factory.unregisterMetrics = unregister
+	factory.stopIndexRefresh = factory.indexes.refresh(pool)
 	return factory, nil
 }

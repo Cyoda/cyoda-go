@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -17,12 +18,12 @@ import (
 // row it is tested on, which costs more than the one decompression on a scan
 // that no index serves.
 //
-// Whether an index exists is read from the catalog, and the answer is kept by
-// the store factory for indexLookupInterval (indexLookup). An index an
-// operator creates or drops is therefore used, or no longer used, by the
-// statements that start once the factory's answer is that old. A stale answer
-// changes which of two copies of one document an expression reads, never the
-// rows a statement returns.
+// Whether an index exists is read from the catalog when the store factory is
+// created, and again every indexLookupInterval (indexLookup); statements read
+// the factory's latest answer. An index an operator creates or drops is
+// therefore used, or no longer used, within that interval. An answer that is
+// out of date changes which of two copies of one document an expression reads,
+// never the rows a statement returns.
 
 // indexable is an expression an index on entities can serve: rendered over a
 // document root, and as pg_get_indexdef prints the index column of that
@@ -90,56 +91,71 @@ const indexColumnsQuery = `SELECT def.printed, COALESCE(co.collname, ''),
    AND def.printed IS NOT NULL
    AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(NOT deleted)')`
 
-// indexLookupInterval is how long a factory uses an answer of the catalog
-// before a statement reads it again.
+// indexLookupInterval is the time between two reads of the catalog by a store
+// factory's indexLookup.
 const indexLookupInterval = 60 * time.Second
 
 // indexLookup is a store factory's latest answer of indexColumnsQuery, which
 // its entity stores share: every session of the factory resolves the same
-// entities table, and the catalog holds no tenant's data.
-//
-// A statement that finds the answer younger than indexLookupInterval uses it.
-// The first statement that finds it older reads the catalog and replaces it;
-// a statement that finds another one reading uses the older answer meanwhile.
-// None waits for the reader: a waiting statement can hold its transaction's
-// connection, and the reader can need one from the same pool. Before there is
-// an answer, each statement reads the catalog itself, as it has nothing else
-// to use. A failed read fails the statement that made it and leaves the
-// answer as it was.
+// entities table, and the catalog holds no tenant's data. The factory reads
+// the first answer when it is created (loadIndexLookup); Plugin.NewFactory's
+// factory replaces it every indexLookupInterval (refresh). A statement only
+// reads the answer: it never reads the catalog, waits for a read or fails
+// because of one.
 type indexLookup struct {
-	latest     atomic.Pointer[indexAnswer]
-	refreshing atomic.Bool
+	latest atomic.Pointer[indexColumns]
 }
 
-// indexAnswer is an answer of indexColumnsQuery and when its read began.
-type indexAnswer struct {
-	cols indexColumns
-	read time.Time
-}
-
-// columns is the factory's answer, read through q when it is absent or older
-// than indexLookupInterval. q must read the catalog as it is when the
-// statement starts (entityStore.currentRoot).
-func (l *indexLookup) columns(ctx context.Context, q Querier) (indexColumns, error) {
-	latest := l.latest.Load()
-	if latest != nil {
-		// realtime: the age of a catalog answer, which an operator's index changes in real time
-		if time.Since(latest.read) < indexLookupInterval {
-			return latest.cols, nil
-		}
-		if !l.refreshing.CompareAndSwap(false, true) {
-			return latest.cols, nil
-		}
-		defer l.refreshing.Store(false)
-	}
-	// realtime: the age of a catalog answer, which an operator's index changes in real time
-	read := time.Now()
+// loadIndexLookup is an indexLookup whose answer is read through q now.
+func loadIndexLookup(ctx context.Context, q Querier) (*indexLookup, error) {
 	cols, err := indexColumnsOn(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	l.latest.Store(&indexAnswer{cols: cols, read: read})
-	return cols, nil
+	l := &indexLookup{}
+	l.latest.Store(&cols)
+	return l, nil
+}
+
+// columns is the latest answer.
+func (l *indexLookup) columns() indexColumns { return *l.latest.Load() }
+
+// refresh reads the answer through q every indexLookupInterval, on a goroutine
+// of its own, until stop is called; stop returns once the goroutine has ended.
+// q is the factory's pool, so each read runs outside any transaction and sees
+// the catalog as it is. A failed read keeps the previous answer and is logged
+// at WARN: the answer chooses only which of two copies of one document an
+// expression reads, so a previous answer changes no row.
+func (l *indexLookup) refresh(q Querier) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// realtime: the catalog is read again at a fixed interval of real time, which an operator's index changes follow
+		ticker := time.NewTicker(indexLookupInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			cols, err := indexColumnsOn(ctx, q)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				slog.Warn("the indexes on entities could not be read again; the previous answer stays in use",
+					"pkg", "postgres", "err", err)
+				continue
+			}
+			l.latest.Store(&cols)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // indexColumnsOn reads the expression key columns of the indexes on entities
@@ -162,29 +178,6 @@ func indexColumnsOn(ctx context.Context, q Querier) (indexColumns, error) {
 		return nil, fmt.Errorf("read the indexes on entities: %w", err)
 	}
 	return cs, nil
-}
-
-// readsDataField reports whether a statement with filter and order has an
-// expression over the data, the only kind an index on entities can serve.
-func readsDataField(filter spi.Filter, order []spi.OrderSpec) bool {
-	for _, o := range order {
-		if o.Source != spi.SourceMeta {
-			return true
-		}
-	}
-	return filterReadsData(filter)
-}
-
-func filterReadsData(f spi.Filter) bool {
-	if f.Path != "" && f.Source != spi.SourceMeta {
-		return true
-	}
-	for _, c := range f.Children {
-		if filterReadsData(c) {
-			return true
-		}
-	}
-	return false
 }
 
 // printedPath is the field at path in doc as pg_get_indexdef prints it: as

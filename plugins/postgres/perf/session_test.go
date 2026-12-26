@@ -132,7 +132,11 @@ func openSession(ctx context.Context, dsn string, maxConns int32) (*session, err
 		pool.Close()
 		return nil, fmt.Errorf("ping perf pool: %s", scrubDSN(err.Error(), dsn))
 	}
-	f := postgres.NewStoreFactory(pool)
+	f, err := postgres.NewStoreFactory(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("perf store factory: %s", scrubDSN(err.Error(), dsn))
+	}
 	f.InitTransactionManager(v1Generator{})
 	return &session{pool: pool, factory: f}, nil
 }

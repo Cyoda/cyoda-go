@@ -56,12 +56,13 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 		exec(t, "ANALYZE entities")
 		body()
 	}
-	// fresh is a factory that has read no catalog yet: a factory keeps its
-	// answer of which indexes exist for a minute, and each case changes them.
-	fresh := func() *postgres.StoreFactory { return postgres.NewStoreFactory(pool) }
+	// fresh is a factory created now, whose answer of which indexes exist is
+	// read now: a factory reads it when it is created, and each case changes
+	// them.
+	fresh := func(t *testing.T) *postgres.StoreFactory { return postgres.NewStoreFactoryForTest(t, pool) }
 	statement := func(t *testing.T, at *time.Time, filter spi.Filter, order []spi.OrderSpec) string {
 		t.Helper()
-		sql, _, err := postgres.EntityScanQueryOnPoolForTest(bg, fresh(), tenant, mref, at, filter, order)
+		sql, _, err := postgres.EntityScanQueryOnFactoryForTest(fresh(t), tenant, mref, at, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -115,7 +116,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 				t.Fatalf("SET: %v", err)
 			}
 			defer func() { _, _ = conn.Exec(bg, "RESET enable_seqscan") }()
-			_, args, err := postgres.EntityScanQueryOnPoolForTest(bg, fresh(), tenant, mref, nil, region, nil)
+			_, args, err := postgres.EntityScanQueryOnFactoryForTest(fresh(t), tenant, mref, nil, region, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -295,26 +296,27 @@ func TestDocRoot_IndexDroppedDuringLookup(t *testing.T) {
 	}
 }
 
-// TestDocRoot_TransactionUsesIndexCreatedSinceItBegan: a search in a
-// transaction that began before an index was created reads the expression
-// the index serves from the stored column. The transaction's own snapshot
-// does not list the index; the lookup reads the catalog in a snapshot of its
-// own.
-func TestDocRoot_TransactionUsesIndexCreatedSinceItBegan(t *testing.T) {
-	factory, tm, ctx := setupSearchTx(t, map[string]string{
-		"e1": `{"city":"Berlin"}`,
-		"e2": `{"city":"Munich"}`,
-	})
-	pool := postgres.PoolForTest(factory)
-	_, txCtx := beginGuarded(t, tm, ctx)
-	if _, err := pool.Exec(context.Background(), `CREATE INDEX doc_root_since ON entities (((doc->>'city') COLLATE "C"))`); err != nil {
+// TestDocRoot_FactoryReadsIndexesWhenCreated: Plugin.NewFactory reads which
+// indexes on entities exist when it creates the factory, so the first search
+// over an expression an index serves reads it from the stored column.
+func TestDocRoot_FactoryReadsIndexesWhenCreated(t *testing.T) {
+	dsn := freshPluginDatabase(t)
+	bg := context.Background()
+	pool := newCTPool(t, dsn, 2, nil)
+	if err := postgres.Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := pool.Exec(bg, `CREATE INDEX doc_root_startup ON entities (tenant_id, model_name, model_version, ((doc->>'city') COLLATE "C"))`); err != nil {
 		t.Fatalf("create index: %v", err)
 	}
-	query, _, err := postgres.SearchQueryThroughStoreForTest(txCtx, factory, dataLeaf(spi.FilterEq, "city", "Berlin", spi.String), searchTxOpts())
+
+	f := mustOpenPluginFactoryOn(t, dsn)
+	opts := spi.SearchOptions{ModelName: "startup", ModelVersion: "1", Limit: 10}
+	query, _, err := postgres.SearchQueryOnFactoryForTest(f.(*postgres.StoreFactory), "startup-tenant", dataLeaf(spi.FilterEq, "city", "Berlin", spi.String), opts)
 	if err != nil {
 		t.Fatalf("statement: %v", err)
 	}
 	if !strings.Contains(query, `(e.stored_doc->>'city') COLLATE "C" = $`) {
-		t.Errorf("the search does not read the indexed expression from the stored column:\n%s", query)
+		t.Errorf("the first search does not read the indexed expression from the stored column:\n%s", query)
 	}
 }
