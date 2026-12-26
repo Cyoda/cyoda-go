@@ -310,14 +310,14 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	}
 
 	start := time.Now() // realtime: generation duration
+	if err := migrateDatabase(ctx, dsn); err != nil {
+		return nil, err
+	}
 	sess, err := openSession(ctx, dsn, 16)
 	if err != nil {
 		return nil, err
 	}
 	defer sess.close()
-	if err := sess.migrate(); err != nil {
-		return nil, fmt.Errorf("migrate: %w", err)
-	}
 	if err := installHarness(ctx, conn); err != nil {
 		return nil, err
 	}
@@ -436,13 +436,7 @@ func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Co
 		return fmt.Errorf("%w\nthe generator no longer matches what the plugin writes; the kept dataset in %s is left as it was: %s",
 			err, pc.Name, regenerate)
 	}
-	sess, err := openSession(ctx, dsn, 4)
-	if err != nil {
-		return err
-	}
-	err = sess.migrate()
-	sess.close()
-	if err != nil {
+	if err := migrateDatabase(ctx, dsn); err != nil {
 		return fmt.Errorf("migrate the kept dataset: %w", err)
 	}
 	unwritten, err := checkColumns(ctx, conn)

@@ -161,8 +161,21 @@ func tenantCtx(ctx context.Context, tenant, user, client string) context.Context
 
 // migrate applies the plugin's own migrations (postgres.Migrate, the
 // production code path) as the owner role.
-func (s *session) migrate() error {
-	return postgres.Migrate(s.pool)
+// migrateDatabase runs the plugin's migrations on the database at dsn, over a
+// pool of its own that is closed when they finish. It runs before openSession
+// on a database the harness migrates: the store factory reads the indexes on
+// entities when it is created, so the schema must exist by then. A session on
+// a prepared dataset (the measurement, the new tenant) never migrates it.
+func migrateDatabase(ctx context.Context, dsn string) error {
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("open migration pool: %s", scrubDSN(err.Error(), dsn))
+	}
+	defer pool.Close()
+	if err := postgres.Migrate(pool); err != nil {
+		return fmt.Errorf("migrate: %s", scrubDSN(err.Error(), dsn))
+	}
+	return nil
 }
 
 // isTxControl reports transaction control statements: a write's replay runs
