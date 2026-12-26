@@ -38,9 +38,8 @@ type StoreFactory struct {
 	keys *tenantKeys
 	// indexes is the answer of which expressions the indexes on entities
 	// serve (indexLookup), shared by the factory's entity stores.
-	// stopIndexRefresh stops its refresh; nil when NewStoreFactory or
-	// newStoreFactoryWithConfig built this factory outside Plugin.NewFactory,
-	// which alone starts one.
+	// stopIndexRefresh stops its refresh, which every factory runs from its
+	// creation (newStoreFactoryWithKeys) until Close.
 	indexes          *indexLookup
 	stopIndexRefresh func()
 	// clock is the business clock given by spi.WithClock: the time of commit
@@ -63,7 +62,8 @@ type ApplyFunc func(base []byte, deltas []spi.SchemaDelta) ([]byte, error)
 // empty environment — callers that need non-default config (e.g. a
 // custom SchemaSavepointInterval) should use newStoreFactoryWithConfig.
 // Like every constructor it reads which expressions the indexes on entities
-// serve (newStoreFactoryWithKeys), so pool's schema must be migrated.
+// serve, so pool's schema must be migrated, and reads them again every 60
+// seconds until Close (newStoreFactoryWithKeys). Close also closes pool.
 func NewStoreFactory(ctx context.Context, pool *pgxpool.Pool) (*StoreFactory, error) {
 	return newStoreFactoryWithKeys(ctx, pool, defaultStoreConfig(), newTenantKeys())
 }
@@ -85,13 +85,17 @@ func newStoreFactoryWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg conf
 // manager it built on its own passes the manager's cache here.
 //
 // It reads which expressions the indexes on entities serve through pool
-// (loadIndexLookup), and fails when that read fails.
+// (loadIndexLookup), and fails when that read fails. Then it starts the
+// refresh of that answer, which Close stops.
 func newStoreFactoryWithKeys(ctx context.Context, pool *pgxpool.Pool, cfg config, keys *tenantKeys) (*StoreFactory, error) {
 	indexes, err := loadIndexLookup(ctx, pool)
 	if err != nil {
 		return nil, fmt.Errorf("create the store factory: %w", err)
 	}
-	return &StoreFactory{pool: pool, cfg: cfg, keys: keys, indexes: indexes}, nil
+	return &StoreFactory{
+		pool: pool, cfg: cfg, keys: keys,
+		indexes: indexes, stopIndexRefresh: indexes.refresh(pool),
+	}, nil
 }
 
 // defaultStoreConfig returns the config values produced by parseConfig
@@ -363,9 +367,7 @@ func (f *StoreFactory) Ping(ctx context.Context) error {
 }
 
 func (f *StoreFactory) Close() error {
-	if f.stopIndexRefresh != nil {
-		f.stopIndexRefresh()
-	}
+	f.stopIndexRefresh()
 	if f.unregisterMetrics != nil {
 		f.unregisterMetrics()
 	}

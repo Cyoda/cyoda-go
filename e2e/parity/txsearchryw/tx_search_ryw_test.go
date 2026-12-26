@@ -13,9 +13,8 @@ import (
 	spitest "github.com/cyoda/cyoda-go-spi/spitest"
 	"github.com/google/uuid"
 
-	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/plugins/memory"
-	"github.com/cyoda/cyoda-go/plugins/postgres"
+	_ "github.com/cyoda/cyoda-go/plugins/postgres" // registers the postgres plugin
 	"github.com/cyoda/cyoda-go/plugins/sqlite"
 )
 
@@ -27,8 +26,11 @@ var personRef = spi.ModelRef{EntityName: "txperson", ModelVersion: "1"}
 var cityBerlin = spi.Filter{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}}
 
 // backend is one storage plugin under test. open() returns a FRESH, isolated
-// factory plus a committed (non-tx) tenant context and a cleanup func. Each
-// scenario opens its own harness so scenarios never share state.
+// factory plus a committed (non-tx) tenant context and a cleanup func that
+// closes the factory. Each scenario opens its own harness so scenarios never
+// share state, and registers cleanup with t.Cleanup: begin's rollbacks,
+// registered after it, then run before the factory closes, which waits for
+// the connections a transaction holds.
 type backend struct {
 	name string
 	open func(t *testing.T) (spi.StoreFactory, context.Context, func())
@@ -58,17 +60,21 @@ func backends(t *testing.T) []backend {
 			},
 		},
 	}
-	if pgPool != nil {
+	if pgURL != "" {
 		bs = append(bs, backend{
 			name: "postgres",
 			open: func(t *testing.T) (spi.StoreFactory, context.Context, func()) {
-				// Shared pool; a unique tenant per open isolates scenarios.
-				f, err := postgres.NewStoreFactory(context.Background(), pgPool)
+				// Shared database; a unique tenant per open isolates scenarios.
+				env := map[string]string{"CYODA_POSTGRES_URL": pgURL, "CYODA_POSTGRES_MIN_CONNS": "0"}
+				p, ok := spi.GetPlugin("postgres")
+				if !ok {
+					t.Fatal("postgres plugin not registered")
+				}
+				f, err := p.NewFactory(context.Background(), func(k string) string { return env[k] })
 				if err != nil {
 					t.Fatalf("postgres factory: %v", err)
 				}
-				f.InitTransactionManager(common.NewDefaultUUIDGenerator())
-				return f, tenantCtx(uuid.NewString()), func() {}
+				return f, tenantCtx(uuid.NewString()), func() { _ = f.Close() }
 			},
 		})
 	}
@@ -282,7 +288,7 @@ func TestTxSearchRYW(t *testing.T) {
 			t.Run("InTxPITCommittedOnly", func(t *testing.T) { runInTxPIT(t, b) })
 		})
 	}
-	if pgPool == nil {
+	if pgURL == "" {
 		t.Log("postgres backend skipped (no container); memory+sqlite verified")
 	}
 }
@@ -293,7 +299,7 @@ func TestTxSearchRYW(t *testing.T) {
 // exactly once as the buffered version.
 func runCoreMatrix(t *testing.T, b backend) {
 	f, baseCtx, cleanup := b.open(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	// Committed Berlin matches (+ one Munich non-match control).
 	seed(t, f, baseCtx,
@@ -365,7 +371,7 @@ func runCoreMatrix(t *testing.T, b backend) {
 // four tied rows.
 func runTiebreakOrder(t *testing.T, b backend) {
 	f, baseCtx, cleanup := b.open(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	// All rank=5 → the explicit key ties everything; entity_id breaks the tie.
 	seed(t, f, baseCtx,
@@ -423,7 +429,7 @@ func runTiebreakOrder(t *testing.T, b backend) {
 // adjacent to it under an explicit OrderBy. Identical across backends.
 func runNullsLastOrder(t *testing.T, b backend) {
 	f, baseCtx, cleanup := b.open(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	seed(t, f, baseCtx,
 		ent("n1", `{"city":"Berlin","score":10}`),
@@ -466,7 +472,7 @@ func runNullsLastOrder(t *testing.T, b backend) {
 // backends without backend-specific time surgery.
 func runInTxPIT(t *testing.T, b backend) {
 	f, baseCtx, cleanup := b.open(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	// Committed Berlin matches, stamped at wall-now.
 	seed(t, f, baseCtx,

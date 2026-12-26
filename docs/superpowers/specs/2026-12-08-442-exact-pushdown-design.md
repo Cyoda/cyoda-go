@@ -754,13 +754,13 @@ index serves, read the decompressed value. On a scan without an index such a pre
 from the stored column would decompress the document once more per row it tests.
 
 Whether a matching index exists is read from the catalog (`indexColumnsQuery`,
-`plugins/postgres/index_lookup.go`) by the store factory, for every tenant (the catalog holds
-no tenant data). The factory reads it when it is created, after the migrations; a failed read
-fails the factory's creation, as an unreachable database does. Then a goroutine of the
-factory reads it again every 60 seconds, on a pooled connection outside any transaction, and
-stops when the factory closes. A failed refresh keeps the previous answer and is logged at
-WARN. A statement only loads the latest answer: it never reads the catalog, waits for a read
-or fails because of one. An index created or dropped is used, or no longer used, by searches
+`plugins/postgres/index_lookup.go`) by each store factory, for every tenant (the catalog holds
+no tenant data). Every factory, whichever constructor builds it, reads it when it is created,
+after the migrations; a failed read fails the factory's creation, as an unreachable database
+does. Then a goroutine of the factory reads it again every 60 seconds, on a pooled
+connection outside any transaction, and stops when the factory closes. A failed refresh keeps
+the previous answer and is logged at WARN. A statement only loads the latest answer: it never
+reads the catalog, waits for a read or fails because of one. An index created or dropped is used, or no longer used, by searches
 and grouped statistics within 60 seconds; the answer only picks which of two copies of one
 document an expression reads, so an older answer changes speed, never rows.
 

@@ -150,25 +150,29 @@ func WriteSetVersionForTest(s TxStateForTest, entityID string) (int64, bool) {
 	return v, present
 }
 
-// NewStoreFactoryForTest is NewStoreFactory for t, which it fails when the
-// factory cannot be built.
+// NewStoreFactoryForTest is NewStoreFactory for t, as newTestStoreFactory is
+// newStoreFactoryWithKeys.
 func NewStoreFactoryForTest(t testing.TB, pool *pgxpool.Pool) *StoreFactory {
 	t.Helper()
 	f, err := NewStoreFactory(context.Background(), pool)
 	if err != nil {
 		t.Fatalf("NewStoreFactory: %v", err)
 	}
+	t.Cleanup(f.stopIndexRefresh)
 	return f
 }
 
 // newTestStoreFactory is newStoreFactoryWithKeys for t, which it fails when the
-// factory cannot be built.
+// factory cannot be built. The factory's refresh of the indexes stops when t
+// ends. It is not closed: Close would close pool, which belongs to the test,
+// and a test may build several factories over one pool.
 func newTestStoreFactory(t testing.TB, pool *pgxpool.Pool, cfg config, keys *tenantKeys) *StoreFactory {
 	t.Helper()
 	f, err := newStoreFactoryWithKeys(context.Background(), pool, cfg, keys)
 	if err != nil {
 		t.Fatalf("newStoreFactoryWithKeys: %v", err)
 	}
+	t.Cleanup(f.stopIndexRefresh)
 	return f
 }
 

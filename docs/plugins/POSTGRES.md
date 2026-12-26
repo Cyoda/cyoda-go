@@ -454,10 +454,10 @@ date condition's comparison, or a sort's key — reads the stored `doc` column
 instead, so that the index can match it. Such an index is a valid, ready
 btree index on `entities` that has the expression as a key column, with its
 collation and default operator class, no predicate other than `NOT deleted`,
-and for a sort key an order a scan of it gives. The store factory reads the
-catalog when it is created, and again every 60 seconds outside any
-transaction; statements use its latest answer and never read the catalog
-themselves. So an index created or dropped is used, or no longer used, by
+and for a sort key an order a scan of it gives. Every store factory reads the
+catalog when it is created, and again every 60 seconds until it is closed,
+outside any transaction; statements use its latest answer and never read the
+catalog themselves. So an index created or dropped is used, or no longer used, by
 searches and grouped statistics within 60 seconds. A failed read when the
 factory is created fails its creation; a failed later read keeps the previous
 answer and is logged at WARN. The answer chooses which of two copies of one

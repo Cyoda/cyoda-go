@@ -71,10 +71,7 @@ func openClockFactory(c spi.Clock, ddl ...string) (*postgres.StoreFactory, func(
 	}
 	f.InitTransactionManager(newTestUUIDGenerator())
 	closeF := func() error {
-		postgres.CloseSchedulerPoolsForTest(f)
-		postgres.CloseModelPoolForTest(f)
-		pool.Close()
-		return drop()
+		return errors.Join(f.Close(), drop())
 	}
 	return f, closeF, nil
 }

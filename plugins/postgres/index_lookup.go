@@ -18,8 +18,9 @@ import (
 // row it is tested on, which costs more than the one decompression on a scan
 // that no index serves.
 //
-// Whether an index exists is read from the catalog when the store factory is
-// created, and again every indexLookupInterval (indexLookup); statements read
+// Whether an index exists is read from the catalog when a store factory is
+// created, and again every indexLookupInterval until it closes (indexLookup),
+// by every factory whichever constructor builds it; statements read
 // the factory's latest answer. An index an operator creates or drops is
 // therefore used, or no longer used, within that interval. An answer that is
 // out of date changes which of two copies of one document an expression reads,
@@ -98,8 +99,8 @@ const indexLookupInterval = 60 * time.Second
 // indexLookup is a store factory's latest answer of indexColumnsQuery, which
 // its entity stores share: every session of the factory resolves the same
 // entities table, and the catalog holds no tenant's data. The factory reads
-// the first answer when it is created (loadIndexLookup); Plugin.NewFactory's
-// factory replaces it every indexLookupInterval (refresh). A statement only
+// the first answer when it is created (loadIndexLookup) and replaces it every
+// indexLookupInterval until it closes (refresh). A statement only
 // reads the answer: it never reads the catalog, waits for a read or fails
 // because of one.
 type indexLookup struct {
