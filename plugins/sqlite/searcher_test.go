@@ -605,10 +605,9 @@ func assertIDOrder(t *testing.T, got []*spi.Entity, want []string) {
 	}
 }
 
-// TestSearcher_OrderByNumericData verifies that OrderNumeric applies CAST AS
-// REAL so that string-encoded numbers sort by magnitude, not byte order.
-// Without CAST: "10" < "100" < "9" (lexical) → order b, c, a.
-// With CAST:    9 < 10 < 100 (numeric) → order a, b, c.
+// TestSearcher_OrderByNumericData verifies that OrderNumeric sorts numbers by
+// their value, not their text ("10" < "100" < "9"), and a string after every
+// number, as spi.LessByOrder does: a string is no number, whatever it spells.
 func TestSearcher_OrderByNumericData(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "numeric_test.db")
@@ -624,9 +623,10 @@ func TestSearcher_OrderByNumericData(t *testing.T) {
 	store, _ := factory.EntityStore(ctx)
 
 	for _, e := range []struct{ id, data string }{
-		{"a", `{"n":"9"}`},
-		{"b", `{"n":"10"}`},
-		{"c", `{"n":"100"}`},
+		{"a", `{"n":9}`},
+		{"b", `{"n":10}`},
+		{"c", `{"n":100}`},
+		{"d", `{"n":"1"}`},
 	} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: e.id, ModelRef: ref, State: "NEW"},
@@ -647,8 +647,8 @@ func TestSearcher_OrderByNumericData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// Numeric: 9 < 10 < 100 → a, b, c.
-	assertIDOrder(t, results, []string{"a", "b", "c"})
+	// Numeric: 9 < 10 < 100, then the string "1" → a, b, c, d.
+	assertIDOrder(t, results, []string{"a", "b", "c", "d"})
 }
 
 // TestSearcher_OrderByCreationDateMeta verifies that the canonical meta path

@@ -213,7 +213,8 @@ func (s *entityStore) classifyScanError(err error) error {
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	written := func() ([]string, bool) { return s.ownWrites(ctx) }
-	baseQuery, baseArgs, residual, err := s.searchQuery(filter, opts, written)
+	root := func() (docRoot, error) { return s.currentRoot(ctx, q, opts.PointInTime != nil, filter, opts.OrderBy) }
+	baseQuery, baseArgs, residual, err := s.searchQuery(root, filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -255,14 +256,15 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	return results, nil
 }
 
-// searchQuery is the statement runSearch runs and the filter its rows are
-// matched against again in Go, nil when the statement decides the filter on
-// its own. written is what searchPlan takes. With no residual the statement
-// asks for limit+1 rows: the extra row is the proof that the matched set does
-// not fit, which bounded-or-fail must report instead of truncating to limit.
-func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
+// searchQuery is the statement runSearch runs, rendered over root
+// (searchPlan), and the filter its rows are matched against again in Go, nil
+// when the statement decides the filter on its own. written is what
+// searchPlan takes. With no residual the statement asks for limit+1 rows: the
+// extra row is the proof that the matched set does not fit, which
+// bounded-or-fail must report instead of truncating to limit.
+func (s *entityStore) searchQuery(root func() (docRoot, error), filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
-	plan, err := s.searchPlan(filter, opts, written)
+	plan, err := s.searchPlan(root, filter, opts, written)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -277,7 +279,8 @@ func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, wri
 	return query, args, plan.residual, nil
 }
 
-// orderByClause builds the SQL ORDER BY from order. Shared by Search
+// orderByClause builds the SQL ORDER BY from order, reading the document
+// through d. Shared by Search
 // (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
 // are the same []spi.OrderSpec type.
 //
@@ -286,7 +289,7 @@ func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, wri
 //     empty OrderBy means "unspecified" per the Iterate doc, and a
 //     deterministic order is a conformant (if stronger-than-required) choice
 //     within "unspecified".
-//   - Every key gets NULLS LAST so absent/null values sort after real values
+//   - Every term gets NULLS LAST so absent/null values sort after real values
 //     regardless of ASC/DESC.
 //   - An entity_id tiebreaker is appended unless the terminal key already
 //     resolves to entity_id (Path="id", Source=SourceMeta), avoiding duplicates.
@@ -299,7 +302,7 @@ func (s *entityStore) searchQuery(filter spi.Filter, opts spi.SearchOptions, wri
 // entity_id and other bare column names resolve against the entities table
 // (current-state) or the `latest` derived table (point-in-time), both of
 // which expose entityColumnList in their outer SELECT.
-func orderByClause(order []spi.OrderSpec) (string, error) {
+func orderByClause(order []spi.OrderSpec, d *docReader) (string, error) {
 	if len(order) == 0 {
 		// COLLATE "C": byte-order semantics, consistent with @id sort key and
 		// sqlite/memory paths; guards against nondeterministic ICU DB collation.
@@ -307,14 +310,11 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 	}
 	clauses := make([]string, 0, len(order)+1)
 	for _, spec := range order {
-		expr, err := orderByFieldExpr(spec)
+		terms, err := orderByTerms(spec, d)
 		if err != nil {
 			return "", err
 		}
-		if spec.Desc {
-			expr += " DESC"
-		}
-		clauses = append(clauses, expr+" NULLS LAST")
+		clauses = append(clauses, terms...)
 	}
 	// Append entity_id tiebreaker unless the last spec already IS entity_id.
 	// COLLATE "C": byte-order semantics consistent with @id sort key and
@@ -325,54 +325,105 @@ func orderByClause(order []spi.OrderSpec) (string, error) {
 	return " ORDER BY " + strings.Join(clauses, ", "), nil
 }
 
-// orderByFieldExpr returns the SQL ordering expression for an OrderSpec.
+// orderByTerms returns the ORDER BY terms of an OrderSpec, each with its
+// direction and NULLS LAST.
 //
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
 // column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
 // boundary, so the error is a planning failure, never a fallback.
-// SourceData → JSONB extraction on doc.
 //
 // A metadata column sorts as it is stored, whatever Kind: an instant at its
 // full precision, a text in byte order, an empty text as the absent value it
 // stands for. entity_id is never empty and stays bare, for its index.
 //
-// For a data field Kind selects the expression:
-//   - OrderNumeric  → cyoda_try_float8(text): NULL-safe coercion (not a raw
-//     ::double precision cast which would error on non-numeric text).
-//   - OrderTemporal → cyoda_date_order(value, type, direction): the dates of
-//     the field's type at full precision, every other value after them.
-//   - OrderBool     → (text)::boolean
-//   - OrderText     → (text) COLLATE "C" (byte-order comparison)
+// A data field sorts as spi.LessByOrder does: its own values first, by the
+// key of its class, then the values of another kind (a stray, which only a
+// stale schema lets in), grouped by kind, then absent and JSON null. The
+// requested direction applies inside each group; the groups keep their order.
+//
+//  1. The class's key, NULL for anything but the class's own values:
+//     OrderNumeric  cyoda_number_order(v), the kernel's spi.NumberSortValue;
+//     OrderText     cyoda_string_key(v) COLLATE "C", in byte order;
+//     OrderBool     cyoda_bool_key(v);
+//     OrderTemporal cyoda_date_key(v, 'T'), the instant of a value of the
+//     spec's type T.
+//  2. The strays: the rank of the stray's kind (1 number, 2 string, 3 boolean,
+//     4 object or array) ascending in both directions, then the stray number by
+//     its sort value, the stray string by its bytes and the stray boolean. Each
+//     is NULL for an own value, so two own values equal on the key (5 and 5.0,
+//     two spellings of one date) tie here too, and a term that is NULL for
+//     every value of the field (the own kind's) is left out.
+//
+// The key is written as an operator indexes it, over the stored column where
+// an index on entities serves it (docReader.indexed); the strays' terms
+// order only what the key leaves tied or NULL, and read the decompressed
+// document (docReader.whole).
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
-func orderByFieldExpr(spec spi.OrderSpec) (string, error) {
+func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
+	direction := " NULLS LAST"
+	if spec.Desc {
+		direction = " DESC NULLS LAST"
+	}
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
 		switch {
 		case err != nil:
-			return "", err
+			return nil, err
 		case metaColumnIsTimestamp(col):
-			return col, nil
 		case col == "entity_id":
-			return col + ` COLLATE "C"`, nil
+			col += ` COLLATE "C"`
+		default:
+			col = "NULLIF(" + col + `, '') COLLATE "C"`
 		}
-		return "NULLIF(" + col + `, '') COLLATE "C"`, nil
+		return []string{col + direction}, nil
 	}
-	text := jsonbExtractText("doc", spec.Path)
+
+	// v is the field in the decompressed document, which the strays read; the
+	// key reads the stored column where an index on entities serves it.
+	v := jsonbExtractJSONB(d.whole(), spec.Path)
+	text := func(value string) string { return "cyoda_string_key(" + value + `) COLLATE "C"` }
+	boolean := func(value string) string { return "cyoda_bool_key(" + value + ")" }
+	// The rank of each kind of stray, and its terms, by the kind's name in
+	// jsonb_typeof.
+	ranks := map[string]string{"number": "1", "string": "2", "boolean": "3", "object": "4", "array": "4"}
+
+	var key string
+	var strays []string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		// cyoda_try_float8 returns NULL on non-numeric text (→ NULLS LAST),
-		// matching sqlite's lenient CAST; a raw ::double precision cast would
-		// error the whole query on non-numeric stored values.
-		return "cyoda_try_float8(" + text + ")", nil
-	case spi.OrderTemporal:
-		// The type's name is one of spi.DataType's own.
-		return fmt.Sprintf(`cyoda_date_order(%s, '%s', %t) COLLATE "C"`,
-			jsonbExtractJSONB("doc", spec.Path), spec.Type, spec.Desc), nil
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		delete(ranks, "number")
+		strays = []string{text(v), boolean(v)}
 	case spi.OrderBool:
-		return "(" + text + ")::boolean", nil
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		delete(ranks, "boolean")
+		strays = []string{numberOrderSQL(v), text(v)}
+	case spi.OrderTemporal:
+		// The type's name is one of spi.DataType's own. A string that is no
+		// value of the type is a stray.
+		key = d.indexed(dateKeyAt(spec.Path, spec.Type).sorted(spec.Desc))
+		notOwn := "CASE WHEN " + dateKeySQL(v, spec.Type) + " IS NULL THEN "
+		ranks["string"] = notOwn + "2 END"
+		strays = []string{numberOrderSQL(v), notOwn + "cyoda_string_key(" + v + `) END COLLATE "C"`, boolean(v)}
 	default: // OrderText (zero value)
-		return "(" + text + `) COLLATE "C"`, nil
+		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		delete(ranks, "string")
+		strays = []string{numberOrderSQL(v), boolean(v)}
 	}
+
+	rank := "CASE jsonb_typeof(" + v + ")"
+	for _, kind := range []string{"number", "string", "boolean", "object", "array"} {
+		if r, ok := ranks[kind]; ok {
+			rank += " WHEN '" + kind + "' THEN " + r
+		}
+	}
+	rank += " END"
+
+	terms := []string{key + direction, rank + " NULLS LAST"}
+	for _, t := range strays {
+		terms = append(terms, t+direction)
+	}
+	return terms, nil
 }

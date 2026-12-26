@@ -55,7 +55,11 @@ Both tiers require Docker and there is no Docker-free alternative: if Docker
 cannot serve the suites, `make preflight` fails with what to fix. The
 `plugins/postgres` suite is database-backed throughout and provisions its own
 PostgreSQL container when `CYODA_TEST_DB_URL` is unset — CI sets that variable
-and its service container is used instead. Prefer these
+and its service container is used instead. The container runs
+`CYODA_TEST_PG_IMAGE` (default `postgres:18-alpine`); the variable is ignored
+when `CYODA_TEST_DB_URL` is set. CI runs the index and golden-function tests
+again with `postgres:18`, a glibc image. Add `-count=1` when you change the
+image: the test cache does not see the variable. Prefer these
 targets over a hand-rolled `go test ./...`, which reports `ok` for a suite that
 never ran — a `TestMain` calling `os.Exit(0)` prints `ok  pkg  2.80s` having
 executed nothing. The targets pipe through `scripts/testreport`, which fails

@@ -119,10 +119,14 @@ func TestSearchEntities_TimeoutExpires_Returns408BeforeAnyBody(t *testing.T) {
 	h := search.NewHandler(search.NewSearchService(cachedFactory(factory), common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, factory), platformclock.Real()))
 
 	cond := `{"type":"lifecycle","field":"state","operatorType":"EQUALS","value":"CREATED"}`
-	req := httptest.NewRequest(http.MethodPost, "/search/direct/person/1?timeoutMillis=1", strings.NewReader(cond)).WithContext(ctx)
+	// The deadline covers the service's work before the store's Search too
+	// (model lookup, consistency floor). It must outlast that work, or the
+	// request expires before Search runs and the call count below is 0; the
+	// store then blocks until the deadline, so the test takes this long.
+	req := httptest.NewRequest(http.MethodPost, "/search/direct/person/1?timeoutMillis=250", strings.NewReader(cond)).WithContext(ctx)
 	rr := httptest.NewRecorder()
 
-	millis := int64(1)
+	millis := int64(250)
 	h.SearchEntities(rr, req, "person", 1, genapi.SearchEntitiesParams{TimeoutMillis: &millis})
 
 	if rr.Code != http.StatusRequestTimeout {

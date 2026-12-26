@@ -446,10 +446,28 @@ Because the commit-phase stamp touches narrow columns only, it is an
 transaction wrote, which would roughly double a transaction's write volume
 and end `entity_versions`' append-only property.
 
-A statement that evaluates a document decompresses it once per row, however
-many expressions read it; a row it also returns has its document read once
-more for the output. A statement that needs only metadata reads no
-document. The state index is
+A statement that evaluates a document decompresses it once per row for the
+expressions no index serves, however many there are; a row it also returns
+has its document read once more for the output. Over the current state, an
+expression that an index on `entities` serves — a text, number, boolean or
+date condition's comparison, or a sort's key — reads the stored `doc` column
+instead, so that the index can match it. Such an index is a valid, ready
+btree index on `entities` that has the expression as a key column, with its
+collation and default operator class, no predicate other than `NOT deleted`,
+and for a sort key an order a scan of it gives. The plugin reads the
+catalog for every such statement and caches nothing, so an index created or
+dropped is seen by the next statement. The operator indexes `cyoda help crud`
+documents (Index guidance — postgres) have the prefix `(tenant_id,
+model_name, model_version)` and no predicate: PostgreSQL keeps statistics on
+an index expression only for an index without one, and without them a range
+with one bound is estimated at a third of the rows and not served from the
+index. A descending sort is served by the expression declared
+`DESC NULLS LAST`. Every function such an expression names is `IMMUTABLE`
+and calls nothing outside `pg_catalog` or resolves its names when it is
+created (`BEGIN ATOMIC`), so the index builds, rebuilds and is analysed under
+the search path PostgreSQL uses for maintenance. At a point in time every expression
+reads the decompressed document. A statement that needs only metadata reads
+no document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
 
@@ -634,7 +652,7 @@ returned an error is closed instead of going back to the pool.
 
 ## Operational notes and limits
 
-- PostgreSQL 18 is the baseline; 17 is the oldest version that works (the `PARALLEL SAFE` functions `cyoda_try_float8` and `cyoda_number_text` catch an exception, which PostgreSQL allows from 17).
+- PostgreSQL 18 is the baseline; 17 is the oldest version that works (the `PARALLEL SAFE` function `cyoda_try_float8` catches an exception, which PostgreSQL allows from 17).
 - Recommended HA mode: primary + streaming replica with automatic
   failover.
 - Cluster-mode cyoda uses Postgres for durable storage and cyoda's

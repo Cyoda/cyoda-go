@@ -69,7 +69,7 @@ Seven things stand in the way today:
    accepted as two values, though `EQUALS` with either finds both. Numbers are claimed by
    value (`42` and `42.0` collide); dates are not.
 7. Neither SQL backend sorts numbers as the kernel does. The kernel sorts by
-   `gjson.Result.Float()` of the stored value (`order_compare.go:92`): correctly rounded,
+   `spi.NumberSortValue` of the stored number: the correctly rounded float64,
    ±Inf beyond float64's range, 0 below it. PostgreSQL's sort expression
    `cyoda_try_float8(doc->>'p')` is NULL for `1e400`, `-1e400` and `1e-400` (probed), so they
    sort with the absent values, last, by id; the kernel orders
@@ -122,14 +122,29 @@ Settled in this design (the author's calls, open to Paul's review, unless marked
   Neither SQL backend does today (§1 item 7), a bug fixed here: on each backend the numeric
   sort key becomes a total function that gives the kernel's sort value of the stored value
   (§7.1, §7.3). A numeric sort is served by an index on that sort expression,
-  not by the exact-decimal filter expression. A stored value that is not a JSON number
-  sorts, under a numeric sort, after every number by its text, absent and null last — the
-  rule a date sort already applies to values that are no date (`order_compare.go:53-57`).
-  Today the kernel sorts it by `gjson`'s `Float()` (strings through Go's float grammar,
-  `"NaN"` as NaN, which `cmpOrderFloat` calls equal to every value, so the sort has no
-  consistent order); only a node sorting on an out-of-date schema reaches it, since a field
-  that holds numbers and text has no single ordering class (`order_class.go:56-58`). The
-  kernel changes with this design, and both SQL sort keys then cover numbers only.
+  not by the exact-decimal filter expression.
+- **D13 — a value of another kind in a sort** (Paul). A sort orders a data field by one
+  class: numbers, text, booleans, or one date type (`order_class.go:56-58` refuses a field
+  of mixed classes). Its own values are the numbers, the strings, the booleans, or the
+  strings that parse as the field's date type. Any other present value is a stray; only a
+  node sorting on an out-of-date schema meets one. Every class applies one rule:
+  - its own values first, by the class's sort key;
+  - then the strays, grouped by JSON kind in this fixed order: numbers by their
+    `NumberSortValue`, strings by bytes, booleans false before true, then objects and
+    arrays, which have no order among them (the entity id decides);
+  - absent and null last.
+
+  Groups keep their order in both directions; the requested direction applies inside each
+  group. Strays are grouped by kind rather than ordered by their text because no SQL
+  backend can reproduce the kernel's text of a stray: the kernel writes `1e400` as `+Inf`
+  where PostgreSQL writes 401 digits and SQLite returns a number, and PostgreSQL rewrites
+  an object's text. Each group's order is a native comparison on every backend.
+  Today the kernel sorts a stray under a numeric sort by `gjson`'s `Float()` (strings
+  through Go's float grammar, `"NaN"` as NaN, which `cmpOrderFloat` calls equal to every
+  value, so the sort has no consistent order); PostgreSQL's boolean sort casts the text and
+  fails the whole search on a stray string; PostgreSQL's text sort and SQLite's sorts order
+  strays by each database's own rules. All of these change with this design: the sort
+  shape is §5.6's on both SQL backends, for every class.
 - **D8 — model administration happens on an idle system** (Paul). Unlocking a model,
   changing its unique keys and importing into it are rare events done while the system is
   idle; operators ensure that, not the platform. Nothing in this design handles them
@@ -554,13 +569,11 @@ spellings of one value have one key.
   and INNOCUOUS on every connection (as `cyoda_date_order` is, `sqlite/sql_functions.go:27-31`),
   built on `spi.ParseTemporalSubtype`. Key: a BLOB of the seconds with the sign bit turned and
   the nanoseconds, big-endian, the encoding `sqlDateOrder` uses for a date today. An index on
-  it can only be read or written by a connection that registers the function, which every
+  it can only be written by a connection that registers the function, which every
   connection the plugin opens does; the help says so (§11).
 - **Sort.** A data field sorted as a date (`spi.OrderTemporal`) orders by
-  `cyoda_date_key(v, T) [DESC] NULLS LAST`, then by the kernel's text of a value whose key
-  is NULL `[DESC] NULLS LAST`, `COLLATE "C"` on PostgreSQL (the kernel orders values that are no date of T after the
-  dates, by their text, and absent and null last; for a date the second key is NULL, so two
-  spellings of one value tie, as in the kernel), then the entity id. This is the order
+  `cyoda_date_key(v, T) [DESC] NULLS LAST`, then the stray tail of §5.8, then the entity id
+  (two spellings of one date tie on the key and the tail, as in the kernel). This is the order
   `cyoda_date_order` gives today, and `cyoda_date_order` is removed on both backends, so one
   parse serves filter and sort. Probed: with `LIMIT`, PostgreSQL reads the key index in order
   and sorts only within equal keys (Incremental Sort, Presorted Key).
@@ -572,6 +585,42 @@ spellings of one value have one key.
   counter-example over the same set. The builder makes it a property test in the SPI over the
   corpus and a fuzzed string set; while it holds, the leaf is classified EXACT, and the §8.4
   differential test checks it on both databases.
+
+### 5.8 Sort shape
+
+Every data-field sort, on both SQL backends and for every class, renders:
+
+1. the class's own key `[DESC] NULLS LAST`. The key is NULL for anything but the class's
+   own values (D13):
+   - numbers: the numeric sort key (§7.1), the kernel's `NumberSortValue`;
+   - text: `cyoda_string_key(v)`, the string for a JSON string, else NULL, `COLLATE "C"`
+     on PostgreSQL and `BINARY` on SQLite;
+   - booleans: `cyoda_bool_key(v)`, the boolean for a JSON boolean, else NULL;
+   - date type T: `cyoda_date_key(v, 'T')` (§5.7);
+2. the stray tail, each term NULL for an own value, an absent path and JSON null, so two
+   own values that tie on the key (`5` and `5.0`, two spellings of one date) tie here too,
+   as in the kernel:
+   - the stray's kind rank — 1 number, 2 string, 3 boolean, 4 object or array — ascending,
+     `NULLS LAST`, in both directions;
+   - the stray number's `NumberSortValue` `[DESC] NULLS LAST`;
+   - the stray string's bytes `[DESC] NULLS LAST` (`COLLATE "C"`, `BINARY`);
+   - the stray boolean `[DESC] NULLS LAST`;
+3. the entity id.
+
+On SQLite, items 2 and 3 are one term, `cyoda_sort_tail(v, class, desc, entity_id)`: a
+BLOB of the kind group, the stray's value encoded so that its bytes order as the value in
+the requested direction, then the id; for a sort with more than one key, every key's tail
+but the last omits the id. The order is the one above. The tail is one term so that SQLite
+can read the order from the key's index; a multi-term tail makes SQLite sort every row.
+
+The key functions are IMMUTABLE PARALLEL SAFE and total on PostgreSQL and registered
+DETERMINISTIC|INNOCUOUS on SQLite, like the date key, so an operator can index the key
+(§7.1); the tail is never indexed. PostgreSQL computes every sort term for every row it
+sorts, so a date sort evaluates the date key up to three times per string row (key, rank,
+stray string); a `LIMIT` read in key-index order pays it only for the rows it reads. The
+harness measures the sort cost with and without an index (§9).
+`spitest.SortSoundness` checks the order against `LessByOrder` on every backend, for every
+class, both directions.
 
 ## 6. Unique-key lookup
 
@@ -663,25 +712,30 @@ expression where an index can match it:
 
 | field type | expression to index | serves |
 |---|---|---|
-| String | `((doc->>'p') COLLATE "C")` | EQUALS, ranges, STARTS_WITH, sort |
+| String | `((doc->>'p') COLLATE "C")` | EQUALS, ranges, STARTS_WITH |
+| String | `(cyoda_string_key(doc->'p') COLLATE "C")` | sort |
 | numeric | `cyoda_jsonb_numeric(doc->'p')` | EQUALS, ranges |
 | numeric | the numeric sort key (below) | sort |
 | Boolean | `(doc->'p')` | EQUALS |
+| Boolean | `cyoda_bool_key(doc->'p')` | sort |
 | date or time type T | `cyoda_date_key(doc->'p', 'T')` | EQUALS, ranges, sort |
 
 The numeric sort key is a total IMMUTABLE function of `doc->'p'`, calling only `pg_catalog`,
-whose value for a JSON number is the kernel's sort value (`gjson`'s `Float()` of it,
-`order_compare.go:92`) and NULL for anything else; it replaces `cyoda_try_float8` in the
+whose value for a JSON number is the kernel's sort value (`spi.NumberSortValue`, the
+correctly rounded float64) and NULL for anything else; it replaces `cyoda_try_float8` in the
 sort (§1 item 7). For a number: `+Infinity` exactly when `x ≥ 2^1024 − 2^970`, `-Infinity`
-mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `x::numeric::float8`, which on
-18.7 (musl) matched Go's `ParseFloat` at every probed point including halfway cases and
-subnormals (it raises exactly where Go gives ±Inf or 0, hence the thresholds); `-0` and `0`
-compare equal on both sides. The sort renders it `NULLS LAST`, then the kernel's text of a
-value whose key is NULL `COLLATE "C"` (D7), then the entity id — the shape of §5.7's date
-sort. The builder's corpus test compares it with the kernel over every stored value of §8.1.
+mirrored, `0` exactly when `|x| ≤ 2^-1075`, and otherwise `|x|::numeric::float8`, negated
+for a negative x. On 18.7 (musl) the conversion of a magnitude matched Go's `ParseFloat` at
+every probed point including halfway cases and subnormals (it raises exactly where Go gives
+±Inf or 0, hence the thresholds); converting a negative value directly misrounded 30 of 9,000
+long negative subnormal midpoints toward 0, so the key converts the magnitude, and negation
+is exact. The key is never `-0`: every zero is `+0`, as `NumberSortValue` gives. The sort renders it in §5.8's shape. The builder's corpus test compares it with the kernel over every stored value of §8.1.
 
-Each with the shipped prefix `(tenant_id, model_name, model_version, …) WHERE NOT deleted`;
-the prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
+Each with the shipped prefix `(tenant_id, model_name, model_version, …)` and no `WHERE`
+clause: PostgreSQL uses statistics on an index expression only for an index without a
+predicate, and without them a range with one bound is estimated at a third of the rows and
+not served from the index. The plugin also recognises an index whose predicate is exactly
+`NOT deleted`. The prefix order is #749's to settle (§11). Every sort renders `NULLS LAST` in both
 directions, so a plain index serves an ascending sort and a descending sort needs the same
 expression declared `DESC NULLS LAST` (probed for the date key; the help says it for every
 type). Probes: the string index served EQUALS, ranges and `^@`; the numeric index served
@@ -727,19 +781,37 @@ its callers: `entityScanQuery`, `setWhere`'s metaWhere/docWhere split
 
 ### 7.3 SQLite
 
-`cyoda help crud` recommends `json_extract(data, '$.variantId')`; the string and boolean
-conjuncts keep that form (V15). A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
+`cyoda help crud` recommends `json_extract(data, '$.variantId')`, after the prefix
+`(tenant_id, model_name, model_version, …)` as on PostgreSQL, for every SQLite form below;
+the string and boolean conjuncts keep that form (V15): a string conjunct compares
+`json_extract(data, '$.p')` with the operand, and a Boolean EQUALS renders
+`json_extract(data, '$.p') = 1` (`= 0` for false), the value SQLite reads a JSON boolean
+as, with `json_type(data, '$.p') = 'true'` (`'false'`) beside it to keep the number out. A numeric conjunct reads `CAST(json_extract(...) AS REAL)`
 (§5.3), which that index does not serve; the help names `CAST(json_extract(data, '$.p') AS
-REAL)` for numeric filters, `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
+REAL)` with `length(data -> '$.p')` beside it for numeric filters (the conjunct ORs the two,
+§5.3), `cyoda_number_order(data -> '$.p')` for a numeric sort (below),
 and `cyoda_date_key(data -> '$.p', 'T')` for a date or time field,
-with the note that only a connection that registers the function can read or write a table
+with the note that only a connection that registers the function can write a table
 with such an index (§5.7).
+
+Every SQLite form carries `WHERE deleted = 0`, the live-row term of every current-state
+statement (Search, Iterate, grouped statistics): the partial predicate lets the planner match
+the index to the statement's live-row term on an analysed file. Without it, on a file where
+one model holds every row, `ANALYZE` has run and the documented indexes exist, SQLite reads
+the whole table and sorts it for a numeric sort in either direction rather than read
+`cyoda_number_order`'s index; on that file the date sorts and the conditions are served
+without it. SQLite matches a
+partial index to each term of an OR by that term alone, so a condition rendered for the
+current state repeats `deleted = 0` in every OR term: the two terms of a numeric condition,
+each served by one of the pair, and the terms of an OR of conditions or of a field's declared
+types. A condition rendered for `entity_versions` (a point in time, a transaction's snapshot)
+has no such term and is unchanged.
 
 The numeric sort on SQLite renders `cyoda_number_order(data -> '$.p')`, a Go function
 registered DETERMINISTIC and INNOCUOUS on every connection, that returns, for a JSON number,
-`gjson`'s `Float()` of the verbatim text — the kernel's sort value by the kernel's own code —
-and NULL for anything else (name the builder's); then the kernel's text of a value whose key
-is NULL, then the id, as on PostgreSQL. It replaces `CAST(json_extract(..) AS REAL)` in the
+`spi.NumberSortValue` of the verbatim text — the kernel's sort value by the kernel's own
+code — and NULL for anything else; `cyoda_string_key` and `cyoda_bool_key` are registered
+the same way; every sort renders §5.8's shape, as on PostgreSQL. It replaces `CAST(json_extract(..) AS REAL)` in the
 sort, so the SQL order and the in-transaction buffer's `LessByOrder` order are one order.
 
 ### 7.4 Guard
@@ -1001,7 +1073,7 @@ becoming a 500.
 | unique key: import into an unlocked keyed model updates the record | ✓ | — | ✓ | — | — |
 | numeric sort matches the kernel: beyond and below float64, the thresholds, 20+-digit and long literals, inside a transaction on SQLite (§1 item 7) | ✓ | ✓ | ✓ | ✓ | — |
 | fresh read fails: storage unavailable 503, model deleted 404, client timeout 408 | ✓ | — | — | — | — |
-| numeric sort: a non-number value after the numbers by its text (stale-schema case) | ✓ (kernel) | ✓ | — | — | — |
+| every sort class: strays after the class's values, grouped by kind, both directions (D13, stale-schema case) | ✓ (kernel) | ✓ | ✓ | — | — |
 | any schema refusal of a write is decided on a fresh read (change level, PATCH strict) | ✓ | — | — | — | — |
 | claim tokens pinned (§7.5) | ✓ (SPI golden) | — | — | — | — |
 | operator index used per §7.1, both sort directions | — | plan test | — | — | — |

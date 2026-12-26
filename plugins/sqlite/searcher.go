@@ -158,7 +158,7 @@ func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, ord
 	base := func(projection string) (string, []any) {
 		return `SELECT ` + projection + `
 		        FROM entities
-		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`,
+		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND ` + liveRowTerm,
 			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
 	}
 	keys, err := orderKeys(order, "")
@@ -303,7 +303,7 @@ func sortEntitiesByOrder(ctx context.Context, rows []*spi.Entity, order []spi.Or
 // tx.OpMu before the sql.DB query — identical to Save/GetPage in this package.
 func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionState, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	modelRef := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, versionRows)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -459,10 +459,11 @@ type orderKey struct{ expr, suffix string }
 //     documented canonical default; for Iterate an empty OrderBy means
 //     "unspecified" per the Iterate doc, and a deterministic order is a
 //     conformant (if stronger-than-required) choice within "unspecified".
-//   - Each requested key gets NULLS LAST so absent/null values sort after real
+//   - Every term gets NULLS LAST so absent/null values sort after real
 //     values regardless of ASC/DESC.
-//   - An entity_id tiebreaker is appended unless the last OrderSpec already
-//     resolves to entity_id (Source=SourceMeta, Path="id"), avoiding duplicates.
+//   - The order ends with the entity_id tiebreaker: inside the tail term of a
+//     last data spec (orderByTerms), else appended, unless the last OrderSpec
+//     already resolves to entity_id (Source=SourceMeta, Path="id").
 //   - tablePrefix qualifies column references (e.g., "ev" for the
 //     point-in-time base).
 func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
@@ -473,26 +474,24 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 	if len(order) == 0 {
 		return []orderKey{{expr: idCol}}, nil
 	}
-	keys := make([]orderKey, 0, len(order)+1)
-	for _, spec := range order {
-		expr, err := orderByFieldExpr(spec, tablePrefix)
+	keys := make([]orderKey, 0, 2*len(order)+1)
+	for i, spec := range order {
+		terms, err := orderByTerms(spec, tablePrefix, i == len(order)-1)
 		if err != nil {
 			return nil, err
 		}
-		suffix := " NULLS LAST"
-		if spec.Desc {
-			suffix = " DESC NULLS LAST"
-		}
-		keys = append(keys, orderKey{expr: expr, suffix: suffix})
+		keys = append(keys, terms...)
 	}
-	// Append entity_id tiebreaker unless the last spec already IS entity_id.
-	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
+	// Append the entity_id tiebreaker after a last metadata spec, unless it
+	// already IS entity_id. A last data spec's tail ends with it.
+	if last := order[len(order)-1]; last.Source == spi.SourceMeta && last.Path != "id" {
 		keys = append(keys, orderKey{expr: idCol})
 	}
 	return keys, nil
 }
 
-// orderByFieldExpr returns the SQL expression for an OrderSpec field.
+// orderByTerms returns the ORDER BY terms of an OrderSpec, each with its
+// direction and NULLS LAST.
 //
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
 // column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
@@ -502,15 +501,38 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // stands for. entity_id is never empty, and descending the empty text is last
 // by itself: there the column stays bare, so that an index can serve it.
 //
-// SourceData → json_extract on the data BLOB, wrapped by Kind: Numeric → CAST
-// AS REAL, Bool → raw (json_extract returns 0/1), Text → COLLATE BINARY.
-// Temporal → the kernel's own order of the field's dates (dateOrderSQL).
+// A data field sorts as spi.LessByOrder does: its own values first, by the
+// key of its class, then the values of another kind (a stray, which only a
+// stale schema lets in), grouped by kind, then absent and JSON null. The
+// requested direction applies inside each group; the groups keep their order.
+// v is the stored value's JSON text, data -> '$.p'. It renders two terms:
+//
+//  1. The class's key [DESC] NULLS LAST, NULL for anything but the class's
+//     own values:
+//     OrderNumeric  cyoda_number_order(v), the kernel's spi.NumberSortValue;
+//     OrderText     cyoda_string_key(v) COLLATE BINARY, in byte order;
+//     OrderBool     cyoda_bool_key(v);
+//     OrderTemporal cyoda_date_key(v, 'T'), the instant of a value of the
+//     spec's type T.
+//  2. The tail, cyoda_sort_tail(v, class, desc), which orders what the key
+//     leaves tied or NULL: the strays by kind, each kind in the requested
+//     direction, then absent and JSON null. Two own values equal on the key
+//     (5 and 5.0, two spellings of one date) tie on it too. With last set it
+//     ends with the entity id, the terminal tiebreaker, as one term.
+//
+// The key is written as an operator indexes it. The tail is one term so that
+// SQLite can read the order from the key's index, sorting only within equal
+// keys; a tail of several terms makes SQLite sort every row.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-path literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
 // (see path_validation.go). Adding a new caller that bypasses Search() re-
 // introduces SQL injection.
-func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
+func orderByTerms(spec spi.OrderSpec, tablePrefix string, last bool) ([]orderKey, error) {
+	direction := " NULLS LAST"
+	if spec.Desc {
+		direction = " DESC NULLS LAST"
+	}
 	qualify := func(col string) string {
 		if tablePrefix != "" {
 			return tablePrefix + "." + col
@@ -522,23 +544,34 @@ func orderByFieldExpr(spec spi.OrderSpec, tablePrefix string) (string, error) {
 		mf, _ := spi.ResolveMetaField(spec.Path)
 		switch {
 		case err != nil:
-			return "", err
+			return nil, err
 		case mf.Type == spi.ZonedDateTime:
-			return qualify(col), nil
+			col = qualify(col)
 		case spec.Path == "id" || spec.Desc:
-			return qualify(col) + " COLLATE BINARY", nil
+			col = qualify(col) + " COLLATE BINARY"
+		default:
+			col = "NULLIF(" + qualify(col) + ", '') COLLATE BINARY"
 		}
-		return "NULLIF(" + qualify(col) + ", '') COLLATE BINARY", nil
+		return []orderKey{{expr: col, suffix: direction}}, nil
 	}
-	base := fmt.Sprintf("json_extract(%s, '$.%s')", qualify("data"), spec.Path)
+
+	v := fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path)
+	var key, class string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		return "CAST(" + base + " AS REAL)", nil
-	case spi.OrderTemporal:
-		return dateOrderSQL(fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path), spec.Type, spec.Desc), nil
+		key, class = "cyoda_number_order("+v+")", sortClassNumber
 	case spi.OrderBool:
-		return base, nil // json_extract yields 0/1 natively
+		key, class = "cyoda_bool_key("+v+")", sortClassBoolean
+	case spi.OrderTemporal:
+		// The type's name is one of spi.DataType's own. A string that is no
+		// value of the type is a stray.
+		key, class = dateKeySQL(v, spec.Type), spec.Type.String()
 	default: // OrderText (zero value)
-		return base + " COLLATE BINARY", nil
+		key, class = "cyoda_string_key("+v+") COLLATE BINARY", sortClassText
 	}
+	var id string
+	if last {
+		id = qualify("entity_id")
+	}
+	return []orderKey{{expr: key, suffix: direction}, {expr: sortTailSQL(v, class, spec.Desc, id)}}, nil
 }

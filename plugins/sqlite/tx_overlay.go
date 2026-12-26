@@ -59,7 +59,7 @@ type txOverlay struct {
 // the residual is not applied on that projection, which reads no payload for
 // it to evaluate against.
 func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionState, modelRef spi.ModelRef, filter spi.Filter, proj txOverlayProjection) (*txOverlay, error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, versionRows)
 	if err != nil {
 		return nil, err
 	}

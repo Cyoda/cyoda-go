@@ -24,6 +24,7 @@ see_also:
   - errors.INVALID_UNIQUE_KEY_DEFINITION
   - messages
   - openapi
+  - cli.index
 ---
 
 # crud
@@ -567,23 +568,56 @@ On every backend, a store-computed result holding an aggregate that is not a fin
 - **State grouping/filtering on the non-tx pushdown path is index-backed out of the box.** The shipped migration creates `entities_state_idx` on `(tenant_id, model_name, model_version, state) WHERE NOT deleted`. Queries grouping by or filtering on `state` use this index without operator action.
 - **In-tx reads without `pointInTime` can use the same index.** They read the live `entities` table with `NOT deleted`, as the non-tx path does (see In-transaction behavior above).
 - **The `pointInTime` path is not covered.** It takes the model's `entities` rows and picks each entity's version at the instant from `entity_versions`. A condition on `state` or on a data field applies to the version it picks, so no index on `state` or on a data field serves it.
-- **A `condition` on a data field is not served by an index.** It is tested on each of the model's rows that the metadata conditions select, so an index you add on an expression over the entity data does not make it faster.
+- **A `condition` or a `sort` on a data field can use an index you create.** cyoda-go creates no index on entity data; see Data-field indexes — postgres below.
 
-**Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. An expression index on a text or number field lets an `EQUALS` or range `condition` on that field use it, on a read without `pointInTime`. The expression depends on the field's type. For a text field:
+**Data-field indexes — postgres.** A direct search and grouped statistics without `pointInTime`, inside a transaction or not, can use an index on one of the expressions below for the uses listed for it. An async search reads at a point in time (see `cyoda help search`), so these indexes do not serve it. Write the expression as shown, with the field's path in place of `p` (a nested field is `doc->'order'->'p'`, as text `doc->'order'->>'p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with no `WHERE` clause: PostgreSQL keeps statistics on an index expression only for an index without one, and without them it does not use the index for a range with one bound.
+
+- `STRING`: `((doc->>'p') COLLATE "C")` for `EQUALS`, ranges and `STARTS_WITH`; `(cyoda_string_key(doc->'p') COLLATE "C")` for a sort.
+- A numeric type: `cyoda_jsonb_numeric(doc->'p')` for `EQUALS` and ranges; `cyoda_number_order(doc->'p')` for a sort.
+- `BOOLEAN`: `(doc->'p')` for `EQUALS`; `cyoda_bool_key(doc->'p')` for a sort.
+- A date or time type `T`: `cyoda_date_key(doc->'p', 'T')` for `EQUALS`, ranges and a sort.
+
+`T` is the field's type: `YEAR`, `YEAR_MONTH`, `LOCAL_DATE`, `LOCAL_DATE_TIME`, `ZONED_DATE_TIME` or `LOCAL_TIME`. A condition uses the expression of its operand's type on the field, and a sort the expression of the order the field sorts in (see `cyoda help search`, SORTING). An index serves a condition in either direction of its column. A sort keeps absent and null values last in both directions, so an index as shown serves an ascending sort, and a descending sort needs the expression declared `DESC NULLS LAST`:
+
+```sql
+CREATE INDEX entities_shipdate_idx
+ON entities (tenant_id, model_name, model_version, cyoda_date_key(doc->'shipDate', 'LOCAL_DATE'));
+CREATE INDEX entities_shipdate_desc_idx
+ON entities (tenant_id, model_name, model_version, cyoda_date_key(doc->'shipDate', 'LOCAL_DATE') DESC NULLS LAST);
+```
+
+cyoda-go uses an index on one of these expressions when it is a valid, ready btree index on `entities` that has the expression as a key column, with the type's default operator class and collation `"C"` where the list writes it, with no predicate or exactly `WHERE NOT deleted`, and, for a sort, ascending with `NULLS LAST` or descending with `NULLS FIRST` for an ascending sort, descending with `NULLS LAST` or ascending with `NULLS FIRST` for a descending one. An index of another form is not used. It looks the indexes up on every such read, so an index you create or drop counts from the next read. PostgreSQL decides whether a read uses a matching index.
+
+**Index guidance — sqlite.** The shipped schema indexes `(tenant_id, model_name, model_version)` covering the WHERE-clause prefix. cyoda-go creates no index on entity data. A direct search and grouped statistics outside a transaction and without `pointInTime` can use an index on one of the expressions below for the uses listed for it. Inside a transaction a read merges the transaction's snapshot of the entity versions with its own writes, and an async search reads at a point in time, so these indexes serve neither. Write the expression as shown, with the field's path in place of `p` (a nested field is `'$.order.p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with `WHERE deleted = 0`. Every read these indexes serve carries that term, and SQLite matches the index to the read through it: without it, on a file where one model holds every row and `ANALYZE` has run, SQLite reads the whole table and sorts it for a numeric sort instead of reading the index.
+
+- `STRING`: `json_extract(data, '$.p')` for `EQUALS` and ranges; `cyoda_string_key(data -> '$.p') COLLATE BINARY` for a sort.
+- `BOOLEAN`: `json_extract(data, '$.p')` for `EQUALS`; `cyoda_bool_key(data -> '$.p')` for a sort.
+- A numeric type: two indexes, `CAST(json_extract(data, '$.p') AS REAL)` and `length(data -> '$.p')`, for `EQUALS` and ranges; `cyoda_number_order(data -> '$.p')` for a sort.
+- A date or time type `T`: `cyoda_date_key(data -> '$.p', 'T')` for `EQUALS`, ranges and a sort.
+
+`T` is as for postgres. A number condition reads both of its expressions, and an index serves it only when both are indexed. One index serves a sort in both directions. Create each index with `cyoda index <statement>`, one statement per run, while cyoda-go is stopped (see `cyoda help cli index`). For example, these statements:
 
 ```sql
 CREATE INDEX entities_variantid_idx
-ON entities (json_extract(data, '$.variantId'));
-```
-
-For a number field, create both of these indexes. A number condition reads both expressions, and an index serves it only when both are indexed:
-
-```sql
+ON entities (tenant_id, model_name, model_version, json_extract(data, '$.variantId'))
+WHERE deleted = 0;
 CREATE INDEX entities_amount_idx
-ON entities (CAST(json_extract(data, '$.amount') AS REAL));
+ON entities (tenant_id, model_name, model_version, CAST(json_extract(data, '$.amount') AS REAL))
+WHERE deleted = 0;
 CREATE INDEX entities_amount_len_idx
-ON entities (length(data -> '$.amount'));
+ON entities (tenant_id, model_name, model_version, length(data -> '$.amount'))
+WHERE deleted = 0;
 ```
+
+In a POSIX shell the statement is one argument in double quotes, with each `$` written `\$`, so the first one runs as:
+
+```
+cyoda index "CREATE INDEX entities_variantid_idx
+ON entities (tenant_id, model_name, model_version, json_extract(data, '\$.variantId'))
+WHERE deleted = 0"
+```
+
+`cyoda_string_key`, `cyoda_bool_key`, `cyoda_number_order` and `cyoda_date_key` are cyoda-go's own functions: every connection cyoda-go opens has them, `cyoda index`'s included, and no other program's connection does. A connection without them cannot create an index over them: the `sqlite3` shell answers `no such function` or `unknown function`. Once such an index exists, a connection without them still reads the `entities` table, but cannot write it, and cannot `REINDEX`, `ANALYZE` or `VACUUM` the file or run `PRAGMA integrity_check` on it. So a database file with such an index is written only through cyoda-go, and those statements run on it through `cyoda index`.
 
 **Memory backend cost.** The snapshot walk is `O(tenant entities)`, not `O(model entities)` — the underlying map is keyed `tenantID → entityID → versions` and is not partitioned by model. A tenant with many models pays a constant per-request walk cost proportional to all their entities, even when querying one model. Relevant for operators running memory-backed deployments with many models per tenant.
 
@@ -930,3 +964,4 @@ curl -s -X POST \
 - errors.TRANSITION_NOT_FOUND
 - messages
 - openapi
+- cli.index

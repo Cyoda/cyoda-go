@@ -17,12 +17,36 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// explicitCountGiven reports whether the test binary's arguments carry
+// -test.count. go test passes it only when -count was given, and a run with an
+// explicit count is never replayed from the test cache.
+func explicitCountGiven(args []string) bool {
+	for _, a := range args[1:] {
+		a = strings.TrimLeft(a, "-")
+		if a == "test.count" || strings.HasPrefix(a, "test.count=") {
+			return true
+		}
+	}
+	return false
+}
+
+// requireExplicitCount fails a measuring or generating run that go test could
+// replay from its cache: the cached result would report an earlier run as if
+// this one had measured.
+func requireExplicitCount(t *testing.T) {
+	t.Helper()
+	if !explicitCountGiven(os.Args) {
+		t.Fatal("run the harness with -count=1: without it go test may replay a cached result of an earlier run instead of measuring")
+	}
+}
+
 // TestPerf is the harness: it prepares (or reuses) the dataset of the
 // configured scenario and tier, then measures the catalog on every layout and
 // writes results.json and report.md. Run by hand from plugins/postgres/perf:
 //
-//	go test -tags perf -run '^TestPerf$' -timeout 0 -v .
+//	go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
 func TestPerf(t *testing.T) {
+	requireExplicitCount(t)
 	ctx := context.Background()
 	c, err := LoadConfig()
 	if err != nil {

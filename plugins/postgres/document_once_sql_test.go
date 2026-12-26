@@ -9,16 +9,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
 // A statement that evaluates the document (a data condition, a data sort key,
-// a data group key or an aggregate) reads each row's stored document once: it
-// selects the stored column once, as stored_doc, decompresses it once with
-// jsonb_concat(stored_doc, '{}'), and every path read is on that decompressed
-// value. PostgreSQL reads a compressed or out-of-line document again for every
-// expression that names it, so a statement naming it N times reads it N times.
+// a data group key or an aggregate) reads each row's stored document once
+// where no index serves the read: it selects the stored column once, as
+// stored_doc, decompresses it once with jsonb_concat(stored_doc, '{}'), and
+// every such path read is on that decompressed value. PostgreSQL reads a
+// compressed or out-of-line document again for every expression that names
+// it, so a statement naming it N times reads it N times. Over the current
+// state an expression an index can match reads the stored column instead,
+// e.stored_doc, so that an index on the entities table can serve it.
 var (
 	storedDocColumn  = regexp.MustCompile(`\bdoc AS stored_doc\b`)
 	decompressDoc    = regexp.MustCompile(`jsonb_concat\(\w+\.stored_doc, '\{\}'::jsonb\)`)
@@ -26,14 +31,36 @@ var (
 	docWord          = regexp.MustCompile(`\bdoc\b`)
 	docPathRead      = regexp.MustCompile(`^\s*->`)
 	storedDocPath    = regexp.MustCompile(`\bstored_doc\s*->`)
+	jsonPath         = `(->('\w+'|\d+))+`
+
+	// indexedStoredRead is a read of the stored column in one of the
+	// index-matchable forms a condition renders: a number, a text or a date
+	// compared with an operand, and a boolean under EQUALS. The number's
+	// admission test is not one of them.
+	indexedStoredRead = regexp.MustCompile(
+		`cyoda_jsonb_numeric\(e\.stored_doc` + jsonPath + `\)( (=|<|>|<=|>=) \$\d+::numeric| IS NOT NULL)` +
+			`|\(e\.stored_doc(` + jsonPath + `)?->>('\w+'|\d+)\) COLLATE "C" (=|<|>|<=|>=|\^@) \$\d+` +
+			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\) (=|<|>|<=|>=) \$\d+` +
+			`|e\.stored_doc` + jsonPath + ` = '(true|false)'::jsonb`)
+	// indexedStoredSortKey is the key of a data sort over the stored column:
+	// the term the stray tail's rank follows, which the replacement keeps.
+	indexedStoredSortKey = regexp.MustCompile(
+		`(cyoda_number_order\(e\.stored_doc` + jsonPath + `\)` +
+			`|cyoda_string_key\(e\.stored_doc` + jsonPath + `\) COLLATE "C"` +
+			`|cyoda_bool_key\(e\.stored_doc` + jsonPath + `\)` +
+			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\))( DESC)? NULLS LAST, CASE jsonb_typeof\(`)
+	// admissionRead is a number's admission test, and the document it reads.
+	admissionRead = regexp.MustCompile(`(trunc|trim_scale|cyoda_numeric_digits)\(cyoda_jsonb_numeric\(((\w+)\.)?(\w+)->`)
 
 	docPathReadAnywhere = regexp.MustCompile(`\bdoc\s*->`)
 	storedDocOutput     = regexp.MustCompile(`(^|\.)(stored_)?doc$`)
 )
 
 // assertDocumentReadOnce fails unless sql selects the stored document once,
-// decompresses it once, and reads every path from the decompressed value.
-func assertDocumentReadOnce(t *testing.T, sql string) {
+// decompresses it once, and reads every path from the decompressed value but
+// for the index-matchable reads of the stored column, which only a
+// current-state statement (current) makes.
+func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
 	t.Helper()
 	if n := len(storedDocColumn.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is selected %d times, want once (doc AS stored_doc):\n%s", n, sql)
@@ -41,8 +68,17 @@ func assertDocumentReadOnce(t *testing.T, sql string) {
 	if n := len(decompressDoc.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is decompressed %d times, want once (jsonb_concat(stored_doc, '{}')):\n%s", n, sql)
 	}
-	if storedDocPath.MatchString(sql) {
-		t.Errorf("a path is read from the stored document instead of the decompressed one:\n%s", sql)
+	if !current && (indexedStoredRead.MatchString(sql) || indexedStoredSortKey.MatchString(sql)) {
+		t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+	}
+	unindexed := indexedStoredSortKey.ReplaceAllString(indexedStoredRead.ReplaceAllString(sql, ""), ", CASE jsonb_typeof(")
+	if storedDocPath.MatchString(unindexed) {
+		t.Errorf("a path no index serves is read from the stored document instead of the decompressed one:\n%s", sql)
+	}
+	for _, m := range admissionRead.FindAllStringSubmatch(sql, -1) {
+		if m[2] != "" || m[4] != "doc" {
+			t.Errorf("a number's admission reads %s%s, want the decompressed doc:\n%s", m[2], m[4], sql)
+		}
 	}
 	rest := decompressedName.ReplaceAllString(storedDocColumn.ReplaceAllString(sql, ""), "")
 	for _, loc := range docWord.FindAllStringIndex(rest, -1) {
@@ -78,15 +114,25 @@ var (
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
 	at := time.Unix(0, 0)
+	// Over the current state every statement is built where an index serves
+	// every index-matchable expression, which then reads the stored column, and
+	// ", no index" where none does.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
-		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, pit, filter, order)
+		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", docOnceModel, pit, filter, order)
+		if err != nil {
+			t.Fatalf("entity scan query: %v", err)
+		}
+		return q
+	}
+	unserved := func(filter spi.Filter, order []spi.OrderSpec) string {
+		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, nil, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return q
 	}
 	grouped := func(pit *time.Time) string {
-		q, _, err := postgres.GroupedAggregateQueryForTest("t", docOnceModel, pit,
+		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", docOnceModel, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}, {Kind: spi.GroupExprState}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}, {Op: spi.AggAvg, Field: "priority", Alias: "p"}},
 			dataLeaf(spi.FilterNotNull, "amount", nil, spi.Double))
@@ -96,17 +142,36 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		return q
 	}
 	for name, sql := range map[string]string{
-		"Search/two data leaves, data sort/current":        scan(twoDataLeaves, byAmount, nil),
-		"Search/two data leaves, data sort/asAt":           scan(twoDataLeaves, byAmount, &at),
-		"Search/metadata and data leaf, meta sort/current": scan(stateAndAmount, byLastUpdate, nil),
-		"Search/metadata and data leaf, meta sort/asAt":    scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/data leaf, default order/current":         scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
-		"Iterate/data sort only/asAt":                      scan(spi.Filter{}, byAmount, &at),
-		"GroupedStats/data keys and aggregates/current":    grouped(nil),
-		"GroupedStats/data keys and aggregates/asAt":       grouped(&at),
+		"Search/two data leaves, data sort/current":           scan(twoDataLeaves, byAmount, nil),
+		"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
+		"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
+		"Search/two data leaves, data sort/asAt":              scan(twoDataLeaves, byAmount, &at),
+		"Search/metadata and data leaf, meta sort/current":    scan(stateAndAmount, byLastUpdate, nil),
+		"Search/metadata and data leaf, meta sort/asAt":       scan(stateAndAmount, byLastUpdate, &at),
+		"Iterate/data leaf, default order/current":            scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
+		"Iterate/data sort only/asAt":                         scan(spi.Filter{}, byAmount, &at),
+		"GroupedStats/data keys and aggregates/current":       grouped(nil),
+		"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
 	} {
-		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql) })
+		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql, strings.HasSuffix(name, "/current")) })
 	}
+
+	// A number's admission test is a read no index serves: over the current
+	// state too it reads the decompressed document.
+	t.Run("current/admission reads the decompressed document", func(t *testing.T) {
+		for _, c := range []struct {
+			filter spi.Filter
+			want   string
+		}{
+			{twoDataLeaves, `(cyoda_jsonb_numeric(doc->'priority')) = trunc(cyoda_jsonb_numeric(doc->'priority'))`},
+			{stateAndAmount, `scale(trim_scale(cyoda_jsonb_numeric(doc->'amount')))`},
+		} {
+			sql := scan(c.filter, nil, nil)
+			if !strings.Contains(sql, c.want) {
+				t.Errorf("missing %s:\n%s", c.want, sql)
+			}
+		}
+	})
 
 	// At an instant the metadata conjuncts apply inside the version lateral,
 	// before the decompression, and the data conjuncts after it: a row a
@@ -170,12 +235,6 @@ func (n planNode) exprs() []string {
 	return append(out, n.Output...)
 }
 
-// conditions are the node's filters and sort and group keys.
-func (n planNode) conditions() []string {
-	out := append([]string{n.Filter, n.JoinFilter}, n.SortKey...)
-	return append(out, n.GroupKey...)
-}
-
 func (n planNode) mentions(s string) bool {
 	for _, e := range n.exprs() {
 		if strings.Contains(e, s) {
@@ -217,6 +276,69 @@ func decompressions(root planNode) int {
 	return count
 }
 
+// indexedPlanExpr is an index-matchable expression as EXPLAIN prints it over
+// the stored column, with the number of reads of it the plan was exempted for.
+type indexedPlanExpr struct {
+	expr     string
+	compared *regexp.Regexp
+	sortKey  *regexp.Regexp
+	seen     int
+}
+
+// stripComparisons removes the comparisons of the expression with an operand
+// from a condition. Any other read of it, such as an admission test, stays.
+func (e *indexedPlanExpr) stripComparisons(cond string) string {
+	out := e.compared.ReplaceAllString(cond, "")
+	if out != cond {
+		e.seen++
+	}
+	return out
+}
+
+// isSortKey reports whether a sort key is the expression.
+func (e *indexedPlanExpr) isSortKey(key string) bool {
+	if e.sortKey.MatchString(key) {
+		e.seen++
+		return true
+	}
+	return false
+}
+
+// deparseIndexed is expr, written over doc, as EXPLAIN prints it over the
+// stored column of entities in a plan that also has the decompression
+// lateral: qualified, with the SQL functions inlined.
+func deparseIndexed(t *testing.T, conn *pgxpool.Conn, expr string) indexedPlanExpr {
+	t.Helper()
+	q := `EXPLAIN (VERBOSE, FORMAT JSON) SELECT 1 FROM entities
+	      CROSS JOIN LATERAL jsonb_concat(entities.doc, '{}'::jsonb) AS d(doc)
+	      WHERE ` + strings.ReplaceAll(expr, "doc->", "entities.doc->") + ` IS NOT NULL`
+	var raw []byte
+	if err := conn.QueryRow(context.Background(), q).Scan(&raw); err != nil {
+		t.Fatalf("EXPLAIN %s: %v", expr, err)
+	}
+	var plans []struct {
+		Plan planNode `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("decode plan: %v", err)
+	}
+	var printed string
+	walkPlan(plans[0].Plan, func(n planNode) {
+		if strings.HasPrefix(n.Filter, "(") && strings.HasSuffix(n.Filter, " IS NOT NULL)") {
+			printed = strings.TrimSuffix(strings.TrimPrefix(n.Filter, "("), " IS NOT NULL)")
+		}
+	})
+	if !strings.Contains(printed, "entities.doc") {
+		t.Fatalf("EXPLAIN printed no read of entities.doc for %s:\n%s", expr, raw)
+	}
+	quoted := regexp.QuoteMeta(printed)
+	return indexedPlanExpr{
+		expr:     expr,
+		compared: regexp.MustCompile(quoted + ` (=|<>|<|>|<=|>=|~>=~|~<~|\^@) `),
+		sortKey:  regexp.MustCompile(`^\(?` + quoted + `\)?( DESC)?( NULLS (FIRST|LAST))?$`),
+	}
+}
+
 var (
 	// decompressedDocOutput is an output column that is the decompressed
 	// document itself: d.doc (current-state) or v.doc (at an instant).
@@ -230,7 +352,9 @@ var (
 // TestDocumentOnce_Plans checks the plans of the statements that evaluate the
 // document, on seeded data:
 //   - the document is decompressed in exactly one plan node;
-//   - no filter, sort key or group key reads a path from the stored column;
+//   - at a point in time no filter, sort key or group key reads a path from the
+//     stored column (over the current state the index-matchable ones do, which
+//     TestDocumentReferencedOnce pins);
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
@@ -278,29 +402,36 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		sql      string
 		args     []any
 		document bool // the statement returns the document
+		// indexed are the index-matchable expressions the statement renders
+		// over the stored column, written over doc.
+		indexed []string
 	}
+	// The statements are built where an index serves every index-matchable
+	// expression: the plan check is of the shape, not of index use.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
-		q, args, err := postgres.EntityScanQueryForTest(tenant, mref, pit, filter, order)
+		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, mref, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
-		return stmt{q, args, true}
+		return stmt{q, args, true, nil}
 	}
 	grouped := func(pit *time.Time) stmt {
-		q, args, err := postgres.GroupedAggregateQueryForTest(tenant, mref, pit,
+		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, mref, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 		if err != nil {
 			t.Fatalf("grouped query: %v", err)
 		}
-		return stmt{q, args, false}
+		return stmt{q, args, false, nil}
 	}
 	priorityLeaf := dataLeaf(spi.FilterGte, "priority", json.Number("2"), spi.Integer)
+	indexed := func(s stmt, exprs ...string) stmt { s.indexed = exprs; return s }
 	for name, s := range map[string]stmt{
-		"Search/current":        scan(twoDataLeaves, byAmount, nil),
+		"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
+			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
 		"Search/asAt":           scan(twoDataLeaves, byAmount, &at),
 		"Search/meta+data/asAt": scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/current":       scan(priorityLeaf, nil, nil),
+		"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
 		"Iterate/asAt":          scan(spi.Filter{}, byAmount, &at),
 		"GroupedStats/current":  grouped(nil),
 		"GroupedStats/asAt":     grouped(&at),
@@ -321,8 +452,30 @@ func TestDocumentOnce_Plans(t *testing.T) {
 			if n := decompressions(root); n != 1 {
 				t.Errorf("the plan evaluates jsonb_concat %d times, want once:\n%s", n, raw)
 			}
+			// Over the current state the index-matchable expressions read the
+			// stored column: compared with an operand in a filter, or as a
+			// sort key. Those reads, and no other, are exempt.
+			exempt := make([]indexedPlanExpr, len(s.indexed))
+			for i, e := range s.indexed {
+				exempt[i] = deparseIndexed(t, conn, e)
+			}
 			walkPlan(root, func(n planNode) {
-				for _, c := range n.conditions() {
+				conds := append([]string{n.Filter, n.JoinFilter}, n.GroupKey...)
+				for i := range conds {
+					for j := range exempt {
+						conds[i] = exempt[j].stripComparisons(conds[i])
+					}
+				}
+			sortKeys:
+				for _, k := range n.SortKey {
+					for j := range exempt {
+						if exempt[j].isSortKey(k) {
+							continue sortKeys
+						}
+					}
+					conds = append(conds, k)
+				}
+				for _, c := range conds {
 					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {
 						if !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
 							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
@@ -345,6 +498,11 @@ func TestDocumentOnce_Plans(t *testing.T) {
 					t.Errorf("a sort below a statement that returns the document does not carry the stored document; output %v", n.Output)
 				}
 			})
+			for _, e := range exempt {
+				if e.seen == 0 {
+					t.Errorf("the plan reads %s nowhere as an index can serve it:\n%s", e.expr, raw)
+				}
+			}
 		})
 	}
 }

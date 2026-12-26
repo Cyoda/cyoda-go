@@ -32,7 +32,7 @@ func TestGroupedAtInstantReadsBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, versionRows)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestSnapshotRowsQuery_OrdersKeysThenReadsData(t *testing.T) {
 	defer f.Close()
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, versionRows)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
 	defer f.Close()
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, currentRows)
 	if err != nil {
 		t.Fatal(err)
 	}

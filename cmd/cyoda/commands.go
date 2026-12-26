@@ -64,6 +64,14 @@ var commands = []command{
 		run:         runMigrate,
 	},
 	{
+		names:       []string{"index"},
+		synopsis:    "cyoda index [--timeout <duration>] <statement>",
+		topic:       "cli.index",
+		takesArgs:   true,
+		parsesFlags: true,
+		run:         func(args []string) int { return runIndex(args, os.Stdout) },
+	},
+	{
 		names:       []string{"token"},
 		synopsis:    "cyoda token --tenant <tenantId> [--user <userId>] [--roles <r1,r2>] [--ttl <duration>]",
 		topic:       "cli.token",

@@ -54,7 +54,7 @@ The following variables support the `_FILE` suffix. Setting `CYODA_FOO_FILE=<pat
 
 `CYODA_PROFILES` is a comma-separated list of profile names. For each name `N`, a file `.env.N` is loaded from the working directory. This supports local development without exporting many variables. `CYODA_PROFILES` selects profile files only when it is set in the process environment.
 
-The server, `cyoda migrate`, `cyoda token` and `cyoda health` load env files in this order, a later file overriding an earlier one:
+The server, `cyoda migrate`, `cyoda index`, `cyoda token` and `cyoda health` load env files in this order, a later file overriding an earlier one:
 
 1. The system config: `/etc/cyoda/cyoda.env` on Linux, `%ProgramData%\cyoda\cyoda.env` on Windows, none on macOS.
 2. The user config, written by `cyoda init`: `$XDG_CONFIG_HOME/cyoda/cyoda.env`, else `~/.config/cyoda/cyoda.env`; on Windows `%AppData%\cyoda\cyoda.env`.

@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -114,8 +115,8 @@ func TestLeafSQL(t *testing.T) {
 		{"plain text < on a date-or-text field", compareOn("f", spi.FilterLt, "abc", spi.ZonedDateTime, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} < ?", []any{"abc"}},
 		{"plain text BETWEEN on a date-or-text field", rangeOn("f", spi.FilterBetween, "a", "c", spi.LocalDate, spi.String), spi.LeafSuperset, "{T} = 'text' AND {J} > ? AND {J} < ?", []any{"a", "c"}},
 
-		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{T} = 'true'", nil},
-		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{T} = 'false'", nil},
+		{"true", compareOn("f", spi.FilterEq, true, spi.Boolean), spi.LeafExact, "{J} = 1 AND {T} = 'true'", nil},
+		{"false", compareOn("f", spi.FilterEq, false, spi.Boolean), spi.LeafExact, "{J} = 0 AND {T} = 'false'", nil},
 
 		{"CONTAINS", compareOn("f", spi.FilterContains, "a%b", spi.String), spi.LeafExact, "{T} = 'text' AND instr({J}, ?) > 0", []any{"a%b"}},
 		{"STARTS_WITH", compareOn("f", spi.FilterStartsWith, "Al", spi.String), spi.LeafExact, "{T} = 'text' AND substr({J}, 1, length(?)) = ?", []any{"Al", "Al"}},
@@ -135,9 +136,13 @@ func TestLeafSQL(t *testing.T) {
 		{"positional path, number", compareOn("items[2].n", spi.FilterGt, num("1"), spi.Long), spi.LeafSuperset, atLeast, []any{stepsFrom(1, -2)}},
 
 		{"UUID", compareOn("f", spi.FilterEq, uuidText, spi.UUIDType), spi.LeafResidual, "", nil},
-		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafResidual, "", nil},
-		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01-01T00:00:00Z", spi.ZonedDateTime, spi.String), spi.LeafResidual, "", nil},
-		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafResidual, "", nil},
+		{"date", compareOn("f", spi.FilterLte, "2021-01-01T00:00:00Z", spi.ZonedDateTime), spi.LeafExact,
+			"cyoda_date_key({raw}, 'ZONED_DATE_TIME') <= ?", []any{hexKey(t, "800000005fee660000000000")}},
+		{"date on a date-or-text field", compareOn("f", spi.FilterEq, "2024-01-01T00:00:00Z", spi.ZonedDateTime, spi.String), spi.LeafExact,
+			"cyoda_date_key({raw}, 'ZONED_DATE_TIME') = ?", []any{hexKey(t, "800000006592008000000000")}},
+		{"date BETWEEN", rangeOn("f", spi.FilterBetween, "2021-01-01", "2022-01-01", spi.LocalDate), spi.LeafExact,
+			"cyoda_date_key({raw}, 'LOCAL_DATE') > ? AND cyoda_date_key({raw}, 'LOCAL_DATE') < ?",
+			[]any{hexKey(t, "800000005fee660000000000"), hexKey(t, "8000000061cf998000000000")}},
 
 		// A UUID column holds the canonical spelling, whatever the operand's.
 		{"id", metaOn("id", spi.FilterEq, uuidUpper), spi.LeafExact, "entity_id = ?", []any{uuidText}},
@@ -198,7 +203,7 @@ func TestLeafSQL(t *testing.T) {
 			if tc.want == "" {
 				return
 			}
-			got, args, err := leafSQL(view)
+			got, args, err := leafSQL(view, versionRows)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -212,6 +217,84 @@ func TestLeafSQL(t *testing.T) {
 			}
 			if len(args)+len(tc.args) > 0 && !reflect.DeepEqual(args, tc.args) {
 				t.Errorf("args = %#v, want %#v", args, tc.args)
+			}
+		})
+	}
+}
+
+// hexKey is a date key written in hex: the seconds since 1970 with the sign
+// bit turned, then the nanoseconds, big-endian.
+func hexKey(t *testing.T, h string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(h)
+	if err != nil {
+		t.Fatalf("hex %q: %v", h, err)
+	}
+	return b
+}
+
+// TestDateLeafSQL: a date or time condition on a data field compares the date
+// key of the stored value as the condition's type with the key of the
+// operand, bound as a BLOB. The key is NULL for every other value, so the
+// condition needs no other test of the kind, and the leaf is exact.
+func TestDateLeafSQL(t *testing.T) {
+	const (
+		zoned = `cyoda_date_key(data -> '$.v', 'ZONED_DATE_TIME')`
+		date  = `cyoda_date_key(data -> '$.v', 'LOCAL_DATE')`
+		clock = `cyoda_date_key(data -> '$.v', 'LOCAL_TIME')`
+	)
+	for _, tc := range []struct {
+		name string
+		leaf spi.Filter
+		sql  string
+		keys []string
+	}{
+		{"EQUALS", compareOn("v", spi.FilterEq, "2024-01-01T01:00:00+01:00", spi.ZonedDateTime),
+			zoned + ` = ?`, []string{"800000006592008000000000"}},
+		{"GREATER_THAN", compareOn("v", spi.FilterGt, "2024-01-01T00:00Z", spi.ZonedDateTime),
+			zoned + ` > ?`, []string{"800000006592008000000000"}},
+		{"LESS_OR_EQUAL before 1970", compareOn("v", spi.FilterLte, "1969-12-31T23:59:59.9Z", spi.ZonedDateTime),
+			zoned + ` <= ?`, []string{"7fffffffffffffff35a4e900"}},
+		{"BETWEEN_INCLUSIVE", rangeOn("v", spi.FilterBetweenInclusive, "2024-01-01T00:00:00Z", "2024-01-15T00:00:00Z", spi.ZonedDateTime),
+			zoned + ` >= ? AND ` + zoned + ` <= ?`, []string{"800000006592008000000000", "8000000065a4758000000000"}},
+		{"BETWEEN", rangeOn("v", spi.FilterBetween, "10:00", "12:30:00.5", spi.LocalTime),
+			clock + ` > ? AND ` + clock + ` < ?`, []string{"8000000000008ca000000000", "800000000000afc81dcd6500"}},
+		{"a date on a date-or-text field", compareOn("v", spi.FilterGte, "2024-01-15", spi.LocalDate, spi.String),
+			date + ` >= ?`, []string{"8000000065a4758000000000"}},
+		{"nested path", compareOn("a.b", spi.FilterEq, "2024-01-15", spi.LocalDate),
+			`cyoda_date_key(data -> '$.a.b', 'LOCAL_DATE') = ?`, []string{"8000000065a4758000000000"}},
+		{"position", compareOn("tags[0]", spi.FilterLt, "2024-01-15", spi.LocalDate),
+			`cyoda_date_key(data -> '$.tags[0]', 'LOCAL_DATE') < ?`, []string{"8000000065a4758000000000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var view spi.LeafView
+			class := spi.LeafClass(-1)
+			if _, err := spi.PlanPushdown(tc.leaf, func(l spi.LeafView) spi.LeafClass {
+				view, class = l, classifyLeaf(l)
+				return class
+			}); err != nil {
+				t.Fatalf("PlanPushdown: %v", err)
+			}
+			if class != spi.LeafExact {
+				t.Errorf("classifyLeaf = %v, want LeafExact", class)
+			}
+			sql, args, err := leafSQL(view, versionRows)
+			if err != nil {
+				t.Fatalf("leafSQL: %v", err)
+			}
+			if sql != tc.sql {
+				t.Errorf("sql\n  got  %s\n  want %s", sql, tc.sql)
+			}
+			var keys []string
+			for _, a := range args {
+				b, ok := a.([]byte)
+				if !ok {
+					t.Fatalf("argument %#v is no BLOB", a)
+				}
+				keys = append(keys, hex.EncodeToString(b))
+			}
+			if !reflect.DeepEqual(keys, tc.keys) {
+				t.Errorf("keys = %v, want %v", keys, tc.keys)
 			}
 		})
 	}
@@ -253,7 +336,7 @@ func TestPlanFor_Groups(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planFor(tc.filter)
+			plan, err := planFor(tc.filter, versionRows)
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
@@ -293,7 +376,7 @@ func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 	}
 	for name, f := range refused {
 		t.Run(name, func(t *testing.T) {
-			if plan, err := planFor(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			if plan, err := planFor(f, currentRows); !errors.Is(err, spi.ErrUnevaluableLeaf) {
 				t.Errorf("planFor = %+v, %v; want ErrUnevaluableLeaf", plan, err)
 			}
 		})
@@ -316,11 +399,11 @@ func TestCommittedSearchQuery_LimitOnlyWithoutResidual(t *testing.T) {
 		{"superset plan", compareOn("k", spi.FilterEq, json.Number("5"), spi.Integer), false},
 		{"residual plan", compareOn("k", spi.FilterNe, "v", spi.String), false},
 	} {
-		plan, err := planFor(tc.filter)
-		if err != nil {
-			t.Fatalf("%s: planFor: %v", tc.name, err)
-		}
 		for _, pit := range []*time.Time{nil, &at} {
+			plan, err := planFor(tc.filter, rowsAt(pit))
+			if err != nil {
+				t.Fatalf("%s: planFor: %v", tc.name, err)
+			}
 			_, args, err := s.committedSearchQuery(plan, spi.SearchOptions{ModelName: "M", ModelVersion: "1", Limit: 776, PointInTime: pit})
 			if err != nil {
 				t.Fatalf("%s: committedSearchQuery: %v", tc.name, err)
@@ -510,5 +593,45 @@ func TestNumericBounds_InfinityBindsAsANumber(t *testing.T) {
 		if loType != "real" || hiType != "real" || !within {
 			t.Errorf("%s between -Inf (%s) and +Inf (%s) is %v, want true between two reals", stored, loType, hiType, within)
 		}
+	}
+}
+
+// TestPlanFor_LiveRowTermInEveryOrTerm: a condition rendered for the current
+// rows repeats the statement's live-row term in every OR term, so that SQLite,
+// which matches a partial index to each OR term by that term alone, can serve
+// the term from an operator index that carries the term as its predicate. A
+// condition rendered for the versions, which have no such term, is unchanged.
+func TestPlanFor_LiveRowTermInEveryOrTerm(t *testing.T) {
+	number := compareOn("n", spi.FilterEq, json.Number("5"), spi.Integer)
+	text := compareOn("s", spi.FilterEq, "v", spi.String)
+	for _, tc := range []struct {
+		name             string
+		filter           spi.Filter
+		current, version string
+	}{
+		{"numeric condition", number,
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0)",
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? OR length(data -> '$.n') > 1000)"},
+		{"OR of conditions", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{text, compareOn("t", spi.FilterEq, "w", spi.String)}},
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0",
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?)"},
+		{"no OR", text,
+			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?",
+			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, r := range []struct {
+				rows rowSource
+				want string
+			}{{currentRows, tc.current}, {versionRows, tc.version}} {
+				plan, err := planFor(tc.filter, r.rows)
+				if err != nil {
+					t.Fatalf("planFor: %v", err)
+				}
+				if plan.where != r.want {
+					t.Errorf("where for %+v:\n  got  %s\n  want %s", r.rows, plan.where, r.want)
+				}
+			}
+		})
 	}
 }

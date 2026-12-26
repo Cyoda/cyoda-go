@@ -18,11 +18,13 @@ From this directory:
 ```sh
 # Generate (or reuse) the dataset, measure, write the report; a dataset this
 # run generated is dropped at the end unless CYODA_PERF_KEEP=1.
-go test -tags perf -run '^TestPerf$' -timeout 0 -v .
+go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
 
 # The generator's gate on its own.
-go test -tags perf -run '^TestShapeCheck' -timeout 0 -v .
+go test -tags perf -run '^TestShapeCheck' -count=1 -timeout 0 -v .
 ```
+
+`-count=1` is required: without it go test may replay a cached result of an earlier run as if this one had measured, so `TestPerf` and `TestShapeCheck` refuse to run.
 
 Every parameter is an environment variable:
 
@@ -94,7 +96,7 @@ label: it never starts, or runs a command in, a container it did not make.
   drawn Zipf-skewed, so a few dominate. `order` declares a unique key on
   `$.ref`, so `unique_claims` holds a row per live order.
 - **Documents.** 2–10 KB of realistic JSON (customer, address, amounts, tags,
-  order lines, notes), skewed toward the small end; text fields are base64 of
+  a due date, order lines, notes), skewed toward the small end; text fields are base64 of
   SHA-512 digests, so they do not compress and are stored out of line in
   TOAST, as large real documents are. The metadata is in columns, exactly as
   the plugin writes it, and a deleted version's document is NULL.
@@ -174,9 +176,12 @@ the check fails on 20 kinds of wrong bulk row.
 The catalog (`catalog_test.go`) calls the plugin's methods: `Get`, `Exists`,
 `Count`, `CountByState` (plain and filtered), `GetPage` (first and deep),
 `Search` (pushed-down conditions built by `spi.ConditionToFilter` from
-wire-syntax conditions, as the engine does; ORDER BY; LIMIT), grouped
-statistics and the `Iterate` path a conditioned aggregate falls back to, the
-point-in-time variants, `GetAsAt`, version metadata, version by transaction,
+wire-syntax conditions, as the engine does; ORDER BY; LIMIT; the unique-key
+lookup; a text range and a date range on data fields that scan every live
+entity when no index serves them; the date range's matches sorted by the
+date in both directions), grouped statistics (plain and with a condition, the latter
+taking the engine's `Iterate` and tally when the store declines it) and the
+`Iterate` path on its own, the point-in-time variants, `GetAsAt`, version metadata, version by transaction,
 update/create/delete transactions with their commit stamp and unique claims,
 the scheduler's `ClaimDue` and `Query` pages, and search-job result pages.
 
@@ -226,6 +231,18 @@ background work differ between them: the entries an overlay cannot affect show
 the run's noise floor, and plan shape and buffer counts compare more reliably
 than milliseconds. An overlay `x.sql` with an `x.down.sql` next to it is
 reverted after its layout; one without stays applied.
+
+`overlays/documented-indexes.sql` creates operator indexes over the fields the
+catalog's conditions and sorts read, each on `entities` with the shipped
+prefix `(tenant_id, model_name, model_version, ...)`, no predicate, and the
+expression the plugin's SQL reads: `((doc->'customer'->>'id') COLLATE "C")`,
+`cyoda_jsonb_numeric(doc->'priority')`, and
+`cyoda_date_key(doc->'dueDate', 'LOCAL_DATE')` both ascending and
+`DESC NULLS LAST`. Its `.down.sql` drops them:
+
+```sh
+CYODA_PERF_OVERLAYS=overlays/documented-indexes.sql go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
+```
 
 ## Output
 

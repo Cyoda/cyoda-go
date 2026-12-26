@@ -14,7 +14,7 @@ import (
 var searchModel = spi.ModelRef{EntityName: "person", ModelVersion: "1"}
 
 // setupSearcher seeds five people and returns a store + ctx. Numeric `age`
-// drives EQ/GT/BETWEEN through cyoda_try_float8 (S4: numeric paths must run
+// drives EQ/GT/BETWEEN through cyoda_jsonb_numeric (S4: numeric paths must run
 // against a live backend, not just string-asserted).
 func setupSearcher(t *testing.T) (spi.EntityStore, context.Context) {
 	t.Helper()
@@ -264,7 +264,7 @@ func TestPGSearcher_OrderByDataPathAsc(t *testing.T) {
 func TestPGSearcher_OrderByMetaDirectColumn(t *testing.T) {
 	// "id" is the canonical meta sort name for the entity identifier; the
 	// implementation maps it to the entity_id column directly (not a JSONB
-	// extraction). Exercises the special-case branch in orderByFieldExpr.
+	// extraction). Exercises the special-case branch in orderByTerms.
 	store, ctx := setupSearcher(t)
 	opts := baseOpts()
 	opts.OrderBy = []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta, Kind: spi.OrderText}}
@@ -318,10 +318,9 @@ func assertIDOrder(t *testing.T, got []*spi.Entity, want []string) {
 	}
 }
 
-// TestPGSearcher_OrderByNumericData verifies that OrderNumeric applies
-// cyoda_try_float8 so that string-encoded numbers sort by magnitude, not
-// byte order. Without the cast: "10" < "100" < "9" (lexical). With the
-// cast: 9 < 10 < 100 (numeric) → order a, b, c.
+// TestPGSearcher_OrderByNumericData: OrderNumeric orders numbers by value, not
+// by their text ("10" < "100" < "9"), and a string, which is no number, after
+// every number, however it reads.
 func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	factory := setupEntityTest(t)
 	ctx := ctxWithTenant("orderby-numeric-tenant")
@@ -332,9 +331,10 @@ func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	lockModels(t, factory, ctx, ref)
 	for _, e := range []struct{ id, data string }{
-		{"a", `{"n":"9"}`},
-		{"b", `{"n":"10"}`},
-		{"c", `{"n":"100"}`},
+		{"a", `{"n":9}`},
+		{"b", `{"n":10}`},
+		{"c", `{"n":100}`},
+		{"d", `{"n":"1"}`},
 	} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: e.id, ModelRef: ref, State: "NEW"},
@@ -355,8 +355,8 @@ func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// Numeric: 9 < 10 < 100 → a, b, c.
-	assertIDOrder(t, results, []string{"a", "b", "c"})
+	// Numeric: 9 < 10 < 100, then the string → a, b, c, d.
+	assertIDOrder(t, results, []string{"a", "b", "c", "d"})
 }
 
 // TestPGSearcher_OrderByCreationDateMeta verifies that the canonical meta path

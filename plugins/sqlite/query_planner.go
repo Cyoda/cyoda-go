@@ -26,20 +26,51 @@ type sqlPlan struct {
 	residual *spi.PreparedFilter
 }
 
+// liveRowTerm is the term of a current-state statement that selects the live
+// rows of entities.
+const liveRowTerm = "deleted = 0"
+
+// rowSource is the table whose rows a plan's condition is rendered for.
+type rowSource struct {
+	// live is the statement's live-row term, which every OR term the
+	// condition renders repeats. SQLite matches a partial index to each term
+	// of an OR by that term alone, so an operator index whose predicate is
+	// the term serves an OR term only when the OR term holds it. "" for a
+	// table without such a term.
+	live string
+}
+
+var (
+	// currentRows is entities, read at the current state.
+	currentRows = rowSource{live: liveRowTerm}
+	// versionRows is entity_versions, read at a point in time.
+	versionRows = rowSource{}
+)
+
+// rowsAt is the table a read at pit reads: entities when pit is nil, the
+// versions otherwise.
+func rowsAt(pit *time.Time) rowSource {
+	if pit == nil {
+		return currentRows
+	}
+	return versionRows
+}
+
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
-// and renders its pushed part. Every read that takes a filter plans through
-// it. The zero Filter matches everything and gives the zero plan.
+// and renders its pushed part for the table rows. Every read that takes a
+// filter plans through it. The zero Filter matches everything and gives the
+// zero plan.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error
 // (spi.ErrUnevaluableLeaf), whatever the rest of it would push.
-func planFor(filter spi.Filter) (sqlPlan, error) {
+func planFor(filter spi.Filter, rows rowSource) (sqlPlan, error) {
 	push, err := spi.PlanPushdown(filter, classifyLeaf)
 	if err != nil {
 		return sqlPlan{}, err
 	}
 	plan := sqlPlan{residual: push.Residual}
 	if push.Pushed != nil {
-		if plan.where, plan.args, err = nodeSQL(*push.Pushed); err != nil {
+		if plan.where, plan.args, err = nodeSQL(*push.Pushed, rows); err != nil {
 			return sqlPlan{}, err
 		}
 	}
@@ -48,15 +79,17 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 
 // classifyLeaf says how well SQL answers a leaf.
 //
-//   - A leaf that has to parse the stored text (a date, a UUID) is left to the
-//     kernel: several spellings denote one value, and a comparison over the
-//     text misses some of them.
+//   - A UUID leaf on a data field is left to the kernel: several spellings
+//     denote one UUID, and a comparison over the text misses some of them.
 //   - A leaf that tests numbers selects too many rows: the operand has a
 //     margin (numericMarginSteps), and which numbers the declared type admits
 //     is the re-check's to decide.
 //   - A text leaf whose test of the stored text also selects stored dates
 //     (spi.LeafView.StoredTextSelectsDates) selects too many rows.
-//   - Every other leaf is exact. Text compares in byte order on both sides.
+//   - Every other leaf is exact. Text compares in byte order on both sides;
+//     dates and times compare by the date key, which is a key exactly for the
+//     strings the kernel types as the condition's type, and is the value's
+//     instant to the nanosecond.
 func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	switch {
 	case l.ParsesStoredText():
@@ -69,16 +102,17 @@ func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	return spi.LeafExact
 }
 
-// nodeSQL renders a pushed tree: a group's children in parentheses, joined
-// with its operator, and the arguments in the order of their placeholders.
-func nodeSQL(n spi.PushNode) (string, []any, error) {
+// nodeSQL renders a pushed tree for rows: a group's children in parentheses,
+// joined with its operator, and the arguments in the order of their
+// placeholders.
+func nodeSQL(n spi.PushNode, rows rowSource) (string, []any, error) {
 	if n.Leaf != nil {
-		return leafSQL(*n.Leaf)
+		return leafSQL(*n.Leaf, rows)
 	}
 	parts := make([]string, len(n.Children))
 	var args []any
 	for i, c := range n.Children {
-		sql, childArgs, err := nodeSQL(c)
+		sql, childArgs, err := nodeSQL(c, rows)
 		if err != nil {
 			return "", nil, err
 		}
@@ -86,7 +120,7 @@ func nodeSQL(n spi.PushNode) (string, []any, error) {
 		args = append(args, childArgs...)
 	}
 	if n.Op == spi.FilterOr {
-		return joinConditions(parts, " OR "), args, nil
+		return rows.or(parts), args, nil
 	}
 	return joinConditions(parts, " AND "), args, nil
 }
@@ -100,11 +134,20 @@ func joinConditions(parts []string, sep string) string {
 	return "(" + strings.Join(parts, ")"+sep+"(") + ")"
 }
 
+// or joins conditions with OR, each in parentheses when there are several,
+// and each followed by the live-row term when r has one.
+func (r rowSource) or(parts []string) string {
+	if len(parts) == 1 || r.live == "" {
+		return joinConditions(parts, " OR ")
+	}
+	return "(" + strings.Join(parts, ") AND "+r.live+" OR (") + ") AND " + r.live
+}
+
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
 // kernel's own reading of the operand and never from the operand as it was
 // sent. A stored value is tested only against the conditions of its own JSON
-// kind, so each condition carries a test of the kind and they are joined with
-// OR; a leaf with no condition matches no row.
+// kind, so each condition carries a test of the kind (a date key is its own)
+// and they are joined with OR; a leaf with no condition matches no row.
 //
 // The error is a metadata field with no column: it fails the plan rather than
 // falling back to some other reading of the field.
@@ -113,8 +156,8 @@ func joinConditions(parts []string, sep string) string {
 // to satisfy the filter-path grammar, which admits no character that could end
 // the literal. spi.PlanPushdown refuses any other path, and
 // validateFilterPaths does at the Search() boundary (path_validation.go).
-func leafSQL(l spi.LeafView) (string, []any, error) {
-	field, err := storedFieldOf(l)
+func leafSQL(l spi.LeafView, rows rowSource) (string, []any, error) {
+	field, err := storedFieldOf(l, rows)
 	if err != nil {
 		return "", nil, err
 	}
@@ -140,7 +183,7 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.number(c))
 		}
 		for _, c := range l.Temporal {
-			add(field.instant(c.Op, c.At))
+			add(field.date(c.Type, c.Op, c.At))
 		}
 		for _, c := range l.Others {
 			switch v := c.Value.(type) {
@@ -149,7 +192,7 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			case uuid.UUID: // an id column, which holds the canonical spelling
 				add(field.compare(l.Op, v.String()))
 			case bool: // equality only
-				add(fmt.Sprintf("%s = '%t'", field.kind, v), nil)
+				add(field.boolean(v), nil)
 			}
 		}
 
@@ -164,8 +207,8 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 			add(field.numberWithin(" BETWEEN ? AND ?"), []any{lo, hi})
 		}
 		for _, r := range l.TemporalRanges {
-			from, start := field.instant(lower, r.Lo)
-			to, end := field.instant(upper, r.Hi)
+			from, start := field.date(r.Type, lower, r.Lo)
+			to, end := field.date(r.Type, upper, r.Hi)
 			add(from+" AND "+to, append(start, end...))
 		}
 		if r := l.StringRange; r != nil {
@@ -175,7 +218,7 @@ func leafSQL(l spi.LeafView) (string, []any, error) {
 	if len(parts) == 0 {
 		return "0", nil, nil
 	}
-	return joinConditions(parts, " OR "), args, nil
+	return rows.or(parts), args, nil
 }
 
 // compareSQL is the comparison with a placeholder, per operator.
@@ -187,7 +230,7 @@ var compareSQL = map[spi.FilterOp]string{
 type storedField struct {
 	value string // the value
 	kind  string // its JSON type, NULL when absent; "" for a metadata column, whose type is fixed
-	raw   string // a data field's JSON text, a number as it was written
+	raw   string // a data field's JSON text, a number as it was written; "" for a metadata column
 	// absent and present are the presence tests.
 	absent, present string
 	// gate is the test of the stored value that a text condition needs beside
@@ -195,9 +238,11 @@ type storedField struct {
 	// the empty text, that it is not the empty text of an absent value. "" for
 	// none.
 	gate string
+	// rows is the table the condition is rendered for.
+	rows rowSource
 }
 
-func storedFieldOf(l spi.LeafView) (storedField, error) {
+func storedFieldOf(l spi.LeafView, rows rowSource) (storedField, error) {
 	if l.Source == spi.SourceMeta {
 		col, err := metaColumnFor(l.Path)
 		if err != nil {
@@ -205,9 +250,9 @@ func storedFieldOf(l spi.LeafView) (storedField, error) {
 		}
 		// spi.Prepare gives a built-in field its one type, the column's.
 		if mf, _ := spi.ResolveMetaField(l.Path); mf.Type == spi.ZonedDateTime {
-			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL"}, nil
+			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL", rows: rows}, nil
 		}
-		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''"}
+		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''", rows: rows}
 		if l.SelectsEmptyText() {
 			field.gate = field.present
 		}
@@ -217,7 +262,7 @@ func storedFieldOf(l spi.LeafView) (storedField, error) {
 	kind := fmt.Sprintf("json_type(data, '$.%s')", l.Path)
 	return storedField{
 		value: value, kind: kind, raw: fmt.Sprintf("data -> '$.%s'", l.Path),
-		absent: value + " IS NULL", present: value + " IS NOT NULL", gate: kind + " = 'text'",
+		absent: value + " IS NULL", present: value + " IS NOT NULL", gate: kind + " = 'text'", rows: rows,
 	}, nil
 }
 
@@ -246,6 +291,28 @@ func (f storedField) contains(op spi.FilterOp, operand string) (string, []any) {
 		return f.text("substr(" + f.value + ", 1, length(?)) = ?"), []any{operand, operand}
 	}
 	return f.text("substr(" + f.value + ", -length(?)) = ?"), []any{operand, operand}
+}
+
+// boolean renders equality with v. SQLite reads a JSON boolean as 1 or 0,
+// which is the term an index on the value serves; the test of the kind keeps
+// the number of the same value out.
+func (f storedField) boolean(v bool) string {
+	n := 0
+	if v {
+		n = 1
+	}
+	return fmt.Sprintf("%s = %d AND %s = '%t'", f.value, n, f.kind, v)
+}
+
+// date renders a comparison with at, a value of the date or time type t. A
+// data field compares its date key as t (dateKeySQL) with at's: the key is
+// NULL for every stored value that is no value of t, so the comparison needs
+// no test of the kind. A metadata field is an instant column (instant).
+func (f storedField) date(t spi.DataType, op spi.FilterOp, at time.Time) (string, []any) {
+	if f.raw == "" {
+		return f.instant(op, at)
+	}
+	return dateKeySQL(f.raw, t) + compareSQL[op], []any{dateKeyBlob(at)}
 }
 
 // instant renders a comparison of an instant column, which holds whole
@@ -279,10 +346,15 @@ func (f storedField) number(c spi.NumericSubCondition) (string, []any) {
 // or that are too long for SQLite's conversion to be relied on
 // (longLiteralLength). The stored number is cast because SQLite compares an
 // INTEGER with a REAL exactly: as REAL on both sides, every stored number is
-// rounded once, which is what numericMarginSteps is derived for.
+// rounded once, which is what numericMarginSteps is derived for. The two
+// terms are an OR, so each repeats the live-row term (rowSource).
 func (f storedField) numberWithin(bounds string) string {
-	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s OR length(%s) > %d)",
-		f.kind, f.value, bounds, f.raw, longLiteralLength)
+	live := ""
+	if f.rows.live != "" {
+		live = " AND " + f.rows.live
+	}
+	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s%s OR length(%s) > %d%s)",
+		f.kind, f.value, bounds, live, f.raw, longLiteralLength, live)
 }
 
 // numericMarginSteps is how many binary64 steps a numeric bound lies outside

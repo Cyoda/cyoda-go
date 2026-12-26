@@ -25,6 +25,7 @@ func TestResolveCommand_SelectsCommand(t *testing.T) {
 		{[]string{"init", "--force"}, "init", []string{"--force"}},
 		{[]string{"health"}, "health", nil},
 		{[]string{"migrate", "--timeout", "1m"}, "migrate", []string{"--timeout", "1m"}},
+		{[]string{"index", "--timeout", "1m", "REINDEX"}, "index", []string{"--timeout", "1m", "REINDEX"}},
 		{[]string{"token", "--tenant", "t1"}, "token", []string{"--tenant", "t1"}},
 		{[]string{"help", "cli", "serve"}, "help", []string{"cli", "serve"}},
 		{[]string{"--help"}, "--help", nil},

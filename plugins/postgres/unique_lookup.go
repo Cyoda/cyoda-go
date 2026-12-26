@@ -13,28 +13,50 @@ import (
 // conditions stay, so the lookup changes only how rows are found: it selects a
 // superset of the rows they match.
 //
+// The plan is rendered over root(), the statement's document root
+// (currentRoot). Rows the lookup finds are read by id, which no index on the
+// document serves, so with the lookup the plan reads the decompressed document
+// only and root is not called.
+//
 // A point-in-time search never uses the lookup: the claims hold the current
 // committed state. written gives the ids the transaction wrote, nil outside
 // one, and whether they are known; it is called only once the lookup applies,
 // and a search whose transaction's writes are not known does not use it.
-func (s *entityStore) searchPlan(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
-	plan, err := planFor(filter)
-	if err != nil || opts.PointInTime != nil {
-		return plan, err
-	}
-	l, ok := spi.PlanKeyLookup(filter, opts.UniqueKeys)
+func (s *entityStore) searchPlan(root func() (docRoot, error), filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
+	l, ids, ok := s.keyLookup(filter, opts, written)
 	if !ok {
-		return plan, nil
+		r, err := root()
+		if err != nil {
+			return sqlPlan{}, err
+		}
+		return planFor(filter, r)
 	}
-	ids, known := written()
-	if !known {
-		return plan, nil
+	plan, err := planFor(filter, statementRoot(false))
+	if err != nil {
+		return plan, err
 	}
 	counter := len(plan.args)
 	b := &binder{counter: &counter}
 	ref := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
 	plan.and(keyLookupSQL(s.tenantID, ref, l, ids, b), b.args)
 	return plan, nil
+}
+
+// keyLookup is the key lookup a search with filter and opts uses, and the ids
+// the transaction wrote (searchPlan); false when it uses none.
+func (s *entityStore) keyLookup(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (spi.KeyLookup, []string, bool) {
+	if opts.PointInTime != nil {
+		return spi.KeyLookup{}, nil, false
+	}
+	l, ok := spi.PlanKeyLookup(filter, opts.UniqueKeys)
+	if !ok {
+		return spi.KeyLookup{}, nil, false
+	}
+	ids, known := written()
+	if !known {
+		return spi.KeyLookup{}, nil, false
+	}
+	return l, ids, true
 }
 
 // keyLookupSQL is the condition that selects the entities holding a claim of
