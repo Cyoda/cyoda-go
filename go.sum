@@ -61,8 +61,8 @@ github.com/cpuguy83/dockercfg v0.3.2 h1:DlJTyZGBDlXqUZ2Dk2Q3xHs/FtnooJJVaad2S9GK
 github.com/cpuguy83/dockercfg v0.3.2/go.mod h1:sugsbF4//dDlL/i+S+rtpIWp+5h0BHJHfjj5/jFyUJc=
 github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
 github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224225005-93b8dc33d60f h1:imJsZ2SlkKUIgX5h27ZYRZIYhIbLCbVWRPiSC+L9s/k=
-github.com/cyoda/cyoda-go-spi v0.9.2-0.20261224225005-93b8dc33d60f/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261226041223-bd3febb5a29d h1:i/8ddMSvQx5MgfuVQGkgTCvXu1ZCFKON+LktiZ6vPpM=
+github.com/cyoda/cyoda-go-spi v0.9.2-0.20261226041223-bd3febb5a29d/go.mod h1:mBB9m+5YGZeP8CVA+McuCzS7qM+7tQGjcTtXtjCOSyQ=
 github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20261224033132-69ca1d535349 h1:ed7Yir8gtvlnT3VcPuKoZ/D287dDCwDiYhYbj81Myz4=
 github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20261224033132-69ca1d535349/go.mod h1:Ty/YtT8m6dbKDTelWOE01RCbchvpi8G/jWMUszABKb4=
 github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20261224033132-69ca1d535349 h1:Z737R9ts7nkwC94TsU7FHnN1BMN2jfV1YAZWr+EHou4=
