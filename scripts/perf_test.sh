@@ -22,10 +22,10 @@ scratch="$(cd "$scratch" && pwd -P)"
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "PASS: $*"; }
 
-# perf [VAR=value ...] -- [args ...]: runs the script from the current
+# run_perf [VAR=value ...] -- [args ...]: runs the script from the current
 # directory with only PATH, HOME, TMPDIR and the given variables set; sets
 # $out (stdout and stderr) and $rc.
-perf() {
+run_perf() {
 	local envs=()
 	while [[ $# -gt 0 && "$1" != "--" ]]; do
 		envs+=("$1")
@@ -52,14 +52,14 @@ expect_rc() { # expect_rc <case> <code>
 cd "$REPO_ROOT"
 
 # -h: usage on stdout, exit 0, and the dry run is documented.
-perf -- -h
+run_perf -- -h
 expect_rc "-h" 0
 has_text "-n" || fail "-h does not document -n"
 pass "-h prints the usage"
 
 # Defaults: nothing set, so the harness's own defaults apply; the command is
 # the documented one, run in the harness's directory.
-perf -- -n
+run_perf -- -n
 expect_rc "defaults" 0
 printf '%s\n' "$out" | grep -q '^CYODA_PERF_' && fail "defaults: a variable was set:"$'\n'"$out"
 expect_line "defaults" "# CYODA_PERF_* variables: none set; the harness's defaults apply"
@@ -68,23 +68,23 @@ expect_line "defaults" "go test -tags perf -run '^TestPerf\$' -count=1 -timeout 
 pass "defaults set no variable and run the documented command"
 
 # Each flag sets its variable.
-perf -- -n -t m
+run_perf -- -n -t m
 expect_line "-t" "CYODA_PERF_TIER=M"
-perf -- -n -s many-small
+run_perf -- -n -s many-small
 expect_line "-s" "CYODA_PERF_SCENARIO=many-small"
-perf -- -n -r 3
+run_perf -- -n -r 3
 expect_line "-r" "CYODA_PERF_REPS=3"
-perf -- -n -k
+run_perf -- -n -k
 expect_line "-k" "CYODA_PERF_KEEP=1"
-perf -- -n -a drop
+run_perf -- -n -a drop
 expect_line "-a" "CYODA_PERF_ACTION=drop"
-perf -- -n -o overlays/documented-indexes.sql
+run_perf -- -n -o overlays/documented-indexes.sql
 expect_line "-o" "CYODA_PERF_OVERLAYS=$PERF_DIR/overlays/documented-indexes.sql"
 pass "each flag sets its variable"
 
 # Every other CYODA_PERF_* variable passes through unchanged; other variables
 # are not listed.
-perf CYODA_PERF_SEED=7 CYODA_PERF_CONTAINER=cyoda-perf-task-x OTHER_VAR=x -- -n -t S
+run_perf CYODA_PERF_SEED=7 CYODA_PERF_CONTAINER=cyoda-perf-task-x OTHER_VAR=x -- -n -t S
 expect_rc "passthrough" 0
 expect_line "passthrough" "CYODA_PERF_SEED=7"
 expect_line "passthrough" "CYODA_PERF_CONTAINER=cyoda-perf-task-x"
@@ -94,7 +94,7 @@ pass "other CYODA_PERF_* variables pass through"
 
 # A flag overrides the same variable from the environment; without the flag
 # the environment's value stands.
-perf CYODA_PERF_TIER=L CYODA_PERF_REPS=9 CYODA_PERF_OVERLAYS=mine.sql -- -n -t s -r 2
+run_perf CYODA_PERF_TIER=L CYODA_PERF_REPS=9 CYODA_PERF_OVERLAYS=mine.sql -- -n -t s -r 2
 expect_line "override" "CYODA_PERF_TIER=S"
 expect_line "override" "CYODA_PERF_REPS=2"
 expect_line "override" "CYODA_PERF_OVERLAYS=mine.sql"
@@ -107,30 +107,37 @@ mkdir -p "$scratch/caller/sub"
 : >"$scratch/caller/cand.sql"
 : >"$scratch/caller/sub/cand2.sql"
 cd "$scratch/caller"
-perf -- -n -o cand.sql,sub/cand2.sql,overlays/documented-indexes.sql
+run_perf -- -n -o cand.sql,sub/cand2.sql,overlays/documented-indexes.sql
 expect_rc "overlays" 0
 expect_line "overlays" "CYODA_PERF_OVERLAYS=$scratch/caller/cand.sql,$scratch/caller/sub/cand2.sql,$PERF_DIR/overlays/documented-indexes.sql"
-perf -- -n -o "$scratch/caller/cand.sql"
+run_perf -- -n -o "$scratch/caller/cand.sql"
 expect_line "absolute overlay" "CYODA_PERF_OVERLAYS=$scratch/caller/cand.sql"
-perf -- -n -o no-such-overlay.sql
+run_perf -- -n -o no-such-overlay.sql
 expect_rc "missing overlay" 2
 has_text "no-such-overlay.sql" || fail "missing overlay: not named in the error"
 pass "overlay paths resolve to absolute paths; a missing one is refused"
 
 # Any working directory inside the repo works.
 cd "$REPO_ROOT/internal"
-perf -- -n -o overlays/documented-indexes.sql
+run_perf -- -n -o overlays/documented-indexes.sql
 expect_rc "subdirectory" 0
 expect_line "subdirectory" "CYODA_PERF_OVERLAYS=$PERF_DIR/overlays/documented-indexes.sql"
 pass "runs from a subdirectory"
 cd "$REPO_ROOT"
 
 # Usage errors exit 2.
-for args in "-x" "-t X" "-t" "-s nope" "-a nope" "-r 0" "-r abc" "extra"; do
-	# shellcheck disable=SC2086 # split the case into its arguments
-	perf -- -n $args
-	expect_rc "usage error '$args'" 2
-done
+usage_error() { # usage_error <args ...>
+	run_perf -- -n "$@"
+	expect_rc "usage error '$*'" 2
+}
+usage_error -x
+usage_error -t X
+usage_error -t
+usage_error -s nope
+usage_error -a nope
+usage_error -r 0
+usage_error -r abc
+usage_error extra
 pass "usage errors exit 2"
 
 # What the script does with the harness's output, with a stand-in go that
