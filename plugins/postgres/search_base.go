@@ -201,14 +201,23 @@ func statementRoot(pit bool) docRoot {
 // currentRoot is the document root of a statement with filter and order: at an
 // instant (pit set) statementRoot's, and over the current state one whose
 // index-matchable expressions read e.stored_doc where an index on entities
-// serves them, which it reads through q. A statement that reads no data field
-// has no expression an index serves, and reads no catalog.
+// serves them, which the factory's indexLookup answers. A statement that reads
+// no data field has no expression an index serves, and needs no answer.
+//
+// A read of the catalog goes through q, the querier of the statement, except
+// in a caller's transaction. That one reads the catalog in the snapshot it
+// took when it began, in which an index created since does not exist, and the
+// answer is kept for every statement of the factory: the read goes through
+// committedQuerier, which takes a snapshot of its own.
 func (s *entityStore) currentRoot(ctx context.Context, q Querier, pit bool, filter spi.Filter, order []spi.OrderSpec) (docRoot, error) {
 	root := statementRoot(pit)
 	if pit || !readsDataField(filter, order) {
 		return root, nil
 	}
-	cols, err := indexColumnsOn(ctx, q)
+	if spi.GetTransaction(ctx) != nil {
+		q = s.committedQuerier()
+	}
+	cols, err := s.indexes.columns(ctx, q)
 	if err != nil {
 		return docRoot{}, err
 	}

@@ -36,6 +36,9 @@ type StoreFactory struct {
 	// for their non-transactional writes, and InitTransactionManager hands
 	// the same cache to the manager it builds.
 	keys *tenantKeys
+	// indexes is the answer of which expressions the indexes on entities
+	// serve (indexLookup), shared by the factory's entity stores.
+	indexes *indexLookup
 	// clock is the business clock given by spi.WithClock: the time of commit
 	// stamps, consistency times, placeholder dates and the retention and
 	// reaping cutoffs. nil — production — leaves those on the database clock
@@ -75,7 +78,7 @@ func newStoreFactoryWithConfig(pool *pgxpool.Pool, cfg config) *StoreFactory {
 // cache from the start. A test that pairs a factory with a transaction
 // manager it built on its own passes the manager's cache here.
 func newStoreFactoryWithKeys(pool *pgxpool.Pool, cfg config, keys *tenantKeys) *StoreFactory {
-	return &StoreFactory{pool: pool, cfg: cfg, keys: keys}
+	return &StoreFactory{pool: pool, cfg: cfg, keys: keys, indexes: &indexLookup{}}
 }
 
 // defaultStoreConfig returns the config values produced by parseConfig
@@ -248,6 +251,7 @@ func (f *StoreFactory) EntityStore(ctx context.Context) (spi.EntityStore, error)
 		pool:           f.pool,
 		acquireTimeout: f.cfg.AcquireTimeout,
 		keys:           f.keys,
+		indexes:        f.indexes,
 		clock:          f.clock,
 	}, nil
 }

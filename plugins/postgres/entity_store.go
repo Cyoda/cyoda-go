@@ -71,6 +71,10 @@ type entityStore struct {
 	keys      *tenantKeys
 	markerKey int32
 
+	// indexes is the factory's answer of which expressions the indexes on
+	// entities serve (indexLookup); currentRoot reads it.
+	indexes *indexLookup
+
 	// clock is the factory's business clock (StoreFactory.clock); nil in
 	// production. It supplies the placeholder dates (placeholderAtArg) and the
 	// stamp of a write with no SPI transaction (stampAtArg).

@@ -749,13 +749,20 @@ search path PostgreSQL 17+ uses for maintenance (§1 item 5).
 ### 7.2 Doc-once and index use
 
 Index-matchable predicates and ORDER BY keys are applied to the stored column
-(`e.stored_doc`), where an index can match them; other document expressions keep reading the
-decompressed value. On a scan without an index such a predicate decompresses the document
-once more per row it tests. Measure (§9) and choose between:
+(`e.stored_doc`) only when a matching index exists; other document expressions, and those no
+index serves, read the decompressed value. On a scan without an index such a predicate read
+from the stored column would decompress the document once more per row it tests.
 
-- always place index-matchable expressions on the stored column; or
-- only when a matching index exists (catalog lookup, cached per model and invalidated on
-  DDL the builder can detect, or re-read per statement).
+Whether a matching index exists is read from the catalog (`indexColumnsQuery`,
+`plugins/postgres/index_lookup.go`). The store factory keeps the answer for 60 seconds, for
+every tenant (the catalog holds no tenant data): a statement that finds it older reads the
+catalog and replaces it, while concurrent statements use the older answer rather than wait,
+since a waiting statement can hold the connection the reader needs. Before the first answer
+each statement reads the catalog. A statement in a caller's transaction reads the catalog
+through `committedQuerier`, outside its REPEATABLE READ snapshot, which can predate an index.
+A failed read fails the statement. An index created or dropped is used, or no longer used,
+within 60 seconds; the answer only picks which of two copies of one document an expression
+reads, so a stale answer changes speed, never rows.
 
 Criterion: the harness's scan statements do not regress beyond noise against the #489
 numbers, and an operator index is used whenever PostgreSQL's planner would choose it.

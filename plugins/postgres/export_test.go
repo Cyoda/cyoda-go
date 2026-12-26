@@ -203,7 +203,7 @@ var PITBaseQueryForTest = pitBaseQueryTemplate
 // exact. The plan and the statement are the ones Search runs, without its
 // LIMIT.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
-	s := &entityStore{tenantID: tenant}
+	s := &entityStore{tenantID: tenant, indexes: f.indexes}
 	root, err := s.currentRoot(ctx, f.pool, at != nil, filter, nil)
 	if err != nil {
 		return nil, false, err
@@ -403,7 +403,7 @@ func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, a
 // EntityScanQueryOnPoolForTest is EntityScanQueryForTest's statement with the
 // indexes on entities read from f's database, as Search reads them.
 func EntityScanQueryOnPoolForTest(ctx context.Context, f *StoreFactory, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	s := &entityStore{tenantID: tenant}
+	s := &entityStore{tenantID: tenant, indexes: f.indexes}
 	root, err := s.currentRoot(ctx, f.pool, at != nil, filter, order)
 	if err != nil {
 		return "", nil, err
@@ -489,12 +489,43 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 // a transaction for filter and opts in tenant, with the indexes on entities
 // read from f's database, as Search reads them.
 func SearchQueryOnPoolForTest(ctx context.Context, f *StoreFactory, tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
-	s := &entityStore{tenantID: tenant}
+	s := &entityStore{tenantID: tenant, indexes: f.indexes}
 	root := func() (docRoot, error) {
 		return s.currentRoot(ctx, f.pool, opts.PointInTime != nil, filter, opts.OrderBy)
 	}
 	q, args, _, err := s.searchQuery(root, filter, opts, func() ([]string, bool) { return nil, true })
 	return q, args, err
+}
+
+// SearchQueryThroughStoreForTest is the statement and arguments Search runs
+// for filter and opts on the entity store f gives for ctx: in ctx's
+// transaction when it carries one, with the indexes on entities as that store
+// reads them.
+func SearchQueryThroughStoreForTest(ctx context.Context, f *StoreFactory, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	es, err := f.EntityStore(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	s := es.(*entityStore)
+	root := func() (docRoot, error) {
+		return s.currentRoot(ctx, s.q, opts.PointInTime != nil, filter, opts.OrderBy)
+	}
+	q, args, _, err := s.searchQuery(root, filter, opts, func() ([]string, bool) { return s.ownWrites(ctx) })
+	return q, args, err
+}
+
+// IndexKeyExpressionsForTest is the expression key columns of the indexes on
+// entities as the catalog read through q prints them.
+func IndexKeyExpressionsForTest(ctx context.Context, q Querier) ([]string, error) {
+	cols, err := indexColumnsOn(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	printed := make([]string, len(cols))
+	for i, c := range cols {
+		printed[i] = c.printed
+	}
+	return printed, nil
 }
 
 // DateKeyOperandForTest exposes dateKeyOperand to the external postgres_test package.

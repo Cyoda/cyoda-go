@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -15,9 +17,12 @@ import (
 // row it is tested on, which costs more than the one decompression on a scan
 // that no index serves.
 //
-// Whether an index exists is read from the catalog for every statement over
-// the current state that reads a data field. Nothing is cached: an index an
-// operator creates or drops is seen by the next statement.
+// Whether an index exists is read from the catalog, and the answer is kept by
+// the store factory for indexLookupInterval (indexLookup). An index an
+// operator creates or drops is therefore used, or no longer used, by the
+// statements that start once the factory's answer is that old. A stale answer
+// changes which of two copies of one document an expression reads, never the
+// rows a statement returns.
 
 // indexable is an expression an index on entities can serve: rendered over a
 // document root, and as pg_get_indexdef prints the index column of that
@@ -84,6 +89,58 @@ const indexColumnsQuery = `SELECT def.printed, COALESCE(co.collname, ''),
    AND i.indkey[k.n - 1] = 0
    AND def.printed IS NOT NULL
    AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(NOT deleted)')`
+
+// indexLookupInterval is how long a factory uses an answer of the catalog
+// before a statement reads it again.
+const indexLookupInterval = 60 * time.Second
+
+// indexLookup is a store factory's latest answer of indexColumnsQuery, which
+// its entity stores share: every session of the factory resolves the same
+// entities table, and the catalog holds no tenant's data.
+//
+// A statement that finds the answer younger than indexLookupInterval uses it.
+// The first statement that finds it older reads the catalog and replaces it;
+// a statement that finds another one reading uses the older answer meanwhile.
+// None waits for the reader: a waiting statement can hold its transaction's
+// connection, and the reader can need one from the same pool. Before there is
+// an answer, each statement reads the catalog itself, as it has nothing else
+// to use. A failed read fails the statement that made it and leaves the
+// answer as it was.
+type indexLookup struct {
+	latest     atomic.Pointer[indexAnswer]
+	refreshing atomic.Bool
+}
+
+// indexAnswer is an answer of indexColumnsQuery and when its read began.
+type indexAnswer struct {
+	cols indexColumns
+	read time.Time
+}
+
+// columns is the factory's answer, read through q when it is absent or older
+// than indexLookupInterval. q must read the catalog as it is when the
+// statement starts (entityStore.currentRoot).
+func (l *indexLookup) columns(ctx context.Context, q Querier) (indexColumns, error) {
+	latest := l.latest.Load()
+	if latest != nil {
+		// realtime: the age of a catalog answer, which an operator's index changes in real time
+		if time.Since(latest.read) < indexLookupInterval {
+			return latest.cols, nil
+		}
+		if !l.refreshing.CompareAndSwap(false, true) {
+			return latest.cols, nil
+		}
+		defer l.refreshing.Store(false)
+	}
+	// realtime: the age of a catalog answer, which an operator's index changes in real time
+	read := time.Now()
+	cols, err := indexColumnsOn(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	l.latest.Store(&indexAnswer{cols: cols, read: read})
+	return cols, nil
+}
 
 // indexColumnsOn reads the expression key columns of the indexes on entities
 // through q.

@@ -10,6 +10,7 @@ import (
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/plugins/postgres"
+	"github.com/jackc/pgx/v5"
 )
 
 // TestDocRoot_StoredOnlyWithIndex: over the current state an index-matchable
@@ -55,9 +56,12 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 		exec(t, "ANALYZE entities")
 		body()
 	}
+	// fresh is a factory that has read no catalog yet: a factory keeps its
+	// answer of which indexes exist for a minute, and each case changes them.
+	fresh := func() *postgres.StoreFactory { return postgres.NewStoreFactory(pool) }
 	statement := func(t *testing.T, at *time.Time, filter spi.Filter, order []spi.OrderSpec) string {
 		t.Helper()
-		sql, _, err := postgres.EntityScanQueryOnPoolForTest(bg, factory, tenant, mref, at, filter, order)
+		sql, _, err := postgres.EntityScanQueryOnPoolForTest(bg, fresh(), tenant, mref, at, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -111,7 +115,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 				t.Fatalf("SET: %v", err)
 			}
 			defer func() { _, _ = conn.Exec(bg, "RESET enable_seqscan") }()
-			_, args, err := postgres.EntityScanQueryOnPoolForTest(bg, factory, tenant, mref, nil, region, nil)
+			_, args, err := postgres.EntityScanQueryOnPoolForTest(bg, fresh(), tenant, mref, nil, region, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -253,35 +257,64 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	}
 }
 
-// TestDocRoot_IndexDroppedDuringLookup: an index dropped after the statement's
+// TestDocRoot_IndexDroppedDuringLookup: an index dropped after a statement's
 // snapshot was taken is still listed in pg_index for it, while PostgreSQL no
-// longer prints its columns. The lookup skips it, and the search goes on
-// without it.
+// longer prints its columns. The lookup leaves it out, and does not fail.
 func TestDocRoot_IndexDroppedDuringLookup(t *testing.T) {
-	factory, tm, _ := setupSearchTx(t, map[string]string{
-		"e1": `{"city":"Berlin"}`,
-		"e2": `{"city":"Munich"}`,
-	})
+	factory := setupEntityTest(t)
 	pool := postgres.PoolForTest(factory)
 	bg := context.Background()
 	if _, err := pool.Exec(bg, `CREATE INDEX doc_root_dropped ON entities (((doc->>'city') COLLATE "C"))`); err != nil {
 		t.Fatalf("create index: %v", err)
 	}
-	// The transaction takes its snapshot when it begins, before the drop,
-	// and holds no lock on entities that the drop waits for.
-	_, txCtx := beginGuarded(t, tm, ctxWithTenant("searchtx-tenant"))
+	// A REPEATABLE READ transaction keeps the snapshot of its first statement,
+	// which takes no lock on entities that the drop waits for.
+	tx, err := pool.BeginTx(bg, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := tx.Exec(bg, "SELECT 1"); err != nil {
+		t.Fatalf("take the snapshot: %v", err)
+	}
 	if _, err := pool.Exec(bg, `DROP INDEX doc_root_dropped`); err != nil {
 		t.Fatalf("drop index: %v", err)
 	}
-	store, err := factory.EntityStore(txCtx)
-	if err != nil {
-		t.Fatalf("EntityStore: %v", err)
+	var listed bool
+	if err := tx.QueryRow(bg, `SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'doc_root_dropped')`).Scan(&listed); err != nil || !listed {
+		t.Fatalf("the snapshot lists the dropped index = %v, %v; want it listed", listed, err)
 	}
-	got, err := store.Search(txCtx, dataLeaf(spi.FilterEq, "city", "Berlin", spi.String), searchTxOpts())
+	printed, err := postgres.IndexKeyExpressionsForTest(bg, tx)
 	if err != nil {
-		t.Fatalf("Search after an index was dropped: %v", err)
+		t.Fatalf("lookup after an index was dropped: %v", err)
 	}
-	if ids := idsOf(got); len(ids) != 1 || ids[0] != "e1" {
-		t.Errorf("Search = %v, want [e1]", ids)
+	for _, p := range printed {
+		if strings.Contains(p, "city") {
+			t.Errorf("the lookup lists the dropped index's column %s", p)
+		}
+	}
+}
+
+// TestDocRoot_TransactionUsesIndexCreatedSinceItBegan: a search in a
+// transaction that began before an index was created reads the expression
+// the index serves from the stored column. The transaction's own snapshot
+// does not list the index; the lookup reads the catalog in a snapshot of its
+// own.
+func TestDocRoot_TransactionUsesIndexCreatedSinceItBegan(t *testing.T) {
+	factory, tm, ctx := setupSearchTx(t, map[string]string{
+		"e1": `{"city":"Berlin"}`,
+		"e2": `{"city":"Munich"}`,
+	})
+	pool := postgres.PoolForTest(factory)
+	_, txCtx := beginGuarded(t, tm, ctx)
+	if _, err := pool.Exec(context.Background(), `CREATE INDEX doc_root_since ON entities (((doc->>'city') COLLATE "C"))`); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+	query, _, err := postgres.SearchQueryThroughStoreForTest(txCtx, factory, dataLeaf(spi.FilterEq, "city", "Berlin", spi.String), searchTxOpts())
+	if err != nil {
+		t.Fatalf("statement: %v", err)
+	}
+	if !strings.Contains(query, `(e.stored_doc->>'city') COLLATE "C" = $`) {
+		t.Errorf("the search does not read the indexed expression from the stored column:\n%s", query)
 	}
 }

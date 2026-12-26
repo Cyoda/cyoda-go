@@ -143,7 +143,7 @@ func TestSearch_KeyLookupReadsNoIndexCatalog(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var statements []string
 			q := statementsQuerier{errQuerier: errQuerier{err: errors.New("stop")}, statements: &statements}
-			s := &entityStore{tenantID: "t1"}
+			s := &entityStore{tenantID: "t1", indexes: &indexLookup{}}
 			if _, err := s.runSearch(context.Background(), q, byCode, c.opts); err == nil {
 				t.Fatal("the search ran no statement")
 			}
