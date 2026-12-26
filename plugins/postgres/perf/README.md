@@ -29,17 +29,18 @@ scripts/perf.sh -t M -a drop
 scripts/perf.sh -t M -o overlays/documented-indexes.sql -n
 ```
 
-`scripts/perf.sh -h` lists the flags: `-t` tier, `-s` scenario, `-o`
-overlays (looked up in the current directory, then in this one, and passed as
-absolute paths), `-r` repetitions, `-k` keep, `-a` action, `-n` dry run. Each
-sets the variable of the table below, overriding the environment; every other
-`CYODA_PERF_*` variable in the environment reaches the harness unchanged. The
-script shows the harness's progress as it runs and keeps the full output in
-a log file, moved into the run's directory as `go-test.log` once the run has
-written its results. At the end it prints `summary.md` (below); a failed run
-exits 1 with the last lines of the log and the log's path, and prints the
-summary too if the run wrote one. `-a generate` and `-a drop` say what they
-did; they write no summary. Usage errors exit 2.
+`scripts/perf.sh -h` (or `--help`) lists the flags: `-t` tier, `-s`
+scenario, `-o` overlays (looked up in the current directory, then in this
+one, and passed as absolute paths), `-r` repetitions, `-k` keep, `-a` action,
+`-n` dry run. Each sets the variable of the table below, overriding the
+environment; every other `CYODA_PERF_*` variable in the environment reaches
+the harness unchanged. The script shows the harness's progress as it runs and
+keeps the full output in a log file, moved into the run's directory as
+`go-test.log` once the run has written its results. At the end it prints
+`summary.md` (below); a failed run exits 1 with the last lines of the log and
+the log's path, and prints the summary too if the run wrote one. `-a generate`
+and `-a drop` say what they did; they write no summary. Usage errors exit 2;
+run from outside a checkout of the repository, the script exits 1.
 
 The script runs the harness with `go test`. The same, by hand, from this
 directory:

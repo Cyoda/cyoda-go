@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
 	cat <<'EOF'
 Usage: scripts/perf.sh [-t S|M|L] [-s scenario] [-o overlay.sql[,overlay.sql...]]
-                       [-r reps] [-k] [-a run|generate|drop] [-n] [-h]
+                       [-r reps] [-k] [-a run|generate|drop] [-n] [-h|--help]
 
 Runs the PostgreSQL perf harness (go test -tags perf -run '^TestPerf$' in
 plugins/postgres/perf), showing its progress, then prints the run's summary:
@@ -28,7 +28,7 @@ the test metadata and each catalog entry's warm time per layout.
                                                   CYODA_PERF_ACTION
   -n           dry run: print the CYODA_PERF_* variables and the command the
                harness would run with, and exit
-  -h           this help
+  -h, --help   this help
 
 A flag overrides the same variable from the environment; every other
 CYODA_PERF_* variable in the environment is passed to the harness unchanged
@@ -38,7 +38,8 @@ The full go test output is kept in a log file; after a run that wrote
 results it is moved into the run's directory as go-test.log. Docker must be
 running.
 
-Exit status: 0 success, 1 the harness failed, 2 usage error.
+Exit status: 0 success, 1 the harness failed (or the script is not in a
+checkout of the repository), 2 usage error.
 EOF
 }
 
@@ -48,7 +49,10 @@ die_usage() {
 	exit 2
 }
 
-ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
+if ! ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null)"; then
+	echo "perf.sh: not inside the cyoda-go repository: run scripts/perf.sh from a checkout" >&2
+	exit 1
+fi
 PERF_DIR="$ROOT/plugins/postgres/perf"
 CALLER_DIR="$(pwd -P)"
 
@@ -73,13 +77,9 @@ resolve_overlay() {
 	die_usage "overlay $p not found (looked in $CALLER_DIR and $PERF_DIR)"
 }
 
-if [[ "${1:-}" == "--help" ]]; then
-	usage
-	exit 0
-fi
-
 dry_run=0
-while getopts ":t:s:o:r:ka:nh" opt; do
+# "-:" lets getopts read --help: the option "-" with the argument "help".
+while getopts ":t:s:o:r:ka:nh-:" opt; do
 	case "$opt" in
 	t)
 		tier="$(printf '%s' "$OPTARG" | tr '[:lower:]' '[:upper:]')"
@@ -118,6 +118,11 @@ while getopts ":t:s:o:r:ka:nh" opt; do
 		;;
 	n) dry_run=1 ;;
 	h)
+		usage
+		exit 0
+		;;
+	-)
+		[[ "$OPTARG" == "help" ]] || die_usage "unknown option --$OPTARG"
 		usage
 		exit 0
 		;;

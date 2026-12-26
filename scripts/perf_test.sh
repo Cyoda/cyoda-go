@@ -57,6 +57,17 @@ expect_rc "-h" 0
 has_text "-n" || fail "-h does not document -n"
 pass "-h prints the usage"
 
+# -h and --help work in any position, and --help is documented.
+for help in -h --help; do
+	run_perf -- -t S -n "$help"
+	expect_rc "$help after other flags" 0
+	has_text "Usage: scripts/perf.sh" || fail "$help after other flags: no usage:"$'\n'"$out"
+done
+has_text "--help" || fail "the usage does not document --help"
+run_perf -- --helpme
+expect_rc "--helpme" 2
+pass "-h and --help print the usage in any position"
+
 # Defaults: nothing set, so the harness's own defaults apply; the command is
 # the documented one, run in the harness's directory.
 run_perf -- -n
@@ -78,6 +89,8 @@ run_perf -- -n -k
 expect_line "-k" "CYODA_PERF_KEEP=1"
 run_perf -- -n -a drop
 expect_line "-a" "CYODA_PERF_ACTION=drop"
+run_perf -- -n -a generate
+expect_line "-a generate" "CYODA_PERF_ACTION=generate"
 run_perf -- -n -o overlays/documented-indexes.sql
 expect_line "-o" "CYODA_PERF_OVERLAYS=$PERF_DIR/overlays/documented-indexes.sql"
 pass "each flag sets its variable"
@@ -99,6 +112,9 @@ expect_line "override" "CYODA_PERF_TIER=S"
 expect_line "override" "CYODA_PERF_REPS=2"
 expect_line "override" "CYODA_PERF_OVERLAYS=mine.sql"
 has_line "CYODA_PERF_TIER=L" && fail "override: the environment's tier survived the flag"
+run_perf CYODA_PERF_KEEP=0 -- -n -k
+expect_line "-k over env" "CYODA_PERF_KEEP=1"
+has_line "CYODA_PERF_KEEP=0" && fail "-k over env: the environment's KEEP=0 survived the flag"
 pass "a flag overrides the environment"
 
 # Overlay paths resolve against the caller's directory first, then the
@@ -140,6 +156,18 @@ usage_error -r abc
 usage_error extra
 pass "usage errors exit 2"
 
+# Outside a git work tree (the script copied out of the repository) it says
+# so and exits 1.
+mkdir -p "$scratch/outside"
+cp "$SCRIPT" "$scratch/outside/perf.sh"
+set +e
+out="$(cd "$scratch/outside" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="$scratch" ./perf.sh -n 2>&1)"
+rc=$?
+set -e
+expect_rc "outside a work tree" 1
+has_text "perf.sh: not inside the cyoda-go repository" || fail "outside a work tree: no clear message:"$'\n'"$out"
+pass "outside a git work tree it exits 1 with a message"
+
 # What the script does with the harness's output, with a stand-in go that
 # records its arguments and prints what the harness logs.
 mkdir -p "$scratch/bin" "$scratch/out/run1"
@@ -174,6 +202,10 @@ early)
 	;;
 drop)
 	echo "    perf_test.go:75: dropped container cyoda-perf-x and volume cyoda-perf-x-data"
+	exit 0
+	;;
+generate)
+	echo "    perf_test.go:92: dataset ready in container cyoda-perf-x; it is kept"
 	exit 0
 	;;
 esac
@@ -223,5 +255,12 @@ expect_rc "drop" 0
 has_text "dropped container cyoda-perf-x and volume cyoda-perf-x-data" || fail "drop: what happened is not said"
 has_text "summary of the run" && fail "drop: a summary was printed"
 pass "drop says what it did and prints no summary"
+
+fake generate -a generate
+expect_rc "generate" 0
+has_text "perf.sh: dataset ready in container cyoda-perf-x; it is kept" || fail "generate: what happened is not said:"$'\n'"$out"
+has_text "perf.sh: generate finished" || fail "generate: the end is not said"
+has_text "summary of the run" && fail "generate: a summary was printed"
+pass "generate says what it did and prints no summary"
 
 echo "OK: scripts/perf.sh exhibits expected behavior"
