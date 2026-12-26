@@ -8,15 +8,44 @@ history-free data have been wrong.
 **It is never part of CI or of any automated test run.** Every file carries
 `//go:build perf`, so `go build`, `go vet`, `go test`, `make test`,
 `make test-full`, `make race` and every CI job leave it out. No Makefile target
-or workflow refers to it. It runs only by hand.
+or workflow refers to it. It runs only by hand. (CI's shellcheck job lints
+`scripts/perf.sh`, which runs it, like every script; it does not run it.)
 
 ## Running it
 
 Docker must be running, with the `postgres:18-alpine` image present locally.
-From this directory:
+From anywhere in the repository:
 
 ```sh
-# Generate (or reuse) the dataset, measure, write the report; a dataset this
+# Tier S, the documented-indexes overlay beside the current layout; prints the
+# run's summary at the end.
+scripts/perf.sh -t S -o overlays/documented-indexes.sql
+
+# Keep the dataset for later runs; drop it when done.
+scripts/perf.sh -t M -k
+scripts/perf.sh -t M -a drop
+
+# The variables and the command a run would use, without running it.
+scripts/perf.sh -t M -o overlays/documented-indexes.sql -n
+```
+
+`scripts/perf.sh -h` lists the flags: `-t` tier, `-s` scenario, `-o`
+overlays (looked up in the current directory, then in this one, and passed as
+absolute paths), `-r` repetitions, `-k` keep, `-a` action, `-n` dry run. Each
+sets the variable of the table below, overriding the environment; every other
+`CYODA_PERF_*` variable in the environment reaches the harness unchanged. The
+script shows the harness's progress as it runs and keeps the full output in
+a log file, moved into the run's directory as `go-test.log` once the run has
+written its results. At the end it prints `summary.md` (below); a failed run
+exits 1 with the last lines of the log and the log's path, and prints the
+summary too if the run wrote one. `-a generate` and `-a drop` say what they
+did; they write no summary. Usage errors exit 2.
+
+The script runs the harness with `go test`. The same, by hand, from this
+directory:
+
+```sh
+# Generate (or reuse) the dataset, measure, write the results; a dataset this
 # run generated is dropped at the end unless CYODA_PERF_KEEP=1.
 go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
 
@@ -56,7 +85,7 @@ Every parameter is an environment variable:
 | `CYODA_PERF_REPS` | `5` | repetitions; results are medians |
 | `CYODA_PERF_COLD` | `1` | measure cold (one restart per catalog entry) |
 | `CYODA_PERF_DROP_CACHES` | `0` | `1` also drops the Docker VM's page cache on each restart; affects every container on the VM |
-| `CYODA_PERF_OUT` | `<user cache dir>/cyoda-perf` | results directory (`~/Library/Caches/cyoda-perf` on macOS, `~/.cache/cyoda-perf` on Linux); each run creates `<run id>/` (0700, refused if it exists) and writes `results.json` and `report.md` (0600) in it |
+| `CYODA_PERF_OUT` | `<user cache dir>/cyoda-perf` | results directory (`~/Library/Caches/cyoda-perf` on macOS, `~/.cache/cyoda-perf` on Linux); each run creates `<run id>/` (0700, refused if it exists) and writes `results.json`, `report.md` and `summary.md` (0600) in it |
 
 Generation is the slow part, so keep a dataset you will measure again:
 `CYODA_PERF_KEEP=1` on the first run, then the same variables (the container
@@ -246,13 +275,21 @@ CYODA_PERF_OVERLAYS=overlays/documented-indexes.sql go test -tags perf -run '^Te
 
 ## Output
 
-`results.json` holds everything: dataset parameters, sizes and shape-check
-result, settings, and per layout, tenant, entry and statement the timings,
+`results.json` holds everything: the build (the commit `git` reports for the
+work tree, and whether it had uncommitted changes; left out where `git`
+cannot tell), dataset parameters, sizes and shape-check result, settings,
+and per layout, tenant, entry and statement the timings,
 buffers, plan summaries and full plans, and the number of other containers
 running on the Docker host when the measurement started (work that competes
 with it; a quiet machine has none). `report.md` is the readable summary
 (tier, layout, scenario, statement, plan mode, median ms, buffers, plan).
-Both are written to a new, private run directory under `CYODA_PERF_OUT`,
+`summary.md` is the short form `scripts/perf.sh` prints: the run's metadata
+(build, scenario,
+tier, repetitions, cold mode, other containers, server version, dataset,
+shape check, layouts) and each entry's warm method time per layout, median
+and min-max, with each overlay's ratio to the first layout and FAILED for a
+failed entry; it ends with the paths of `report.md` and `results.json`. All
+three are written to a new, private run directory under `CYODA_PERF_OUT`,
 created when the run starts, so a second run with the same id (same
 scenario and tier, started in the same second) fails before any work. The
 default lies in the user's cache directory, which the system may clear: set

@@ -87,6 +87,7 @@ and when to run `-race` against `./internal/e2e/...` manually.
 | `make race` | Run tests with race detector (CI-parity scope; excludes `internal/e2e`) |
 | `go test -coverprofile=coverage.out ./...` | Test coverage |
 | `./scripts/dev/run-docker-dev.sh` | Start with Docker + PostgreSQL |
+| `./scripts/perf.sh -t S` | PostgreSQL plugin performance harness, by hand only (see `plugins/postgres/perf/README.md`) |
 
 ## CI checks
 

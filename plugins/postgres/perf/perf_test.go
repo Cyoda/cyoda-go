@@ -42,7 +42,8 @@ func requireExplicitCount(t *testing.T) {
 
 // TestPerf is the harness: it prepares (or reuses) the dataset of the
 // configured scenario and tier, then measures the catalog on every layout and
-// writes results.json and report.md. Run by hand from plugins/postgres/perf:
+// writes results.json, report.md and summary.md. Run by hand with
+// scripts/perf.sh, or from plugins/postgres/perf:
 //
 //	go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .
 func TestPerf(t *testing.T) {
@@ -97,7 +98,7 @@ func TestPerf(t *testing.T) {
 	}
 
 	r := &runResult{RunID: runID, StartedAt: started, Scenario: c.Scenario, Tier: c.Tier, Container: pc.Name,
-		Reps: c.Reps, Dataset: info}
+		Reps: c.Reps, Dataset: info, Build: readBuild(ctx, ".")}
 	// Other work on the machine competes with the measurement; how much is
 	// recorded, not judged.
 	if r.OtherContainers, err = otherRunningContainers(ctx, pc.Name); err != nil {
@@ -191,6 +192,7 @@ func TestPerf(t *testing.T) {
 	}
 	t.Logf("results: %s", filepath.Join(dir, "results.json"))
 	t.Logf("report:  %s", filepath.Join(dir, "report.md"))
+	t.Logf("summary: %s", filepath.Join(dir, "summary.md"))
 	// A failed entry is in the report, marked, without timings; the run is
 	// not a pass.
 	for _, e := range r.Results {
