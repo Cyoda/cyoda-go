@@ -176,6 +176,13 @@ func TestRunIndexStatement_AcceptedForms(t *testing.T) {
 		{"drop index ixs_a", "DROP INDEX"},
 		{"DROP INDEX IF EXISTS ixs_a;", "DROP INDEX"},
 		{"/* x */ Drop Index If Exists ixs_b", "DROP INDEX"},
+		{"VACUUM main", "VACUUM"},
+		// A ';' inside a string literal or a comment does not end the
+		// statement: SQLite's tokenizer, not a split on ';', finds the end.
+		{"CREATE INDEX ixs_semi ON entities (tenant_id) WHERE json_extract(data, '$.a') <> ';'", "CREATE INDEX"},
+		{"REINDEX -- a; b", "REINDEX"},
+		{"ANALYZE /* a; b */ ;", "ANALYZE"},
+		{"VACUUM; -- a; b\n/* c; d */", "VACUUM"},
 	} {
 		t.Run(c.statement, func(t *testing.T) {
 			res, err := sqlite.RunIndexStatement(ctx, getenv, c.statement)
@@ -197,6 +204,9 @@ func TestRunIndexStatement_RefusesOtherStatements(t *testing.T) {
 	path, getenv := indexStatementDB(t, 3)
 	ctx := context.Background()
 	before := schemaObjects(t, path)
+	// VACUUM INTO writes a copy elsewhere; cyoda index maintains the file in
+	// place, so it is refused and no copy is written.
+	copyPath := filepath.Join(t.TempDir(), "copy.db")
 	for _, statement := range []string{
 		"",
 		"   ",
@@ -217,6 +227,11 @@ func TestRunIndexStatement_RefusesOtherStatements(t *testing.T) {
 		"CREATE INDEX ixs_c ON entities (tenant_id);; DROP TABLE entities;",
 		"CREATE INDEX ixs_c ON entities (tenant_id); -- comment\n CREATE INDEX ixs_d ON entities (tenant_id)",
 		"REINDEX; nonsense",
+		"CREATE INDEX ixs_c ON entities (tenant_id) WHERE json_extract(data, '$.a') <> ';'; DROP TABLE entities",
+		"VACUUM INTO '" + copyPath + "'",
+		"vacuum main into '" + copyPath + "'",
+		"VACUUM /* c */ Into '" + copyPath + "'",
+		"VACUUM \"main\" INTO '" + copyPath + "'",
 	} {
 		t.Run(statement, func(t *testing.T) {
 			_, err := sqlite.RunIndexStatement(ctx, getenv, statement)
@@ -230,6 +245,9 @@ func TestRunIndexStatement_RefusesOtherStatements(t *testing.T) {
 	}
 	if after := schemaObjects(t, path); !slices.Equal(before, after) {
 		t.Errorf("a refused statement changed the schema:\nbefore %q\nafter  %q", before, after)
+	}
+	if _, err := os.Stat(copyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused VACUUM INTO wrote %s (stat: %v)", copyPath, err)
 	}
 }
 
@@ -306,7 +324,7 @@ func TestRunIndexStatement_SchemaVersion(t *testing.T) {
 		want  string
 	}{
 		{"newer", 1000, "is newer than this binary's max migration version"},
-		{"older", -1, "start cyoda-go once to migrate it, then run cyoda index again"},
+		{"older", -1, "start cyoda-go once with CYODA_SQLITE_AUTO_MIGRATE=true (the default), which migrates it, then run cyoda index again"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			path, getenv := indexStatementDB(t, 1)

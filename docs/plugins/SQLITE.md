@@ -119,19 +119,21 @@ An index holds the functions' results, so a change to what one returns is a
 change to stored data; `TestFunctions_Golden` pins them.
 
 **`cyoda index`.** An operator creates the documented indexes, and runs those
-maintenance statements on a file with one, through `cyoda index
-'<statement>'` (`RunIndexStatement`): one `CREATE [UNIQUE] INDEX`, `DROP
-INDEX`, `REINDEX`, `ANALYZE`, `VACUUM` or `PRAGMA integrity_check` statement,
-classified by its leading keywords (any letter case, comments skipped), run on
-one connection from `openDB` with the pragmas the writer applies. Any other
+maintenance statements on a file with one, through `cyoda index <statement>`
+(`RunIndexStatement`): one `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`,
+`ANALYZE`, `VACUUM` (not `VACUUM INTO`) or `PRAGMA integrity_check`
+statement, classified by its leading keywords (any letter case, comments
+skipped), run on one connection from `openDB` with the pragmas the writer
+applies. Any other
 statement is refused with `ErrStatementNotAccepted` before the file is opened;
 a second statement in the text, which SQLite's prepare finds in the first
 statement's tail, is refused before the first runs. It takes the file lock
 (`<path>.lock`) the store takes, so it runs only while cyoda-go is stopped. It
 opens the file `mode=rw`, so it never creates one, runs no migration, and
 refuses a dirty migration state, a schema newer than the binary (as the store
-does) and one older (start cyoda-go once to migrate it). A `PRAGMA
-integrity_check` whose report is not `ok` fails with the report.
+does) and one older (start cyoda-go once with `CYODA_SQLITE_AUTO_MIGRATE=true`,
+the default, to migrate it). A `PRAGMA integrity_check` whose report is not
+`ok` fails with the report.
 
 **Models.** `models` holds each model's state, change level and base
 schema; `model_schema_extensions` is the append-only log of its schema

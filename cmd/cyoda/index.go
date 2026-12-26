@@ -23,7 +23,7 @@ func parseIndexArgs(args []string) (*indexConfig, error) {
 	fs := flag.NewFlagSet("cyoda index", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: cyoda index [--timeout <duration>] '<statement>'")
+		fmt.Fprintln(fs.Output(), "Usage: cyoda index [--timeout <duration>] <statement>")
 		fs.PrintDefaults()
 	}
 	timeout := fs.Duration("timeout", 30*time.Minute, "maximum duration of the statement's run")

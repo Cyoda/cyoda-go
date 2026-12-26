@@ -16,7 +16,7 @@ import (
 // ErrStatementNotAccepted is RunIndexStatement's refusal of a statement it does
 // not run.
 var ErrStatementNotAccepted = errors.New("cyoda index runs exactly one statement, of one of these kinds: " +
-	"CREATE [UNIQUE] INDEX, DROP INDEX, REINDEX, ANALYZE, VACUUM, PRAGMA integrity_check")
+	"CREATE [UNIQUE] INDEX, DROP INDEX, REINDEX, ANALYZE, VACUUM (without INTO), PRAGMA integrity_check")
 
 // errIntegrityProblems is the failure of a PRAGMA integrity_check whose report
 // is not "ok".
@@ -97,7 +97,7 @@ func RunIndexStatement(ctx context.Context, getenv func(string) string, statemen
 		return res, err
 	}
 	if dbVersion < maxVersion {
-		return res, fmt.Errorf("database schema version %d is older than this binary's (%d): start cyoda-go once to migrate it, then run cyoda index again", dbVersion, maxVersion)
+		return res, fmt.Errorf("database schema version %d is older than this binary's (%d): start cyoda-go once with CYODA_SQLITE_AUTO_MIGRATE=true (the default), which migrates it, then run cyoda index again", dbVersion, maxVersion)
 	}
 
 	conn, err := db.Conn(ctx)
@@ -154,7 +154,8 @@ func noFurtherStatement(c *sqlite3.Conn, tail string) error {
 
 // indexStatementKind returns the kind of the statement whose first words, in
 // any letter case and with comments between them, are those of a kind
-// RunIndexStatement runs, and false for any other statement.
+// RunIndexStatement runs, and false for any other statement, VACUUM INTO
+// included.
 func indexStatementKind(statement string) (string, bool) {
 	sc := sqlScanner{s: statement}
 	switch sc.word() {
@@ -175,7 +176,11 @@ func indexStatementKind(statement string) (string, bool) {
 	case "analyze":
 		return "ANALYZE", true
 	case "vacuum":
-		return "VACUUM", true
+		// VACUUM [schema], which rewrites the file in place; VACUUM INTO,
+		// which writes a copy elsewhere, is not maintenance of the file.
+		if w := sc.word(); w != "into" && sc.atEnd() {
+			return "VACUUM", true
+		}
 	case "pragma":
 		name := sc.word()
 		if sc.punct('.') {
@@ -214,6 +219,13 @@ func (sc *sqlScanner) punct(b byte) bool {
 		return true
 	}
 	return false
+}
+
+// atEnd reports whether the statement ends at the next token: the text ends
+// or a semicolon follows.
+func (sc *sqlScanner) atEnd() bool {
+	sc.skip()
+	return sc.i == len(sc.s) || sc.s[sc.i] == ';'
 }
 
 // skip moves past whitespace, "--" comments and "/* */" comments.

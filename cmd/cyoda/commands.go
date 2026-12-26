@@ -65,7 +65,7 @@ var commands = []command{
 	},
 	{
 		names:       []string{"index"},
-		synopsis:    "cyoda index [--timeout <duration>] '<statement>'",
+		synopsis:    "cyoda index [--timeout <duration>] <statement>",
 		topic:       "cli.index",
 		takesArgs:   true,
 		parsesFlags: true,

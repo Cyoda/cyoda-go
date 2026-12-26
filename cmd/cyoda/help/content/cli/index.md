@@ -16,7 +16,7 @@ cli.index — run one statement that creates, drops or maintains an index on the
 
 ## SYNOPSIS
 
-`cyoda index [--timeout <duration>] '<statement>'`
+`cyoda index [--timeout <duration>] <statement>`
 
 ## DESCRIPTION
 
@@ -28,10 +28,10 @@ It runs exactly one statement of one of these kinds:
 - `DROP INDEX` — drops an index.
 - `REINDEX` — rebuilds indexes.
 - `ANALYZE` — gathers the statistics SQLite's planner reads.
-- `VACUUM` — rewrites the database file.
+- `VACUUM` — rewrites the database file in place. `VACUUM INTO`, which writes a copy elsewhere, is refused.
 - `PRAGMA integrity_check` — checks the file and its indexes, and prints the report to stdout.
 
-Keywords are read in any letter case, after any comments. A semicolon, whitespace and comments may follow the statement. Any other statement, and a second statement after the first, is refused, and nothing runs. Drop only an index you created: the indexes cyoda-go creates are part of its schema.
+The statement is one argument. The documented index expressions contain single quotes (`'$.p'`), so in a POSIX shell put the statement in double quotes and write each `$` as `\$`, as the first example below does. Keywords are read in any letter case, after any comments. A semicolon, whitespace and comments may follow the statement. Any other statement, and a second statement after the first, is refused, and nothing runs. Drop only an index you created: the indexes cyoda-go creates are part of its schema.
 
 It loads the same configuration the server does: the env files (see the profile loader in `cyoda help config`), then all `CYODA_*` environment variables. Dispatch is on `CYODA_STORAGE_BACKEND`:
 
@@ -40,7 +40,7 @@ It loads the same configuration the server does: the env files (see the profile 
 - **memory** — Exits 1. The memory backend has no indexes.
 - **other** — Exits 1 with "unknown storage backend".
 
-On sqlite, `cyoda index` opens the database file as cyoda-go does, under the same exclusive lock (`<path>.lock`). Stop cyoda-go first: while another cyoda-go process has the file open, `cyoda index` exits 1 with "another cyoda-go instance is using `<path>`; stop it and run cyoda index again". It neither creates a database file nor migrates one. It exits 1 if no file exists at the path, if the file's migration state is dirty or its schema is newer than the binary's (as cyoda-go refuses to start on either), and if the file's schema is older than the binary's: start cyoda-go once, which migrates the file, then run `cyoda index` again.
+On sqlite, `cyoda index` opens the database file as cyoda-go does, under the same exclusive lock (`<path>.lock`). Stop cyoda-go first: while another cyoda-go process has the file open, `cyoda index` exits 1 with "another cyoda-go instance is using `<path>`; stop it and run cyoda index again". It neither creates a database file nor migrates one. It exits 1 if no file exists at the path, if the file's migration state is dirty or its schema is newer than the binary's (as cyoda-go refuses to start on either), and if the file's schema is older than the binary's: start cyoda-go once with `CYODA_SQLITE_AUTO_MIGRATE=true` (the default), which migrates the file, then run `cyoda index` again.
 
 Its success log records the statement's kind and duration, not the statement.
 
