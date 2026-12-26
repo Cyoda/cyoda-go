@@ -141,7 +141,18 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (none on PostgreSQL, `WHERE deleted = 0` on SQLite) and the form a
   descending sort needs on PostgreSQL. On SQLite a database file with an index
   over cyoda-go's functions (`cyoda_number_order`, `cyoda_date_key`) is
-  written only through cyoda-go.
+  written only through cyoda-go, and `cyoda index` creates such an index.
+
+- **`cyoda index` runs one SQLite index statement with cyoda-go's functions.**
+  `cyoda index [--timeout <duration>] '<statement>'` runs one `CREATE [UNIQUE]
+  INDEX`, `DROP INDEX`, `REINDEX`, `ANALYZE`, `VACUUM` or `PRAGMA
+  integrity_check` statement on the configured SQLite database file, on a
+  connection with cyoda-go's SQL functions, while cyoda-go is stopped. No
+  other program can create an index over those functions, nor rebuild,
+  analyse, vacuum or check a file that has one. It refuses any other
+  statement and a second statement (exit `2`), and neither creates nor
+  migrates a database file. On postgres and memory it exits `1`. See
+  `cyoda help cli index`.
 
 ### Changed
 

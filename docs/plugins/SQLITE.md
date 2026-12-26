@@ -111,11 +111,27 @@ The key functions (`cyoda_date_key`, `cyoda_number_order`,
 `cyoda_string_key`, `cyoda_bool_key`) and `cyoda_sort_tail` are Go functions
 registered `DETERMINISTIC` and `INNOCUOUS` on every connection the plugin
 opens. SQLite holds no copy of them, so a connection without them cannot
-create an index over one, and cannot write `entities` once such an index
-exists (`unknown function`); it can still read the table. A database file with
-such an index is written only through cyoda-go. An index holds the functions'
-results, so a change to what one returns is a change to stored data;
-`TestFunctions_Golden` pins them.
+create an index over one, and once such an index exists it cannot write
+`entities`, `REINDEX` the index, or `ANALYZE`, `VACUUM` or run `PRAGMA
+integrity_check` on the file (`unknown function`); it can still read the
+table. A database file with such an index is written only through cyoda-go.
+An index holds the functions' results, so a change to what one returns is a
+change to stored data; `TestFunctions_Golden` pins them.
+
+**`cyoda index`.** An operator creates the documented indexes, and runs those
+maintenance statements on a file with one, through `cyoda index
+'<statement>'` (`RunIndexStatement`): one `CREATE [UNIQUE] INDEX`, `DROP
+INDEX`, `REINDEX`, `ANALYZE`, `VACUUM` or `PRAGMA integrity_check` statement,
+classified by its leading keywords (any letter case, comments skipped), run on
+one connection from `openDB` with the pragmas the writer applies. Any other
+statement is refused with `ErrStatementNotAccepted` before the file is opened;
+a second statement in the text, which SQLite's prepare finds in the first
+statement's tail, is refused before the first runs. It takes the file lock
+(`<path>.lock`) the store takes, so it runs only while cyoda-go is stopped. It
+opens the file `mode=rw`, so it never creates one, runs no migration, and
+refuses a dirty migration state, a schema newer than the binary (as the store
+does) and one older (start cyoda-go once to migrate it). A `PRAGMA
+integrity_check` whose report is not `ok` fails with the report.
 
 **Models.** `models` holds each model's state, change level and base
 schema; `model_schema_extensions` is the append-only log of its schema

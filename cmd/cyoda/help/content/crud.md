@@ -24,6 +24,7 @@ see_also:
   - errors.INVALID_UNIQUE_KEY_DEFINITION
   - messages
   - openapi
+  - cli.index
 ---
 
 # crud
@@ -594,7 +595,7 @@ cyoda-go uses an index on one of these expressions when it is a valid, ready btr
 - A numeric type: two indexes, `CAST(json_extract(data, '$.p') AS REAL)` and `length(data -> '$.p')`, for `EQUALS` and ranges; `cyoda_number_order(data -> '$.p')` for a sort.
 - A date or time type `T`: `cyoda_date_key(data -> '$.p', 'T')` for `EQUALS`, ranges and a sort.
 
-`T` is as for postgres. A number condition reads both of its expressions, and an index serves it only when both are indexed. One index serves a sort in both directions. For example:
+`T` is as for postgres. A number condition reads both of its expressions, and an index serves it only when both are indexed. One index serves a sort in both directions. Create each index with `cyoda index '<statement>'`, one statement per run, while cyoda-go is stopped (see `cyoda help cli index`). For example:
 
 ```sql
 CREATE INDEX entities_variantid_idx
@@ -608,7 +609,7 @@ ON entities (tenant_id, model_name, model_version, length(data -> '$.amount'))
 WHERE deleted = 0;
 ```
 
-`cyoda_string_key`, `cyoda_bool_key`, `cyoda_number_order` and `cyoda_date_key` are cyoda-go's own functions: every connection cyoda-go opens has them, and no other program's connection does. A connection without them cannot create an index over them, and cannot write the `entities` table once such an index exists: the `sqlite3` shell answers `no such function` or `unknown function`. So a database file with such an index is written only through cyoda-go.
+`cyoda_string_key`, `cyoda_bool_key`, `cyoda_number_order` and `cyoda_date_key` are cyoda-go's own functions: every connection cyoda-go opens has them, `cyoda index`'s included, and no other program's connection does. A connection without them cannot create an index over them: the `sqlite3` shell answers `no such function` or `unknown function`. Once such an index exists, a connection without them still reads the `entities` table, but cannot write it, and cannot `REINDEX`, `ANALYZE` or `VACUUM` the file or run `PRAGMA integrity_check` on it. So a database file with such an index is written only through cyoda-go, and those statements run on it through `cyoda index`.
 
 **Memory backend cost.** The snapshot walk is `O(tenant entities)`, not `O(model entities)` — the underlying map is keyed `tenantID → entityID → versions` and is not partitioned by model. A tenant with many models pays a constant per-request walk cost proportional to all their entities, even when querying one model. Relevant for operators running memory-backed deployments with many models per tenant.
 
@@ -955,3 +956,4 @@ curl -s -X POST \
 - errors.TRANSITION_NOT_FOUND
 - messages
 - openapi
+- cli.index
