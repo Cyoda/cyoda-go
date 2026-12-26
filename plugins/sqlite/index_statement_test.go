@@ -242,6 +242,14 @@ func TestRunIndexStatement_RefusesOtherStatements(t *testing.T) {
 		"VACUUM \"ma\"\"in\" INTO '" + copyPath + "'",
 		"VACUUM \"main INTO '" + copyPath + "'",
 		"PRAGMA \"main\".quick_check",
+		// SQLite folds letter case on ASCII only, and its whitespace is space,
+		// \t, \n, \f and \r: U+212A KELVIN SIGN is not a K, and \v separates
+		// nothing.
+		"PRAGMA integrity_chec\u212a",
+		"PRAGMA main.integrity_chec\u212a(entities)",
+		"\vREINDEX",
+		"CREATE\vINDEX ixs_c ON entities (tenant_id)",
+		"PRAGMA\vintegrity_check",
 	} {
 		t.Run(statement, func(t *testing.T) {
 			_, err := sqlite.RunIndexStatement(ctx, getenv, statement)

@@ -212,7 +212,7 @@ func (sc *sqlScanner) word() string {
 	for sc.i < len(sc.s) && isWordByte(sc.s[sc.i]) {
 		sc.i++
 	}
-	return strings.ToLower(sc.s[start:sc.i])
+	return asciiLower(sc.s[start:sc.i])
 }
 
 // schemaName consumes the next token when it is a name as SQLite reads a
@@ -271,7 +271,7 @@ func (sc *sqlScanner) atEnd() bool {
 func (sc *sqlScanner) skip() {
 	for sc.i < len(sc.s) {
 		switch {
-		case strings.ContainsRune(" \t\n\v\f\r", rune(sc.s[sc.i])):
+		case strings.IndexByte(" \t\n\f\r", sc.s[sc.i]) >= 0: // SQLite's whitespace
 			sc.i++
 		case strings.HasPrefix(sc.s[sc.i:], "--"):
 			end := strings.IndexByte(sc.s[sc.i:], '\n')
@@ -291,6 +291,19 @@ func (sc *sqlScanner) skip() {
 			return
 		}
 	}
+}
+
+// asciiLower folds the ASCII letters of s to lower case and leaves every
+// other byte as it is: SQLite compares keywords and identifiers ignoring case
+// on ASCII letters only.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 func isWordByte(b byte) bool {
