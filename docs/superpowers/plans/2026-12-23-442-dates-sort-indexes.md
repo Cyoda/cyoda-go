@@ -163,3 +163,35 @@ As Plan 2: T0 one test per RED/GREEN; T1 one module once per task (log to the sc
 - [ ] **Step 5: Follow-ups.** Cassandra issue comment: the kernel's stray-value sort rule D13 for every class; `SortSoundness`; date-key corpus. Comment on #442 and #749 (the prefix order of §7.1 follows #749).
 - [ ] **Step 6: Verify** — `make preflight`; T3 `make test` to a log; `go vet ./...` and per plugin; read the log.
 - [ ] **Step 7:** Commit, push, PR into `release/v0.10.0`; CI green on the exact head; review and `cyoda-go-security-audit` gates on that head.
+
+---
+
+### Task 9: `cyoda index` — run one SQLite index statement with cyoda-go's functions (the human's decision "A")
+
+**Why:** the documented SQLite operator indexes are built over cyoda-go's own functions (`cyoda_date_key`, `cyoda_number_order`, `cyoda_string_key`, `cyoda_bool_key`; see `plugins/sqlite/sql_functions.go`), which exist only on connections cyoda-go opens. No other tool can create them, and once one exists, statements that recompute it (writes, `REINDEX`) fail elsewhere. cyoda-go gets one command that runs a single index statement on the configured SQLite file with those functions registered.
+
+**Files:**
+- Create: `cmd/cyoda/index.go`, `cmd/cyoda/index_test.go`, `cmd/cyoda/help/content/cli/index.md`
+- Modify: `cmd/cyoda/commands.go` (register `index`), `plugins/sqlite/` (an exported entry point + its test), `cmd/cyoda/help/content/crud.md` (the SQLite index paragraph), `docs/plugins/SQLITE.md`, `CHANGELOG.md` (v0.10.0 Added), `README.md` if it lists CLI commands, any help topic that lists commands (e.g. `cli/help.md`)
+
+**Behaviour (decided):**
+- `cyoda index [--timeout <duration>] '<statement>'` — exactly one positional argument. Default timeout 30m. Exit codes as `cyoda migrate`: 0 success; 1 runtime error; 2 flag/argument misuse (including a refused statement kind); -h/--help prints usage, 0.
+- Loads configuration exactly as `cyoda migrate` does (`app.LoadEnvFiles`, `app.DefaultConfig`). Dispatch on `CYODA_STORAGE_BACKEND`: `sqlite` runs; `postgres` exits 1 saying the key functions live in the PostgreSQL database, so index statements run with any PostgreSQL client (e.g. psql); `memory` exits 1 saying the memory backend has no indexes; other → 1 unknown backend.
+- Accepts exactly one statement of these kinds: `CREATE [UNIQUE] INDEX [IF NOT EXISTS] …`, `DROP INDEX [IF EXISTS] …`, `REINDEX …`, `ANALYZE …`. Verify on a real file whether `VACUUM` and `PRAGMA integrity_check` fail without the functions once such an index exists; if they do, accept `VACUUM` and `PRAGMA integrity_check` too (maintenance on such a file has no other tool) and say so in the help. Anything else is refused (exit 2) with a message naming the accepted kinds. One statement only: a second statement after `;` is refused (a single trailing `;` and surrounding whitespace/comments are fine). Classify robustly: case-insensitive keywords, leading SQL comments (`--`, `/* */`) skipped; use SQLite's own prepare to detect a trailing second statement (non-empty tail) rather than splitting on `;` yourself.
+- Opens the database the way the plugin does — same path from the plugin's config (`CYODA_SQLITE_PATH`), the same exclusive file lock (`<path>.lock`; if another process holds it, exit 1: "another cyoda-go instance is using <path>; stop it and run cyoda index again"), connections from `openDB` so every function is registered. It does not create a missing database file (exit 1 if the file does not exist) and does not run migrations; it refuses a database whose schema version is newer than this binary's (same compatibility rule the plugin applies on open) and one whose schema is older than current (tell the operator to start cyoda-go once to migrate). Reuse the plugin's existing helpers rather than duplicating them.
+- Logs with slog: success at INFO with the statement kind and duration; errors at ERROR. Never logs secrets (there are none here, but keep the statement text out of INFO logs — kind and target name only).
+- Production code has no test hooks; the plugin entry point is ordinary exported API (e.g. `sqlite.ExecMaintenance(ctx context.Context, getenv func(string) string, statement string) error` or similar — name it for what it does).
+
+**Help and docs:**
+- `cli/index.md` in the style of `cli/migrate.md` (NAME, SYNOPSIS, DESCRIPTION, OPTIONS, EXIT STATUS, EXAMPLES): what it runs, the accepted kinds, that cyoda-go must be stopped (the file lock), that it does not migrate or create a database, the PostgreSQL/memory answers; an example creating a documented SQLite index from `cyoda help crud`.
+- `crud.md` SQLite paragraph: replace the sentences that say no tool other than cyoda-go can create such an index with how to create them: `cyoda index '<statement>'` while cyoda-go is stopped; keep the true sentence that other programs can read but not write the table, and add that `REINDEX` (and `VACUUM` if verified) on such a file runs through `cyoda index`. Present tense, exact, no history.
+- `SQLITE.md` and CHANGELOG (Added: `cyoda index`) to match. `see_also` links between `cli.index`, `crud` and `cli.migrate` where they help.
+
+**Tests (TDD — each RED first):**
+- Unit (`cmd/cyoda/index_test.go`): argument parsing (no argument, two arguments, `--timeout`, `-h`); statement classification table — accepted: each kind in upper/lower/mixed case, with leading comments, with `IF [NOT] EXISTS`, `UNIQUE`, trailing `;`; refused: `SELECT 1`, `DROP TABLE entities`, `PRAGMA journal_mode=delete`, `ATTACH …`, `CREATE TABLE …`, `CREATE INDEX …; DROP TABLE entities`, an empty string, a comment only; backend dispatch for memory/postgres/unknown (no database needed).
+- Plugin integration (`plugins/sqlite`): create a database through the store factory, write a few entities, close it; run the entry point with a documented `CREATE INDEX … cyoda_number_order(…) … WHERE deleted = 0`; reopen the store: a write succeeds and a sorted search's EXPLAIN QUERY PLAN uses the new index; `REINDEX` of it succeeds; held lock → the refusal error; missing file → error and no file created; schema newer than the binary → refusal.
+- `go test ./cmd/cyoda/...` including the help topic tests (every command has a topic; topics parse).
+
+**Verification:** the new tests by name; `go test ./cmd/cyoda/...`; `cd plugins/sqlite && go test ./...` (log to scratchpad); `go vet` in root and plugins/sqlite; `go mod tidy -diff` in both.
+
+**Commit:** `feat(cli): cyoda index runs one SQLite index statement with cyoda-go's functions`.
