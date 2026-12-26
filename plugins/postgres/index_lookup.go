@@ -20,11 +20,11 @@ import (
 //
 // Whether an index exists is read from the catalog when a store factory is
 // created, and again every indexLookupInterval until it closes (indexLookup),
-// by every factory whichever constructor builds it; statements read
-// the factory's latest answer. An index an operator creates or drops is
-// therefore used, or no longer used, within that interval. An answer that is
-// out of date changes which of two copies of one document an expression reads,
-// never the rows a statement returns.
+// by every factory whichever constructor builds it; statements read the
+// factory's latest answer. An index an operator creates or drops is therefore
+// used, or no longer used, from the factory's next successful read. An answer
+// that is out of date changes which of two copies of one document an
+// expression reads, never the rows a statement returns.
 
 // indexable is an expression an index on entities can serve: rendered over a
 // document root, and as pg_get_indexdef prints the index column of that

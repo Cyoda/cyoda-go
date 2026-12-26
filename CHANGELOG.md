@@ -197,9 +197,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   statements that need only metadata read no document. On PostgreSQL, over
   the current state, an expression that an index on `entities` serves reads
   the stored document instead, so that the index can match it. Each node
-  reads which indexes exist when it starts and every 60 seconds after, so an
-  index created or dropped is used, or no longer used, by searches and
-  grouped statistics within 60 seconds.
+  reads which indexes exist when it starts and again every 60 seconds; an
+  index created or dropped is used, or no longer used, by a direct search,
+  grouped statistics and the selection of a delete by condition from the
+  node's next successful read.
 - **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
   (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
@@ -237,6 +238,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A node with an out-of-date schema no longer refuses a write the current
   schema accepts.** A refusal that depends on the schema is decided again on a
   fresh read of the model, and only a refusal on the fresh schema stands.
+- **A `cyoda` command that panics exits `1`.** A panic on the goroutine that
+  runs a command is logged at ERROR with the command's name, the panic value
+  and the stack, and the command exits `1`, as for any internal error. It
+  ended the process with Go's status `2`, the status of a usage error. A panic
+  on a goroutine the command starts that the goroutine does not recover still
+  ends the process with status `2`.
 
 - **PostgreSQL keeps a top-level `_meta` field in entity data.** The engine's
   metadata block used to replace it. A data path under `_meta` now reads the

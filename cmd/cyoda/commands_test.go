@@ -236,6 +236,19 @@ func TestRunCommand_PanicExits1(t *testing.T) {
 		!strings.Contains(fmt.Sprint(records[0]["panic"]), "the driver broke") {
 		t.Errorf("log = %v; want one ERROR record naming the command and the panic", records)
 	}
+	if len(records) == 1 {
+		// The stack locates the fault: it holds the frame that panicked.
+		if stack := fmt.Sprint(records[0]["stack"]); !strings.Contains(stack, "TestRunCommand_PanicExits1") {
+			t.Errorf("stack = %q; want the goroutine's stack, with the frame that panicked", stack)
+		}
+		for key := range records[0] {
+			switch key {
+			case "time", "level", "msg", "command", "panic", "stack":
+			default:
+				t.Errorf("the log carries %q; want only the command, the panic and the stack", key)
+			}
+		}
+	}
 	if strings.Contains(fmt.Sprint(records), "secret-arg") {
 		t.Errorf("the log carries the command's arguments: %v", records)
 	}

@@ -458,7 +458,8 @@ and for a sort key an order a scan of it gives. Every store factory reads the
 catalog when it is created, and again every 60 seconds until it is closed,
 outside any transaction; statements use its latest answer and never read the
 catalog themselves. So an index created or dropped is used, or no longer used, by
-searches and grouped statistics within 60 seconds. A failed read when the
+a direct search, grouped statistics and the selection of a delete by condition
+over the current state from the factory's next successful read. A failed read when the
 factory is created fails its creation; a failed later read keeps the previous
 answer and is logged at WARN. The answer chooses which of two copies of one
 document an expression reads, never the rows a statement returns. The operator indexes `cyoda help crud`

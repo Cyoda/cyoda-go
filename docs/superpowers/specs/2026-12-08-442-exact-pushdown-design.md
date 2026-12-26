@@ -760,9 +760,12 @@ after the migrations; a failed read fails the factory's creation, as an unreacha
 does. Then a goroutine of the factory reads it again every 60 seconds, on a pooled
 connection outside any transaction, and stops when the factory closes. A failed refresh keeps
 the previous answer and is logged at WARN. A statement only loads the latest answer: it never
-reads the catalog, waits for a read or fails because of one. An index created or dropped is used, or no longer used, by searches
-and grouped statistics within 60 seconds; the answer only picks which of two copies of one
-document an expression reads, so an older answer changes speed, never rows.
+reads the catalog, waits for a read or fails because of one. An index created or dropped is
+used, or no longer used, by the current-state statements that read the answer (Search, Iterate,
+GroupedAggregate: a direct search, grouped statistics and the selection of a delete by
+condition) from the factory's next successful read, which can come later than 60 seconds
+after the change when the read waits for a connection or fails; the answer only picks which of
+two copies of one document an expression reads, so an older answer changes speed, never rows.
 
 Criterion: the harness's scan statements do not regress beyond noise against the #489
 numbers, and an operator index is used whenever PostgreSQL's planner would choose it.
