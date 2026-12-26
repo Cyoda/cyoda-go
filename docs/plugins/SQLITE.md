@@ -121,10 +121,11 @@ change to stored data; `TestFunctions_Golden` pins them.
 **`cyoda index`.** An operator creates the documented indexes, and runs those
 maintenance statements on a file with one, through `cyoda index <statement>`
 (`RunIndexStatement`): one `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`,
-`ANALYZE`, `VACUUM` (not `VACUUM INTO`) or `PRAGMA integrity_check`
-statement, classified by its leading keywords (any letter case, comments
-skipped), run on one connection from `openDB` with the pragmas the writer
-applies. Any other
+`ANALYZE`, `VACUUM [schema-name]` (not `VACUUM INTO`) or `PRAGMA
+[schema-name.]integrity_check` statement, classified by its leading keywords
+(any letter case, comments skipped; a schema name bare or quoted as SQLite
+quotes an identifier), run on one connection from `openDB` with the pragmas
+the writer applies. Any other
 statement is refused with `ErrStatementNotAccepted` before the file is opened;
 a second statement in the text, which SQLite's prepare finds in the first
 statement's tail, is refused before the first runs. It takes the file lock

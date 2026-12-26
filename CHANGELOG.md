@@ -147,13 +147,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `cyoda index [--timeout <duration>] <statement>` runs one `CREATE [UNIQUE]
   INDEX`, `DROP INDEX`, `REINDEX`, `ANALYZE`, `VACUUM` (not `VACUUM INTO`) or
   `PRAGMA integrity_check` statement on the configured SQLite database file, on a
-  connection with cyoda-go's SQL functions, while cyoda-go is stopped. No
-  other program can create an index over those functions, nor `REINDEX` it,
-  or `ANALYZE`, `VACUUM` or run `PRAGMA integrity_check` on a file that has
-  one. It refuses any other
-  statement and a second statement (exit `2`), and neither creates nor
-  migrates a database file. On postgres and memory it exits `1`. See
-  `cyoda help cli index`.
+  connection with cyoda-go's SQL functions, while cyoda-go is stopped. Other
+  programs lack those functions, so they cannot create or `REINDEX` such an
+  index, or run `ANALYZE`, `VACUUM` or `PRAGMA integrity_check` on the whole
+  file once it has one. It refuses any other statement and a second
+  statement (exit `2`), and neither creates nor migrates a database file. On
+  postgres and memory it exits `1`. See `cyoda help cli index`.
 
 ### Changed
 

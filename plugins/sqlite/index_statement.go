@@ -176,17 +176,21 @@ func indexStatementKind(statement string) (string, bool) {
 	case "analyze":
 		return "ANALYZE", true
 	case "vacuum":
-		// VACUUM [schema], which rewrites the file in place; VACUUM INTO,
-		// which writes a copy elsewhere, is not maintenance of the file.
-		if w := sc.word(); w != "into" && sc.atEnd() {
+		// VACUUM [schema-name], which rewrites the file in place. VACUUM INTO,
+		// which writes a copy elsewhere, is not maintenance of the file: INTO
+		// and its file name are more than one schema name.
+		if sc.atEnd() {
+			return "VACUUM", true
+		}
+		if sc.schemaName() && sc.atEnd() {
 			return "VACUUM", true
 		}
 	case "pragma":
-		name := sc.word()
-		if sc.punct('.') {
-			name = sc.word()
+		// PRAGMA [schema-name.]integrity_check
+		if start := sc.i; !sc.schemaName() || !sc.punct('.') {
+			sc.i = start
 		}
-		if name == "integrity_check" {
+		if sc.word() == "integrity_check" {
 			return "PRAGMA integrity_check", true
 		}
 	}
@@ -209,6 +213,41 @@ func (sc *sqlScanner) word() string {
 		sc.i++
 	}
 	return strings.ToLower(sc.s[start:sc.i])
+}
+
+// schemaName consumes the next token when it is a name as SQLite reads a
+// schema name: a bare word, or an identifier in double quotes or backticks
+// (a doubled quote character standing for one) or in square brackets.
+func (sc *sqlScanner) schemaName() bool {
+	if sc.word() != "" {
+		return true
+	}
+	if sc.i == len(sc.s) {
+		return false
+	}
+	var end string
+	switch sc.s[sc.i] {
+	case '"':
+		end = `"`
+	case '`':
+		end = "`"
+	case '[':
+		end = "]"
+	default:
+		return false
+	}
+	for i := sc.i + 1; i < len(sc.s); i++ {
+		if sc.s[i:i+1] != end {
+			continue
+		}
+		if end != "]" && i+1 < len(sc.s) && sc.s[i+1:i+2] == end {
+			i++ // a doubled quote is one quote character
+			continue
+		}
+		sc.i = i + 1
+		return true
+	}
+	return false // unterminated
 }
 
 // punct consumes the next token when it is the character b.

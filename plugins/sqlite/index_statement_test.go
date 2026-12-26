@@ -177,6 +177,11 @@ func TestRunIndexStatement_AcceptedForms(t *testing.T) {
 		{"DROP INDEX IF EXISTS ixs_a;", "DROP INDEX"},
 		{"/* x */ Drop Index If Exists ixs_b", "DROP INDEX"},
 		{"VACUUM main", "VACUUM"},
+		// A schema name is a bare word or a quoted identifier, as SQLite reads it.
+		{`VACUUM "main"`, "VACUUM"},
+		{"VACUUM `main`;", "VACUUM"},
+		{"vacuum /* c */ [main] -- d", "VACUUM"},
+		{`PRAGMA "main".integrity_check`, "PRAGMA integrity_check"},
 		// A ';' inside a string literal or a comment does not end the
 		// statement: SQLite's tokenizer, not a split on ';', finds the end.
 		{"CREATE INDEX ixs_semi ON entities (tenant_id) WHERE json_extract(data, '$.a') <> ';'", "CREATE INDEX"},
@@ -232,6 +237,11 @@ func TestRunIndexStatement_RefusesOtherStatements(t *testing.T) {
 		"vacuum main into '" + copyPath + "'",
 		"VACUUM /* c */ Into '" + copyPath + "'",
 		"VACUUM \"main\" INTO '" + copyPath + "'",
+		"VACUUM `main` into '" + copyPath + "'",
+		"VACUUM [main] INTO '" + copyPath + "'",
+		"VACUUM \"ma\"\"in\" INTO '" + copyPath + "'",
+		"VACUUM \"main INTO '" + copyPath + "'",
+		"PRAGMA \"main\".quick_check",
 	} {
 		t.Run(statement, func(t *testing.T) {
 			_, err := sqlite.RunIndexStatement(ctx, getenv, statement)
