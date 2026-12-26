@@ -64,7 +64,23 @@ func main() {
 		writeUsage(os.Stderr)
 		os.Exit(2)
 	}
-	os.Exit(c.run(args))
+	os.Exit(runCommand(c, args))
+}
+
+// runCommand runs c with args and returns its exit code. A panic raised on the
+// goroutine that runs c is a runtime error: it is logged at ERROR with the
+// command's name, without the arguments, and the code is 1. Unrecovered, it
+// would exit with Go's status 2, the code of a usage error, and print a
+// goroutine trace. Goroutines a command starts are not covered: serve's
+// servers recover a request's panic at the HTTP and gRPC boundaries.
+func runCommand(c command, args []string) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("command panicked", "command", c.names[0], "panic", fmt.Sprint(r))
+			code = 1
+		}
+	}()
+	return c.run(args)
 }
 
 // runServeCmd loads the configuration, starts the server and returns the

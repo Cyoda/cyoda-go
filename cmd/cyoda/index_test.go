@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +133,61 @@ func TestRunIndex_SQLite(t *testing.T) {
 	t.Setenv("CYODA_SQLITE_PATH", filepath.Join(t.TempDir(), "missing.db"))
 	if code := runIndex([]string{"REINDEX"}, &bytes.Buffer{}); code != 1 {
 		t.Errorf("missing file exit code = %d; want 1", code)
+	}
+}
+
+// TestIndexCommand_DriverPanicExits1: the SQLite driver panics, instead of
+// returning an error, when SQLite reports an error inside an index's
+// definition at an offset past the end of the statement that ran: here
+// REINDEX of an index over a function this binary lacks. The command exits
+// 1, as on any runtime error, and does not crash.
+func TestIndexCommand_DriverPanicExits1(t *testing.T) {
+	isolateEnvFiles(t)
+	path := filepath.Join(t.TempDir(), "cyoda.db")
+	f, err := sqlite.NewStoreFactoryForTest(context.Background(), path)
+	if err != nil {
+		t.Fatalf("create the database: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// An index whose definition names a function no connection has, written
+	// into the schema as another program's connection that has it would
+	// leave it. Its definition is longer than the REINDEX statement, and the
+	// function comes last.
+	const name = "ix_over_a_function_this_binary_lacks"
+	db, err := sql.Open("sqlite3", "file:"+path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE INDEX ` + name + ` ON entities (tenant_id, model_name, model_version, entity_id, abs(deleted))`,
+		`PRAGMA writable_schema = ON`,
+		`UPDATE sqlite_schema SET sql = replace(sql, 'abs(', 'no_such_function(') WHERE name = '` + name + `'`,
+		`PRAGMA writable_schema = OFF`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	t.Setenv("CYODA_STORAGE_BACKEND", "sqlite")
+	t.Setenv("CYODA_SQLITE_PATH", path)
+
+	c, args, err := resolveCommand([]string{"index", "REINDEX " + name})
+	if err != nil {
+		t.Fatalf("resolveCommand: %v", err)
+	}
+	var code int
+	records := captureLog(t, slog.LevelInfo, func() { code = runCommand(c, args) })
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1; log %v", code, records)
+	}
+	if !slices.ContainsFunc(records, func(r map[string]any) bool {
+		return r["level"] == "ERROR" && r["msg"] == "command panicked" && r["command"] == "index"
+	}) {
+		t.Errorf("no ERROR record of the index command's panic: %v", records)
 	}
 }
