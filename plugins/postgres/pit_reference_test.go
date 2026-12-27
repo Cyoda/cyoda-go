@@ -140,11 +140,13 @@ type pitWriter struct {
 }
 
 // randomHistory writes a random history through the store: two tenants that
-// use the same entity ids, two models, entities created, updated, deleted and
-// created again, alone and up to four to a transaction, some of them twice in
-// it, and transactions that roll back to a savepoint and write on. The ids mix upper and lower case, so
-// byte order is not the order of a language. The instants are every version's,
-// one microsecond before each, and one hour before and after them all.
+// use the same entity ids, three models of which two differ only in name and
+// two only in version, entities created, updated, deleted and created again,
+// alone and up to four to a transaction, some of them twice in it, and
+// transactions that roll back to a savepoint and write on. The ids mix upper
+// and lower case, so byte order is not the order of a language. The instants
+// are every version's, one microsecond before each, and one hour before and
+// after them all.
 func randomHistory(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, seed uint64) pitHistory {
 	t.Helper()
 	t.Logf("history seed %d", seed)
@@ -153,6 +155,7 @@ func randomHistory(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, s
 		Models: []spi.ModelRef{
 			{EntityName: "pit-one", ModelVersion: "1"},
 			{EntityName: "pit-two", ModelVersion: "1"},
+			{EntityName: "pit-one", ModelVersion: "2"},
 		},
 		Seed: seed,
 	}

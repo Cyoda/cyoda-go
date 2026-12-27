@@ -421,7 +421,8 @@ func GroupedDataPathQueryForTest(pit, periods bool) string {
 
 // EntityScanQueryForTest is the statement and arguments Iterate runs for
 // filter and order, current-state (at == nil) or as of *at in the installation
-// mode periods, built by the production builder, where no index on entities serves an expression.
+// mode periods, built by the production builder, where no index on entities
+// serves an expression.
 func EntityScanQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
 	return entityScanQueryOver(statementRoot(false), tenant, periods, model, at, filter, order)
 }
@@ -465,8 +466,8 @@ func PITPartsForTest(t testing.TB, sql string) (unchanged, changed string) {
 
 // GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
 // for the given grouping, aggregates and filter, current-state (at == nil) or
-// as of *at in the installation mode periods, built by the production builder, where no index on entities
-// serves an expression.
+// as of *at in the installation mode periods, built by the production builder,
+// where no index on entities serves an expression.
 func GroupedAggregateQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
 	return groupedAggregateQueryOver(statementRoot(false), tenant, periods, model, at, groupBy, aggs, filter)
 }

@@ -416,8 +416,8 @@ func comparePITReads(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool,
 				for r, read := range pitReads(c.at) {
 					want := read.want(c.rows)
 					got, err := read.run(ctx, stores[c.tenant], c.model, c.at, want)
-					where := fmt.Sprintf("%s: tenant %s, model %s, at %s, seed %d", read.name, c.tenant,
-						c.model.EntityName, c.at.UTC().Format(time.RFC3339Nano), h.Seed)
+					where := fmt.Sprintf("%s: tenant %s, model %s version %s, at %s, seed %d", read.name, c.tenant,
+						c.model.EntityName, c.model.ModelVersion, c.at.UTC().Format(time.RFC3339Nano), h.Seed)
 					if err != nil {
 						errs[i][r] = fmt.Errorf("%s: %w", where, err)
 					} else if d := firstDifference(got, want); d != "" {
@@ -638,7 +638,7 @@ func TestPITReads_ComparisonHasTeeth(t *testing.T) {
 		}
 		diffs := comparePITReads(t, f, pool, h, moveAfterReference)
 
-		where := fmt.Sprintf(": tenant %s, model %s,", tenant, model.EntityName)
+		where := fmt.Sprintf(": tenant %s, model %s version %s,", tenant, model.EntityName, model.ModelVersion)
 		for _, d := range diffs {
 			if !strings.Contains(d, where) {
 				t.Errorf("a difference where no version was moved: %s", d)

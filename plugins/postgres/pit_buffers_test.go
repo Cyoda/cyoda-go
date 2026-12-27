@@ -208,10 +208,18 @@ func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
 // TestPITReads_OldInstantFollowsLiveEntities: with the period table, a count
 // at an old instant reads what the entities alive then need, not those created
 // and deleted since. Every entity alive then has changed since, so all of them
-// are in the changed part.
+// are in the changed part. The period rows are read together: a probe per
+// entity would touch at least one buffer for each.
 func TestPITReads_OldInstantFollowsLiveEntities(t *testing.T) {
 	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
-	assertBuffersFollowLiveEntities(t, few, many, pitBuffersCounts(true, pitBuffersOld))
+	reads := pitBuffersCounts(true, pitBuffersOld)
+	assertBuffersFollowLiveEntities(t, few, many, reads)
+	for _, read := range reads {
+		if root := pitExplain(t, many, read.sql, read.args...); planBuffers(root) >= pitBuffersLive {
+			t.Errorf("%s reads %.0f buffers for %d live entities, want fewer than one each; plan:\n%s",
+				read.name, planBuffers(root), pitBuffersLive, planText(root))
+		}
+	}
 }
 
 // TestPITCount_ReadsNoVersionRow: with the period table, a read at an instant

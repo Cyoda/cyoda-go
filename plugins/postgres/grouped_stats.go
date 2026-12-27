@@ -546,9 +546,9 @@ func isAggregateOverflow(err error) bool {
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
 // the response path of each group key. periods is the installation mode, and
-// root the document root of a statement over entities. A filter with a residual is declined with
-// spi.ErrAggregationNotPushdownable: the GROUP BY would count rows the residual
-// rejects, and the streaming tally answers instead.
+// root the document root of a statement over entities. A filter with a residual
+// is declined with spi.ErrAggregationNotPushdownable: the GROUP BY would count
+// rows the residual rejects, and the streaming tally answers instead.
 func groupedAggregateQuery(tenant string, periods bool, root docRoot, model spi.ModelRef, groupBy []spi.GroupExpr, filter spi.Filter, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
 	// Zero-value Filter means "match all" (same convention as Iterate).
 	// Over the current state there is one plan, plans.unchanged.
