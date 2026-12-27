@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cyoda/cyoda-go/plugins/postgres"
@@ -160,6 +162,15 @@ func TestPeriods_CommitRefused(t *testing.T) {
 			})
 		}
 	}
+	t.Run("the table refuses an empty period", func(t *testing.T) {
+		_, err := p.pool.Exec(context.Background(),
+			`INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
+			 VALUES ('e', 't', 1, 'm', '1', 'NEW', 1, tstzrange('2026-01-01Z', '2026-01-01Z', '[)'))`)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.CheckViolation {
+			t.Errorf("error = %v, want a check violation", err)
+		}
+	})
 }
 
 func TestPeriods_WithoutModeWritesNothing(t *testing.T) {

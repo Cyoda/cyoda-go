@@ -128,10 +128,11 @@ type periodSelector struct {
 }
 
 // insertPeriodsSQL inserts the period of the version before each version the
-// caller's condition on n selects, unless that version is a deletion. It never
-// passes over a history it cannot date: a missing predecessor gives a row of
-// NULLs, which NOT NULL refuses, and a predecessor that is not earlier gives an
-// empty range, which the CHECK refuses, or an invalid one, which is an error.
+// caller's condition on n selects, unless that version is a deletion, whose
+// date it does not look at. It never passes over any other predecessor it
+// cannot date: a missing one gives a row of NULLs, which NOT NULL refuses, and
+// one that is not earlier gives an empty range, which the CHECK refuses, or an
+// invalid one, which is an error.
 const insertPeriodsSQL = `INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
 	SELECT p.entity_id, p.tenant_id, p.version, p.model_name, p.model_version, p.state,
 	       cyoda_model_key(p.tenant_id, p.model_name, p.model_version),

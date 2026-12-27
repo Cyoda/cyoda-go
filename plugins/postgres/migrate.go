@@ -374,9 +374,10 @@ func RunMigrateWithDSN(ctx context.Context, dsn string) error {
 //   - dirty state → fatal, manual intervention required
 //
 // With autoMigrate=false this is the first phase ensureSchema runs (the check
-// of the installation mode follows), and every branch above is a normal route. With autoMigrate=true it runs after the
-// migrations, so the older-than-code and dirty branches are then a backstop
-// against a migration that silently did nothing.
+// of the installation mode follows), and every branch above is a normal route.
+// With autoMigrate=true it runs after the migrations, so the older-than-code
+// and dirty branches are then a backstop against a migration that silently did
+// nothing.
 //
 // The version is read under golang-migrate's advisory lock either way — see
 // versionUnderMigrationLock for why that matters even after migrating.
