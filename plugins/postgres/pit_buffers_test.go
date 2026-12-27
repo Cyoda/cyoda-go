@@ -114,10 +114,19 @@ func planIndexLoops(n map[string]any, index string) float64 {
 }
 
 // TestPITCount_BuffersFollowLiveEntities: what a count at a recent instant
-// reads follows the entities that exist then, not those that ever existed.
+// reads follows the entities that exist then, not those that ever existed. The
+// instant is after every change, so the changed part of the read is empty.
 func TestPITCount_BuffersFollowLiveEntities(t *testing.T) {
 	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
 	args := []any{string(ctTenant), ctModel.EntityName, ctModel.ModelVersion, pitBuffersRecent}
+	counted := func(pool *pgxpool.Pool, sql string) int64 {
+		t.Helper()
+		var n int64
+		if err := pool.QueryRow(context.Background(), `SELECT sum(r.count)::bigint FROM (`+sql+`) r`, args...).Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return n
+	}
 	for name, sql := range map[string]string{
 		"Count":        postgres.CountPITQueryForTest,
 		"CountByState": postgres.CountByStatePITQueryForTest(false),
@@ -125,6 +134,11 @@ func TestPITCount_BuffersFollowLiveEntities(t *testing.T) {
 		small := planBuffers(pitExplain(t, few, sql, args...))
 		root := pitExplain(t, many, sql, args...)
 		big, plan := planBuffers(root), planText(root)
+		for _, pool := range []*pgxpool.Pool{few, many} {
+			if n := counted(pool, sql); n != pitBuffersLive {
+				t.Errorf("%s counts %d entities, want the %d live ones", name, n, pitBuffersLive)
+			}
+		}
 		if small == 0 {
 			t.Fatalf("%s: the plan reports no buffers; the check would be vacuous", name)
 		}

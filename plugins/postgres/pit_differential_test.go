@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -70,8 +71,73 @@ var (
 	}}, func(r refRow) bool { d := pitDocOf(r); return d.N >= 20 && pitOptMatches(d) }}
 )
 
-// pitReads are the reads compared at every instant.
-func pitReads() []pitRead {
+// pitNested and pitNegated are one condition on both the state and the
+// transition. A statement decides no negation: GroupedAggregate declines
+// pitNegated, and Iterate, which its caller then counts over, tests it in Go.
+var (
+	pitNested = pitFilter{"NEW, or OPEN by a transition below 5",
+		pitMetaOp(spi.FilterOr,
+			pitMetaLeaf(spi.FilterEq, "state", "NEW"),
+			pitMetaOp(spi.FilterAnd,
+				pitMetaLeaf(spi.FilterEq, "state", "OPEN"),
+				pitMetaLeaf(spi.FilterLt, "transitionForLatestSave", "transition-5"))),
+		pitNestedMatches}
+	pitNegated = pitFilter{"not (DONE, or OPEN by a transition of 5 or above)",
+		pitMetaOp(spi.FilterNot, pitMetaOp(spi.FilterOr,
+			pitMetaLeaf(spi.FilterEq, "state", "DONE"),
+			pitMetaOp(spi.FilterAnd,
+				pitMetaLeaf(spi.FilterEq, "state", "OPEN"),
+				pitMetaLeaf(spi.FilterGte, "transitionForLatestSave", "transition-5")))),
+		pitNestedMatches}
+)
+
+func pitNestedMatches(r refRow) bool {
+	_, transition := pitLastUpdate(r)
+	return r.State == "NEW" || r.State == "OPEN" && transition < "transition-5"
+}
+
+func pitMetaOp(op spi.FilterOp, children ...spi.Filter) spi.Filter {
+	return spi.Filter{Op: op, Children: children}
+}
+
+func pitMetaLeaf(op spi.FilterOp, path, value string) spi.Filter {
+	return spi.Filter{Op: op, Source: spi.SourceMeta, Path: path, Value: value, Declared: []spi.DataType{spi.String}}
+}
+
+// pitUpdatedLately is the versions of the last 20 ms up to the instant. An
+// entity changed since has a version at the instant that can match, and a
+// current one that does not.
+func pitUpdatedLately(at time.Time) pitFilter {
+	from := at.Add(-20 * time.Millisecond)
+	return pitFilter{"updated lately", spi.Filter{
+		Op: spi.FilterBetweenInclusive, Source: spi.SourceMeta, Path: "lastUpdateTime",
+		Values:   []any{from.UTC().Format(time.RFC3339Nano), at.UTC().Format(time.RFC3339Nano)},
+		Declared: []spi.DataType{spi.ZonedDateTime},
+	}, func(r refRow) bool {
+		updated, _ := pitLastUpdate(r)
+		return !updated.Before(from) && !updated.After(at)
+	}}
+}
+
+var pitLastUpdateText = regexp.MustCompile(`modified (\S+), transition "([^"]*)"`)
+
+// pitLastUpdate reads a row's last-update time and transition from the text
+// pitMeta makes of them.
+func pitLastUpdate(r refRow) (time.Time, string) {
+	m := pitLastUpdateText.FindStringSubmatch(r.Meta)
+	if m == nil {
+		panic("no last update in " + r.Meta)
+	}
+	updated, err := time.Parse(time.RFC3339Nano, m[1])
+	if err != nil {
+		panic(err)
+	}
+	return updated, m[2]
+}
+
+// pitReads are the reads compared at the instant. Their names and number do
+// not depend on it.
+func pitReads(at time.Time) []pitRead {
 	reads := []pitRead{
 		{
 			name: "Count",
@@ -94,9 +160,12 @@ func pitReads() []pitRead {
 		pitIterate(pitLarge, nil),
 		pitIterate(pitLarge, pitByN),
 		pitIterate(pitResidual, nil),
+		pitIterate(pitNegated, nil),
 		pitGrouped("by state", pitByState, pitAll, nil),
 		pitGrouped("by state", pitByState, pitOpen, nil),
 		pitGrouped("by state", pitByState, pitLarge, nil),
+		pitGrouped("by state", pitByState, pitUpdatedLately(at), nil),
+		pitGrouped("by state", pitByState, pitNested, nil),
 		pitGrouped("by s", pitByS, pitAll, nil),
 		pitGrouped("by state with sum(n)", pitByState, pitAll, pitSumN),
 	}
@@ -331,7 +400,7 @@ func comparePITReads(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool,
 	if len(reference) > 0 {
 		expect = reference[0]
 	}
-	reads := pitReads()
+	reads := pitReads(time.Time{}) // for their names; each case has its own
 
 	// One case is one tenant and model at one instant. diffs and errs hold a
 	// slot per case and read, so that the report does not depend on the
@@ -367,7 +436,7 @@ func comparePITReads(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool,
 				c := cases[i]
 				ctx := ctxWithTenant(c.tenant)
 				diffs[i], errs[i] = make([]string, len(reads)), make([]error, len(reads))
-				for r, read := range reads {
+				for r, read := range pitReads(c.at) {
 					want := read.want(c.rows)
 					got, err := read.run(ctx, stores[c.tenant], c.model, c.at, want)
 					where := fmt.Sprintf("%s: tenant %s, model %s, at %s, seed %d", read.name, c.tenant,
@@ -579,7 +648,7 @@ func TestPITReads_ComparisonHasTeeth(t *testing.T) {
 				t.Errorf("a difference where no version was moved: %s", d)
 			}
 		}
-		for _, read := range pitReads() {
+		for _, read := range pitReads(moved) {
 			if !slices.ContainsFunc(diffs, func(d string) bool { return strings.HasPrefix(d, read.name+where) }) {
 				t.Errorf("%s: no difference reported", read.name)
 			}
