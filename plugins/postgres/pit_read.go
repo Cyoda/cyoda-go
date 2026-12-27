@@ -16,8 +16,8 @@ import spi "github.com/cyoda/cyoda-go-spi"
 // current version, creation_date that of its version 1.
 //
 // Placeholders, in every statement here: $1 tenant, $2 model name, $3 model
-// version, $4 the instant. A filter's follow them, and both parts read the
-// same ones.
+// version, $4 the instant. The filter's of a two-part statement follow them,
+// and both parts read the same ones.
 
 // pitCols is the projection of a read at an instant that returns no document.
 type pitCols int
@@ -83,12 +83,13 @@ func pitMetaRows(cols pitCols, where string) string {
 }
 
 // stateOnlyFilter reports whether f reads nothing but the state: it is the
-// zero filter, or its every leaf is the metadata field state.
+// zero filter, or an AND or OR whose every leaf is the metadata field state. A
+// NOT is never part of a pushed filter (spi.PlanPushdown).
 func stateOnlyFilter(f spi.Filter) bool {
 	switch f.Op {
 	case "":
 		return true
-	case spi.FilterAnd, spi.FilterOr, spi.FilterNot:
+	case spi.FilterAnd, spi.FilterOr:
 		for _, c := range f.Children {
 			if !stateOnlyFilter(c) {
 				return false

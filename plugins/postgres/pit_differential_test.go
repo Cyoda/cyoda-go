@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -92,8 +91,7 @@ var (
 )
 
 func pitNestedMatches(r refRow) bool {
-	_, transition := pitLastUpdate(r)
-	return r.State == "NEW" || r.State == "OPEN" && transition < "transition-5"
+	return r.State == "NEW" || r.State == "OPEN" && r.Transition < "transition-5"
 }
 
 func pitMetaOp(op spi.FilterOp, children ...spi.Filter) spi.Filter {
@@ -113,26 +111,7 @@ func pitUpdatedLately(at time.Time) pitFilter {
 		Op: spi.FilterBetweenInclusive, Source: spi.SourceMeta, Path: "lastUpdateTime",
 		Values:   []any{from.UTC().Format(time.RFC3339Nano), at.UTC().Format(time.RFC3339Nano)},
 		Declared: []spi.DataType{spi.ZonedDateTime},
-	}, func(r refRow) bool {
-		updated, _ := pitLastUpdate(r)
-		return !updated.Before(from) && !updated.After(at)
-	}}
-}
-
-var pitLastUpdateText = regexp.MustCompile(`modified (\S+), transition "([^"]*)"`)
-
-// pitLastUpdate reads a row's last-update time and transition from the text
-// pitMeta makes of them.
-func pitLastUpdate(r refRow) (time.Time, string) {
-	m := pitLastUpdateText.FindStringSubmatch(r.Meta)
-	if m == nil {
-		panic("no last update in " + r.Meta)
-	}
-	updated, err := time.Parse(time.RFC3339Nano, m[1])
-	if err != nil {
-		panic(err)
-	}
-	return updated, m[2]
+	}, func(r refRow) bool { return !r.Modified.Before(from) && !r.Modified.After(at) }}
 }
 
 // pitReads are the reads compared at the instant. Their names and number do
@@ -225,9 +204,7 @@ func pitRunPages(ctx context.Context, store spi.EntityStore, model spi.ModelRef,
 	}
 }
 
-func pitRowOf(e *spi.Entity) refRow {
-	return refRow{ID: e.Meta.ID, Version: e.Meta.Version, State: e.Meta.State, Doc: pitJSON(e.Data), Meta: pitMeta(e.Meta)}
-}
+func pitRowOf(e *spi.Entity) refRow { return pitRow(e.Meta, e.Data) }
 
 func pitOrderName(order []spi.OrderSpec) string {
 	if order == nil {
@@ -574,14 +551,14 @@ func TestPITReads_RecreatedEntity(t *testing.T) {
 
 		// The creation date stays that of version 1. A write outside a
 		// transaction records no transaction id.
-		meta := func(version int, changeType string) string {
-			const instant = "2006-01-02T15:04:05.999999Z"
-			return fmt.Sprintf(`of tenant pit-recreated, model pit-recreated/1, created %s, modified %s, transition "transition-%d", %s, user "user-%d" "user", executor "executor" "service", tx ""`,
-				at[0].UTC().Format(instant), at[version-1].UTC().Format(instant), version, changeType, version)
+		row := func(version int, state, doc, changeType string) []refRow {
+			return []refRow{{"e", int64(version), state, doc, at[version-1].UTC(), fmt.Sprintf("transition-%d", version),
+				fmt.Sprintf(`of tenant pit-recreated, model pit-recreated/1, created %s, %s, user "user-%d" "user", executor "executor" "service", tx ""`,
+					at[0].UTC().Format("2006-01-02T15:04:05.999999Z"), changeType, version)}}
 		}
-		first := []refRow{{"e", 1, "OPEN", pitDocOne, meta(1, "CREATED")}}
-		third := []refRow{{"e", 3, "OPEN", pitDocTwo, meta(3, "UPDATED")}}
-		fourth := []refRow{{"e", 4, "DONE", pitDocOne, meta(4, "UPDATED")}}
+		first := row(1, "OPEN", pitDocOne, "CREATED")
+		third := row(3, "OPEN", pitDocTwo, "UPDATED")
+		fourth := row(4, "DONE", pitDocOne, "UPDATED")
 		h := pitHistory{Tenants: []spi.TenantID{tenant}, Models: []spi.ModelRef{model}}
 		want := map[time.Time][]refRow{}
 		for _, c := range []struct {

@@ -19,24 +19,33 @@ import (
 )
 
 // refRow is one entity as it was at an instant. Doc is the document as pitJSON
-// spells it, Meta the rest of the entity's metadata as pitMeta spells it.
+// spells it, Modified and Transition its last update, and Meta the rest of its
+// metadata as pitMeta spells it.
 type refRow struct {
-	ID      string
-	Version int64
-	State   string
-	Doc     string
-	Meta    string
+	ID         string
+	Version    int64
+	State      string
+	Doc        string
+	Modified   time.Time // in UTC, so that == compares instants
+	Transition string
+	Meta       string
+}
+
+// pitRow is the row of an entity with metadata m and document doc.
+func pitRow(m spi.EntityMeta, doc []byte) refRow {
+	return refRow{ID: m.ID, Version: m.Version, State: m.State, Doc: pitJSON(doc),
+		Modified: m.LastModifiedDate.UTC(), Transition: m.TransitionForLatestSave, Meta: pitMeta(m)}
 }
 
 func (r refRow) String() string {
-	return fmt.Sprintf("%s v%d %s %s [%s]", r.ID, r.Version, r.State, r.Doc, r.Meta)
+	return fmt.Sprintf("%s v%d %s %s [modified %s by %q, %s]", r.ID, r.Version, r.State, r.Doc,
+		r.Modified.Format(time.RFC3339Nano), r.Transition, r.Meta)
 }
 
 // pitMeta spells the metadata refRow has no field for.
 func pitMeta(m spi.EntityMeta) string {
-	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
-	return fmt.Sprintf("of tenant %s, model %s/%s, created %s, modified %s, transition %q, %s, user %q %q, executor %q %q, tx %q",
-		m.TenantID, m.ModelRef.EntityName, m.ModelRef.ModelVersion, at(m.CreationDate), at(m.LastModifiedDate), m.TransitionForLatestSave, m.ChangeType,
+	return fmt.Sprintf("of tenant %s, model %s/%s, created %s, %s, user %q %q, executor %q %q, tx %q",
+		m.TenantID, m.ModelRef.EntityName, m.ModelRef.ModelVersion, m.CreationDate.UTC().Format(time.RFC3339Nano), m.ChangeType,
 		m.ChangeUser, m.ChangeUserKind, m.ChangeExecutor.ID, m.ChangeExecutor.Kind, m.TransactionID)
 }
 
@@ -78,16 +87,14 @@ func referenceAt(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, model sp
 	defer rows.Close()
 	var out []refRow
 	for rows.Next() {
-		var r refRow
+		var doc []byte
 		var m spi.EntityMeta
-		if err := rows.Scan(&r.ID, &r.Version, &r.State, &r.Doc, &m.TenantID, &m.ModelRef.EntityName,
+		if err := rows.Scan(&m.ID, &m.Version, &m.State, &doc, &m.TenantID, &m.ModelRef.EntityName,
 			&m.ModelRef.ModelVersion, &m.CreationDate, &m.LastModifiedDate, &m.TransitionForLatestSave, &m.ChangeType, &m.ChangeUser, &m.ChangeUserKind,
 			&m.ChangeExecutor.ID, &m.ChangeExecutor.Kind, &m.TransactionID); err != nil {
 			t.Fatalf("reference: scan: %v", err)
 		}
-		r.Meta = pitMeta(m)
-		r.Doc = pitJSON([]byte(r.Doc))
-		out = append(out, r)
+		out = append(out, pitRow(m, doc))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("reference: %v", err)
