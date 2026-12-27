@@ -820,10 +820,10 @@ func TestConsistencyTimeMigration_SeedsFloorFromStoredStamps(t *testing.T) {
 		raises bool
 	}{
 		{"entity_versions", `
-			INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, doc)
-			VALUES ('seed', 'e1', 'm', '1', 1, '{"_meta":{}}');
+			INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, doc, creation_date, last_modified)
+			VALUES ('seed', 'e1', 'm', '1', 1, '{"_meta":{}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 			INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time, transaction_time, doc)
-			VALUES ('seed', 'e1', 'm', '1', 1, now(), now() + interval '2 hours', '{"_meta":{}}')`, true},
+			VALUES ('seed', 'e1', 'm', '1', 1, '2026-01-01T00:00:00Z', now() + interval '2 hours', '{"_meta":{}}')`, true},
 		{"submit_times", `
 			INSERT INTO submit_times (tenant_id, tx_id, submit_time) VALUES ('seed', 'tx1', now() + interval '2 hours')`, true},
 		{"search_jobs is ignored", `

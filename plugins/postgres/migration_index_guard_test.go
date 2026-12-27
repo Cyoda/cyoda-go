@@ -179,6 +179,18 @@ func TestMigrations_IndexesOnExistingTablesAreConcurrent(t *testing.T) {
 		// them (the commit stamp), wait for the rebuild of its indexes; no
 		// other table is locked.
 		"000025_sm_audit_events_point_keys.up.sql": true,
+		// idx_entities_model_modified, the index of the entities changed since
+		// an instant, in a file that first checks the stored history. Two
+		// statements under one implicit transaction, so CONCURRENTLY cannot run
+		// here (clause (b)); a separate file would not help, because
+		// golang-migrate's advisory lock spans the whole Up() run — the cycle
+		// proven for 000008.
+		//
+		// Lock profile, derived for this file: the check takes ACCESS SHARE on
+		// entities and entity_versions, and the one plain CREATE INDEX takes
+		// SHARE on entities until the file commits. Writers of entities wait
+		// for the build; readers never do. No other table is write-locked.
+		"000028_entities_model_modified.up.sql": true,
 	}
 
 	for _, v := range checkIndexRules(upMigrations(t), grandfathered) {
