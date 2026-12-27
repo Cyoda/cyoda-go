@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
 	cat <<'EOF'
 Usage: scripts/perf.sh [-t S|M|L] [-s scenario] [-o overlay.sql[,overlay.sql...]]
-                       [-r reps] [-k] [-a run|generate|drop] [-n] [-h|--help]
+                       [-p true|false] [-r reps] [-k] [-a run|generate|drop] [-n] [-h|--help]
 
 Runs the PostgreSQL perf harness (go test -tags perf -run '^TestPerf$' in
 plugins/postgres/perf), showing its progress, then prints the run's summary:
@@ -21,6 +21,9 @@ the test metadata and each catalog entry's warm time per layout.
   -o overlays  comma-separated SQL files, one candidate layout each; a path
                is looked up in the current directory, then in
                plugins/postgres/perf                CYODA_PERF_OVERLAYS
+  -p mode      installation mode of the dataset: with the period table (true,
+               the default) or without it (false)
+                                                  CYODA_PERF_ENTITY_PERIODS
   -r reps      repetitions, at least 1            CYODA_PERF_REPS
   -k           keep the dataset this run creates  CYODA_PERF_KEEP=1
   -a action    run (default), generate (prepare and keep the dataset) or
@@ -79,7 +82,7 @@ resolve_overlay() {
 
 dry_run=0
 # "-:" lets getopts read --help: the option "-" with the argument "help".
-while getopts ":t:s:o:r:ka:nh-:" opt; do
+while getopts ":t:s:o:p:r:ka:nh-:" opt; do
 	case "$opt" in
 	t)
 		tier="$(printf '%s' "$OPTARG" | tr '[:lower:]' '[:upper:]')"
@@ -104,6 +107,12 @@ while getopts ":t:s:o:r:ka:nh-:" opt; do
 		done
 		[[ -n "$resolved" ]] || die_usage "-o: no overlay given"
 		export CYODA_PERF_OVERLAYS="$resolved"
+		;;
+	p)
+		case "$OPTARG" in
+		true | false) export CYODA_PERF_ENTITY_PERIODS="$OPTARG" ;;
+		*) die_usage "-p: unknown mode '$OPTARG' (true, false)" ;;
+		esac
 		;;
 	r)
 		[[ "$OPTARG" =~ ^[1-9][0-9]*$ ]] || die_usage "-r: '$OPTARG' is not a whole number of at least 1"

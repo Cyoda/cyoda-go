@@ -60,6 +60,11 @@ func summaryText(r *runResult, dir string) string {
 			strings.Join(d.Params.Models, ", "))
 		field("", "%d live entities, %d versions, %s on disk", d.Stats["liveEntities"], d.Stats["versions"],
 			gib(d.DatabaseBytes))
+		mode := "without"
+		if d.Params.EntityPeriods {
+			mode = "with"
+		}
+		field("", "installed %s the period table", mode)
 		origin := fmt.Sprintf("generated in %.0f s", d.GenerateSecs)
 		if d.Reused {
 			origin = fmt.Sprintf("reused (generated %s in %.0f s)", d.GeneratedAt.Format(time.RFC3339), d.GenerateSecs)

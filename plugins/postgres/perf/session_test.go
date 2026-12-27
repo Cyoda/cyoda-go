@@ -5,6 +5,8 @@ package perf
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -159,20 +161,20 @@ func tenantCtx(ctx context.Context, tenant, user, client string) context.Context
 	})
 }
 
-// migrateDatabase runs the plugin's own migrations (postgres.Migrate, the
-// production code path) on the database at dsn, as the role dsn names (the
-// owner), over a pool of its own that is closed when they finish. It runs
+// migrateDatabase runs the plugin's own migrations (postgres.RunMigrateWithDSN,
+// what cyoda migrate runs) on the database at dsn, as the role dsn names (the
+// owner), in the installation mode periods names. It fails on a database
+// installed in the other mode. It runs
 // before openSession on a database the harness migrates: the store factory
 // reads the indexes on entities when it is created, so the schema must exist
 // by then. A session on a prepared dataset (the measurement, the new tenant)
 // never migrates it.
-func migrateDatabase(ctx context.Context, dsn string) error {
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		return fmt.Errorf("open migration pool: %s", scrubDSN(err.Error(), dsn))
+func migrateDatabase(ctx context.Context, dsn string, periods bool) error {
+	// The variable is the plugin's own way to be told the mode.
+	if err := os.Setenv("CYODA_POSTGRES_ENTITY_PERIODS", strconv.FormatBool(periods)); err != nil {
+		return err
 	}
-	defer pool.Close()
-	if err := postgres.Migrate(pool); err != nil {
+	if err := postgres.RunMigrateWithDSN(ctx, dsn); err != nil {
 		return fmt.Errorf("migrate: %s", scrubDSN(err.Error(), dsn))
 	}
 	return nil

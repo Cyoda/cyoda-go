@@ -99,8 +99,8 @@ func markdown(r *runResult) string {
 		if d.Reused {
 			reused = " (reused)"
 		}
-		p("Generated %s%s in %.0f s. %d entities per model over %v; mean versions %.2f; %s on disk (estimate %s).\n\n",
-			d.GeneratedAt.Format(time.RFC3339), reused, d.GenerateSecs, d.Params.Entities, d.Params.Models,
+		p("Generated %s%s in %.0f s. %d entities per model over %v; period table: %t; mean versions %.2f; %s on disk (estimate %s).\n\n",
+			d.GeneratedAt.Format(time.RFC3339), reused, d.GenerateSecs, d.Params.Entities, d.Params.Models, d.Params.EntityPeriods,
 			float64(d.Stats["versionsPer1000Entities"])/1000, gib(d.DatabaseBytes), gib(d.EstimateBytes))
 		p("Shape check: %d version rows and %d current rows matched the API-written sample on %d keys each, %d mismatches.\n\n",
 			d.Shape.VersionPairs, d.Shape.EntityPairs, d.Shape.ProfileKeys, len(d.Shape.Mismatches))

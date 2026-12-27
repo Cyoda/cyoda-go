@@ -132,9 +132,9 @@ func TestPerf(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.NewTenant, asAt = nt, newAsAt
-		r.Notes = append(r.Notes, fmt.Sprintf("The new tenant %s was loaded with autovacuum disabled on entities, entity_versions, "+
-			"unique_claims and scheduled_tasks (and their TOAST tables) and was not analysed: the planner's statistics have not sampled it. "+
-			"Its rows are deleted and autovacuum is reset when the run ends.", newTenantID))
+		r.Notes = append(r.Notes, fmt.Sprintf("The new tenant %s was loaded with autovacuum disabled on %s "+
+			"(and their TOAST tables) and was not analysed: the planner's statistics have not sampled it. "+
+			"Its rows are deleted and autovacuum is reset when the run ends.", newTenantID, strings.Join(newTenantTables(c), ", ")))
 	}
 
 	layouts := []layoutInfo{{Name: "current"}}
@@ -213,6 +213,7 @@ func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Con
 		return nil, err
 	}
 	args.SchedNowMs = schedNowMs
+	log("%s/%s point-in-time instants: %s, old %s", layout, mt.Role, asAt.Format(time.RFC3339), args.OldAt.UTC().Format(time.RFC3339))
 	dsn, err := pc.dsn(ctx, ownerRole, dbName)
 	if err != nil {
 		return nil, err
@@ -328,7 +329,13 @@ func readSettings(ctx context.Context, conn *pgx.Conn) (map[string]string, error
 
 // newTenantTables are the tables whose statistics must not sample the new
 // tenant.
-var newTenantTables = []string{"entities", "entity_versions", "unique_claims", "scheduled_tasks"}
+func newTenantTables(c Config) []string {
+	tables := []string{"entities", "entity_versions", "unique_claims", "scheduled_tasks"}
+	if c.EntityPeriods {
+		tables = append(tables, "entity_periods")
+	}
+	return tables
+}
 
 // loadNewTenant loads the new-tenant scenario's tenant into the single-tenant
 // dataset with autovacuum off on the tenant tables and no ANALYZE, so the
@@ -344,13 +351,17 @@ func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Conf
 			return
 		}
 		defer func() { _ = conn.Close(cctx) }()
-		for _, t := range []string{"search_job_results", "search_jobs", "scheduled_tasks", "unique_claims",
-			"entity_versions", "entities", "models", "submit_times"} {
+		tables := []string{"search_job_results", "search_jobs", "scheduled_tasks", "unique_claims",
+			"entity_versions", "entities", "models", "submit_times"}
+		if c.EntityPeriods {
+			tables = append(tables, "entity_periods")
+		}
+		for _, t := range tables {
 			if _, err := conn.Exec(cctx, "DELETE FROM "+t+" WHERE tenant_id = $1", newTenantID); err != nil {
 				log("new tenant cleanup of %s: %v", t, err)
 			}
 		}
-		for _, t := range newTenantTables {
+		for _, t := range newTenantTables(c) {
 			if _, err := conn.Exec(cctx, "ALTER TABLE "+t+" RESET (autovacuum_enabled, toast.autovacuum_enabled)"); err != nil {
 				log("reset autovacuum on %s: %v", t, err)
 			}
@@ -364,7 +375,7 @@ func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Conf
 	if exists {
 		return nil, time.Time{}, nil, fmt.Errorf("tenant %s already exists in %s (an earlier run stopped before its cleanup); drop the dataset", newTenantID, pc.Name)
 	}
-	for _, t := range newTenantTables {
+	for _, t := range newTenantTables(c) {
 		if _, err := owner.Exec(ctx, "ALTER TABLE "+t+" SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)"); err != nil {
 			return nil, time.Time{}, cleanup, err
 		}
@@ -389,6 +400,9 @@ func loadNewTenant(ctx context.Context, pc *pgContainer, owner *pgx.Conn, c Conf
 		return nil, time.Time{}, cleanup, err
 	}
 	if err := loadFromPlan(ctx, owner, []string{newTenantID}, log); err != nil {
+		return nil, time.Time{}, cleanup, err
+	}
+	if err := requireHistory(ctx, owner, []string{newTenantID}, log); err != nil {
 		return nil, time.Time{}, cleanup, err
 	}
 	if err := loadClaims(ctx, owner, newTenantID, c.Models); err != nil {

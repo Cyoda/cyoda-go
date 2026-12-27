@@ -31,7 +31,7 @@ scripts/perf.sh -t M -o overlays/documented-indexes.sql -n
 
 `scripts/perf.sh -h` (or `--help`) lists the flags: `-t` tier, `-s`
 scenario, `-o` overlays (looked up in the current directory, then in this
-one, and passed as absolute paths), `-r` repetitions, `-k` keep, `-a` action,
+one, and passed as absolute paths), `-p` installation mode, `-r` repetitions, `-k` keep, `-a` action,
 `-n` dry run. Each sets the variable of the table below, overriding the
 environment; every other `CYODA_PERF_*` variable in the environment reaches
 the harness unchanged. The script shows the harness's progress as it runs and
@@ -64,6 +64,7 @@ Every parameter is an environment variable:
 | `CYODA_PERF_SCENARIO` | `single` | `single`, `many-small`, `one-large`, `new-tenant` |
 | `CYODA_PERF_TIER` | `S` | `S`, `M`, `L` (below) |
 | `CYODA_PERF_ENTITIES` | tier's | entities per model, over all tenants |
+| `CYODA_PERF_ENTITY_PERIODS` | `true` | the installation mode of the dataset's schema: with the table `entity_periods` (`true`) or without it (`false`), as `CYODA_POSTGRES_ENTITY_PERIODS` chooses it for a deployment. The harness sets that variable itself. A kept dataset of the other mode is refused |
 | `CYODA_PERF_MODELS` | `3` | models (`order`, `customer`, `shipment`, `invoice`, `ticket`) |
 | `CYODA_PERF_VERSIONS_MEAN` | `6` | mean versions per entity |
 | `CYODA_PERF_DELETE_RATE` / `_RECREATE_RATE` | `0.02` / `0.5` | entities with a delete; share of those saved again |
@@ -118,8 +119,8 @@ label: it never starts, or runs a command in, a container it did not make.
 - **Tenants.** `single`: one tenant (the common case). `many-small`: the same
   data spread over many small tenants. `one-large`: one large tenant among many
   small ones. `new-tenant`: the single dataset plus a tenant loaded at run time
-  with autovacuum off on `entities`, `entity_versions`, `unique_claims` and
-  `scheduled_tasks` and no `ANALYZE`, so the planner's statistics have not
+  with autovacuum off on `entities`, `entity_versions`, `unique_claims`,
+  `scheduled_tasks` and `entity_periods` and no `ANALYZE`, so the planner's statistics have not
   sampled it; the run deletes it and resets autovacuum afterwards. It takes
   no overlays: each layout is analysed, which would sample the tenant.
 - **Models.** Three by default, with 12, 6 and 18 workflow states; states are
@@ -135,6 +136,12 @@ label: it never starts, or runs a command in, a container it did not make.
   stamp; stamps increase per entity and spread over a year. Each table is
   loaded in commit-stamp order: `entity_versions` as commits append, `entities`
   by last update (a row is rewritten on every update).
+- **Periods.** In a dataset with the period table, the load fills
+  `entity_periods` from `entity_versions` as migration 000029 does, in the
+  order of the periods' ends and into the existing indexes, as commits do.
+  The load then compares every row with the ones `entity_versions` gives, and
+  `creation_date` and `last_modified` of every entity with its versions, and
+  fails on a difference.
 - **Small tables** are written through the plugin's API: models, scheduled
   tasks (`ReconcileForEntity`), search jobs and their results. Scheduled tasks
   are armed at the generation instant, which the dataset records, with due
@@ -143,7 +150,7 @@ label: it never starts, or runs a command in, a container it did not make.
   however old the dataset is (a new-tenant tenant is armed at the same
   instant).
 - **Server.** PostgreSQL 18 with its data on a Docker volume (disk, not tmpfs),
-  the schema from the plugin's own migrations (`postgres.Migrate`), connected as
+  the schema from the plugin's own migrations (`postgres.RunMigrateWithDSN`), connected as
   a non-superuser role that owns the database, as production connects. Small
   `shared_buffers` and a container memory limit make the larger tiers behave
   larger than memory. Autovacuum is on; the fresh load is vacuumed and
@@ -158,13 +165,14 @@ entities per model. Sizes are entities per model, summed over tenants, three
 models. The disk
 model (`estimateDatasetBytes`) was calibrated on generated datasets: about
 38 KB per entity on disk (5.5 versions of ~4.6 KB stored documents plus rows and
-indexes); the estimate adds 15%.
+indexes); the estimate adds 15%, and 300 bytes per replaced version for the
+period table. The table below is with it.
 
 | tier | per model | entities | estimate | vs. 256 MB shared_buffers |
 |---|---|---|---|---|
-| S | 7,500 | 22,500 | 0.90 GiB | ~3.6x |
-| M | 25,000 | 75,000 | 3.0 GiB | ~12x |
-| L | 75,000 | 225,000 | 9.0 GiB | ~36x |
+| S | 7,500 | 22,500 | 0.93 GiB | ~3.6x |
+| M | 25,000 | 75,000 | 3.1 GiB | ~12x |
+| L | 75,000 | 225,000 | 9.4 GiB | ~36x |
 
 What the harness measures holds at these sizes. Plan choices (an index or a
 sequential scan, the join order), the planner's statistics sampling, B-tree
@@ -197,9 +205,11 @@ column of `entities`, `entity_versions` or `unique_claims` that the bulk SQL
 does not write (a column the plugin fills that the bulk rows would leave to
 its default), and compares the two tenants' row counts in every table with a
 `tenant_id` column, except `submit_times` and `consistency_tenant_keys`,
-which every API commit fills and the bulk rows do not (see Limits). Any
+which every API commit fills and the bulk rows do not (see Limits). The rows of
+`entity_periods` of both tenants, those the commits wrote and those the
+generator filled, must be the ones `entity_versions` gives. Any
 mismatch refuses the generation. `TestShapeCheckDetectsWrongBulkRows` shows
-the check fails on 20 kinds of wrong bulk row.
+the check fails on 23 kinds of wrong bulk row (20 without the period table).
 
 ## Measurement
 
@@ -211,7 +221,10 @@ lookup; a text range and a date range on data fields that scan every live
 entity when no index serves them; the date range's matches sorted by the
 date in both directions), grouped statistics (plain and with a condition, the latter
 taking the engine's `Iterate` and tally when the store declines it) and the
-`Iterate` path on its own, the point-in-time variants, `GetAsAt`, version metadata, version by transaction,
+`Iterate` path on its own, the point-in-time variants at 60% of the history
+(`pit_*`) and at an old instant (`pit_old_*`: the 5th percentile of the model's
+`last_modified`, so that most entities that existed then have changed since),
+`GetAsAt`, version metadata, version by transaction,
 update/create/delete transactions with their commit stamp and unique claims,
 the scheduler's `ClaimDue` and `Query` pages, and search-job result pages.
 
@@ -241,7 +254,8 @@ SQL. For each entry:
   create is replayed as a create: its entity id, transaction id and
   unique-key value are replaced by fresh ones. An update or a delete targets
   the entity the call changed: its version insert meets the committed row
-  and cannot run (the plan is shown without ANALYZE; the later statements run
+  and cannot run (the plan is shown without ANALYZE, and so is that of its
+  period insert; the later statements run
   without it, the committed row standing in), and its submit-time insert
   takes the ON CONFLICT arm the call did not. A delete's replay meets the
   entity already deleted. The report marks a plan `use client ms` when its

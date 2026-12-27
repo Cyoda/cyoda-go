@@ -139,6 +139,11 @@ func TestWriteReplays(t *testing.T) {
 			if pr.ConflictingTuples != 1 || pr.ReplayNote == "" {
 				t.Errorf("tx_update submit time: conflicts=%v note=%q, want 1 and a note", pr.ConflictingTuples, pr.ReplayNote)
 			}
+		case strings.HasPrefix(sql, "INSERT INTO entity_periods"):
+			// Committed by the call too: its replay meets the key.
+			if pr.ReplayNote == "" {
+				t.Errorf("tx_update period insert replay not flagged: %+v", pr)
+			}
 		case strings.HasPrefix(sql, "UPDATE entity_versions SET valid_time"):
 			// The commit stamp runs after the failed version insert, which
 			// is skipped; it still meets the committed version row.

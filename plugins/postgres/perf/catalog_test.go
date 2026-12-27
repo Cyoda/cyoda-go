@@ -85,10 +85,14 @@ type catalogArgs struct {
 	TopStates  []string  // the two most frequent states
 	RareState  string    // a state of low frequency
 	AsAt       time.Time // a point inside the history
-	JobID      string    // the search job with the most results
-	JobResults int
-	WriteIDs   []string // live entities for update repetitions
-	DeleteIDs  []string // live entities for delete repetitions
+	// OldAt is an old instant: the 5th percentile of last_modified over the
+	// model's entities, so 95% of those that existed then have changed since.
+	OldAt         time.Time
+	OldCustomerID string // the customer of an entity at OldAt
+	JobID         string // the search job with the most results
+	JobResults    int
+	WriteIDs      []string // live entities for update repetitions
+	DeleteIDs     []string // live entities for delete repetitions
 	// UniqueKeys are the model's unique keys: a replayed create claims a
 	// fresh value of each.
 	UniqueKeys []spi.UniqueKey
@@ -130,6 +134,19 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 		tenant, model, asAt).Scan(&a.LiveID, &a.TxID, &a.Ref, &a.CustomerID)
 	if err != nil {
 		return nil, fmt.Errorf("pick a live entity of %s: %w", tenant, err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT percentile_disc(0.05) WITHIN GROUP (ORDER BY last_modified) FROM entities
+		WHERE tenant_id = $1 AND model_name = $2`, tenant, model).Scan(&a.OldAt); err != nil {
+		return nil, fmt.Errorf("old instant of %s: %w", tenant, err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT at.doc->'customer'->>'id'
+		    FROM entities e
+		    JOIN LATERAL (SELECT a.doc FROM entity_versions a
+		                   WHERE a.tenant_id = e.tenant_id AND a.entity_id = e.entity_id AND a.valid_time <= $3
+		                   ORDER BY a.valid_time DESC LIMIT 1) at ON at.doc IS NOT NULL
+		   WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.creation_date <= $3
+		   ORDER BY e.entity_id COLLATE "C" LIMIT 1`, tenant, model, a.OldAt).Scan(&a.OldCustomerID); err != nil {
+		return nil, fmt.Errorf("pick a customer of %s at the old instant: %w", tenant, err)
 	}
 	rows, err := conn.Query(ctx, `SELECT state AS s FROM entities
 		WHERE tenant_id = $1 AND model_name = $2 AND NOT deleted GROUP BY s ORDER BY count(*) DESC, s`, tenant, model)
@@ -203,9 +220,11 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			return f(ctx, es)
 		}}
 	}
-	asAt := a.AsAt
+	asAt, oldAt := a.AsAt, a.OldAt
 	customerEq, errCustomer := condition(fmt.Sprintf(
 		`{"type":"simple","jsonPath":"$.customer.id","operatorType":"EQUALS","value":%q}`, a.CustomerID))
+	oldCustomerEq, errOldCustomer := condition(fmt.Sprintf(
+		`{"type":"simple","jsonPath":"$.customer.id","operatorType":"EQUALS","value":%q}`, a.OldCustomerID))
 	rareAndAmount, errRare := condition(fmt.Sprintf(`{"type":"group","operator":"AND","conditions":[
 		{"type":"lifecycle","field":"state","operatorType":"EQUALS","value":%q},
 		{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_THAN","value":9000}]}`, a.RareState))
@@ -218,7 +237,7 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 	// date key or the stored text.
 	dueRange, errDue := condition(`{"type":"simple","jsonPath":"$.dueDate","operatorType":"BETWEEN_INCLUSIVE","value":["2026-03-01","2026-03-07"]}`)
 	customerRange, errCustomerRange := condition(`{"type":"simple","jsonPath":"$.customer.id","operatorType":"BETWEEN_INCLUSIVE","value":["C-004950","C-004999"]}`)
-	if err := errors.Join(errCustomer, errRare, errRef, errPriority, errDue, errCustomerRange); err != nil {
+	if err := errors.Join(errCustomer, errOldCustomer, errRare, errRef, errPriority, errDue, errCustomerRange); err != nil {
 		panic(fmt.Sprintf("catalog conditions: %v", err))
 	}
 	byAmount := []spi.OrderSpec{{Path: "amount", Source: spi.SourceData, Desc: true, Kind: spi.OrderNumeric}}
@@ -334,6 +353,30 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 		}),
 		read("pit_search_customer", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
 			_, err := es.Search(ctx, customerEq, searchOptions(a, 100, byAmount, &asAt))
+			return err
+		}),
+		read("pit_old_count", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Count(ctx, a.Model, &oldAt)
+			return err
+		}),
+		read("pit_old_count_by_state", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.CountByState(ctx, a.Model, nil, &oldAt)
+			return err
+		}),
+		read("pit_old_page_first", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.GetPage(ctx, a.Model, 100, 0, &oldAt)
+			return err
+		}),
+		read("pit_old_search_customer", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Search(ctx, oldCustomerEq, searchOptions(a, 100, byAmount, &oldAt))
+			return err
+		}),
+		// Statistics by a data field read the document of every entity at the
+		// instant.
+		read("pit_old_stats_region_sum_amount", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			at := sumAmount
+			at.PointInTime = &oldAt
+			_, err := es.(spi.GroupedAggregator).GroupedAggregate(ctx, a.Model, regionSumAmount, spi.Filter{}, at)
 			return err
 		}),
 		read("get_as_at", "history", func(ctx context.Context, es spi.EntityStore) error {

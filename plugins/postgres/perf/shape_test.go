@@ -103,7 +103,7 @@ func prepareShapeDB(ctx context.Context, pc *pgContainer, c Config, perModel int
 	if err != nil {
 		return nil, err
 	}
-	if err := migrateDatabase(ctx, dsn); err != nil {
+	if err := migrateDatabase(ctx, dsn, c.EntityPeriods); err != nil {
 		return nil, fmt.Errorf("migrate scratch database: %w", err)
 	}
 	if sdb.sess, err = openSession(ctx, dsn, 16); err != nil {
@@ -358,6 +358,84 @@ func checkRowCounts(ctx context.Context, q querier, apiTenant, bulkTenant string
 	return out, nil
 }
 
+// hasPeriodTable reports whether the schema is installed with entity_periods.
+func hasPeriodTable(ctx context.Context, q querier) (bool, error) {
+	var has bool
+	if err := q.QueryRow(ctx, `SELECT to_regclass('entity_periods') IS NOT NULL`).Scan(&has); err != nil {
+		return false, fmt.Errorf("look for entity_periods: %w", err)
+	}
+	return has, nil
+}
+
+// brokenInstantsSQL counts the entities of the tenants $1 whose current row
+// disagrees with their history on when they were created and last changed. A
+// read at an instant decides by these two columns which part an entity is in.
+const brokenInstantsSQL = `
+SELECT count(*)
+  FROM entities e
+  LEFT JOIN entity_versions f ON f.entity_id = e.entity_id AND f.tenant_id = e.tenant_id AND f.version = 1
+  LEFT JOIN entity_versions l ON l.entity_id = e.entity_id AND l.tenant_id = e.tenant_id AND l.version = e.version
+ WHERE e.tenant_id = ANY($1::text[])
+   AND (e.creation_date IS DISTINCT FROM f.valid_time OR e.last_modified IS DISTINCT FROM l.valid_time)`
+
+// brokenPeriodsSQL counts the rows of entity_periods that the versions of the
+// tenants $1 do not give, and the rows they give that are not there. A
+// version's successor is the next one by number.
+const brokenPeriodsSQL = `
+WITH want AS (
+  SELECT entity_id, tenant_id, version, model_name, model_version, state,
+         cyoda_model_key(tenant_id, model_name, model_version) AS model_key, valid_time, next, true AS lower_inc, false AS upper_inc
+    FROM (SELECT v.*, lead(valid_time) OVER (PARTITION BY entity_id, tenant_id ORDER BY version) AS next
+            FROM entity_versions v WHERE tenant_id = ANY($1::text[])) v
+   WHERE next IS NOT NULL AND change_type <> 'DELETED'
+), got AS (
+  SELECT entity_id, tenant_id, version, model_name, model_version, state, model_key,
+         lower(period), upper(period), lower_inc(period), upper_inc(period)
+    FROM entity_periods WHERE tenant_id = ANY($1::text[])
+)
+SELECT (SELECT count(*) FROM (SELECT * FROM got EXCEPT ALL SELECT * FROM want) d),
+       (SELECT count(*) FROM (SELECT * FROM want EXCEPT ALL SELECT * FROM got) d)`
+
+// checkHistory reports what a read at an instant relies on and the rows of
+// tenants do not hold: the instants in entities and, where the schema has the
+// table, the rows of entity_periods, compared with entity_versions.
+func checkHistory(ctx context.Context, q querier, tenants []string) ([]string, error) {
+	var out []string
+	var broken int64
+	if err := q.QueryRow(ctx, brokenInstantsSQL, tenants).Scan(&broken); err != nil {
+		return nil, fmt.Errorf("instants of entities: %w", err)
+	}
+	if broken > 0 {
+		out = append(out, fmt.Sprintf("instants: creation_date or last_modified of %d entities is not their versions'", broken))
+	}
+	periods, err := hasPeriodTable(ctx, q)
+	if err != nil || !periods {
+		return out, err
+	}
+	var extra, missing int64
+	if err := q.QueryRow(ctx, brokenPeriodsSQL, tenants).Scan(&extra, &missing); err != nil {
+		return nil, fmt.Errorf("rows of entity_periods: %w", err)
+	}
+	if extra+missing > 0 {
+		out = append(out, fmt.Sprintf("periods: entity_periods has %d rows the versions do not give and lacks %d", extra, missing))
+	}
+	return out, nil
+}
+
+// requireHistory fails when checkHistory finds a difference in loaded rows.
+func requireHistory(ctx context.Context, q querier, tenants []string, log logf) error {
+	start := time.Now() // realtime: progress report
+	broken, err := checkHistory(ctx, q, tenants)
+	if err != nil {
+		return err
+	}
+	if len(broken) > 0 {
+		return fmt.Errorf("the loaded rows do not agree with entity_versions:\n%s", strings.Join(broken, "\n"))
+	}
+	log("  instants and periods agree with the versions (checked in %s)", time.Since(start).Round(time.Second)) // realtime: progress report
+	return nil
+}
+
 // sizeTolerance is the relative difference allowed between the stored sizes
 // of paired documents: their domain parts are equal and their metadata
 // values have equal lengths, so only compression noise remains.
@@ -393,6 +471,11 @@ func compareShape(ctx context.Context, q querier, apiTenant, bulkTenant string) 
 		return res, err
 	}
 	out = append(out, cov...)
+	history, err := checkHistory(ctx, q, []string{apiTenant, bulkTenant})
+	if err != nil {
+		return res, err
+	}
+	out = append(out, history...)
 	for qi, query := range []string{versionProfilesSQL, entityProfilesSQL} {
 		rows, err := q.Query(ctx, query, apiTenant, bulkTenant)
 		if err != nil {

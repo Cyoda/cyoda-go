@@ -98,7 +98,7 @@ func summaryFixture() *runResult {
 			{Name: "documented-indexes", Overlay: "/a/long/absolute/path/to/the/repository/checkout/plugins/postgres/perf/overlays/documented-indexes.sql",
 				Down: "/a/long/absolute/path/to/the/repository/checkout/plugins/postgres/perf/overlays/documented-indexes.down.sql", ApplySec: 2.5}},
 		Dataset: &datasetInfo{
-			Params:        datasetParams{Entities: 7500, Models: []string{"order", "customer", "shipment"}},
+			Params:        datasetParams{Entities: 7500, Models: []string{"order", "customer", "shipment"}, EntityPeriods: true},
 			GeneratedAt:   time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC),
 			GenerateSecs:  120,
 			Shape:         shapeResult{VersionPairs: 3322, EntityPairs: 600, ProfileKeys: 16},
@@ -128,6 +128,7 @@ func TestSummaryShowsMetadataAndTimings(t *testing.T) {
 		"20261226T100000Z-single-s",
 		"0123456789ab", "uncommitted changes",
 		"scenario single, tier S, 5 repetitions",
+		"installed with the period table",
 		r.ColdMode,
 		"3 other containers",
 		"PostgreSQL 18.7",
