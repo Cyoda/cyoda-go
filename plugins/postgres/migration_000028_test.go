@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"cmp"
 	"context"
 	"reflect"
 	"strings"
@@ -30,6 +31,7 @@ type m28Version struct {
 // creation_date and last_modified, in hours after m28Base.
 type m28Entity struct {
 	id                string
+	tenant            string // m28Tenant when empty
 	version           int64
 	deleted           bool
 	created, modified int
@@ -68,11 +70,12 @@ func seedM28(t *testing.T, pool *pgxpool.Pool, entities ...m28Entity) {
 		return "UPDATED"
 	}
 	for _, e := range entities {
+		tenant := cmp.Or(e.tenant, m28Tenant)
 		if _, err := pool.Exec(ctx,
 			`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified,
 			                       state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id)
 			 VALUES ($1, $2, 'm', '1', $3, $4, '{}', $5, $6, 'NEW', '', $7, 'u', 'USER', 'x', 'CLIENT', 'tx')`,
-			m28Tenant, e.id, e.version, e.deleted, m28At(e.created), m28At(e.modified),
+			tenant, e.id, e.version, e.deleted, m28At(e.created), m28At(e.modified),
 			changeType(e.version, e.deleted)); err != nil {
 			t.Fatalf("seed entities %s: %v", e.id, err)
 		}
@@ -83,7 +86,7 @@ func seedM28(t *testing.T, pool *pgxpool.Pool, entities ...m28Entity) {
 				                              state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind)
 				 VALUES ($1, $2, 'm', '1', $3, $4, $4, $4, 'tx', $5, CASE WHEN $6 THEN NULL ELSE '{}'::jsonb END,
 				         'NEW', '', $7, 'u', 'USER', 'x', 'CLIENT')`,
-				m28Tenant, e.id, v.version, m28At(v.at), m28At(e.created), v.deleted,
+				tenant, e.id, v.version, m28At(v.at), m28At(e.created), v.deleted,
 				changeType(v.version, v.deleted)); err != nil {
 				t.Fatalf("seed entity_versions %s v%d: %v", e.id, v.version, err)
 			}
@@ -157,6 +160,18 @@ func TestMigration000028_CreatesIndex(t *testing.T) {
 func TestMigration000028_AcceptsSoundHistory(t *testing.T) {
 	pool := migrateM28DB(t)
 	seedM28(t, pool, m28Sound("e-sound"), m28SoundDeleted("e-deleted"))
+	if err := postgres.MigrateToVersionForTest(pool, 28); err != nil {
+		t.Fatalf("migrate to 28: %v", err)
+	}
+}
+
+// Each history is sound on its own; taken together, the versions of the shared
+// id would repeat numbers and run back in time.
+func TestMigration000028_AcceptsOneIDInTwoTenants(t *testing.T) {
+	pool := migrateM28DB(t)
+	other := m28Entity{id: "e-shared", tenant: "t-m28-other", version: 2, created: 5, modified: 6,
+		versions: []m28Version{{version: 1, at: 5}, {version: 2, at: 6}}}
+	seedM28(t, pool, m28Sound("e-shared"), other)
 	if err := postgres.MigrateToVersionForTest(pool, 28); err != nil {
 		t.Fatalf("migrate to 28: %v", err)
 	}
