@@ -80,8 +80,11 @@ and the reverse for the other case. `cyoda migrate` makes the same check. The st
 mode from the database's answer, never from the variable.
 
 **Extension.** `btree_gist` is a trusted extension: a role with `CREATE` on the database can install
-it. `ensureSchema` installs it on the migration connection *before* it starts the migrator, when the
-mode is "with", this node migrates, and the period migration is still pending. A failure there leaves
+it. `runMigrationsWith` installs it on the migration connection *before* it starts the migrator, when
+the mode is "with" and the period migration is still pending, so every caller that migrates gets it.
+The exported `Migrate(pool)`, which test fixtures use, migrates in "with" mode; tests choose the
+other mode through a test-only variant, and the test helper that migrates to a given version installs
+the extension the same way. A failure there leaves
 no dirty schema version, so the advice in the error works: have an administrator run
 `CREATE EXTENSION btree_gist`, or set `CYODA_POSTGRES_ENTITY_PERIODS=false`, and start again. When
 two nodes install it at once and one fails, that node checks whether the extension now exists and
@@ -140,7 +143,9 @@ nothing, when any entity breaks the facts of §2: a version number missing, a ve
 the one before it, `last_modified` different from the current version's `valid_time`, or
 `creation_date` different from version 1's. The error gives the number of such entities and says
 that the database holds history from before v0.9.0 and must be created anew. There is no repair:
-no production database exists.
+no production database exists. golang-migrate leaves its version marked dirty after the refusal, as
+after 000019's. `TestConsistencyTimeMigration_SeedsFloorFromStoredStamps` seeds a row that breaks the
+facts and is corrected.
 
 The period file fills the table from `entity_versions`, in order of the period's end, then builds the
 index and analyses the table.
@@ -211,7 +216,9 @@ the startup check. Today's walk over every entity (`pitLatest` and what is built
 
 `GetPage` at T walks `idx_entities_model_entity_id` in entity-id order, skips entities that do not
 exist at T by `creation_date`, `deleted` and `last_modified`, takes the current row or probes the
-history per entity, and stops at offset + limit. It is the same statement in both modes.
+history per entity, and stops at offset + limit. It is the same statement in both modes. Its speed
+depends on PostgreSQL choosing this index and stopping early, also for a tenant it has not sampled,
+where the new index of §4 is a tempting alternative; the plan test names this statement (§8).
 
 Its cost is offset + limit plus the entities it skips. A model that holds many more dead entities
 than live ones skips many: 13–18 ms for a first page with 1,000,000 entities ever and 5,000 live
@@ -277,7 +284,8 @@ and counts by state, median ms, warm. "With" reads no version row, except where 
   1.1 s for 103,047 rows.
 
 **Plan tests.** `tenant_index_plan_test.go` gains the new statements in both modes, for a tenant the
-planner has not sampled, and the period insert. Its seed gains many deleted entities beside few live
+planner has not sampled, the page walk included, and the period insert. Where a plan reads the whole
+tenant, `tenantParam` is the first remedy; the rule text in `tenant_param.go` gains that exception. Its seed gains many deleted entities beside few live
 ones, and its `last_modified` values are corrected to match the versions it writes (§2, fact 2). A
 separate test fixes the live set, multiplies the entities that ever existed, and fails if the buffers of a count at a recent T grow (both modes), or at an old T ("with").
 
