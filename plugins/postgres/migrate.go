@@ -102,8 +102,9 @@ func ensureSchemaWith(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool,
 	// one after m.Up() returns. That is closed separately, by the compat check
 	// reading the version under the same lock — see versionUnderMigrationLock.
 	//
-	// With autoMigrate=false nothing here migrates, so the compat check is the
-	// only phase and that locked read is the whole guarantee.
+	// With autoMigrate=false nothing here migrates: the compat check is the
+	// first phase, and that locked read is the whole guarantee that the schema
+	// is settled when the mode check after it looks for the period table.
 	if autoMigrate {
 		if err := runMigrationsWith(ctx, pool, lockTimeout, periods, afterMigratorBuilt); err != nil {
 			return fmt.Errorf("postgres migrate: %w", migrationLockWaitError(err, lockTimeout))
@@ -372,8 +373,8 @@ func RunMigrateWithDSN(ctx context.Context, dsn string) error {
 //   - schema matches → proceed
 //   - dirty state → fatal, manual intervention required
 //
-// With autoMigrate=false this is the only phase ensureSchema runs, and every
-// branch above is a normal route. With autoMigrate=true it runs after the
+// With autoMigrate=false this is the first phase ensureSchema runs (the check
+// of the installation mode follows), and every branch above is a normal route. With autoMigrate=true it runs after the
 // migrations, so the older-than-code and dirty branches are then a backstop
 // against a migration that silently did nothing.
 //

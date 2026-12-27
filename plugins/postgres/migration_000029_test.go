@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -92,10 +93,15 @@ type m29Version struct {
 
 // periodRow spells the entity_periods row of v, replaced at end.
 func (v m29Version) periodRow(end time.Time) string {
-	h := md5.Sum(fmt.Appendf(nil, "%d:%s%d:%s%d:%s",
-		len(v.tenant), v.tenant, len(v.model), v.model, len(v.modelVersion), v.modelVersion))
 	return m29Row(v.tenant, v.id, v.version, v.model, v.modelVersion, v.state,
-		int64(binary.BigEndian.Uint64(h[:8])), v.at, end, "[)")
+		m29ModelKey(v.tenant, v.model, v.modelVersion), v.at, end, "[)")
+}
+
+// m29ModelKey is cyoda_model_key computed in Go. The lengths count characters.
+func m29ModelKey(tenant, model, version string) int64 {
+	h := md5.Sum(fmt.Appendf(nil, "%d:%s%d:%s%d:%s", utf8.RuneCountInString(tenant), tenant,
+		utf8.RuneCountInString(model), model, utf8.RuneCountInString(version), version))
+	return int64(binary.BigEndian.Uint64(h[:8]))
 }
 
 func m29Row(tenant, id string, version int64, model, modelVersion, state string, key int64, from, to time.Time, bounds string) string {
@@ -115,6 +121,16 @@ func TestMigratePeriods_FillsFromHistory(t *testing.T) {
 	randomHistory(t, f, pool, 753)
 	if err := postgres.MigrateToVersionForTest(pool, 29); err != nil {
 		t.Fatalf("migrate to 29: %v", err)
+	}
+
+	const tenant, model = "mandant-ü", "größe-日本"
+	var key int64
+	if err := pool.QueryRow(ctx, `SELECT cyoda_model_key($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.text)`,
+		tenant, model, "1").Scan(&key); err != nil {
+		t.Fatalf("read the model key: %v", err)
+	}
+	if want := m29ModelKey(tenant, model, "1"); key != want {
+		t.Errorf("model key of %s/%s = %d, want %d", tenant, model, key, want)
 	}
 
 	rows, err := pool.Query(ctx, `SELECT tenant_id, entity_id, model_name, model_version, state, change_type, version, valid_time

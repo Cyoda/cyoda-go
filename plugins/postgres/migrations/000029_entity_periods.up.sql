@@ -13,7 +13,9 @@
 -- compares an integer. Two models can share a key: every statement also
 -- compares tenant_id, model_name and model_version. The index needs the
 -- extension btree_gist, which is installed before the migrator starts, because
--- a refusal here would leave the schema version dirty.
+-- a refusal here would leave the schema version dirty. cyoda_model_key casts
+-- each length to text: integer || text is only STABLE, and a function that is
+-- declared IMMUTABLE is then not inlined.
 --
 -- The rows of the stored history are written in the order of their period's
 -- end, the order in which commits write later ones.
@@ -34,8 +36,9 @@ BEGIN
   EXECUTE $ddl$
     CREATE FUNCTION cyoda_model_key(tenant text, name text, version text) RETURNS bigint
         LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-        RETURN ('x' || substr(md5(length(tenant) || ':' || tenant || length(name) || ':' || name
-                                  || length(version) || ':' || version), 1, 16))::bit(64)::bigint
+        RETURN ('x' || substr(md5(length(tenant)::text || ':' || tenant
+                                  || length(name)::text || ':' || name
+                                  || length(version)::text || ':' || version), 1, 16))::bit(64)::bigint
   $ddl$;
 
   EXECUTE $ddl$
