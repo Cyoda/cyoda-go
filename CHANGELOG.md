@@ -231,7 +231,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   needs. The statements on `entities`, `unique_claims`, `scheduled_tasks`
   and `models` that address rows by a key below the tenant write the tenant
   in a form the planner estimates from the number of tenants. See
-  `docs/plugins/POSTGRES.md`, Tenant predicates and indexes.
+  `docs/plugins/POSTGRES.md`, Tenant predicates and indexes. One
+  statement is not covered: PostgreSQL's own foreign-key check on the
+  insert of a version, when an operator has added a data-field index to
+  `entities`, can still read every entity of the tenant on a connection's
+  first custom plans of that check.
 - **A numeric sort orders numbers by their nearest float64 on every
   backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,
   `-1e400`, 2^1024 − 2^970) and one nearer to 0 than the smallest float64

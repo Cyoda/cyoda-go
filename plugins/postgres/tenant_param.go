@@ -11,8 +11,10 @@ package postgres
 // the tenant, or the whole tenant (a listing), writes the bare placeholder.
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
-// TestTenantParam_SourceFollowsTheRule checks the plugin's statements
-// against the rule.
+// TestTenantParam_SourceFollowsTheRule checks the rule on the statements the
+// source spells (a statement that binds an entity, a task or a unique key, or
+// a model's row, with the tenant as a bare placeholder or a bound value), and
+// on the statements of a search by unique key as the plugin builds them.
 //
 // Why. PostgreSQL estimates a tenant's rows from the most-common-values list
 // of tenant_id. When every tenant the last ANALYZE sampled is in that list, a
@@ -22,22 +24,31 @@ package postgres
 // tenant's listings, searches and scheduler scans (and an operator adds data
 // indexes of that shape to entities). For such a tenant they all look as
 // cheap as the point index, and a plan through one of them reads every row
-// of the tenant. A statement that joins models from a list of model
-// references can likewise be planned to read every model of the tenant. The
-// planner estimates a subquery's value as any unknown value, from the number
-// of distinct tenants, so an index bound by the tenant alone is estimated at
-// a tenant's share of the table and the point index wins; with one tenant
-// the estimate is the same as for the bare placeholder. A listing keeps the
-// bare placeholder: its plan depends on how many rows the tenant really has,
+// of the tenant. The estimate also misorders joins, with no index tie: a
+// statement that joins models from a list of model references was planned
+// with the tenant's models as the outer side, reading every model of the
+// tenant to find the few listed. So a statement that joins a tenant's table
+// from a list of keys writes its tenant with tenantParam too, whatever the
+// table's indexes. The source check cannot see a join's order: this part of
+// the rule rests on review and on the plan test.
+//
+// The planner estimates a subquery's value as any unknown value, from the
+// number of distinct tenants, so an index bound by the tenant alone is
+// estimated at a tenant's share of the table and the point index wins, and a
+// list of keys is the smaller side of a join; with one tenant the estimate is
+// the same as for the bare placeholder. A listing keeps the bare
+// placeholder: its plan depends on how many rows the tenant really has,
 // which the statistics give for a sampled tenant, and the model's index
 // bounds it for an unsampled one.
 //
-// Every other table needs neither: each index that leads with tenant_id
-// there has the same column after it, so a statement that binds the tenant
-// and that column has one path (TestTenantParam_OtherTablesHaveOneTenantPath),
-// and the point keys of entity_versions and sm_audit_events lead with
-// entity_id or transaction_id. The statements are still filtered by the
-// tenant either way; row-level security is unchanged.
+// Every other table needs the form only for such a join: each index that
+// leads with tenant_id there has the same column after it, so a statement
+// that binds the tenant and that column has one path
+// (TestTenantParam_OtherTablesHaveOneTenantPath), and the point keys of
+// entity_versions and sm_audit_events lead with entity_id or transaction_id.
+// No statement on those tables joins them from a list of keys under a bare
+// tenant. The statements are still filtered by the tenant either way;
+// row-level security is unchanged.
 func tenantParam(ph string) string {
 	return "(SELECT " + ph + "::text)"
 }

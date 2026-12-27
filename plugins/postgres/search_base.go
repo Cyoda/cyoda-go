@@ -165,9 +165,12 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 		return "", nil, err
 	}
 	reads := plan.reads.or(d.reads)
-	query, args := s.currentModelQuery(entityName, modelVersion, plan.byKey)
+	var query string
+	var args []any
 	if pit != nil {
 		query, args = s.pitModelQuery(entityName, modelVersion, *pit)
+	} else {
+		query, args = s.currentModelQuery(entityName, modelVersion, plan.byKey)
 	}
 	switch {
 	case reads.any():

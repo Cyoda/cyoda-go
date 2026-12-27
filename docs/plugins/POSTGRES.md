@@ -586,7 +586,10 @@ key:
   (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
   statements against it. Every other table has, after `tenant_id`, the same
   column in each index that leads with `tenant_id`, so it has one path for a
-  tenant's point statement; a test checks that too.
+  tenant's point statement; a test checks that too. The estimate can also
+  misorder a join with no index tie: a statement that joins a tenant's table
+  from a list of keys (as the claim check joins `models` from the model
+  references) writes the tenant the same way, whatever the table's indexes.
 
 PostgreSQL's own check of the `entity_versions → entities` foreign key,
 which runs on every insert of a version, is a statement the plugin cannot
@@ -596,12 +599,12 @@ not sampled can be planned through that index and read every entity of the
 tenant, but only on a custom plan. PostgreSQL keeps the check's plan per
 statement per connection, not per tenant. After five custom plans on a
 connection it uses the generic plan when that is estimated no more
-expensive; in our measurement it was, from the sixth check, and the generic
-plan takes the primary key. A pooled connection that has run the check five
-times therefore keeps the primary-key plan for every tenant, a new one
-included, so the walk can happen only in the first checks of a fresh
-connection; and a new tenant's load usually starts small, so those checks
-are cheap too.
+expensive. In our measurement it was: from the sixth check the connection
+used the generic plan, which reads the primary key. The pool opens new
+connections under load and closes connections idle for
+`CYODA_POSTGRES_MAX_CONN_IDLE_TIME`, so the first checks of a new
+connection can meet a tenant `ANALYZE` has not sampled that is already
+large, and those checks can read every entity of that tenant.
 
 **An entity's model reference is immutable.** `model_name` /
 `model_version` are fixed when the entity row is created; the `entities`
