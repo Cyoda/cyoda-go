@@ -220,17 +220,17 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   sampled no longer reads the whole tenant.** PostgreSQL estimated such a
   tenant (a new one, or one grown since the last `ANALYZE`) at one row, and
   could plan a get by id, a write, the commit stamp, a unique-key claim, a
-  search by unique key, an audit read or a scheduled-task statement through
-  an index that reads every row of the tenant; the commit stamp of every
-  transaction read every entity of the tenant and, for each, every version of
-  the tenant. Migration `000024`
-  re-keys the point indexes of `entity_versions` and `sm_audit_events` to
-  lead with `entity_id` or `transaction_id` and drops `idx_ev_model`,
+  search by unique key, an audit read, a model lookup or a scheduled-task
+  statement through an index that reads every row of the tenant; the commit
+  stamp could read every entity of the tenant and, for each, every version
+  of the tenant. Migrations `000024` and `000025` re-key the point indexes
+  of `entity_versions` and `sm_audit_events` to lead with `entity_id` or
+  `transaction_id`; each blocks readers and writers of its table while it
+  runs. `000024`, `000026` and `000027` drop `idx_ev_model`,
   `idx_search_jobs_tenant` and `idx_entities_model`, which no statement
-  needs. It blocks readers and writers of
-  `entity_versions` and `sm_audit_events` while it runs. The point
-  statements on `entities`, `unique_claims` and `scheduled_tasks` state the
-  tenant in a form the planner estimates from the number of tenants. See
+  needs. The statements on `entities`, `unique_claims`, `scheduled_tasks`
+  and `models` that address rows by a key below the tenant write the tenant
+  in a form the planner estimates from the number of tenants. See
   `docs/plugins/POSTGRES.md`, Tenant predicates and indexes.
 - **A numeric sort orders numbers by their nearest float64 on every
   backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,

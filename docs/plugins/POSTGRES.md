@@ -571,22 +571,37 @@ key:
 - `entities`, `unique_claims` and `scheduled_tasks` keep indexes that lead
   with `tenant_id`, because they serve a tenant's listings, searches and
   scheduler scans, and the data-field indexes an operator adds to `entities`
-  have the same prefix. Their point statements state the tenant as an
+  have the same prefix. A statement on these tables, or on `models`, that
+  addresses rows by a key below the tenant (an entity id, a task id, the
+  entities of a claim, a model reference) writes the tenant as an
   uncorrelated subquery, `tenant_id = (SELECT $1::text)`. The planner
   estimates the subquery's value as any unknown value, from the number of
   distinct tenants, so an index bound by the tenant alone is estimated at a
-  tenant's share of the table and the point index wins. With one tenant the
-  estimate is the same as before. A search that finds its rows by a unique
-  key states the tenant the same way.
+  tenant's share of the table and the point index wins; a statement that
+  joins `models` from a list of model references starts from the list. With
+  one tenant the estimate is the same as for `tenant_id = $1`. A listing (a
+  statement over a whole model of the tenant) writes `tenant_id = $1`: the
+  planner needs the tenant's statistics for it, and the model's index bounds
+  it. The rule, and the statements it covers, are stated on `tenantParam`
+  (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
+  statements against it. Every other table has, after `tenant_id`, the same
+  column in each index that leads with `tenant_id`, so it has one path for a
+  tenant's point statement; a test checks that too.
 
 PostgreSQL's own check of the `entity_versions → entities` foreign key,
 which runs on every insert of a version, is a statement the plugin cannot
 write: `SELECT 1 FROM entities WHERE tenant_id = $1 AND entity_id = $2`.
 With a data-field index on `entities`, the check for a tenant `ANALYZE` has
 not sampled can be planned through that index and read every entity of the
-tenant. It does so only while it runs a custom plan: under the default
-`plan_cache_mode`, the first five checks on each connection. From the sixth
-it uses its generic plan, which takes the primary key.
+tenant, but only on a custom plan. PostgreSQL keeps the check's plan per
+statement per connection, not per tenant. After five custom plans on a
+connection it uses the generic plan when that is estimated no more
+expensive; in our measurement it was, from the sixth check, and the generic
+plan takes the primary key. A pooled connection that has run the check five
+times therefore keeps the primary-key plan for every tenant, a new one
+included, so the walk can happen only in the first checks of a fresh
+connection; and a new tenant's load usually starts small, so those checks
+are cheap too.
 
 **An entity's model reference is immutable.** `model_name` /
 `model_version` are fixed when the entity row is created; the `entities`
@@ -750,7 +765,7 @@ returned an error is closed instead of going back to the pool.
     The backfill itself is a full pass over `entity_versions` and
     `entities` — its duration scales with history, not with live entities.
   - `000013` adds `idx_sm_events_tenant_tx` (replaced by
-    `idx_sm_events_transaction` in `000024`), the index the commit-phase
+    `idx_sm_events_transaction` in `000025`), the index the commit-phase
     audit stamp filters on. A plain `CREATE INDEX` takes `SHARE` on
     `sm_audit_events`, so audit writers — which now includes every
     committing transaction — block for the build; readers never do.
@@ -778,15 +793,17 @@ returned an error is closed instead of going back to the pool.
   It refuses a database that holds a document with a top-level `_meta` data
   field: the data and schema are then unchanged, and the version is left
   marked dirty at 18.
-- **Migration `000024` blocks readers and writers of `entity_versions` and
-  `sm_audit_events`** while it runs. It rebuilds the primary key and the
-  point indexes of both tables to lead with `entity_id` or `transaction_id`,
-  in one implicit transaction under `ACCESS EXCLUSIVE`; its duration scales
-  with the number of versions and audit events. It also drops
-  `idx_ev_model`, `idx_search_jobs_tenant` and `idx_entities_model`, which
-  no statement needs (`entities_state_idx` has the same leading columns and
-  predicate as `idx_entities_model`); `entities` and `search_jobs` are
-  locked only for those drops, at the end of the file.
+- **Migrations `000024` and `000025` block readers and writers of
+  `entity_versions`, then of `sm_audit_events`,** while they run. Each
+  rebuilds the primary key and the point indexes of its one table to lead
+  with `entity_id` or `transaction_id`, in one implicit transaction under
+  `ACCESS EXCLUSIVE`; their durations scale with the number of versions and
+  of audit events. `000024` also drops `idx_ev_model`. `000026` and `000027`
+  drop `idx_search_jobs_tenant` and `idx_entities_model`, which no statement
+  needs (`entities_state_idx` has the same leading columns and predicate as
+  `idx_entities_model`), each locking its table for a moment. Each file
+  locks one table, so a migration never holds one table while it waits for
+  another's lock.
 
 ## When to use / when not to use
 

@@ -98,21 +98,16 @@
 //
 //   - The point indexes of entity_versions and sm_audit_events lead with
 //     entity_id or transaction_id, which the planner estimates without the
-//     tenant (migration 000024).
-//   - entities, unique_claims and scheduled_tasks keep tenant-first indexes
-//     that serve a tenant's listings and scans, and operators add data-field
-//     indexes of the same shape to entities. Their point statements state the
-//     tenant as an uncorrelated subquery, tenant_id = (SELECT $1::text). The
-//     planner estimates a subquery's value as it estimates any unknown
-//     value, from the number of distinct tenants rather than the list, so an
-//     index bound by the tenant alone is estimated at a tenant's share of the
-//     table and the point index wins. With one tenant the estimate is the
-//     same as for the literal. A search that finds its rows by a unique key
-//     does the same (currentTenantTerm).
+//     tenant (migrations 000024 and 000025).
+//   - The statements on entities, unique_claims, scheduled_tasks and models
+//     that address rows by a key below the tenant write the tenant with
+//     tenantParam, as an uncorrelated subquery. tenantParam's documentation
+//     states the rule, which statements it covers, and why.
 //
-// tenant_index_plan_test.go runs the plugin's point operations for a tenant
-// ANALYZE has not sampled and fails a statement that reads many more rows
-// than it returns.
+// tenant_index_plan_test.go runs the plugin's point operations, and the
+// listings of a small model, for a tenant ANALYZE has not sampled, and fails a
+// statement that reads many more rows than it returns (a listing: than the
+// model holds) or a scan that touches many more buffers than its rows need.
 //
 // Registration:
 //
