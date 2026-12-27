@@ -1290,17 +1290,20 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 	return s.getPageCurrent(ctx, modelRef, limit, offset)
 }
 
-// getPageCurrentQuery is the SQL getPageCurrent runs. It is a named constant
+// getPageCurrentQuery is the SQL getPageCurrent runs. It is a named variable
 // rather than an inline literal for one reason: entity_page_plan_test.go's
 // EXPLAIN assertion must plan the query that ACTUALLY runs. A test that
 // re-types the SQL keeps passing after the production query changes underneath
 // it — a dropped COLLATE "C", a reordered ORDER BY — and the plan guarantee it
-// exists to protect silently stops being checked. Sharing the constant makes
+// exists to protect silently stops being checked. Sharing the variable makes
 // that impossible: any edit here moves the test with it.
 //
+// The tenant is written with tenantParam, so that the page of a tenant missing
+// from the statistics walks the index in id order too.
+//
 // $1 tenant, $2 model name, $3 model version, $4 limit, $5 offset.
-const getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
-	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
+var getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
+	 WHERE tenant_id = ` + tenantParam("$1") + ` AND model_name = $2 AND model_version = $3 AND NOT deleted
 	 ORDER BY entity_id COLLATE "C"
 	 LIMIT $4 OFFSET $5`
 

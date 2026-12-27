@@ -215,7 +215,7 @@ func PoolForTest(f *StoreFactory) *pgxpool.Pool {
 // that actually runs. See getPageCurrentQuery's doc comment for why a copy is
 // not good enough — those tests carry a sanctioned coverage waiver, and a
 // waiver resting on a test that can silently rot is worse than no waiver.
-const (
+var (
 	GetPageCurrentQueryForTest          = getPageCurrentQuery
 	GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 )

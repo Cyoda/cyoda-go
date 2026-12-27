@@ -588,8 +588,9 @@ func planEntity(id, code, state string) *spi.Entity {
 
 // TestUnsampledTenant_PointStatementsReadOnlyTheirRows runs, for a tenant
 // written after the last ANALYZE, the operations that address one entity, one
-// transaction, one task, one job, one model or one key, and the listings of a
-// small model, now and at two instants, and fails every statement they execute
+// transaction, one task, one job, one model or one key, a page of a large
+// model, and the listings of a small model, now and at two instants, and fails
+// every statement they execute
 // that reads more than readFactor rows per row it returns or changes (for a
 // listing, listBound), plus readSlack, or has a scan over scanBlocksOver's
 // bound. It does so in both installation modes with an operator's index, and
@@ -739,6 +740,22 @@ func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
 		})
 		return err
 	})
+
+	// A page of the tenant's large model, held to the bound of its own rows:
+	// it walks the model in id order and stops.
+	page := func(ctx context.Context, at *time.Time) error {
+		got, err := es(ctx).GetPage(ctx, planModel, 10, 0, at)
+		if err == nil && len(got) != 10 {
+			err = fmt.Errorf("%d entities on the page, want 10", len(got))
+		}
+		return err
+	}
+	p.run(t, "GetPage of a large model", func(ctx context.Context) error { return page(ctx, nil) })
+	p.run(t, "GetPage of a large model in a transaction", func(ctx context.Context) error {
+		_, err := p.inTx(ctx, func(ctx context.Context) error { return page(ctx, nil) })
+		return err
+	})
+	p.run(t, "GetPage of a large model at an instant", func(ctx context.Context) error { return page(ctx, &planRecent) })
 
 	// The transaction manager's lookups by transaction id.
 	p.run(t, "GetSubmitTime", func(ctx context.Context) error {

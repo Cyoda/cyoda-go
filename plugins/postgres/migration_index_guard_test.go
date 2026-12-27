@@ -191,8 +191,11 @@ func TestMigrations_IndexesOnExistingTablesAreConcurrent(t *testing.T) {
 		// entities and entity_versions, and the two plain CREATE INDEXes take
 		// SHARE on entities until the file commits: writers of entities wait
 		// for both builds, readers do not. The DROP and RENAME that follow the
-		// builds take ACCESS EXCLUSIVE on entities, for the catalog change
-		// only, so readers wait for a moment. No other table is write-locked.
+		// builds take ACCESS EXCLUSIVE on entities: they wait for every open
+		// transaction that has read entities, new readers queue behind them,
+		// and a transaction that has read entities and then writes it can
+		// deadlock with the file. The upgrade runs with all nodes stopped. No
+		// other table is write-locked.
 		"000028_entities_model_modified.up.sql": true,
 	}
 

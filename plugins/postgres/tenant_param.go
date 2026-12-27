@@ -11,7 +11,8 @@ package postgres
 // the tenant, or the whole tenant (a listing), writes the bare placeholder,
 // with two exceptions, which write tenantParam: a listing whose rows are the
 // model's entities changed since an instant, read from entities (pitChanged),
-// and a page of the model at an instant (getPageAtQuery).
+// and a page of the model, now or at an instant (getPageCurrentQuery,
+// getPageAtQuery).
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
 // TestTenantParam_SourceFollowsTheRule checks the rule on the statements the
@@ -46,8 +47,8 @@ package postgres
 // few in a large model, and an index bounds them; with the bare placeholder an
 // unsampled tenant's are planned through an index that reads all its rows. A
 // page stops after its rows only when it walks the index in id order; with the
-// bare placeholder an unsampled tenant's page at an instant is planned through
-// the primary key or an operator's index, which reads all rows and sorts them.
+// bare placeholder an unsampled tenant's page is planned through another index
+// of the tenant or the model, which reads all rows and sorts them.
 //
 // Every other table needs the form only for such a join: each index that
 // leads with tenant_id there has the same column after it, so a statement

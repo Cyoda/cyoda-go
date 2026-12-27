@@ -20,8 +20,12 @@
 -- which blocks no writer. The two index builds take SHARE on entities: writers
 -- of entities wait until the file commits, readers do not wait for the builds.
 -- The old index is dropped and the new one renamed after both builds. Those two
--- statements take ACCESS EXCLUSIVE on entities and change the catalog only, so
--- readers wait for a moment.
+-- statements change the catalog only, but take ACCESS EXCLUSIVE on entities:
+-- they wait for every open transaction that has read entities, and new readers
+-- queue behind them. A transaction that has read entities and then writes it
+-- can deadlock with this file. The upgrade therefore runs with all nodes
+-- stopped. The table entity_periods requires that in any case: a node of an
+-- older version would write no rows to it.
 
 DO $$
 DECLARE

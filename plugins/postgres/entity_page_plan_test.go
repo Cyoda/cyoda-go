@@ -67,11 +67,11 @@ func idForPlanTest(i int) string { return "plan-entity-" + strconv.Itoa(i) }
 
 // TestGetPage_NonTx_UsesModelEntityIDIndex is query-shape evidence for
 // GetPage's asAt==nil path (entity_store.go's getPageCurrent): idx_entities_
-// model_entity_id (migrations/000008_entities_model_entity_id_index.up.sql)
+// model_entity_id (migrations/000028_entities_model_modified.up.sql)
 // must serve BOTH the tenant/model/model-version equality filter AND the
 // ORDER BY entity_id COLLATE "C", without a separate sort step.
 //
-// It EXPLAINs postgres.GetPageCurrentQueryForTest — the production constant
+// It EXPLAINs postgres.GetPageCurrentQueryForTest — the production statement
 // itself, not a copy of it — so the plan asserted here is necessarily the plan
 // of the query that runs. A re-typed copy kept passing after the production
 // ORDER BY was changed underneath it, which is exactly the rot this guards.
