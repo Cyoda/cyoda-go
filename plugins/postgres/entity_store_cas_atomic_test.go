@@ -289,8 +289,8 @@ func TestNonTxCompareAndSave_StampsAfterTheLockWait(t *testing.T) {
 // only the blocked caller could have broken, and never would.
 //
 // The fix is structural rather than a call-site convention: entityStore
-// carries an ownTx flag, set true on CompareAndSave's txStore copy, and
-// save's (and Delete's) own transaction-opening branch checks !s.ownTx
+// carries ownTx, the transaction set on CompareAndSave's txStore copy, and
+// save's (and Delete's) own transaction-opening branch checks ownTx is nil
 // before opening one — see ownTx's doc comment on the entityStore struct.
 // CompareAndSave therefore calls txStore.save(...) directly, the exact same
 // method a first, non-transactional Save reaches, and it falls straight

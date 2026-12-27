@@ -478,6 +478,9 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// created in the functions' schema be chosen and run with this
 	// connection's rights (see cyoda_consistency_time's call). The second is
 	// NULL without a business clock (stampAtArg).
+	//
+	// The statements below take the instant as an argument, so they follow in a
+	// round trip of their own, all in one (runCommitStatements).
 	if err := tx.QueryRow(ctx, "SELECT cyoda_stamp($1::pg_catalog.int4, $2::pg_catalog.int8)",
 		markerKey, stampAtArg(tm.clock)).Scan(&instant); err != nil {
 		return time.Time{}, fmt.Errorf("read commit instant: %w", classifyStampError(err))
@@ -500,28 +503,22 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// history reporting when a revision was written rather than when the
 	// entity was created, and diverging from the memory backend, which
 	// preserves the original.
-	if _, err := tx.Exec(ctx,
+	stmts := []commitStatement{{"stamp entity versions",
 		`UPDATE entity_versions SET valid_time = $1, transaction_time = $1,
 		        creation_date = CASE WHEN version = 1 THEN $1 ELSE creation_date END
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entity versions: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx,
+		[]any{instant, tid, txID},
+	}, {"stamp entities",
 		`UPDATE entities e SET last_modified = $1,
 		        creation_date = CASE WHEN e.version = 1 THEN $1 ELSE e.creation_date END
-		  WHERE e.tenant_id = `+tenantParam("$2")+` AND e.entity_id IN (
+		  WHERE e.tenant_id = ` + tenantParam("$2") + ` AND e.entity_id IN (
 		            SELECT entity_id FROM entity_versions
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entities: %w", err)
-	}
+		[]any{instant, tid, txID},
+	}}
 
 	if tm.periods {
-		if err := insertPeriods(ctx, tx, periodSelector{tenant: tid, txID: txID}); err != nil {
-			return time.Time{}, err
-		}
+		stmts = append(stmts, insertPeriods(periodSelector{tenant: tid, txID: txID}))
 	}
 
 	// Audit events LABELLED with this transaction share its instant, so the
@@ -549,20 +546,20 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// The index this filters on is idx_sm_events_transaction
 	// (transaction_id, tenant_id); idx_sm_events_tx cannot serve it, because
 	// it leads with entity_id, which is not constrained here.
-	if _, err := tx.Exec(ctx,
+	stmts = append(stmts, commitStatement{"stamp audit events",
 		`UPDATE sm_audit_events SET timestamp = $1
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp audit events: %w", err)
-	}
+		[]any{instant, tid, txID}})
 
 	// The durable record of the same instant: the in-process map answers only
 	// on the node that committed, and only until a restart.
-	if _, err := tx.Exec(ctx,
+	stmts = append(stmts, commitStatement{"record submit time",
 		`INSERT INTO submit_times (tenant_id, tx_id, submit_time) VALUES ($1, $2, $3)
 		 ON CONFLICT (tenant_id, tx_id) DO UPDATE SET submit_time = EXCLUDED.submit_time`,
-		tid, txID, instant); err != nil {
-		return time.Time{}, fmt.Errorf("record submit time: %w", err)
+		[]any{tid, txID, instant}})
+
+	if what, err := runCommitStatements(ctx, tx, stmts); err != nil {
+		return time.Time{}, fmt.Errorf("%s: %w", what, err)
 	}
 
 	return instant, nil

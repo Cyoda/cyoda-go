@@ -66,8 +66,8 @@ func withRecorder(ctx context.Context, r *recorder) context.Context {
 	return context.WithValue(ctx, recorderKey{}, r)
 }
 
-// captureTracer is the pool's pgx.QueryTracer. It records only statements
-// issued under a context carrying a recorder.
+// captureTracer is the pool's pgx.QueryTracer and pgx.BatchTracer. It records
+// only statements issued under a context carrying a recorder.
 type captureTracer struct{}
 
 func (captureTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -95,6 +95,38 @@ func (captureTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	}
 	r.add(s)
 }
+
+// batchClockKey carries the time the result of a batch's previous statement was
+// read, at first the time the batch was sent.
+type batchClockKey struct{}
+
+func (captureTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	last := time.Now() // realtime: statement duration measurement
+	return context.WithValue(ctx, batchClockKey{}, &last)
+}
+
+// TraceBatchQuery records one statement of a batch. The statements share one
+// round trip, which the first one's duration holds; their durations add up to
+// the batch's.
+func (captureTracer) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	r, ok := ctx.Value(recorderKey{}).(*recorder)
+	if !ok {
+		return
+	}
+	last, ok := ctx.Value(batchClockKey{}).(*time.Time)
+	if !ok {
+		return
+	}
+	now := time.Now() // realtime: statement duration measurement
+	s := capturedStmt{SQL: data.SQL, Args: append([]any(nil), data.Args...), Dur: now.Sub(*last)}
+	*last = now
+	if data.Err != nil {
+		s.Err = data.Err.Error()
+	}
+	r.add(s)
+}
+
+func (captureTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
 
 // session is one connection set to the dataset.
 type session struct {

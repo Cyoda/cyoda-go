@@ -44,22 +44,21 @@ type entityStore struct {
 	pool           *pgxpool.Pool
 	acquireTimeout time.Duration
 
-	// ownTx is true on a store this plugin already repointed at a
-	// transaction it opened for itself (CompareAndSave's txStore, or save's
-	// / Delete's own non-tx branch below) — never on the store a caller
-	// obtained from the factory. It exists because spi.GetTransaction(ctx)
-	// cannot see that transaction: that function reports only a transaction
-	// the CALLER opened through TransactionManager, so a raw pgx.Tx this
-	// plugin holds for its own purposes still reads as "no ambient
-	// transaction" to it. Without ownTx, save/Delete's non-tx branch would
-	// treat a store already inside such a transaction as needing one of its
-	// own and BeginTx a SECOND transaction on the same pool — exactly the
-	// self-deadlock CompareAndSave hit against its own row lock. Checking
-	// ownTx makes the guard structural: a nested call on an ownTx store
-	// falls through to the body instead of opening another transaction, no
-	// matter which call site reaches it, not just the ones a comment warns
-	// about today.
-	ownTx bool
+	// ownTx is the transaction this plugin opened for itself and repointed
+	// the store at (CompareAndSave's txStore, or save's / Delete's own non-tx
+	// branch below); nil on the store a caller obtained from the factory. It
+	// exists because spi.GetTransaction(ctx) cannot see that transaction:
+	// that function reports only a transaction the CALLER opened
+	// through TransactionManager, so a raw pgx.Tx this plugin holds for its
+	// own purposes still reads as "no ambient transaction" to it.
+	// Without ownTx, save/Delete's non-tx branch would treat a store already
+	// inside such a transaction as needing one of its own and BeginTx a
+	// SECOND transaction on the same pool — exactly the self-deadlock
+	// CompareAndSave hit against its own row lock. Checking ownTx makes the
+	// guard structural: a nested call on an ownTx store falls through to the
+	// body instead of opening another transaction, no matter which call site
+	// reaches it, not just the ones a comment warns about today.
+	ownTx pgx.Tx
 
 	// keys is the factory's tenant marker-key cache (tenantKeys). markerKey
 	// is this tenant's key, resolved from it before a non-transactional write
@@ -93,7 +92,7 @@ type entityStore struct {
 func (s *entityStore) inOwnTx(tx pgx.Tx, markerKey int32) *entityStore {
 	c := *s
 	c.q = classifiedQuerier{inner: tx}
-	c.ownTx = true
+	c.ownTx = tx
 	c.markerKey = markerKey
 	return &c
 }
@@ -121,11 +120,11 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 	// since it gained its row lock; this brings the plain path level with
 	// it.
 	//
-	// !s.ownTx, not just "no ambient spi transaction", guards this — see
-	// ownTx's doc comment on the struct for why spi.GetTransaction(ctx)
+	// s.ownTx == nil, not just "no ambient spi transaction", guards this —
+	// see ownTx's doc comment on the struct for why spi.GetTransaction(ctx)
 	// alone cannot tell a store already inside a transaction THIS PLUGIN
 	// opened from one that needs to open its own.
-	if spi.GetTransaction(ctx) == nil && !s.ownTx {
+	if spi.GetTransaction(ctx) == nil && s.ownTx == nil {
 		markerKey, err := s.keys.get(ctx, s.pool, s.acquireTimeout, s.tenantID)
 		if err != nil {
 			return 0, fmt.Errorf("non-transactional save: %w", err)
@@ -149,7 +148,7 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 		// and s.ownTx on THIS receiver, not a parameter — see saveOn's doc
 		// comment. Setting ownTx here is what makes it safe for any future
 		// code path to call back into save/Save on this copy: the guard above
-		// will see s.ownTx == true and fall through to saveOn instead of
+		// will see s.ownTx set and fall through to saveOn instead of
 		// trying to open a second transaction.
 		txStore := s.inOwnTx(tx, markerKey)
 		version, err := txStore.saveOn(ctx, entity)
@@ -633,22 +632,24 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 		s.markerKey, stampAtArg(s.clock)).Scan(&instant); err != nil {
 		return fmt.Errorf("failed to read commit instant: %w", classifyStampError(err))
 	}
-	if _, err := s.q.Exec(ctx,
+	stmts := []commitStatement{{"failed to stamp version row",
 		`UPDATE entity_versions SET valid_time = $1, transaction_time = $1,
 		        creation_date = CASE WHEN $5 THEN $1 ELSE creation_date END
 		  WHERE tenant_id = $2 AND entity_id = $3 AND version = $4`,
-		instant, tid, entityID, version, isNew); err != nil {
-		return fmt.Errorf("failed to stamp version row: %w", err)
-	}
-	if _, err := s.q.Exec(ctx,
+		[]any{instant, tid, entityID, version, isNew},
+	}, {"failed to stamp entity row",
 		`UPDATE entities SET last_modified = $1,
 		        creation_date = CASE WHEN $4 THEN $1 ELSE creation_date END
-		  WHERE tenant_id = `+tenantParam("$2")+` AND entity_id = $3`,
-		instant, tid, entityID, isNew); err != nil {
-		return fmt.Errorf("failed to stamp entity row: %w", err)
-	}
+		  WHERE tenant_id = ` + tenantParam("$2") + ` AND entity_id = $3`,
+		[]any{instant, tid, entityID, isNew},
+	}}
 	if s.periods {
-		return insertPeriods(ctx, s.q, periodSelector{tenant: tid, entityID: entityID, version: version})
+		stmts = append(stmts, insertPeriods(periodSelector{tenant: tid, entityID: entityID, version: version}))
+	}
+	// One round trip, on ownTx itself rather than through the classifying s.q,
+	// so the error is classified here.
+	if what, err := runCommitStatements(ctx, s.ownTx, stmts); err != nil {
+		return fmt.Errorf("%s: %w", what, classifyError(err))
 	}
 	return nil
 }
@@ -738,7 +739,7 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 	// transaction, so the errors callers see are unchanged. ownTx marks the
 	// copy as already inside a transaction this plugin opened for itself —
 	// see ownTx's doc comment on the struct — so the call to save below is
-	// safe: its guard sees ownTx == true and falls straight through to
+	// safe: its guard sees ownTx set and falls straight through to
 	// saveOn instead of trying to BeginTx a second transaction on the same
 	// pool while this one still holds the row lock from compareTxID's FOR
 	// UPDATE, which is exactly the self-deadlock this store used to hit here.
@@ -871,7 +872,7 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	// history for a delete the entities table never actually applied. Run
 	// them in one transaction of its own, mirroring CompareAndSave's
 	// sequence exactly, the same way save does.
-	if spi.GetTransaction(ctx) == nil && !s.ownTx {
+	if spi.GetTransaction(ctx) == nil && s.ownTx == nil {
 		markerKey, err := s.keys.get(ctx, s.pool, s.acquireTimeout, s.tenantID)
 		if err != nil {
 			return fmt.Errorf("non-transactional delete: %w", err)

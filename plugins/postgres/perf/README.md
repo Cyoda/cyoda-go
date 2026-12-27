@@ -247,7 +247,8 @@ SQL. For each entry:
   OFF` (per-node clock reads inflate row-heavy plans). The execution time
   includes serialization. Each execution runs in a savepoint that is rolled
   back. The pgx-measured time of the statement inside the real call is
-  reported next to it.
+  reported next to it. The statements a commit sends in one round trip are
+  timed as their results arrive, so the first of them carries the round trip.
 - **Writes** are replayed after their transaction committed. Each statement
   runs after the statements its call ran before it (inside the same
   savepoint), so it meets the rows its transaction had written by then. A

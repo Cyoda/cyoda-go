@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -127,7 +128,8 @@ func TestPeriods_SavepointRollback(t *testing.T) {
 }
 
 // A version whose predecessor is missing, or is dated after it, has no valid
-// period row to write: the commit fails, and not as a conflict to retry.
+// period row to write: the commit fails as the period insert's error, not as a
+// conflict to retry, and its connection returns to the pool.
 func TestPeriods_CommitRefused(t *testing.T) {
 	p := newPeriodsFixture(t, postgres.Migrate)
 	for damage, sql := range map[string]string{
@@ -144,9 +146,13 @@ func TestPeriods_CommitRefused(t *testing.T) {
 				if tag, err := p.pool.Exec(context.Background(), sql, id); err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("damage the history: %v, %v", tag, err)
 				}
+				conns := p.pool.Stat().TotalConns()
 				err := p.write(inTx, save)
-				if !errors.Is(err, spi.ErrStoreRejected) {
-					t.Errorf("error = %v, want one that is spi.ErrStoreRejected", err)
+				if !errors.Is(err, spi.ErrStoreRejected) || !strings.Contains(err.Error(), "insert entity periods: ") {
+					t.Errorf("error = %v, want the period insert's, an spi.ErrStoreRejected", err)
+				}
+				if got := p.pool.Stat().TotalConns(); got < conns {
+					t.Errorf("the pool has %d connections after the refusal, want the %d it had", got, conns)
 				}
 				if errors.Is(err, spi.ErrConflict) {
 					t.Errorf("error %v is a conflict", err)
@@ -171,6 +177,33 @@ func TestPeriods_CommitRefused(t *testing.T) {
 			t.Errorf("error = %v, want a check violation", err)
 		}
 	})
+}
+
+// The last statement of the commit phase fails, when it runs or when a
+// connection that has not prepared it yet does: the error names that statement.
+func TestCommit_LaterStatementFails(t *testing.T) {
+	for name, tc := range map[string]struct{ sql, code string }{
+		"when it runs":        {`ALTER TABLE submit_times ADD CHECK (false) NOT VALID`, pgerrcode.CheckViolation},
+		"when it is prepared": {`ALTER TABLE submit_times RENAME TO submit_times_gone`, pgerrcode.UndefinedTable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPeriodsFixture(t, postgres.Migrate)
+			if _, err := p.pool.Exec(context.Background(), tc.sql); err != nil {
+				t.Fatalf("break submit_times: %v", err)
+			}
+			err := p.write(true, func(ctx context.Context) error { return p.save(ctx, "e") })
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != tc.code || !errors.Is(err, spi.ErrStoreRejected) {
+				t.Errorf("error = %v, want an spi.ErrStoreRejected with SQLSTATE %s", err, tc.code)
+			}
+			if err == nil || !strings.Contains(err.Error(), "instant: "+spi.ErrStoreRejected.Error()+": record submit time: ERROR") {
+				t.Errorf("error = %v, want the submit time's", err)
+			}
+			if _, err := p.store().Get(p.ctx, "e"); !errors.Is(err, spi.ErrNotFound) {
+				t.Errorf("Get after the refused commit: %v, want spi.ErrNotFound", err)
+			}
+		})
+	}
 }
 
 func TestPeriods_WithoutModeWritesNothing(t *testing.T) {
