@@ -19,15 +19,26 @@ import (
 )
 
 // refRow is one entity as it was at an instant. Doc is the document as pitJSON
-// spells it.
+// spells it, Meta the rest of the entity's metadata as pitMeta spells it.
 type refRow struct {
 	ID      string
 	Version int64
 	State   string
 	Doc     string
+	Meta    string
 }
 
-func (r refRow) String() string { return fmt.Sprintf("%s v%d %s %s", r.ID, r.Version, r.State, r.Doc) }
+func (r refRow) String() string {
+	return fmt.Sprintf("%s v%d %s %s [%s]", r.ID, r.Version, r.State, r.Doc, r.Meta)
+}
+
+// pitMeta spells the metadata refRow has no field for.
+func pitMeta(m spi.EntityMeta) string {
+	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+	return fmt.Sprintf("created %s, modified %s, transition %q, %s, user %q %q, executor %q %q, tx %q",
+		at(m.CreationDate), at(m.LastModifiedDate), m.TransitionForLatestSave, m.ChangeType,
+		m.ChangeUser, m.ChangeUserKind, m.ChangeExecutor.ID, m.ChangeExecutor.Kind, m.TransactionID)
+}
 
 // pitJSON spells a document with its keys sorted and no spaces, so that equal
 // documents are equal text. Text that is not JSON stays as it is.
@@ -47,13 +58,14 @@ func pitJSON(doc []byte) string {
 
 // referenceAt answers "the entities of model at the instant" from
 // entity_versions alone: per entity the highest version with
-// valid_time <= at, unless it is a deletion. The rows are in byte order of
-// the entity id.
+// valid_time <= at, unless it is a deletion. A version's last-modified date is
+// its transaction_time. The rows are in byte order of the entity id.
 func referenceAt(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, model spi.ModelRef, at time.Time) []refRow {
 	t.Helper()
 	rows, err := pool.Query(context.Background(),
-		`SELECT entity_id, version, state, doc::text
-		   FROM (SELECT DISTINCT ON (entity_id) entity_id, version, state, doc, change_type
+		`SELECT entity_id, version, state, doc::text, creation_date, transaction_time, transition,
+		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id
+		   FROM (SELECT DISTINCT ON (entity_id) *
 		           FROM entity_versions
 		          WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND valid_time <= $4
 		          ORDER BY entity_id, version DESC) v
@@ -67,9 +79,13 @@ func referenceAt(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, model sp
 	var out []refRow
 	for rows.Next() {
 		var r refRow
-		if err := rows.Scan(&r.ID, &r.Version, &r.State, &r.Doc); err != nil {
+		var m spi.EntityMeta
+		if err := rows.Scan(&r.ID, &r.Version, &r.State, &r.Doc, &m.CreationDate, &m.LastModifiedDate,
+			&m.TransitionForLatestSave, &m.ChangeType, &m.ChangeUser, &m.ChangeUserKind,
+			&m.ChangeExecutor.ID, &m.ChangeExecutor.Kind, &m.TransactionID); err != nil {
 			t.Fatalf("reference: scan: %v", err)
 		}
+		r.Meta = pitMeta(m)
 		r.Doc = pitJSON([]byte(r.Doc))
 		out = append(out, r)
 	}
@@ -209,17 +225,23 @@ func (w *pitWriter) write(ctx context.Context, id string) {
 	if err != nil {
 		w.t.Fatalf("marshal document: %v", err)
 	}
-	pitSave(w.t, ctx, w.store, w.models[id], id, pitStates[w.rng.IntN(len(pitStates))], string(data))
+	kinds := []spi.PrincipalKind{spi.PrincipalUser, spi.PrincipalService, spi.PrincipalSystem}
+	pitSave(w.t, ctx, w.store, spi.EntityMeta{
+		ID: id, ModelRef: w.models[id], State: pitStates[w.rng.IntN(len(pitStates))],
+		TransitionForLatestSave: fmt.Sprintf("transition-%d", w.rng.IntN(10)),
+		ChangeUser:              fmt.Sprintf("user-%d", w.rng.IntN(10)),
+		ChangeUserKind:          kinds[w.rng.IntN(len(kinds))],
+		ChangeExecutor: spi.Principal{
+			ID: fmt.Sprintf("executor-%d", w.rng.IntN(10)), Kind: kinds[w.rng.IntN(len(kinds))],
+		},
+	}, string(data))
 	w.live[id] = true
 }
 
-func pitSave(t *testing.T, ctx context.Context, store spi.EntityStore, model spi.ModelRef, id, state, doc string) {
+func pitSave(t *testing.T, ctx context.Context, store spi.EntityStore, meta spi.EntityMeta, doc string) {
 	t.Helper()
-	if _, err := store.Save(ctx, &spi.Entity{
-		Meta: spi.EntityMeta{ID: id, ModelRef: model, State: state},
-		Data: []byte(doc),
-	}); err != nil {
-		t.Fatalf("save %s: %v", id, err)
+	if _, err := store.Save(ctx, &spi.Entity{Meta: meta, Data: []byte(doc)}); err != nil {
+		t.Fatalf("save %s: %v", meta.ID, err)
 	}
 }
 

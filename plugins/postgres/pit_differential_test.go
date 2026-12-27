@@ -150,7 +150,7 @@ func pitRunPages(ctx context.Context, store spi.EntityStore, model spi.ModelRef,
 }
 
 func pitRowOf(e *spi.Entity) refRow {
-	return refRow{ID: e.Meta.ID, Version: e.Meta.Version, State: e.Meta.State, Doc: pitJSON(e.Data)}
+	return refRow{ID: e.Meta.ID, Version: e.Meta.Version, State: e.Meta.State, Doc: pitJSON(e.Data), Meta: pitMeta(e.Meta)}
 }
 
 func pitOrderName(order []spi.OrderSpec) string {
@@ -422,7 +422,7 @@ const (
 
 // recreateEntity creates an entity, deletes it, creates it again and updates
 // it, and returns the instants of the four versions. Versions 1 and 3 match
-// every filter of pitReads.
+// every filter of pitReads. A version's transition and user carry its number.
 func recreateEntity(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, tenant spi.TenantID, model spi.ModelRef, id string) [4]time.Time {
 	t.Helper()
 	ctx := ctxWithTenant(tenant)
@@ -431,12 +431,18 @@ func recreateEntity(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, 
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
 	}
-	pitSave(t, ctx, store, model, id, "OPEN", pitDocOne)
+	save := func(version int, state, doc string) {
+		pitSave(t, ctx, store, spi.EntityMeta{ID: id, ModelRef: model, State: state,
+			TransitionForLatestSave: fmt.Sprintf("transition-%d", version),
+			ChangeUser:              fmt.Sprintf("user-%d", version), ChangeUserKind: spi.PrincipalUser,
+			ChangeExecutor: spi.Principal{ID: "executor", Kind: spi.PrincipalService}}, doc)
+	}
+	save(1, "OPEN", pitDocOne)
 	if err := store.Delete(ctx, id); err != nil {
 		t.Fatalf("delete %s: %v", id, err)
 	}
-	pitSave(t, ctx, store, model, id, "OPEN", pitDocTwo)
-	pitSave(t, ctx, store, model, id, "DONE", pitDocOne)
+	save(3, "OPEN", pitDocTwo)
+	save(4, "DONE", pitDocOne)
 
 	var at [4]time.Time
 	for i := range at {
@@ -457,9 +463,16 @@ func TestPITReads_RecreatedEntity(t *testing.T) {
 		model := spi.ModelRef{EntityName: "pit-recreated", ModelVersion: "1"}
 		at := recreateEntity(t, f, pool, tenant, model, "e")
 
-		first := []refRow{{"e", 1, "OPEN", pitDocOne}}
-		third := []refRow{{"e", 3, "OPEN", pitDocTwo}}
-		fourth := []refRow{{"e", 4, "DONE", pitDocOne}}
+		// The creation date stays that of version 1. A write outside a
+		// transaction records no transaction id.
+		meta := func(version int, changeType string) string {
+			const instant = "2006-01-02T15:04:05.999999Z"
+			return fmt.Sprintf(`created %s, modified %s, transition "transition-%d", %s, user "user-%d" "user", executor "executor" "service", tx ""`,
+				at[0].UTC().Format(instant), at[version-1].UTC().Format(instant), version, changeType, version)
+		}
+		first := []refRow{{"e", 1, "OPEN", pitDocOne, meta(1, "CREATED")}}
+		third := []refRow{{"e", 3, "OPEN", pitDocTwo, meta(3, "UPDATED")}}
+		fourth := []refRow{{"e", 4, "DONE", pitDocOne, meta(4, "UPDATED")}}
 		h := pitHistory{Tenants: []spi.TenantID{tenant}, Models: []spi.ModelRef{model}}
 		want := map[time.Time][]refRow{}
 		for _, c := range []struct {
