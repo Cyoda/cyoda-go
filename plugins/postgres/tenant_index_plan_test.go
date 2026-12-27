@@ -64,7 +64,9 @@ const (
 
 	// A statement may read readFactor rows per row it returns or changes,
 	// plus readSlack: an entity's versions or events, a claim ranking's
-	// tenants. A scan of the unsampled tenant reads thousands.
+	// tenants. A scan of the unsampled tenant reads thousands. Of the two
+	// bounds only this one protects the listings: a walk of the few deleted
+	// entities of their model touches fewer buffers than blockFactor allows.
 	readFactor = 4
 	readSlack  = 64
 
@@ -493,13 +495,13 @@ func newPlanFixture(t *testing.T, periods bool) *planFixture {
 			t.Fatalf("disable autovacuum on %s: %v", tbl, err)
 		}
 	}
-	// An index of the shape the documentation gives an operator for a data
-	// field: another index that leads with tenant_id, which no point
-	// statement of the plugin may be planned through (see
-	// fkCheckThroughOperatorIndex for the one statement the plugin does not
-	// write).
+	// The index the documentation gives an operator for a sort by a text field.
+	// It serves the searches sorted by code, and holds deleted entities too. It
+	// is another index that leads with tenant_id, which no point statement of
+	// the plugin may be planned through (see fkCheckThroughOperatorIndex for
+	// the one statement the plugin does not write).
 	if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
-		ON entities (tenant_id, model_name, model_version, cyoda_string_key(doc->'code'))`); err != nil {
+		ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
 		t.Fatalf("create the operator index: %v", err)
 	}
 	for i := 1; i <= sampledTenants; i++ {
@@ -1018,19 +1020,36 @@ func (p *planFixture) runModelListings(t *testing.T, es func(context.Context) sp
 		}
 		return want("entities found", len(got), 5)
 	})
-	for _, by := range []spi.OrderSpec{
-		{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric},
-		{Path: "code", Source: spi.SourceData, Kind: spi.OrderText},
-		{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal},
+	// The entities were written, and updated, in the order of i. The code ends
+	// in i and sorts as text, as the id does.
+	var byNumber []string
+	for i := range live {
+		byNumber = append(byNumber, fmt.Sprintf("%s-l-%d", newTenant, i+1))
+	}
+	byText := slices.Sorted(slices.Values(byNumber))
+	for _, c := range []struct {
+		by  spi.OrderSpec
+		ids []string
+	}{
+		{spi.OrderSpec{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric}, byNumber},
+		{spi.OrderSpec{Path: "code", Source: spi.SourceData, Kind: spi.OrderText}, byText},
+		{spi.OrderSpec{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal}, byNumber},
 	} {
-		list("Search sorted by "+by.Path+" with a limit", func(ctx context.Context) error {
+		list("Search sorted by "+c.by.Path+" with a limit", func(ctx context.Context) error {
 			sorted := opts
-			sorted.OrderBy = []spi.OrderSpec{by}
+			sorted.OrderBy = []spi.OrderSpec{c.by}
 			got, err := es(ctx).Search(ctx, spi.Filter{}, sorted)
 			if err != nil {
 				return err
 			}
-			return want("entities found", len(got), live)
+			ids := make([]string, len(got))
+			for i, e := range got {
+				ids[i] = e.Meta.ID
+			}
+			if !slices.Equal(ids, c.ids) {
+				return fmt.Errorf("found %v, want %v", ids, c.ids)
+			}
+			return nil
 		})
 	}
 	for name, by := range map[string]spi.GroupExpr{

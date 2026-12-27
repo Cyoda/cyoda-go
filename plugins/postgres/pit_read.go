@@ -221,9 +221,11 @@ type pitPart struct {
 //
 // Without an order, the query is a materialized CTE, which runs only as far as
 // its rows are fetched and which the planner plans for all of them. With the
-// LIMIT in the query itself the planner expects to stop early, and reads a
+// LIMIT in the query itself the planner expects to stop early, and can read a
 // whole table to find the first matches; a search that is answered has fewer
-// matches than the limit, and reads it to the end.
+// matches than the limit, and reads it to the end. A search that is refused
+// stops early only where the plan of the query streams its rows: a sort or a
+// hash in it reads its whole input first.
 func (p pitPart) cut(sql string) string {
 	if p.limit == "" || p.order != "" {
 		return sql + p.order + p.limit
