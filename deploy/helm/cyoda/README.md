@@ -95,6 +95,11 @@ under them find nothing. Grant it `USAGE` on the schema and its sequences,
 `schema_migrations`, `SELECT, INSERT` on `entity_periods` (if the period table
 is installed), and `SELECT, INSERT, UPDATE, DELETE` on the other tables.
 
+The pods start right after the migration Job, which can create tables and
+sequences. So before an install or upgrade, let the owner role grant these
+privileges on its future objects too, with `ALTER DEFAULT PRIVILEGES IN SCHEMA
+… GRANT … ON TABLES` and `… ON SEQUENCES` to the runtime role.
+
 When `migrate.postgres.existingSecret` is unset, the migration Job falls back
 to `postgres.existingSecret`, so existing single-DSN installs are unchanged.
 

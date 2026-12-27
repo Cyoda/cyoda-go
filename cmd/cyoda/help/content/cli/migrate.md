@@ -87,7 +87,7 @@ cyoda migrate
 
 **`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database, or restore the backup and keep running the earlier version.
 
-The refusal leaves the database marked dirty at version 28, and later runs report only `database migration state is dirty at version 28`. Other failures leave the same mark: a full disk, a lock timeout, a run that was killed. So look for the refusal in the log of the **first** failed run. If it is not there, recover as described under RECOVERING FROM A DIRTY MIGRATION STATE, with every node stopped: migration 28 leaves nothing to undo, so reset the version to 27 and run again. That run succeeds, or shows what is wrong.
+The refusal leaves the database marked dirty at version 28, and later runs report only `database migration state is dirty at version 28`. Other failures leave the same mark: a full disk, a lock timeout, a run that was killed. So look for the refusal in the log of the **first** failed run. If it is not there, recover as described under RECOVERING FROM A DIRTY MIGRATION STATE, with every node stopped: migration 28 leaves nothing to undo, so reset the version to 27 and run again. That run succeeds, or shows what is wrong. If it reports that `idx_entities_model_modified` already exists, PostgreSQL completed migration 28 after the first run was killed: set the version to 28 with `dirty = false`, and run again.
 
 ## ADDING AN INDEX MIGRATION
 

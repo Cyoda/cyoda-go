@@ -586,9 +586,9 @@ CREATE POLICY tenant_isolation_entities ON entities
     USING (tenant_id = current_setting('app.current_tenant', true));
 ```
 
-**These policies take no effect.** cyoda connects as the table owner, and
-RLS is `ENABLE`d but not `FORCE`d — an owner bypasses every policy, as does a
-role with `BYPASSRLS`. Tenant
+**These policies take no effect.** cyoda connects as the table owner or as a
+role with `BYPASSRLS`, and RLS is `ENABLE`d but not `FORCE`d — both bypass
+every policy. Tenant
 isolation is the explicit `WHERE tenant_id = $1` predicate every statement
 carries, and nothing else: a tenant-scoping bug in application code
 **would** leak data. The scheduler's three tables have no policy at all;
