@@ -44,6 +44,12 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 	return migrateDown(pool, defaultMigrateLockTimeout)
 }
 
+// MigrateWithoutPeriodsForTest is Migrate for an installation without the
+// period table.
+func MigrateWithoutPeriodsForTest(pool *pgxpool.Pool) error {
+	return runMigrations(context.Background(), pool, defaultMigrateLockTimeout, false)
+}
+
 // MigrateToVersionForTest applies migrations up to (or rolls back down to)
 // exactly the given schema_migrations version. A backfill migration's
 // behavior on pre-existing rows is only exercisable by stopping short of it,
@@ -51,9 +57,11 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 // migrating the one remaining step and inspecting the result — every other
 // test in this package migrates an empty database, so a migration's own
 // backfill logic runs against zero rows and is never actually exercised.
+// It migrates in the "with" mode, and installs the extension as the production
+// path does when the period table is among the steps.
 // Use only in tests; never in production code.
 func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
-	db := openDB(pool, defaultMigrateLockTimeout)
+	db := openDB(pool, defaultMigrateLockTimeout, true)
 	defer db.Close()
 
 	driver, err := pgxmigrate.WithInstance(db, &pgxmigrate.Config{})
@@ -67,6 +75,11 @@ func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
 	m, err := migrate.NewWithInstance("iofs", src, "pgx5", driver)
 	if err != nil {
 		return fmt.Errorf("create migrator: %w", err)
+	}
+	if version >= entityPeriodsVersion {
+		if err := prepareEntityPeriods(context.Background(), db, driver, m); err != nil {
+			return err
+		}
 	}
 	if err := m.Migrate(version); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 		return fmt.Errorf("migrate to version %d: %w", version, err)

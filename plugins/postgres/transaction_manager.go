@@ -82,6 +82,9 @@ type TransactionManager struct {
 	// production. It supplies commit stamps and consistency times
 	// (stampAtArg) and the retention cutoff of submit times.
 	clock spi.Clock
+	// periods is the installation mode (StoreFactory.periods), set by the
+	// factory when the manager is wired into it.
+	periods bool
 }
 
 // TransactionManagerOption configures a TransactionManager at construction.

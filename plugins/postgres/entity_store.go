@@ -79,6 +79,9 @@ type entityStore struct {
 	// production. It supplies the placeholder dates (placeholderAtArg) and the
 	// stamp of a write with no SPI transaction (stampAtArg).
 	clock spi.Clock
+
+	// periods is the installation mode (StoreFactory.periods).
+	periods bool
 }
 
 // inOwnTx returns the copy of s that runs inside tx, a transaction this plugin

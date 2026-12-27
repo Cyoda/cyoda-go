@@ -478,17 +478,25 @@ func firstDifference(got, want []string) string {
 // ordering by id that does not ask for byte order gives another result.
 func pitModes(t *testing.T, run func(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool)) {
 	t.Helper()
-	t.Run("without", func(t *testing.T) {
-		pool := newCTPool(t, freshICUDatabase(t), 10, nil)
-		if err := postgres.Migrate(pool); err != nil {
-			t.Fatalf("migrate: %v", err)
-		}
-		f := postgres.NewStoreFactoryForTest(t, pool)
-		f.InitTransactionManager(newTestUUIDGenerator())
-		t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
-		t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
-		run(t, f, pool)
-	})
+	for _, mode := range []struct {
+		name    string
+		migrate func(*pgxpool.Pool) error
+	}{
+		{"with", postgres.Migrate},
+		{"without", postgres.MigrateWithoutPeriodsForTest},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			pool := newCTPool(t, freshICUDatabase(t), 10, nil)
+			if err := mode.migrate(pool); err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			f := postgres.NewStoreFactoryForTest(t, pool)
+			f.InitTransactionManager(newTestUUIDGenerator())
+			t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
+			t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
+			run(t, f, pool)
+		})
+	}
 }
 
 func TestPITReads_MatchHistory(t *testing.T) {

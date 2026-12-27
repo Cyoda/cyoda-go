@@ -28,6 +28,7 @@ func (p *plugin) ConfigVars() []spi.ConfigVar {
 		{Name: "CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT", Description: "Statement ceiling for async search scans; 0 disables", Default: "30m"},
 		{Name: "CYODA_POSTGRES_SCHEDULER_CONNS", Description: "Connections in the scheduler's own pool (claims, run bookkeeping, async-search heartbeats); at least 2. The scheduler heartbeat has one more of its own", Default: "10"},
 		{Name: "CYODA_POSTGRES_MODEL_CONNS", Description: "Connections in the model store's own pool (model reads, schema extensions, model administration); extensions use at most half; at least 2", Default: "8"},
+		{Name: "CYODA_POSTGRES_ENTITY_PERIODS", Description: "Keep a table with the period of every replaced entity version, which makes counts and statistics at an old instant fast; needs the extension btree_gist. Fixed when the schema is created", Default: "true"},
 		{Name: "CYODA_SCHEMA_SAVEPOINT_INTERVAL", Description: "A model's schema-extension deltas per savepoint; bounds how many deltas a read of the model folds", Default: "64"},
 	}
 }
@@ -47,7 +48,7 @@ func (p *plugin) NewFactory(
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 
-	if err := ensureSchema(ctx, pool, cfg.AutoMigrate, cfg.MigrateLockTimeout); err != nil {
+	if err := ensureSchema(ctx, pool, cfg.AutoMigrate, cfg.MigrateLockTimeout, cfg.EntityPeriods); err != nil {
 		pool.Close()
 		return nil, err
 	}
