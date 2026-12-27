@@ -95,8 +95,7 @@ var pitBaseQueryTemplate = pitBaseQuery(entityColumnList, versionColumnList)
 // one constant rather than a copy per query.
 //
 // Positional args: $1 tenant, $2 entityName, $3 modelVersion, and for PIT
-// $4 the snapshot time. entityScanQuery (Search, Iterate) and getPageAsAt
-// build on it.
+// $4 the snapshot time. entityScanQuery (Search, Iterate) builds on it.
 //
 // PIT uses the canonical inclusive bound valid_time <= $4 (no rounding), and
 // follows entities: one lateral probe per row in `entities` rather than a

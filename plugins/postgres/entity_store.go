@@ -1326,9 +1326,8 @@ func (s *entityStore) getPageCurrent(ctx context.Context, modelRef spi.ModelRef,
 	return page, nil
 }
 
-// getPageAsAt is GetPage's asAt!=nil path: a committed-only snapshot built
-// on pitModelQuery (the same base Search/Iterate use at an instant),
-// paged via ORDER BY entity_id COLLATE "C" LIMIT/OFFSET.
+// getPageAsAt is GetPage's asAt!=nil path: a committed-only snapshot, read by
+// getPageAtQuery.
 //
 // Deliberately bypasses s.q (which would resolve an ambient transaction)
 // and issues the query through the pool-pinned committedQuerier instead —
@@ -1338,11 +1337,8 @@ func (s *entityStore) getPageCurrent(ctx context.Context, modelRef spi.ModelRef,
 // connection (the same read-your-own-writes behavior getPageCurrent relies
 // on, here the wrong thing).
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
-	query, args := s.pitModelQuery(modelRef.EntityName, modelRef.ModelVersion, asAt)
-	query += fmt.Sprintf(` ORDER BY entity_id COLLATE "C" LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
-	args = append(args, limit, offset)
-
-	rows, err := s.committedQuerier().Query(ctx, query, args...)
+	rows, err := s.committedQuerier().Query(ctx, getPageAtQuery,
+		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, asAt, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: asAt query: %w", err)
 	}

@@ -218,6 +218,9 @@ const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
 // plan shape a hand-copied flat SELECT cannot stand in for.
 const GetResultIDsQueryForTest = getResultIDsQuery
 
+// GetPageAtQueryForTest is the statement of a page at an instant.
+var GetPageAtQueryForTest = getPageAtQuery
+
 // PITBaseQueryForTest hands pit_plan_test.go the production point-in-time
 // base SELECT, for the same reason as the queries above: a plan assertion
 // must describe the query that actually runs, not a re-typed copy that can

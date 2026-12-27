@@ -2,8 +2,9 @@ package postgres
 
 import spi "github.com/cyoda/cyoda-go-spi"
 
-// A read of a model at an instant T that names no document is two disjoint
-// parts, joined by UNION ALL in one statement and so on one snapshot:
+// A page of a model at an instant T, and a read of it that names no document,
+// is two disjoint parts, joined by UNION ALL in one statement and so on one
+// snapshot:
 //
 //   - unchanged: an entity whose last change is not after T. Its row in
 //     entities is its version at T; a deleted row is no entity at T.
@@ -97,3 +98,25 @@ func stateOnlyFilter(f spi.Filter) bool {
 	}
 	return f.Source == spi.SourceMeta && f.Path == "state"
 }
+
+// getPageAtQuery is a page of the model's entities at the instant, with their
+// documents: $5 limit, $6 offset. It walks idx_entities_model_entity_id, which
+// holds deleted entities too, in id order and stops at the page's end. The two
+// parts are the arms of the lateral, each under a condition on the entity
+// alone, so that an unchanged entity's row costs no probe of the history.
+//
+// In both arms a bare column is the one at the instant: the first has no FROM
+// clause, so its names are those of e. r.* is entityColumnList, in its order.
+var getPageAtQuery = `SELECT r.* FROM entities e
+             CROSS JOIN LATERAL (
+                SELECT ` + entityColumnList + ` WHERE e.last_modified <= $4
+                UNION ALL
+                SELECT ` + entityColumnList + ` FROM (
+                  ` + pitVersionAt(versionColumnList) + `
+                ) v
+                ` + pitLivenessFilter + ` AND e.last_modified > $4
+             ) r
+             WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.model_version = $3
+               AND e.creation_date <= $4 AND NOT (e.deleted AND e.last_modified <= $4)
+             ORDER BY e.entity_id COLLATE "C"
+             LIMIT $5 OFFSET $6`
