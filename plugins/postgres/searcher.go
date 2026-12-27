@@ -280,15 +280,12 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 	if err != nil {
 		return "", nil, nil, err
 	}
-	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy)
-	if err != nil {
-		return "", nil, nil, err
-	}
 	if plan.residual == nil {
-		query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
-		args = append(args, opts.Limit+1)
+		query, args, err := s.limitedScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy, opts.Limit+1)
+		return query, args, nil, err
 	}
-	return query, args, plan.residual, nil
+	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy)
+	return query, args, plan.residual, err
 }
 
 // orderTerm is one term of an ORDER BY: an expression and what follows it, the

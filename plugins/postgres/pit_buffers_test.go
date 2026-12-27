@@ -205,6 +205,34 @@ func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
 	}
 }
 
+// TestSearch_ReadsLiveEntities: a search of the current state that few entities
+// match reads the live entities of the model and not the deleted ones, in the
+// order of the id and of a metadata field. The tenant is in the planner's
+// statistics.
+func TestSearch_ReadsLiveEntities(t *testing.T) {
+	pool := pitBuffersDB(t, pitBuffersLive, 20000)
+	byUpdate := spi.OrderSpec{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal}
+	byI := spi.OrderSpec{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric}
+	for _, c := range []struct {
+		name  string
+		order []spi.OrderSpec
+	}{
+		{"by id", nil},
+		{"by last update", []spi.OrderSpec{byUpdate}},
+		{"by last update and a data field", []spi.OrderSpec{byUpdate, byI}},
+	} {
+		sql, args, err := postgres.SearchQueryForTest(ctTenant, dataLeaf(spi.FilterGte, "i", json.Number("2"), spi.Integer),
+			spi.SearchOptions{ModelName: ctModel.EntityName, ModelVersion: ctModel.ModelVersion, OrderBy: c.order, Limit: 10}, nil)
+		if err != nil {
+			t.Fatalf("%s: search query: %v", c.name, err)
+		}
+		root := pitExplain(t, pool, sql, args...)
+		if read := rowsRead(root); read < pitBuffersLive || read > 2*pitBuffersLive {
+			t.Errorf("%s: read %.0f rows for %d live entities; plan:\n%s", c.name, read, pitBuffersLive, planText(root))
+		}
+	}
+}
+
 // TestPITReads_OldInstantFollowsLiveEntities: with the period table, a count
 // at an old instant reads what the entities alive then need, not those created
 // and deleted since. Every entity alive then has changed since, so all of them

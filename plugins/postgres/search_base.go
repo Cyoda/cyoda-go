@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"fmt"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
@@ -60,11 +62,12 @@ func currentTenantTerm(byKey bool) string {
 	return "tenant_id = $1"
 }
 
-// entityScanQuery is the statement Search and Iterate run over the current
-// state: the model's entities with the plan's pushed filter and the order's
-// ORDER BY, rendered over plan's root. The row is entityColumnList's, in its
-// order. Placeholders: the base's ($1 tenant, $2 entity name, $3 model
-// version), then the filter's. At an instant they run pitScanQuery.
+// entityScanQuery is the statement Iterate runs over the current state, and
+// Search where it has no LIMIT (limitedScanQuery is the one with it): the
+// model's entities with the plan's pushed filter and the order's ORDER BY,
+// rendered over plan's root. The row is entityColumnList's, in its order.
+// Placeholders: the base's ($1 tenant, $2 entity name, $3 model version), then
+// the filter's. At an instant they run pitScanQuery.
 func (s *entityStore) entityScanQuery(entityName, modelVersion string, plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
 	d := &docReader{root: plan.root}
 	terms, err := orderTerms(order, d)
@@ -81,6 +84,99 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, plan sqlP
 		query += andFilter(shiftPlaceholders(plan.where, len(args)))
 	}
 	return query + orderByClause(terms), append(args, plan.args...), nil
+}
+
+// scanPart is a query over a model's entities that a statement orders and
+// limits above it: one of the two parts of a read at an instant, or a search
+// of the current state.
+type scanPart struct {
+	cols       string // the projection: docOnceScanQuery's cols
+	plan       sqlPlan
+	decompress bool   // whether cols or plan reads the decompressed document
+	order      string // the part's own ORDER BY, or ""
+	limit      string // the LIMIT clause at which the part stops, or ""
+}
+
+// newScanPart is the part that plan filters, for a statement that returns the
+// rows in order, and the terms of that order over the part. limit is the
+// statement's LIMIT clause, "" where it has none.
+//
+// The part projects its sort keys as sk_i, and the terms name those. The byte
+// order of a text key is part of its expression (COLLATE "C"), and a column of
+// a subquery keeps the collation of its expression.
+//
+// With a limit, the part is ordered on its own only where the first sort key
+// is a data field, which an operator's index can serve (sortsByData). In the
+// order of the id or of a metadata field the planner could walk
+// idx_entities_model_entity_id or idx_entities_model_modified, which hold every
+// entity the model ever had. An unordered part gives the same result: with
+// limit matches or more its rows need not be the first in the order, but then
+// only their number counts, since limit is one more than Search may return, and
+// Search refuses the result.
+func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, []orderTerm, error) {
+	d := &docReader{root: plan.root}
+	terms, err := orderTerms(order, d)
+	if err != nil {
+		return scanPart{}, nil, err
+	}
+	p := scanPart{cols: entityMetaColumnList + ", stored_doc", plan: plan,
+		decompress: plan.reads.or(d.reads).decompressed, limit: limit}
+	if limit != "" && sortsByData(order) {
+		p.order = orderByClause(terms)
+	}
+	keys := make([]orderTerm, len(terms))
+	for i, t := range terms {
+		key := fmt.Sprintf("sk_%d", i)
+		p.cols += ", " + t.expr + " AS " + key
+		keys[i] = orderTerm{expr: key, direction: t.direction}
+	}
+	return p, keys, nil
+}
+
+// sortsByData reports whether the first sort key of order is a data field.
+func sortsByData(order []spi.OrderSpec) bool {
+	return len(order) > 0 && order[0].Source == spi.SourceData
+}
+
+// cut is the part's query sql, ordered and stopped at its limit.
+//
+// Without an order, the query is a materialized CTE, which runs only as far as
+// its rows are fetched and which the planner plans for all of them. With the
+// LIMIT in the query itself the planner expects to stop early, and can read a
+// whole table to find the first matches; a search that is answered has fewer
+// matches than the limit, and reads it to the end. A search that is refused
+// stops early only where the plan of the query streams its rows: a sort or a
+// hash in it reads its whole input first.
+func (p scanPart) cut(sql string) string {
+	if p.limit == "" || p.order != "" {
+		return sql + p.order + p.limit
+	}
+	return `WITH part AS MATERIALIZED (` + sql + `) SELECT * FROM part` + p.limit
+}
+
+// orderedRows is the statement that returns rows, a query of parts, in the
+// order of keys, with the LIMIT clause limit.
+func orderedRows(rows string, keys []orderTerm, limit string) string {
+	return `SELECT ` + entityMetaColumnList + `, stored_doc FROM (` + rows + `) u` + orderByClause(keys) + limit
+}
+
+// limitedScanQuery is the statement a search with a limit runs over the current
+// state: entityScanQuery's rows, in the same order, stopped at limit. Its
+// placeholder follows the filter's.
+func (s *entityStore) limitedScanQuery(entityName, modelVersion string, plan sqlPlan, order []spi.OrderSpec, limit int) (string, []any, error) {
+	args := append([]any{string(s.tenantID), entityName, modelVersion}, plan.args...)
+	args = append(args, limit)
+	limitClause := fmt.Sprintf(" LIMIT $%d", len(args))
+	if sortsByData(order) {
+		query, _, err := s.entityScanQuery(entityName, modelVersion, plan, order)
+		return query + limitClause, args, err
+	}
+	part, keys, err := newScanPart(plan, order, limitClause)
+	if err != nil {
+		return "", nil, err
+	}
+	const baseArgs = 3
+	return orderedRows(part.cut(docOnceScanQuery(part.cols, "", plan, part.decompress, baseArgs)), keys, limitClause), args, nil
 }
 
 // docRoot names the document for the fragments of one statement, which read

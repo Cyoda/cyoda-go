@@ -591,8 +591,8 @@ func groupedAggregateQuery(tenant string, periods bool, root docRoot, model spi.
 			return "", nil, nil, err
 		}
 		rows, filterArgs := pitDocRows(periods,
-			pitPart{cols: g.scalars(), plan: plan, decompress: reads.decompressed},
-			pitPart{cols: changed.scalars(), plan: plans.changed, decompress: plans.changed.reads.or(changed.reads).decompressed},
+			scanPart{cols: g.scalars(), plan: plan, decompress: reads.decompressed},
+			scanPart{cols: changed.scalars(), plan: plans.changed, decompress: plans.changed.reads.or(changed.reads).decompressed},
 			len(args))
 		q = groupedDocOnceQuery(g, rows)
 		args = append(args, filterArgs...)
