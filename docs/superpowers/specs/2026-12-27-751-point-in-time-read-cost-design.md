@@ -111,7 +111,8 @@ lead: PostgreSQL's own foreign-key check from `entity_versions` looks an entity 
 its SQL cannot be changed, and for a tenant the planner has not sampled it would choose an index that
 leads with the tenant and read all of that tenant's entities.
 
-`idx_entities_model_entity_id` stays as it is: the page walk (§6.3) needs deleted rows.
+`idx_entities_model_entity_id` gets the same leading columns, `(model_name, model_version, tenant_id,
+entity_id COLLATE "C")`, for the same reason. It keeps deleted rows, which the page walk (§6.3) needs.
 
 **"With" only:**
 
