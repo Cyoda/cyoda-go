@@ -209,8 +209,12 @@ the startup check. Today's walk over every entity (`pitLatest` and what is built
 - **Documents** are read at most once per row, as today (`docOnceScanQuery`), in each part.
 - **Operator indexes** serve the unchanged part. It reads `entities`, so its filter and sort are
   rendered over `currentRoot`, as a current-state read is. The changed part never uses them.
-- **Limits.** Where `Search` has a `LIMIT`, each part is ordered and limited on its own and the outer
-  statement merges them. A search with a residual has no `LIMIT`, as today.
+- **Limits.** Where `Search` has a `LIMIT`, each part stops at it and the outer statement orders the
+  merged rows. A part is also ordered on its own when the first sort key is a data field, which an
+  operator's index can serve. In any other order the planner could walk an index that holds every
+  entity the model ever had. The `LIMIT` is one more than the search may return, so a part that is
+  cut means a refused search, and which rows it gave does not matter. A search with a residual has
+  no `LIMIT`, as today.
 - **Statistics** put only the filter into each part. Grouping, aggregates and the bucket limit run
   once, above the `UNION ALL`: a group can have members in both parts.
 - A filter is planned once per part, because the two parts name the document differently. Both
