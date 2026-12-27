@@ -213,7 +213,7 @@ func (s *entityStore) classifyScanError(err error) error {
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	written := func() ([]string, bool) { return s.ownWrites(ctx) }
-	baseQuery, baseArgs, residual, err := s.searchQuery(s.currentRoot(opts.PointInTime != nil), filter, opts, written)
+	baseQuery, baseArgs, residual, err := s.searchQuery(s.currentRoot(), filter, opts, written)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -255,19 +255,32 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	return results, nil
 }
 
-// searchQuery is the statement runSearch runs, rendered over root
-// (searchPlan), and the filter its rows are matched against again in Go, nil
-// when the statement decides the filter on its own. written is what
-// searchPlan takes. With no residual the statement asks for limit+1 rows: the
-// extra row is the proof that the matched set does not fit, which
-// bounded-or-fail must report instead of truncating to limit.
+// searchQuery is the statement runSearch runs and the filter its rows are
+// matched against again in Go, nil when the statement decides the filter on
+// its own. root is the document root of a statement over entities, and written
+// is what searchPlan takes. A search at an instant never uses a unique key: the
+// claims hold the current committed state. With no residual the statement asks
+// for limit+1 rows: the extra row is the proof that the matched set does not
+// fit, which bounded-or-fail must report instead of truncating to limit.
 func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
+	if opts.PointInTime != nil {
+		plans, err := planAt(filter, root)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		residual, limit := plans.unchanged.residual, 0
+		if residual == nil {
+			limit = opts.Limit + 1
+		}
+		query, args, err := s.pitScanQuery(opts.ModelName, opts.ModelVersion, *opts.PointInTime, plans, opts.OrderBy, limit)
+		return query, args, residual, err
+	}
 	plan, err := s.searchPlan(root, filter, opts, written)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
+	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -278,12 +291,24 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 	return query, args, plan.residual, nil
 }
 
-// orderByClause builds the SQL ORDER BY from order, reading the document
-// through d. Shared by Search
-// (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
+// orderTerm is one term of an ORDER BY: an expression and what follows it, the
+// direction and NULLS LAST.
+type orderTerm struct{ expr, direction string }
+
+// orderByClause is the ORDER BY of terms.
+func orderByClause(terms []orderTerm) string {
+	clauses := make([]string, len(terms))
+	for i, t := range terms {
+		clauses[i] = t.expr + t.direction
+	}
+	return " ORDER BY " + strings.Join(clauses, ", ")
+}
+
+// orderTerms are the ORDER BY terms of order, reading the document through d.
+// Shared by Search (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
 // are the same []spi.OrderSpec type.
 //
-//   - Empty → default `ORDER BY entity_id COLLATE "C"` (unique, deterministic).
+//   - Empty → the one term `entity_id COLLATE "C"` (unique, deterministic).
 //     For Search this is the documented canonical default; for Iterate an
 //     empty OrderBy means "unspecified" per the Iterate doc, and a
 //     deterministic order is a conformant (if stronger-than-required) choice
@@ -298,33 +323,32 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 // sqlite/memory paths. This guards against a nondeterministic ICU database
 // collation if the cluster is provisioned with a non-C default collation.
 //
-// entity_id and other bare column names resolve against the entities table
-// (current-state) or the `latest` derived table (point-in-time), both of
-// which expose entityColumnList in their outer SELECT.
-func orderByClause(order []spi.OrderSpec, d *docReader) (string, error) {
+// entity_id and other bare column names resolve against the entities table or,
+// in the changed part of a read at an instant, the derived table latest, which
+// has the same names.
+func orderTerms(order []spi.OrderSpec, d *docReader) ([]orderTerm, error) {
+	byID := orderTerm{expr: `entity_id COLLATE "C"`}
 	if len(order) == 0 {
-		// COLLATE "C": byte-order semantics, consistent with @id sort key and
-		// sqlite/memory paths; guards against nondeterministic ICU DB collation.
-		return ` ORDER BY entity_id COLLATE "C"`, nil
+		return []orderTerm{byID}, nil
 	}
-	clauses := make([]string, 0, len(order)+1)
+	terms := make([]orderTerm, 0, len(order)+1)
 	for _, spec := range order {
-		terms, err := orderByTerms(spec, d)
+		of, err := orderSpecTerms(spec, d)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		clauses = append(clauses, terms...)
+		terms = append(terms, of...)
 	}
 	// Append entity_id tiebreaker unless the last spec already IS entity_id.
 	// COLLATE "C": byte-order semantics consistent with @id sort key and
 	// sqlite/memory paths; guards against nondeterministic ICU DB collation.
 	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
-		clauses = append(clauses, `entity_id COLLATE "C"`)
+		terms = append(terms, byID)
 	}
-	return " ORDER BY " + strings.Join(clauses, ", "), nil
+	return terms, nil
 }
 
-// orderByTerms returns the ORDER BY terms of an OrderSpec, each with its
+// orderSpecTerms returns the ORDER BY terms of an OrderSpec, each with its
 // direction and NULLS LAST.
 //
 // SourceMeta → the field's column (metaFieldColumn); a meta name with no
@@ -360,7 +384,7 @@ func orderByClause(order []spi.OrderSpec, d *docReader) (string, error) {
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
-func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
+func orderSpecTerms(spec spi.OrderSpec, d *docReader) ([]orderTerm, error) {
 	direction := " NULLS LAST"
 	if spec.Desc {
 		direction = " DESC NULLS LAST"
@@ -376,7 +400,7 @@ func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
 		default:
 			col = "NULLIF(" + col + `, '') COLLATE "C"`
 		}
-		return []string{col + direction}, nil
+		return []orderTerm{{col, direction}}, nil
 	}
 
 	// v is the field in the decompressed document, which the strays read; the
@@ -420,9 +444,9 @@ func orderByTerms(spec spi.OrderSpec, d *docReader) ([]string, error) {
 	}
 	rank += " END"
 
-	terms := []string{key + direction, rank + " NULLS LAST"}
+	terms := []orderTerm{{key, direction}, {rank, " NULLS LAST"}}
 	for _, t := range strays {
-		terms = append(terms, t+direction)
+		terms = append(terms, orderTerm{t, direction})
 	}
 	return terms, nil
 }

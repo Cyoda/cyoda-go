@@ -27,8 +27,8 @@ type sqlPlan struct {
 	// metaWhere and docWhere are where split at its top-level AND: the
 	// conjuncts that read no document, and the rest. They use where's
 	// placeholders and args. A statement that decompresses each row's
-	// document applies metaWhere before it and docWhere after it
-	// (docOnceScanQuery), so a row a metadata conjunct rejects is never
+	// document in a subquery applies metaWhere before it and docWhere after it
+	// (pitChangedDocs), so a row a metadata conjunct rejects is never
 	// decompressed.
 	metaWhere, docWhere string
 	args                []any
@@ -55,6 +55,11 @@ func planFor(filter spi.Filter, root docRoot) (sqlPlan, error) {
 	if err != nil {
 		return sqlPlan{}, err
 	}
+	return planOver(push, root)
+}
+
+// planOver is planFor for a filter already split.
+func planOver(push spi.Pushdown, root docRoot) (sqlPlan, error) {
 	plan := sqlPlan{residual: push.Residual, root: root}
 	if push.Pushed != nil {
 		if err := plan.setWhere(*push.Pushed); err != nil {

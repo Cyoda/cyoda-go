@@ -41,11 +41,10 @@ func TestMetadataOnlyStatements_ReferenceNoDocument(t *testing.T) {
 }
 
 // TestMetadataOnlyStatements_Guard keeps the check honest: the statements that
-// do need the document still name it, so the regexp is not vacuous, and the
-// document-carrying base is the one that projects it.
+// do need the document still name it, so the regexp is not vacuous.
 func TestMetadataOnlyStatements_Guard(t *testing.T) {
 	for name, sql := range map[string]string{
-		"PIT base":                      postgres.PITBaseQueryForTest,
+		"GetPage/asAt":                  postgres.GetPageAtQueryForTest,
 		"GroupedStats/dataPath/asAt":    postgres.GroupedDataPathQueryForTest(true),
 		"GroupedStats/dataPath/current": postgres.GroupedDataPathQueryForTest(false),
 	} {

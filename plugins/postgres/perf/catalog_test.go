@@ -22,7 +22,7 @@ import (
 // transaction as the engine runs it); the session's tracer records the SQL the
 // plugin sends, which measure_test.go then times and explains. No SQL here is
 // written by hand: dynamic SQL (Search's pushed-down condition, ORDER BY and
-// LIMIT, the point-in-time base, grouped statistics, the scheduler's claim
+// LIMIT, the two parts of a read at an instant, grouped statistics, the scheduler's claim
 // ranking) is built by the plugin's code at call time.
 
 // entry is one catalog entry.

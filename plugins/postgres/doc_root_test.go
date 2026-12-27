@@ -13,13 +13,14 @@ import (
 
 // The document root a statement's fragments read, chosen per statement shape.
 //
-// Over the current state an expression an index on the entities table serves
+// Over entities an expression an index on the table serves
 // reads the stored column, e.stored_doc: a String EQUALS, range or
 // STARTS_WITH, a numeric comparison, a boolean EQUALS, a date key, and the key
 // of a sort. Every other read of the document, and every one of those no index
-// serves, reads the value decompressed once per row, doc. At a point in time
-// every read is of the decompressed value at the level of the derived table
-// latest, where no entities index serves.
+// serves, reads the value decompressed once per row, doc. That holds for the
+// current state and for the unchanged part of a read at an instant. In the
+// changed part every read is of the decompressed value at the level of the
+// derived table latest, where no entities index serves.
 
 var (
 	rootModel = spi.ModelRef{EntityName: "m", ModelVersion: "1"}
@@ -133,35 +134,42 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 	})
 }
 
-func TestDocRoot_PointInTimeUnchanged(t *testing.T) {
+// TestDocRoot_PointInTimeParts: at an instant the unchanged part reads the
+// stored column where an index serves the expression, as a statement over the
+// current state does, and the changed part never does.
+func TestDocRoot_PointInTimeParts(t *testing.T) {
 	at := time.Unix(0, 0)
+	s := &entityStore{tenantID: "t"}
 	for name, c := range map[string]struct {
-		filter spi.Filter
-		order  []spi.OrderSpec
-		res    []*regexp.Regexp
-		whole  []string
+		root   docRoot
+		stored string
 	}{
-		"conditions and sorts": {rootFilter, rootOrder, rootFragments("doc"), wholeFragments},
-		"boolean EQUALS":       {flagOnly, nil, nil, []string{`doc->'flag' = 'true'::jsonb`}},
+		"no index": {statementRoot(false), "doc"},
+		"served":   {everyIndex(), "e.stored_doc"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sql, _, err := EntityScanQueryForTest("t", rootModel, &at, c.filter, c.order)
-			if err != nil {
-				t.Fatalf("entity scan query: %v", err)
+			// With a limit each part has an ORDER BY of its own.
+			sql, _, residual, err := s.searchQuery(c.root, rootFilter, spi.SearchOptions{
+				ModelName: rootModel.EntityName, ModelVersion: rootModel.ModelVersion, PointInTime: &at, OrderBy: rootOrder, Limit: 10}, nil)
+			if err != nil || residual != nil {
+				t.Fatalf("search query: residual %t, %v", residual != nil, err)
 			}
-			assertFragments(t, sql, c.res, c.whole)
-			assertPointInTimeReads(t, sql)
+			unchanged, changed := PITPartsForTest(t, sql)
+			assertFragments(t, unchanged, rootFragments(c.stored), wholeFragments)
+			assertFragments(t, changed, rootFragments("doc"), wholeFragments)
+			assertHistoryReads(t, changed)
 		})
 	}
 }
 
-// assertPointInTimeReads fails unless sql reads no path from the stored
-// column, decompresses the document once in the version lateral, and reads no
-// path inside that lateral: every path is read at the level of latest or above.
-func assertPointInTimeReads(t *testing.T, sql string) {
+// assertHistoryReads fails unless sql, the changed part of a statement at an
+// instant, reads no path from the stored column, decompresses the document once
+// in the version lateral, and reads no path inside that lateral: every path is
+// read at the level of latest or above.
+func assertHistoryReads(t *testing.T, sql string) {
 	t.Helper()
 	if strings.Contains(sql, "e.stored_doc") || regexp.MustCompile(`stored_doc\s*->`).MatchString(sql) {
-		t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+		t.Errorf("the changed part reads a path from the stored column:\n%s", sql)
 	}
 	if n := strings.Count(sql, "jsonb_concat(y.stored_doc, '{}'::jsonb) AS doc"); n != 1 {
 		t.Errorf("the document is decompressed %d times in the version lateral, want once:\n%s", n, sql)
@@ -227,16 +235,20 @@ func TestDocRoot_GroupedShapes(t *testing.T) {
 		}
 	})
 	t.Run("asAt/data keys and aggregates", func(t *testing.T) {
-		sql := grouped(t, &at, byRegion, total, regionAndFlag)
-		assertFragments(t, sql, []*regexp.Regexp{
+		unchanged, changed := PITPartsForTest(t, grouped(t, &at, byRegion, total, regionAndFlag))
+		assertFragments(t, unchanged, nil, []string{`(e.stored_doc->>'region') COLLATE "C" = $`, `e.stored_doc->'flag' = 'true'::jsonb`})
+		assertFragments(t, changed, []*regexp.Regexp{
 			regexp.MustCompile(regexp.QuoteMeta(`(doc->>'region') COLLATE "C" = `) + `\$\d+`),
 		}, []string{`doc->'flag' = 'true'::jsonb`})
-		assertPointInTimeReads(t, sql)
+		assertHistoryReads(t, changed)
 	})
 	t.Run("asAt/state key, boolean EQUALS", func(t *testing.T) {
-		sql := grouped(t, &at, byState, nil, flagOnly)
-		assertFragments(t, sql, nil, []string{`doc->'flag' = 'true'::jsonb`})
-		assertPointInTimeReads(t, sql)
+		unchanged, changed := PITPartsForTest(t, grouped(t, &at, byState, nil, flagOnly))
+		if !strings.Contains(unchanged, `e.stored_doc->'flag' = 'true'::jsonb`) || strings.Contains(unchanged, "jsonb_concat") {
+			t.Errorf("want the unchanged part to read only the stored column:\n%s", unchanged)
+		}
+		assertFragments(t, changed, nil, []string{`doc->'flag' = 'true'::jsonb`})
+		assertHistoryReads(t, changed)
 	})
 }
 

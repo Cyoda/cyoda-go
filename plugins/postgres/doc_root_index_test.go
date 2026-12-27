@@ -18,7 +18,8 @@ import (
 // entities has it as a key column, with its collation, no predicate but NOT
 // deleted, and for a sort key an order a scan of the index gives. Without one
 // it reads the document decompressed once per row, as every other expression
-// does. At an instant no index is consulted.
+// does. At an instant that holds for the unchanged part, and the changed part
+// reads no stored column.
 func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-root-index")
@@ -132,11 +133,10 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	t.Run("matching index, at an instant", func(t *testing.T) {
 		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
 			at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-			sql := statement(t, &at, region, nil)
-			want(t, sql, wholeText)
-			if strings.Contains(sql, "e.stored_doc") {
-				t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
-			}
+			unchanged, changed := postgres.PITPartsForTest(t, statement(t, &at, region, nil))
+			want(t, unchanged, storedText)
+			want(t, changed, wholeText)
+			noStored(t, changed)
 		})
 	})
 	t.Run("an index without the prefix or predicate", func(t *testing.T) {

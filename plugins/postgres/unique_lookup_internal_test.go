@@ -46,7 +46,7 @@ func TestKeyLookupSQL(t *testing.T) {
 		}
 	})
 
-	// The plan a search runs: the lookup is ANDed with the pushed filter at
+	// The statement a search runs: the lookup is ANDed with the pushed filter at
 	// the current state, and absent at a point in time, without keys, for a
 	// filter that covers no key, and inside a transaction whose writes are not
 	// known. The transaction's writes are read only when the lookup applies.
@@ -54,7 +54,7 @@ func TestKeyLookupSQL(t *testing.T) {
 	filter := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "code", Value: "A", Declared: []spi.DataType{spi.String}}
 	other := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "name", Value: "A", Declared: []spi.DataType{spi.String}}
 	s := &entityStore{tenantID: "t1"}
-	opts := spi.SearchOptions{ModelName: "orders", ModelVersion: "3", UniqueKeys: []spi.UniqueKey{key}}
+	opts := spi.SearchOptions{ModelName: "orders", ModelVersion: "3", Limit: 10, UniqueKeys: []spi.UniqueKey{key}}
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	pit := opts
 	pit.PointInTime = &at
@@ -81,12 +81,12 @@ func TestKeyLookupSQL(t *testing.T) {
 				reads++
 				return []string{"e1"}, c.known
 			}
-			plan, err := s.searchPlan(statementRoot(c.opts.PointInTime != nil), c.filter, c.opts, written)
+			sql, _, _, err := s.searchQuery(statementRoot(false), c.filter, c.opts, written)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Contains(plan.where, "unique_claims"); got != c.lookup {
-				t.Errorf("the plan reads the claims: %v, want %v: %s", got, c.lookup, plan.where)
+			if got := strings.Contains(sql, "unique_claims"); got != c.lookup {
+				t.Errorf("the statement reads the claims: %v, want %v: %s", got, c.lookup, sql)
 			}
 			if got := reads > 0; got != c.reads {
 				t.Errorf("the transaction's writes are read: %v, want %v", got, c.reads)

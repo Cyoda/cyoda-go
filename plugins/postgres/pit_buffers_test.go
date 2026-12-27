@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	spi "github.com/cyoda/cyoda-go-spi"
+
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
@@ -113,37 +115,51 @@ func planIndexLoops(n map[string]any, index string) float64 {
 	return loops
 }
 
-// TestPITCount_BuffersFollowLiveEntities: what a count at a recent instant
+// TestPITReads_BuffersFollowLiveEntities: what a read at a recent instant
 // reads follows the entities that exist then, not those that ever existed. The
 // instant is after every change, so the changed part of the read is empty.
-func TestPITCount_BuffersFollowLiveEntities(t *testing.T) {
+func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
 	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
-	args := []any{string(ctTenant), ctModel.EntityName, ctModel.ModelVersion, pitBuffersRecent}
-	counted := func(pool *pgxpool.Pool, sql string) int64 {
-		t.Helper()
-		var n int64
-		if err := pool.QueryRow(context.Background(), `SELECT sum(r.count)::bigint FROM (`+sql+`) r`, args...).Scan(&n); err != nil {
-			t.Fatalf("count: %v", err)
-		}
-		return n
+	at := pitBuffersRecent
+	byI := []spi.OrderSpec{{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric}}
+	search, searchArgs, err := postgres.SearchQueryForTest(ctTenant, dataLeaf(spi.FilterEq, "i", json.Number("1"), spi.Integer),
+		spi.SearchOptions{ModelName: ctModel.EntityName, ModelVersion: ctModel.ModelVersion, PointInTime: &at, OrderBy: byI, Limit: pitBuffersLive}, nil)
+	if err != nil {
+		t.Fatalf("search query: %v", err)
 	}
-	for name, sql := range map[string]string{
-		"Count":        postgres.CountPITQueryForTest,
-		"CountByState": postgres.CountByStatePITQueryForTest(false),
+	stats, statsArgs, err := postgres.GroupedAggregateQueryForTest(ctTenant, ctModel, &at,
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "i"}}, nil, spi.Filter{})
+	if err != nil {
+		t.Fatalf("grouped query: %v", err)
+	}
+	model := []any{string(ctTenant), ctModel.EntityName, ctModel.ModelVersion, at}
+	for _, c := range []struct {
+		name, sql string
+		args      []any
+		entities  string // over the rows r, the entities the read counts or returns
+	}{
+		{"Count", postgres.CountPITQueryForTest, model, "sum(r.count)"},
+		{"CountByState", postgres.CountByStatePITQueryForTest(false), model, "sum(r.count)"},
+		{"Search with a limit", search, searchArgs, "count(*)"},
+		{"GroupedStats by a data field", stats, statsArgs, "sum(r.gs_count)"},
 	} {
-		small := planBuffers(pitExplain(t, few, sql, args...))
-		root := pitExplain(t, many, sql, args...)
-		big, plan := planBuffers(root), planText(root)
 		for _, pool := range []*pgxpool.Pool{few, many} {
-			if n := counted(pool, sql); n != pitBuffersLive {
-				t.Errorf("%s counts %d entities, want the %d live ones", name, n, pitBuffersLive)
+			var n int64
+			if err := pool.QueryRow(context.Background(), `SELECT `+c.entities+`::bigint FROM (`+c.sql+`) r`, c.args...).Scan(&n); err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			if n != pitBuffersLive {
+				t.Errorf("%s: %d entities, want the %d live ones", c.name, n, pitBuffersLive)
 			}
 		}
+		small := planBuffers(pitExplain(t, few, c.sql, c.args...))
+		root := pitExplain(t, many, c.sql, c.args...)
+		big, plan := planBuffers(root), planText(root)
 		if small == 0 {
-			t.Fatalf("%s: the plan reports no buffers; the check would be vacuous", name)
+			t.Fatalf("%s: the plan reports no buffers; the check would be vacuous", c.name)
 		}
 		if big > 2*small {
-			t.Errorf("%s at a recent instant reads %.0f buffers with 20,000 deleted entities, %.0f with 500; plan:\n%s", name, big, small, plan)
+			t.Errorf("%s at a recent instant reads %.0f buffers with 20,000 deleted entities, %.0f with 500; plan:\n%s", c.name, big, small, plan)
 		}
 	}
 }

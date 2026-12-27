@@ -233,9 +233,9 @@ const (
 
 	// searchCeilingSeedRows is not a stress figure — it is what gives the scan a
 	// cost the two ceilings can be placed either side of. Every async search is a
-	// point-in-time read (SubmitAsync stamps one), so the scan probes every
-	// seeded entity through the PIT lateral join and takes hundreds of
-	// milliseconds. How many hundreds is a property of the machine, which is why
+	// point-in-time read (SubmitAsync stamps one). Every seeded entity has
+	// changed since the instant the scan reads at, so the scan probes the history
+	// for each and takes hundreds of milliseconds. How many hundreds is a property of the machine, which is why
 	// the scenario needing a ceiling below the scan measures instead of assuming —
 	// see searchCeilingInteractiveFor.
 	searchCeilingSeedRows = 100000
@@ -317,10 +317,10 @@ func searchCeilingCtx() context.Context {
 //
 // The versions are copies of one real Save, so the stored document is exactly
 // the shape the scanner expects rather than hand-written JSON that could
-// drift. Both entity_versions and entities are seeded: the PIT scan drives
-// off entities (search_base.go), so a synthetic entity_id present only in
-// entity_versions would be invisible to it and the scan would settle on the
-// single real "seed" row instead of searchCeilingSeedRows+1.
+// drift. Both entity_versions and entities are seeded: the scan finds
+// the entities in entities (pit_read.go), so a synthetic entity_id present only
+// in entity_versions would be invisible to it. Each entity has two versions,
+// and the scan reads at the instant of the first (searchCeilingScan).
 func seedSearchCeilingModel(t *testing.T, dsn string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -356,19 +356,21 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
 	}
-	if _, err := store.Save(searchCeilingCtx(), &spi.Entity{
-		Meta: spi.EntityMeta{
-			ID:       "seed",
-			ModelRef: ref,
-			State:    "NEW",
-		},
-		Data: []byte(`{"name":"Alice","city":"Berlin"}`),
-	}); err != nil {
-		t.Fatalf("seed Save: %v", err)
+	for range 2 {
+		if _, err := store.Save(searchCeilingCtx(), &spi.Entity{
+			Meta: spi.EntityMeta{
+				ID:       "seed",
+				ModelRef: ref,
+				State:    "NEW",
+			},
+			Data: []byte(`{"name":"Alice","city":"Berlin"}`),
+		}); err != nil {
+			t.Fatalf("seed Save: %v", err)
+		}
 	}
 
-	// entities holds one current-state row per entity; the PIT scan under test
-	// joins laterally FROM it, so each synthetic entity_id below needs a match
+	// entities holds one current-state row per entity; the scan under
+	// test starts from it, so each synthetic entity_id below needs a match
 	// here too, or it never enters the scan. This block must run BEFORE the
 	// entity_versions copy that follows: entity_versions_entity_fk (migration
 	// 000012) requires a version row's entities row to already exist, the
@@ -442,18 +444,23 @@ func searchCeilingStores(t *testing.T, dsn string, overrides map[string]string) 
 }
 
 // searchCeilingScan runs the scan an async search job runs: a point-in-time read
-// over the seeded model, matching everything. Limit is exactly the seeded
+// over the seeded model, matching everything, at the instant every entity was
+// created, since which every one has changed. Limit is exactly the seeded
 // count (searchCeilingSeedRows+1, including the original "seed" entity) —
 // Search is bounded-or-fail (opts.Limit >= 1 is required; exactly-at-limit
 // succeeds), so an unbounded Limit is no longer available to ask for
 // "everything" with.
 func searchCeilingScan(t *testing.T, es spi.EntityStore, ctx context.Context) ([]*spi.Entity, error) {
 	t.Helper()
-	now := time.Now()
+	seed, err := es.Get(searchCeilingCtx(), "seed")
+	if err != nil {
+		t.Fatalf("read the seed entity: %v", err)
+	}
+	created := seed.Meta.CreationDate
 	return es.Search(ctx, spi.Filter{}, spi.SearchOptions{
 		ModelName:    searchCeilingModel,
 		ModelVersion: "1",
-		PointInTime:  &now,
+		PointInTime:  &created,
 		Limit:        searchCeilingSeedRows + 1,
 	})
 }

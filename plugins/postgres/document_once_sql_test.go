@@ -21,9 +21,11 @@ import (
 // stored_doc, decompresses it once with jsonb_concat(stored_doc, '{}'), and
 // every such path read is on that decompressed value. PostgreSQL reads a
 // compressed or out-of-line document again for every expression that names
-// it, so a statement naming it N times reads it N times. Over the current
-// state an expression an index can match reads the stored column instead,
-// e.stored_doc, so that an index on the entities table can serve it.
+// it, so a statement naming it N times reads it N times. Over entities an
+// expression an index can match reads the stored column instead, e.stored_doc,
+// so that an index on the table can serve it. At an instant each of the two
+// parts reads the documents of its own rows, once, and only the unchanged part
+// is over entities.
 var (
 	storedDocColumn  = regexp.MustCompile(`\bdoc AS stored_doc\b`)
 	decompressDoc    = regexp.MustCompile(`jsonb_concat\(\w+\.stored_doc, '\{\}'::jsonb\)`)
@@ -44,11 +46,12 @@ var (
 			`|e\.stored_doc` + jsonPath + ` = '(true|false)'::jsonb`)
 	// indexedStoredSortKey is the key of a data sort over the stored column:
 	// the term the stray tail's rank follows, which the replacement keeps.
+	// A part at an instant projects the terms as sk_i.
 	indexedStoredSortKey = regexp.MustCompile(
 		`(cyoda_number_order\(e\.stored_doc` + jsonPath + `\)` +
 			`|cyoda_string_key\(e\.stored_doc` + jsonPath + `\) COLLATE "C"` +
 			`|cyoda_bool_key\(e\.stored_doc` + jsonPath + `\)` +
-			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\))( DESC)? NULLS LAST, CASE jsonb_typeof\(`)
+			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\))(( DESC)? NULLS LAST| AS sk_\d+), CASE jsonb_typeof\(`)
 	// admissionRead is a number's admission test, and the document it reads.
 	admissionRead = regexp.MustCompile(`(trunc|trim_scale|cyoda_numeric_digits)\(cyoda_jsonb_numeric\(((\w+)\.)?(\w+)->`)
 
@@ -58,9 +61,10 @@ var (
 
 // assertDocumentReadOnce fails unless sql selects the stored document once,
 // decompresses it once, and reads every path from the decompressed value but
-// for the index-matchable reads of the stored column, which only a
-// current-state statement (current) makes.
-func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
+// for the index-matchable reads of the stored column, which only a statement or
+// part over entities makes. sql is a statement, or one part of one at an
+// instant.
+func assertDocumentReadOnce(t *testing.T, sql string, overEntities bool) {
 	t.Helper()
 	if n := len(storedDocColumn.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is selected %d times, want once (doc AS stored_doc):\n%s", n, sql)
@@ -68,8 +72,8 @@ func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
 	if n := len(decompressDoc.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is decompressed %d times, want once (jsonb_concat(stored_doc, '{}')):\n%s", n, sql)
 	}
-	if !current && (indexedStoredRead.MatchString(sql) || indexedStoredSortKey.MatchString(sql)) {
-		t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+	if !overEntities && (indexedStoredRead.MatchString(sql) || indexedStoredSortKey.MatchString(sql)) {
+		t.Errorf("the changed part reads a path from the stored column:\n%s", sql)
 	}
 	unindexed := indexedStoredSortKey.ReplaceAllString(indexedStoredRead.ReplaceAllString(sql, ""), ", CASE jsonb_typeof(")
 	if storedDocPath.MatchString(unindexed) {
@@ -114,7 +118,7 @@ var (
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
 	at := time.Unix(0, 0)
-	// Over the current state every statement is built where an index serves
+	// Every statement is built where an index serves
 	// every index-matchable expression, which then reads the stored column, and
 	// ", no index" where none does.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
@@ -153,7 +157,15 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		"GroupedStats/data keys and aggregates/current":       grouped(nil),
 		"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
 	} {
-		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql, strings.HasSuffix(name, "/current")) })
+		t.Run(name, func(t *testing.T) {
+			if !strings.HasSuffix(name, "/asAt") {
+				assertDocumentReadOnce(t, sql, true)
+				return
+			}
+			unchanged, changed := postgres.PITPartsForTest(t, sql)
+			assertDocumentReadOnce(t, unchanged, true)
+			assertDocumentReadOnce(t, changed, false)
+		})
 	}
 
 	// A number's admission test is a read no index serves: over the current
@@ -173,11 +185,11 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		}
 	})
 
-	// At an instant the metadata conjuncts apply inside the version lateral,
-	// before the decompression, and the data conjuncts after it: a row a
+	// In the changed part the metadata conjuncts apply inside the version
+	// lateral, before the decompression, and the data conjuncts after it: a row a
 	// metadata conjunct rejects is never decompressed.
 	t.Run("asAt/metadata conjuncts before the decompression", func(t *testing.T) {
-		sql := scan(stateAndAmount, byLastUpdate, &at)
+		_, sql := postgres.PITPartsForTest(t, scan(stateAndAmount, byLastUpdate, &at))
 		fence := strings.Index(sql, "OFFSET 0")
 		metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
 		dataAt := strings.Index(sql, "doc->'amount'")
@@ -190,9 +202,7 @@ func TestDocumentReferencedOnce(t *testing.T) {
 	})
 
 	// A statement that only returns the document evaluates nothing on it and
-	// decompresses nothing: the output is its one read. (The point-in-time base
-	// names the column twice, in the lateral and in the outer projection, and
-	// passes the stored value through.)
+	// decompresses nothing: the output is its one read.
 	for name, sql := range map[string]string{
 		"GetVersionByTransaction":                  postgres.GetVersionByTransactionQueryForTest,
 		"Search/metadata only/current":             scan(stateAndAmount.Children[0], byLastUpdate, nil),
@@ -351,20 +361,21 @@ var (
 
 // TestDocumentOnce_Plans checks the plans of the statements that evaluate the
 // document, on seeded data:
-//   - the document is decompressed in exactly one plan node;
-//   - at a point in time no filter, sort key or group key reads a path from the
-//     stored column (over the current state the index-matchable ones do, which
-//     TestDocumentReferencedOnce pins);
+//   - the document is decompressed in exactly one plan node, at an instant in
+//     one per part;
+//   - no filter, sort key or group key reads a path from the stored column but
+//     the index-matchable ones over entities (TestDocumentReferencedOnce pins
+//     that the changed part has none);
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
 //     aggregate inputs.
 //
-// At an instant, OFFSET 0 in the version lateral (docOnceScanQuery) is what
+// In the changed part, OFFSET 0 in the version lateral (pitChangedDocs) is what
 // keeps the planner from memoizing the lateral on the stored document.
 //
-// TestPITBaseQuery_ProbesPerEntity checks the version probe of the
-// point-in-time form on a larger fixture.
+// TestPITChangedPart_ProbesPerEntity checks the version probe on a larger
+// fixture.
 func TestDocumentOnce_Plans(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-once-plan")
@@ -402,9 +413,16 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		sql      string
 		args     []any
 		document bool // the statement returns the document
+		parts    int  // the parts that read the documents of their rows
 		// indexed are the index-matchable expressions the statement renders
 		// over the stored column, written over doc.
 		indexed []string
+	}
+	parts := func(pit *time.Time) int {
+		if pit == nil {
+			return 1
+		}
+		return 2
 	}
 	// The statements are built where an index serves every index-matchable
 	// expression: the plan check is of the shape, not of index use.
@@ -413,7 +431,7 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
-		return stmt{q, args, true, nil}
+		return stmt{q, args, true, parts(pit), nil}
 	}
 	grouped := func(pit *time.Time) stmt {
 		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, mref, pit,
@@ -422,17 +440,20 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		if err != nil {
 			t.Fatalf("grouped query: %v", err)
 		}
-		return stmt{q, args, false, nil}
+		return stmt{q, args, false, parts(pit), nil}
 	}
 	priorityLeaf := dataLeaf(spi.FilterGte, "priority", json.Number("2"), spi.Integer)
 	indexed := func(s stmt, exprs ...string) stmt { s.indexed = exprs; return s }
 	for name, s := range map[string]stmt{
 		"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
 			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-		"Search/asAt":           scan(twoDataLeaves, byAmount, &at),
-		"Search/meta+data/asAt": scan(stateAndAmount, byLastUpdate, &at),
+		// At an instant the sort is above the parts, on the keys they compute,
+		// and EXPLAIN prints such a key as the unchanged part's expression.
+		"Search/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
+			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
+		"Search/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
 		"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
-		"Iterate/asAt":          scan(spi.Filter{}, byAmount, &at),
+		"Iterate/asAt":          indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
 		"GroupedStats/current":  grouped(nil),
 		"GroupedStats/asAt":     grouped(&at),
 	} {
@@ -449,10 +470,10 @@ func TestDocumentOnce_Plans(t *testing.T) {
 			}
 			root := plans[0].Plan
 
-			if n := decompressions(root); n != 1 {
-				t.Errorf("the plan evaluates jsonb_concat %d times, want once:\n%s", n, raw)
+			if n := decompressions(root); n != s.parts {
+				t.Errorf("the plan evaluates jsonb_concat %d times, want %d:\n%s", n, s.parts, raw)
 			}
-			// Over the current state the index-matchable expressions read the
+			// Over entities the index-matchable expressions read the
 			// stored column: compared with an operand in a filter, or as a
 			// sort key. Those reads, and no other, are exempt.
 			exempt := make([]indexedPlanExpr, len(s.indexed))

@@ -588,8 +588,8 @@ func TestGroupedAggregate_PointInTimeIsPushedDown(t *testing.T) {
 }
 
 // A meta filter on the entity id resolves to the entity_id column; at an
-// instant the grouped query reads the lateral base, so that column has to be
-// visible to it.
+// instant the grouped query applies it inside each part, so that column has to
+// be visible there.
 func TestGroupedAggregate_PointInTimeMetaIDFilter(t *testing.T) {
 	factory, store, ctx := gsNewStore(t)
 	gsSave(t, ctx, store, "a", "available", map[string]any{"price": 10.0})

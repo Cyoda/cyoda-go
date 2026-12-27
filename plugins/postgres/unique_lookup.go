@@ -7,9 +7,9 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// searchPlan is the plan of a search: the filter's (planFor), and, when its
-// EQUALS leaves cover one of opts.UniqueKeys (spi.PlanKeyLookup) at the
-// current state, the key lookup ANDed with it (keyLookupSQL). The filter's
+// searchPlan is the plan of a search of the current state: the filter's
+// (planFor), and, when its EQUALS leaves cover one of opts.UniqueKeys
+// (spi.PlanKeyLookup), the key lookup ANDed with it (keyLookupSQL). The filter's
 // conditions stay, so the lookup changes only how rows are found: it selects a
 // superset of the rows they match.
 //
@@ -18,10 +18,9 @@ import (
 // document serves, so with the lookup the plan reads the decompressed document
 // only.
 //
-// A point-in-time search never uses the lookup: the claims hold the current
-// committed state. written gives the ids the transaction wrote, nil outside
-// one, and whether they are known; it is called only once the lookup applies,
-// and a search whose transaction's writes are not known does not use it.
+// written gives the ids the transaction wrote, nil outside one, and whether
+// they are known; it is called only once the lookup applies, and a search
+// whose transaction's writes are not known does not use it.
 func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (sqlPlan, error) {
 	l, ids, ok := s.keyLookup(filter, opts, written)
 	if !ok {
@@ -42,9 +41,6 @@ func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.Searc
 // keyLookup is the key lookup a search with filter and opts uses, and the ids
 // the transaction wrote (searchPlan); false when it uses none.
 func (s *entityStore) keyLookup(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (spi.KeyLookup, []string, bool) {
-	if opts.PointInTime != nil {
-		return spi.KeyLookup{}, nil, false
-	}
 	l, ok := spi.PlanKeyLookup(filter, opts.UniqueKeys)
 	if !ok {
 		return spi.KeyLookup{}, nil, false

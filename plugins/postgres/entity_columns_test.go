@@ -117,7 +117,7 @@ func TestEntityRow_BuildsMetaFromColumns(t *testing.T) {
 	}
 }
 
-// TestMetaFieldColumns_AreVersionColumns: at an instant, docOnceScanQuery
+// TestMetaFieldColumns_AreVersionColumns: at an instant, pitChangedDocs
 // applies the metadata conjuncts inside the version lateral, where an
 // unqualified column resolves to the version row only if the version row has
 // it. A metaFieldColumn column missing from versionMetaColumnList would

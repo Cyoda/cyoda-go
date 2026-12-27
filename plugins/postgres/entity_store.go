@@ -827,9 +827,9 @@ func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, er
 // The reported LastModifiedDate is transaction_time, not valid_time: per this
 // project's definitions lastUpdateTime is the submit instant (transaction_time)
 // — valid_time merely equals it for a normal change and is reserved for a
-// backdated write, not yet implemented. GetAsAt and the point-in-time base
-// (search_base.go) both project a version through versionColumnList, which
-// makes that choice once.
+// backdated write, not yet implemented. GetAsAt and the reads of a model at
+// an instant (pit_read.go) project a version through versionMetaColumnList,
+// which makes that choice once.
 func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Time) (*spi.Entity, error) {
 	entity, err := scanEntity(s.committedQuerier().QueryRow(ctx, getAsAtQuery, string(s.tenantID), entityID, asAt))
 	if err != nil {
@@ -843,7 +843,7 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 
 // getAsAtQuery is GetAsAt's SQL: the entity's version as of $3, or no row when
 // there is none or that version is a deletion. The deletion test is applied
-// after the version is chosen, as in the point-in-time base: filtering it
+// after the version is chosen, as in pitVersionAt: filtering it
 // inside would return the version before the delete.
 //
 // $1 tenant, $2 entity id, $3 instant.
@@ -1382,7 +1382,7 @@ const getVersionByTransactionQuery = `SELECT ev.valid_time, ` + versionColumnLis
 // Timestamp is valid_time — the instant this version became effective. The
 // embedded Entity's LastModifiedDate is transaction_time, the instant the
 // transaction that wrote it committed (spi.EntityMeta.LastModifiedDate), as
-// GetAsAt and the point-in-time base report it. The two are equal for every
+// GetAsAt and the reads of a model at an instant report it. The two are equal for every
 // write today; valid_time is reserved for a backdated write.
 func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txID string) (*spi.EntityVersion, error) {
 	if txID == "" {
