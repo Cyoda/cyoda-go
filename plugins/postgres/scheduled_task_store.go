@@ -203,7 +203,7 @@ func reconcile(ctx context.Context, q Querier, req spi.ReconcileRequest) ([]spi.
 	}
 	if len(req.Cancel) > 0 {
 		if _, err := q.Exec(ctx,
-			`DELETE FROM scheduled_tasks WHERE tenant_id = $1 AND entity_id = $2 AND id = ANY($3::text[])`,
+			`DELETE FROM scheduled_tasks WHERE tenant_id = `+tenantParam("$1")+` AND entity_id = $2 AND id = ANY($3::text[])`,
 			string(req.TenantID), req.EntityID, req.Cancel); err != nil {
 			return nil, fmt.Errorf("failed to cancel scheduled tasks of %s: %w", req.EntityID, err)
 		}
@@ -211,7 +211,7 @@ func reconcile(ctx context.Context, q Querier, req spi.ReconcileRequest) ([]spi.
 	// markedColumn reads the marks as they were before this statement: the
 	// statement removes task rows, never marks.
 	rows, err := q.Query(ctx, `DELETE FROM scheduled_tasks st
-		WHERE st.tenant_id = $1 AND st.entity_id = $2 AND NOT (st.id = ANY($3::text[]))
+		WHERE st.tenant_id = `+tenantParam("$1")+` AND st.entity_id = $2 AND NOT (st.id = ANY($3::text[]))
 		RETURNING `+taskColumns+`, `+markedColumn, string(req.TenantID), req.EntityID, armIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to remove scheduled tasks of %s: %w", req.EntityID, err)
@@ -264,7 +264,7 @@ func (s *scheduledTaskStore) RemoveLife(ctx context.Context, tenant spi.TenantID
 		return err
 	}
 	if _, err := s.q.Exec(ctx,
-		`DELETE FROM scheduled_tasks WHERE tenant_id = $1 AND id = $2 AND arm_token = $3`,
+		`DELETE FROM scheduled_tasks WHERE tenant_id = `+tenantParam("$1")+` AND id = $2 AND arm_token = $3`,
 		string(tenant), id, armToken); err != nil {
 		return fmt.Errorf("failed to remove scheduled task %s: %w", id, err)
 	}
@@ -278,7 +278,7 @@ func (s *scheduledTaskStore) StampSegment(ctx context.Context, ref spi.TaskRef, 
 		return err
 	}
 	tag, err := s.q.Exec(ctx, `UPDATE scheduled_tasks SET partial_commit = partial_commit OR $5
-		WHERE tenant_id = $1 AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'`,
+		WHERE tenant_id = `+tenantParam("$1")+` AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'`,
 		string(ref.TenantID), ref.ID, ref.ArmToken, ref.ClaimToken, partial)
 	if err != nil {
 		return fmt.Errorf("failed to stamp scheduled task %s: %w", ref.ID, err)
@@ -297,7 +297,7 @@ func (s *scheduledTaskStore) DeleteForEntities(ctx context.Context, tenant spi.T
 		return nil
 	}
 	if _, err := s.q.Exec(ctx,
-		`DELETE FROM scheduled_tasks WHERE tenant_id = $1 AND entity_id = ANY($2::text[])`,
+		`DELETE FROM scheduled_tasks WHERE tenant_id = `+tenantParam("$1")+` AND entity_id = ANY($2::text[])`,
 		string(tenant), entityIDs); err != nil {
 		return fmt.Errorf("failed to remove scheduled tasks of %d entities: %w", len(entityIDs), err)
 	}
@@ -387,7 +387,7 @@ func (s *scheduledTaskStore) Get(ctx context.Context, tenant spi.TenantID, id st
 	}
 	var marked bool
 	t, err := scanTask(q.QueryRow(ctx, `SELECT `+taskColumns+`, `+markedColumn+`
-		FROM scheduled_tasks st WHERE st.tenant_id = $1 AND st.id = $2`, string(tenant), id).Scan, &marked)
+		FROM scheduled_tasks st WHERE st.tenant_id = `+tenantParam("$1")+` AND st.id = $2`, string(tenant), id).Scan, &marked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -415,7 +415,7 @@ func (s *scheduledTaskStore) Query(ctx context.Context, tenant spi.TenantID, q s
 	}
 	rows, err := s.query.Query(ctx, `SELECT `+taskColumns+`, `+markedColumn+`
 		  FROM scheduled_tasks st
-		 WHERE st.tenant_id = $1
+		 WHERE st.tenant_id = `+tenantParam("$1")+`
 		   AND (cardinality($2::text[]) = 0 OR st.status = ANY($2::text[]))
 		   AND ($3::text = '' OR st.model_name = $3)
 		   AND ($4::int = 0 OR st.model_version = $4)
@@ -1052,7 +1052,7 @@ func (s *scheduledTaskStore) MarkUnsafe(ctx context.Context, ref spi.TaskRef) er
 
 	var one int
 	err = q.QueryRow(ctx, `SELECT 1 FROM scheduled_tasks
-		WHERE tenant_id = $1 AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'
+		WHERE tenant_id = `+tenantParam("$1")+` AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'
 		FOR SHARE NOWAIT`, string(ref.TenantID), ref.ID, ref.ArmToken, ref.ClaimToken).Scan(&one)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -1087,12 +1087,12 @@ func (s *scheduledTaskStore) MarkUnsafe(ctx context.Context, ref spi.TaskRef) er
 // recordAttemptSQL sets the task WAITING, counts the attempt unless $5 = 0,
 // records the error, clears the claim, and — with $9 — removes this claim's
 // mark, all in one statement.
-const recordAttemptSQL = `WITH attempt AS (
+var recordAttemptSQL = `WITH attempt AS (
 	UPDATE scheduled_tasks
 	   SET status = 'WAITING', attempts = attempts + $5, last_error = $6,
 	       last_attempt_time = $7, next_attempt_time = $8,
 	       claim_token = NULL, claim_owner = NULL
-	 WHERE tenant_id = $1 AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'
+	 WHERE tenant_id = ` + tenantParam("$1") + ` AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'
 	RETURNING tenant_id, id, arm_token
 ), cleared AS (
 	DELETE FROM scheduled_task_marks m
@@ -1143,7 +1143,7 @@ func (s *scheduledTaskStore) Fail(ctx context.Context, ref spi.TaskRef, f spi.Fa
 	tag, err := s.q.Exec(ctx, `UPDATE scheduled_tasks
 		   SET status = 'FAILED', failure_reason = $5, last_error = $6, failed_time = $7,
 		       claim_token = NULL, claim_owner = NULL
-		 WHERE tenant_id = $1 AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'`,
+		 WHERE tenant_id = `+tenantParam("$1")+` AND id = $2 AND arm_token = $3 AND claim_token = $4 AND status = 'RUNNING'`,
 		string(ref.TenantID), ref.ID, ref.ArmToken, ref.ClaimToken, string(f.Reason), f.Error, f.AtMs)
 	if err != nil {
 		return fmt.Errorf("failed to fail scheduled task %s: %w", ref.ID, err)

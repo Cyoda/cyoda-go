@@ -40,10 +40,11 @@ func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
 	pool := postgres.PoolForTest(factory)
 	ctx := context.Background()
 	// Stale statistics are the known trap here: a bulk INSERT with no
-	// ANALYZE leaves the planner on pre-seed statistics, which steers it onto
-	// idx_ev_model instead of idx_ev_bitemporal and turns the per-entity
-	// probe into an O(n^2) scan. ANALYZE both tables the query touches so the
-	// plan asserted below is the plan a real (analyzed) workload gets.
+	// ANALYZE leaves the planner on the statistics of the empty tables, which
+	// makes a sequential scan of entity_versions per entity look cheapest
+	// (measured: the plan below then has no idx_ev_bitemporal probe). ANALYZE
+	// both tables the query touches so the plan asserted below is the plan a
+	// real (analyzed) workload gets.
 	if _, err := pool.Exec(ctx, "ANALYZE entities"); err != nil {
 		t.Fatalf("ANALYZE entities: %v", err)
 	}

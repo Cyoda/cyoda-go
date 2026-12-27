@@ -116,7 +116,7 @@ func TestGetPage_NonTx_UsesModelEntityIDIndex(t *testing.T) {
 
 // TestGetVersionByTransaction_UsesTransactionIndex is query-shape evidence
 // that GetVersionByTransaction's lookup is a point lookup through
-// idx_ev_transaction (tenant_id, transaction_id, entity_id, version), rather
+// idx_ev_transaction (transaction_id, tenant_id, entity_id, version), rather
 // than a scan of the entity's history or of the whole table.
 //
 // Like the test above, it EXPLAINs the production constant

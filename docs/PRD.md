@@ -128,7 +128,7 @@ costs.** Current-state reads are primary-key lookups on a materialised
 `entities` table (one row per live entity). A single-entity historical
 read (`GetAsAt`) is an indexed seek against a dedicated bi-temporal
 composite index (`idx_ev_bitemporal` on
-`(tenant_id, entity_id, valid_time DESC, transaction_time DESC)` in the
+`(entity_id, tenant_id, valid_time DESC, transaction_time DESC)` in the
 postgres plugin). A model-wide historical read (`GetPage(asAt)`,
 `Iterate(pointInTime)`, point-in-time search and grouped statistics)
 enumerates the model's entities and probes each one's revision at the

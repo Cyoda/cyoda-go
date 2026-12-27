@@ -503,7 +503,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	if _, err := tx.Exec(ctx,
 		`UPDATE entities e SET last_modified = $1,
 		        creation_date = CASE WHEN e.version = 1 THEN $1 ELSE e.creation_date END
-		  WHERE e.tenant_id = $2 AND e.entity_id IN (
+		  WHERE e.tenant_id = `+tenantParam("$2")+` AND e.entity_id IN (
 		            SELECT entity_id FROM entity_versions
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
 		instant, tid, txID); err != nil {
@@ -532,9 +532,9 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// normal path — recordEvent runs on the goroutine driving the transaction,
 	// which is inside Commit here — but the property is "every event recorded
 	// before the commit phase", not "every event this transaction labels".
-	// The index this filters on is idx_sm_events_tenant_tx (migration 000013);
-	// 000001's idx_sm_events_tx cannot serve it, because entity_id sits
-	// between the two columns constrained here.
+	// The index this filters on is idx_sm_events_transaction
+	// (transaction_id, tenant_id); idx_sm_events_tx cannot serve it, because
+	// it leads with entity_id, which is not constrained here.
 	if _, err := tx.Exec(ctx,
 		`UPDATE sm_audit_events SET timestamp = $1
 		  WHERE tenant_id = $2 AND transaction_id = $3`,

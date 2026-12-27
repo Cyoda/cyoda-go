@@ -380,7 +380,7 @@ CREATE TABLE entity_versions (
     change_executor_id   TEXT    NOT NULL,                     -- 000019
     change_executor_kind TEXT    NOT NULL,                     -- 000019
     doc              JSONB,                                    -- NULL on a DELETED version
-    PRIMARY KEY (tenant_id, entity_id, version),
+    PRIMARY KEY (entity_id, tenant_id, version),                -- 000024
     FOREIGN KEY (tenant_id, entity_id)
         REFERENCES entities (tenant_id, entity_id) ON DELETE RESTRICT  -- 000012
 );
@@ -537,12 +537,12 @@ a confident, wrong "not found".
 | Table | Purpose | Primary key |
 |-------|---------|-------------|
 | `entities` | Current entity state (one row per entity) | `(tenant_id, entity_id)` |
-| `entity_versions` | Append-only bi-temporal history | `(tenant_id, entity_id, version)` |
+| `entity_versions` | Append-only bi-temporal history | `(entity_id, tenant_id, version)` |
 | `models` | Model descriptors (JSON) | `(tenant_id, model_name, model_version)` |
 | `kv_store` | Generic key-value (workflows, configs) | `(tenant_id, namespace, key)` |
 | `messages` | Edge messages with binary payload | `(tenant_id, message_id)` |
-| `sm_audit_events` | State-machine audit trail | `(tenant_id, entity_id, event_id)` |
-| `search_jobs` | Async search job metadata | `id` (with `tenant_id` indexed) |
+| `sm_audit_events` | State-machine audit trail | `(entity_id, tenant_id, event_id)` |
+| `search_jobs` | Async search job metadata | `(tenant_id, id)` |
 | `search_job_results` | Entity ID results per job | `(job_id, seq)`, FK to `search_jobs` |
 | `submit_times` | Durable transaction submit instants (1-hour TTL) | `(tenant_id, tx_id)` |
 | `consistency_tenant_keys` | Per-tenant commit-marker key (consistency time) | `tenant_id`; `tenant_key` unique |
@@ -551,6 +551,60 @@ a confident, wrong "not found".
 | `scheduler_owners` | Scheduler liveness, one row per pnode incarnation | `owner` |
 
 Workflows live in `kv_store` under a dedicated namespace.
+
+**Tenant predicates and indexes.** All tenants share the tables, and
+PostgreSQL estimates a tenant's rows from the most-common-values list of
+`tenant_id`. When every tenant the last `ANALYZE` sampled is in that list, a
+tenant that is not (a new one, or one that has grown since) is estimated at
+one row, and every index that leads with `tenant_id` looks equally cheap for
+it. A statement that finds one row can then be planned through an index that
+reads all of the tenant's rows. Two forms keep a point statement on its own
+key:
+
+- The point indexes of `entity_versions` and `sm_audit_events` lead with
+  `entity_id` or `transaction_id`, which the planner estimates without the
+  tenant: the primary keys above, `idx_ev_bitemporal (entity_id, tenant_id,
+  valid_time DESC, transaction_time DESC)`, `idx_ev_transaction
+  (transaction_id, tenant_id, entity_id, version)`, `idx_sm_events_tx
+  (entity_id, tenant_id, transaction_id)` and `idx_sm_events_transaction
+  (transaction_id, tenant_id)`.
+- `entities`, `unique_claims` and `scheduled_tasks` keep indexes that lead
+  with `tenant_id`, because they serve a tenant's listings, searches and
+  scheduler scans, and the data-field indexes an operator adds to `entities`
+  have the same prefix. A statement on these tables, or on `models`, that
+  addresses rows by a key below the tenant (an entity id, a task id, the
+  entities of a claim, a model reference) writes the tenant as an
+  uncorrelated subquery, `tenant_id = (SELECT $1::text)`. The planner
+  estimates the subquery's value as any unknown value, from the number of
+  distinct tenants, so an index bound by the tenant alone is estimated at a
+  tenant's share of the table and the point index wins; a statement that
+  joins `models` from a list of model references starts from the list. With
+  one tenant the estimate is the same as for `tenant_id = $1`. A listing (a
+  statement over a whole model of the tenant) writes `tenant_id = $1`: the
+  planner needs the tenant's statistics for it, and the model's index bounds
+  it. The rule, and the statements it covers, are stated on `tenantParam`
+  (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
+  statements against it. Every other table has, after `tenant_id`, the same
+  column in each index that leads with `tenant_id`, so it has one path for a
+  tenant's point statement; a test checks that too. The estimate can also
+  misorder a join with no index tie: a statement that joins a tenant's table
+  from a list of keys (as the claim check joins `models` from the model
+  references) writes the tenant the same way, whatever the table's indexes.
+
+PostgreSQL's own check of the `entity_versions → entities` foreign key,
+which runs on every insert of a version, is a statement the plugin cannot
+write: `SELECT 1 FROM entities WHERE tenant_id = $1 AND entity_id = $2`.
+With a data-field index on `entities`, the check for a tenant `ANALYZE` has
+not sampled can be planned through that index and read every entity of the
+tenant, but only on a custom plan. PostgreSQL keeps the check's plan per
+statement per connection, not per tenant. After five custom plans on a
+connection it uses the generic plan when that is estimated no more
+expensive. In our measurement it was: from the sixth check the connection
+used the generic plan, which reads the primary key. The pool opens new
+connections under load and closes connections idle for
+`CYODA_POSTGRES_MAX_CONN_IDLE_TIME`, so the first checks of a new
+connection can meet a tenant `ANALYZE` has not sampled that is already
+large, and those checks can read every entity of that tenant.
 
 **An entity's model reference is immutable.** `model_name` /
 `model_version` are fixed when the entity row is created; the `entities`
@@ -713,7 +767,8 @@ returned an error is closed instead of going back to the pool.
     span**; size the window for it. Readers are unaffected.
     The backfill itself is a full pass over `entity_versions` and
     `entities` — its duration scales with history, not with live entities.
-  - `000013` adds `idx_sm_events_tenant_tx`, the index the commit-phase
+  - `000013` adds `idx_sm_events_tenant_tx` (replaced by
+    `idx_sm_events_transaction` in `000025`), the index the commit-phase
     audit stamp filters on. A plain `CREATE INDEX` takes `SHARE` on
     `sm_audit_events`, so audit writers — which now includes every
     committing transaction — block for the build; readers never do.
@@ -741,6 +796,17 @@ returned an error is closed instead of going back to the pool.
   It refuses a database that holds a document with a top-level `_meta` data
   field: the data and schema are then unchanged, and the version is left
   marked dirty at 18.
+- **Migrations `000024` and `000025` block readers and writers of
+  `entity_versions`, then of `sm_audit_events`,** while they run. Each
+  rebuilds the primary key and the point indexes of its one table to lead
+  with `entity_id` or `transaction_id`, in one implicit transaction under
+  `ACCESS EXCLUSIVE`; their durations scale with the number of versions and
+  of audit events. `000024` also drops `idx_ev_model`. `000026` and `000027`
+  drop `idx_search_jobs_tenant` and `idx_entities_model`, which no statement
+  needs (`entities_state_idx` has the same leading columns and predicate as
+  `idx_entities_model`), each locking its table for a moment. Each file
+  locks one table, so a migration never holds one table while it waits for
+  another's lock.
 
 ## When to use / when not to use
 

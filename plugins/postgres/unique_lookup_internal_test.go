@@ -16,7 +16,7 @@ func TestKeyLookupSQL(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "orders", ModelVersion: "3"}
 	l := spi.KeyLookup{KeyID: "byCode", Signatures: []string{"s:A", "s:B"}}
 	claims := `SELECT entity_id FROM unique_claims` +
-		` WHERE tenant_id = $5 AND model_name = $6 AND model_version = $7` +
+		` WHERE tenant_id = (SELECT $5::text) AND model_name = $6 AND model_version = $7` +
 		` AND key_id = $8 AND signature = ANY($9)`
 
 	t.Run("OutsideTransaction", func(t *testing.T) {

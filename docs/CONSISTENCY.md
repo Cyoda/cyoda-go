@@ -465,7 +465,7 @@ between entities of one transaction commit when the final entities are
 unique.
 
 Entity tables on the postgres plugin are keyed by `(tenant_id, entity_id)`
-for `entities` and by `(tenant_id, entity_id, version)` for
+for `entities` and by `(entity_id, tenant_id, version)` for
 `entity_versions`. Because `entities` is 1-to-1 with logical entities,
 PostgreSQL's tuple-level row lock on an `entities` row is semantically
 equivalent to an entity-level lock.

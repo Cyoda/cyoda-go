@@ -39,7 +39,7 @@ const pitLivenessFilter = `WHERE change_type <> 'DELETED'`
 //
 // The lateral projects the version through versionColumnList: the columns of
 // entities, under the same names and in the same order (entityColumnList), so
-// the two searchBaseQuery branches are interchangeable to every caller —
+// currentModelQuery and pitModelQuery are interchangeable to every caller —
 // scanEntity, the row scanners built on it and metaFieldColumn all read this
 // result set through that one shared shape. A version's last_modified is its
 // transaction_time; versionColumnList's comment gives the reason, which
@@ -95,8 +95,8 @@ var pitBaseQueryTemplate = pitBaseQuery(entityColumnList, versionColumnList)
 // the lateral projects none either.
 func pitMetaBaseQuery() string { return pitBaseQuery(entityMetaColumnList, versionMetaColumnList) }
 
-// searchBaseQuery builds the base SELECT over a model for current-state
-// (pit == nil) or point-in-time (pit != nil) reads. The outer projection is
+// currentModelQuery and pitModelQuery build the base SELECT over a model for
+// current-state and point-in-time reads. The outer projection is
 // always entityColumnList, in its order — the invariant scanEntity
 // (entity_columns.go) depends on, shared by every other query built from the
 // same shape (getPageCurrentQuery, Get, GetAsAt). pgx.Rows.Scan has no
@@ -125,15 +125,31 @@ func pitMetaBaseQuery() string { return pitBaseQuery(entityMetaColumnList, versi
 //
 // A statement that evaluates the document is built by docOnceScanQuery
 // instead, which keeps this base's rows and placeholders.
-func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time.Time) (string, []any) {
-	tid := string(s.tenantID)
-	if pit != nil {
-		return pitBaseQueryTemplate, []any{tid, entityName, modelVersion, *pit}
-	}
+func (s *entityStore) currentModelQuery(entityName, modelVersion string, byKey bool) (string, []any) {
 	baseQuery := `SELECT ` + entityColumnList + `
 		             FROM entities
-		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
-	return baseQuery, []any{tid, entityName, modelVersion}
+		             WHERE ` + currentTenantTerm(byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
+	return baseQuery, []any{string(s.tenantID), entityName, modelVersion}
+}
+
+// pitModelQuery is the point-in-time base: see currentModelQuery. A plan that
+// finds its rows by a unique key never reads at an instant (searchPlan uses
+// the key only for the current state), so its tenant is always the bare
+// placeholder.
+func (s *entityStore) pitModelQuery(entityName, modelVersion string, pit time.Time) (string, []any) {
+	return pitBaseQueryTemplate, []any{string(s.tenantID), entityName, modelVersion, pit}
+}
+
+// currentTenantTerm is the tenant predicate of a statement over the model's
+// current entities. A listing of the model writes the bare placeholder; a
+// statement that finds its rows by a unique key (byKey) addresses them by a
+// key below the tenant, so it writes tenantParam, whose documentation gives
+// the rule.
+func currentTenantTerm(byKey bool) string {
+	if byKey {
+		return "tenant_id = " + tenantParam("$1")
+	}
+	return "tenant_id = $1"
 }
 
 // entityScanQuery is the statement Search and Iterate run: the model's
@@ -149,7 +165,13 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 		return "", nil, err
 	}
 	reads := plan.reads.or(d.reads)
-	query, args := s.searchBaseQuery(entityName, modelVersion, pit)
+	var query string
+	var args []any
+	if pit != nil {
+		query, args = s.pitModelQuery(entityName, modelVersion, *pit)
+	} else {
+		query, args = s.currentModelQuery(entityName, modelVersion, plan.byKey)
+	}
 	switch {
 	case reads.any():
 		// The stored document is the output column; the statement evaluates
@@ -291,7 +313,7 @@ func docOnceScanQuery(cols string, pit bool, plan sqlPlan, decompress bool, base
 		             CROSS JOIN LATERAL ` + decompressedDoc("e.stored_doc") + ` AS d(doc)`
 		}
 		q += `
-		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+		             WHERE ` + currentTenantTerm(plan.byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
 		if plan.where != "" {
 			q += " AND (" + shiftPlaceholders(plan.where, baseArgs) + ")"
 		}
