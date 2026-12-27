@@ -26,6 +26,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -53,6 +54,14 @@ const (
 	newTenant      = "unsampled"
 	newTenantRows  = 6000
 
+	// A live entity of listModel has listVersions versions, so that a read of
+	// its whole history for one of them passes the bound.
+	listVersions = 20
+	// deletedPerLive entities of listModel are deleted for each live one, and
+	// deletedBefore of them before planOld.
+	deletedPerLive = 20
+	deletedBefore  = 15
+
 	// A statement may read readFactor rows per row it returns or changes,
 	// plus readSlack: an entity's versions or events, a claim ranking's
 	// tenants. A scan of the unsampled tenant reads thousands.
@@ -68,11 +77,22 @@ const (
 	blockSlack  = 16
 )
 
+// Every tenant writes its rows at the same times, from planFrom on, so that
+// the statistics cover the dates and not the new tenant.
+var (
+	planFrom = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	// planOld is between versions 2 and 3 of the live entities of listModel,
+	// and planRecent is after every seeded change.
+	planOld    = planFrom.Add(150 * time.Minute)
+	planRecent = planFrom.Add(2 * listVersions * time.Hour)
+)
+
 // planTables are the tables the seed writes; autovacuum is off on them, so no
 // background ANALYZE samples the unsampled tenant between seed and test.
+// entity_periods is among them in one installation mode only.
 var planTables = []string{"entities", "entity_versions", "sm_audit_events", "unique_claims",
 	"scheduled_tasks", "scheduled_task_marks", "search_jobs", "search_job_results",
-	"kv_store", "messages", "submit_times", "models", "model_schema_extensions"}
+	"kv_store", "messages", "submit_times", "models", "model_schema_extensions", "entity_periods"}
 
 // planModel holds most of each tenant's entities; listModel a few, which the
 // listing operations read.
@@ -84,32 +104,42 @@ var (
 var planKey = spi.UniqueKey{ID: "k", Fields: []string{"$.code"}, DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet()}}
 
 // seedTenant writes n entities of tenant in planModel, each with three
-// versions (ten versions to a transaction), an audit event per version, a
-// claim of planKey, a scheduled task not due for a year and a submit time per
-// transaction; and a search job of ten results, a key-value entry, a message
-// and a running scheduled task per ten entities; listRows(n) entities of
-// listModel, with three versions and a scheduled task each; and a model per
-// ten entities, with two schema extensions each. The rows are bulk SQL in the
-// plugin's column shapes: they are there to be walked past, and the operations
-// under test address entities the plugin writes itself, or listModel.
-func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
+// versions an hour apart from planFrom on (ten versions to a transaction), an
+// audit event per version, a claim of planKey, a scheduled task not due for a
+// year and a submit time per transaction; and a search job
+// of ten results, a key-value entry, a message and a running scheduled task
+// per ten entities; listRows(n) entities of listModel, with listVersions
+// versions and a scheduled task each, and deletedPerLive times as many that
+// were created and a second later deleted, deletedBefore for each live one
+// before the live ones were created and the others after their last version;
+// and a model per ten entities, with two schema extensions each. With the
+// period table, periods fills it as the migration that creates it does. The
+// rows are bulk SQL in the plugin's column shapes: they are there to be walked
+// past, and the operations under test address entities the plugin writes
+// itself, or listModel.
+func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int, periods bool) {
 	t.Helper()
-	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	notDue := time.Now().Add(365 * 24 * time.Hour).UnixMilli() // realtime: far beyond the claims the test makes
-	for _, stmt := range []string{
+	deleted := fmt.Sprintf(`generate_series(1, $8::int) g, generate_series(1, %d) d,
+		        LATERAL (SELECT $5::timestamptz + CASE WHEN d <= %d THEN interval '0 h' ELSE ($9 + 1) * interval '1 h' END
+		                        + (g * 100 + d) * interval '1 ms' AS created) c`, deletedPerLive, deletedBefore)
+	stmts := []string{
 		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc,
 		        creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
 		        change_executor_id, change_executor_kind, transaction_id)
 		 SELECT $1, $1 || '-e-' || g, $3, $4, 3, false, jsonb_build_object('code', $1 || '-c-' || g, 'i', g),
-		        $5::timestamptz, $5::timestamptz, (ARRAY['NEW','OPEN','DONE'])[g % 3 + 1], 'loopback', 'UPDATED',
+		        $5::timestamptz + interval '1 h' + g * interval '1 ms', $5::timestamptz + interval '3 h' + g * interval '1 ms',
+		        (ARRAY['NEW','OPEN','DONE'])[g % 3 + 1], 'loopback', 'UPDATED',
 		        'seed', 'user', 'seed', 'user', $1 || '-tx-' || ((g * 3 + 3) / 10)
 		   FROM generate_series(1, $2::int) g`,
 		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time,
 		        transaction_time, wall_clock_time, doc, transaction_id, creation_date, state, transition,
 		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind)
-		 SELECT $1, $1 || '-e-' || g, $3, $4, v, $5::timestamptz + v * interval '1 s',
-		        $5::timestamptz + v * interval '1 s', $5::timestamptz, jsonb_build_object('code', $1 || '-c-' || g, 'i', g),
-		        $1 || '-tx-' || ((g * 3 + v) / 10), $5::timestamptz, 'NEW', 'loopback', 'UPDATED',
+		 SELECT $1, $1 || '-e-' || g, $3, $4, v, $5::timestamptz + v * interval '1 h' + g * interval '1 ms',
+		        $5::timestamptz + v * interval '1 h' + g * interval '1 ms', $5::timestamptz + v * interval '1 h' + g * interval '1 ms',
+		        jsonb_build_object('code', $1 || '-c-' || g, 'i', g),
+		        $1 || '-tx-' || ((g * 3 + v) / 10), $5::timestamptz + interval '1 h' + g * interval '1 ms',
+		        (ARRAY['NEW','OPEN','DONE'])[(g + v) % 3 + 1], 'loopback', CASE v WHEN 1 THEN 'CREATED' ELSE 'UPDATED' END,
 		        'seed', 'user', 'seed', 'user'
 		   FROM generate_series(1, $2::int) g, generate_series(1, 3) v`,
 		`INSERT INTO sm_audit_events (tenant_id, entity_id, event_id, transaction_id, timestamp, doc)
@@ -153,23 +183,42 @@ func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
 		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc,
 		        creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
 		        change_executor_id, change_executor_kind, transaction_id)
-		 SELECT $1, $1 || '-l-' || g, $7, $4, 3, false, jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
-		        $5::timestamptz, $5::timestamptz, (ARRAY['NEW','OPEN','DONE'])[g % 3 + 1], 'loopback', 'UPDATED',
+		 SELECT $1, $1 || '-l-' || g, $7, $4, $9, false, jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
+		        $5::timestamptz + interval '1 h' + g * interval '1 ms', $5::timestamptz + $9 * interval '1 h' + g * interval '1 ms',
+		        (ARRAY['NEW','OPEN','DONE'])[(g + $9) % 3 + 1], 'loopback', 'UPDATED',
 		        'seed', 'user', 'seed', 'user', $1 || '-ltx-' || g
 		   FROM generate_series(1, $8::int) g`,
 		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time,
 		        transaction_time, wall_clock_time, doc, transaction_id, creation_date, state, transition,
 		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind)
-		 SELECT $1, $1 || '-l-' || g, $7, $4, v, $5::timestamptz + v * interval '1 s',
-		        $5::timestamptz + v * interval '1 s', $5::timestamptz, jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
-		        $1 || '-ltx-' || g, $5::timestamptz, 'NEW', 'loopback', 'UPDATED',
+		 SELECT $1, $1 || '-l-' || g, $7, $4, v, $5::timestamptz + v * interval '1 h' + g * interval '1 ms',
+		        $5::timestamptz + v * interval '1 h' + g * interval '1 ms', $5::timestamptz + v * interval '1 h' + g * interval '1 ms',
+		        jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
+		        $1 || '-ltx-' || g, $5::timestamptz + interval '1 h' + g * interval '1 ms',
+		        (ARRAY['NEW','OPEN','DONE'])[(g + v) % 3 + 1], 'loopback', CASE v WHEN 1 THEN 'CREATED' ELSE 'UPDATED' END,
 		        'seed', 'user', 'seed', 'user'
-		   FROM generate_series(1, $8::int) g, generate_series(1, 3) v`,
+		   FROM generate_series(1, $8::int) g, generate_series(1, $9::int) v`,
 		`INSERT INTO scheduled_tasks (id, tenant_id, type, scheduled_time, entity_id, model_name, model_version,
 		        transition, source_state, armed_at, armed_by_id, armed_by_kind, arm_token, status, next_attempt_time)
 		 SELECT $1 || '-ltask-' || g, $1, 'fire-transition', $6::bigint + g, $1 || '-l-' || g, $7, 1,
 		        'T', 'NEW', 0, 'seed', 'user', gen_random_uuid(), 'WAITING', $6::bigint + g
 		   FROM generate_series(1, $8::int) g`,
+		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc,
+		        creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
+		        change_executor_id, change_executor_kind, transaction_id)
+		 SELECT $1, $1 || '-l-' || g || '-d-' || d, $7, $4, 2, true, jsonb_build_object('code', $1 || '-lc-' || g || '-' || d, 'i', g),
+		        created, created + interval '1 s', 'NEW', '', 'DELETED',
+		        'seed', 'user', 'seed', 'user', $1 || '-dtx-' || g || '-' || d || '-2'
+		   FROM ` + deleted,
+		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time,
+		        transaction_time, wall_clock_time, doc, transaction_id, creation_date, state, transition,
+		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind)
+		 SELECT $1, $1 || '-l-' || g || '-d-' || d, $7, $4, v, created + (v - 1) * interval '1 s',
+		        created + (v - 1) * interval '1 s', created + (v - 1) * interval '1 s',
+		        CASE v WHEN 1 THEN jsonb_build_object('code', $1 || '-lc-' || g || '-' || d, 'i', g) END,
+		        $1 || '-dtx-' || g || '-' || d || '-' || v, created, 'NEW', '',
+		        CASE v WHEN 1 THEN 'CREATED' ELSE 'DELETED' END, 'seed', 'user', 'seed', 'user'
+		   FROM generate_series(1, 2) v, ` + deleted,
 		`INSERT INTO models (tenant_id, model_name, model_version, doc)
 		 SELECT $1, $3 || '-other-' || g, $4, '{}'::jsonb FROM generate_series(1, $2::int / 10) g`,
 		`INSERT INTO model_schema_extensions (tenant_id, model_name, model_version, kind, payload)
@@ -179,20 +228,32 @@ func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
 		 SELECT $1, 'ns', 'key-' || g, '\x00'::bytea FROM generate_series(1, $2::int / 10) g`,
 		`INSERT INTO messages (tenant_id, message_id, header, metadata, payload)
 		 SELECT $1, $1 || '-msg-' || g, '{}'::jsonb, '{}'::jsonb, '\x00'::bytea FROM generate_series(1, $2::int / 10) g`,
-	} {
+	}
+	if periods {
+		stmts = append(stmts, `INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
+		 SELECT p.entity_id, p.tenant_id, p.version, p.model_name, p.model_version, p.state,
+		        cyoda_model_key(p.tenant_id, p.model_name, p.model_version),
+		        tstzrange(p.valid_time, n.valid_time, '[)')
+		   FROM entity_versions p
+		   JOIN entity_versions n
+		     ON n.entity_id = p.entity_id AND n.tenant_id = p.tenant_id AND n.version = p.version + 1
+		  WHERE p.change_type <> 'DELETED' AND p.tenant_id = $1
+		  ORDER BY n.valid_time`)
+	}
+	for _, stmt := range stmts {
 		// The leading CTE types every argument, so a statement may leave some
 		// of them unused.
 		const params = `WITH params AS (SELECT $1::text, $2::int, $3::text, $4::text, $5::timestamptz, $6::bigint,
-			$7::text, $8::int) `
+			$7::text, $8::int, $9::int) `
 		if _, err := pool.Exec(context.Background(), params+stmt,
-			tenant, n, planModel.EntityName, planModel.ModelVersion, at, notDue, listModel.EntityName,
-			listRows(n)); err != nil {
+			tenant, n, planModel.EntityName, planModel.ModelVersion, planFrom, notDue, listModel.EntityName,
+			listRows(n), listVersions); err != nil {
 			t.Fatalf("seed tenant %s: %v\n%s", tenant, err, stmt)
 		}
 	}
 }
 
-// listRows is the number of listModel's entities seedTenant writes for a
+// listRows is the number of listModel's live entities seedTenant writes for a
 // tenant of n entities.
 func listRows(n int) int { return n / 100 }
 
@@ -413,15 +474,21 @@ type planFixture struct {
 	listings map[string]bool
 }
 
-func newPlanFixture(t *testing.T) *planFixture {
+// newPlanFixture is the fixture in the installation mode periods.
+func newPlanFixture(t *testing.T, periods bool) *planFixture {
 	t.Helper()
 	dsn := freshCTDatabase(t)
 	plain := newCTPool(t, dsn, 4, nil)
-	if err := postgres.Migrate(plain); err != nil {
+	migrate, tables := postgres.Migrate, planTables
+	if !periods {
+		migrate = postgres.MigrateWithoutPeriodsForTest
+		tables = slices.DeleteFunc(slices.Clone(planTables), func(tbl string) bool { return tbl == "entity_periods" })
+	}
+	if err := migrate(plain); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	bg := context.Background()
-	for _, tbl := range planTables {
+	for _, tbl := range tables {
 		if _, err := plain.Exec(bg, `ALTER TABLE `+tbl+` SET (autovacuum_enabled = false)`); err != nil {
 			t.Fatalf("disable autovacuum on %s: %v", tbl, err)
 		}
@@ -436,12 +503,12 @@ func newPlanFixture(t *testing.T) *planFixture {
 		t.Fatalf("create the operator index: %v", err)
 	}
 	for i := 1; i <= sampledTenants; i++ {
-		seedTenant(t, plain, fmt.Sprintf("sampled-%d", i), sampledRows)
+		seedTenant(t, plain, fmt.Sprintf("sampled-%d", i), sampledRows, periods)
 	}
-	if _, err := plain.Exec(bg, `ANALYZE `+strings.Join(planTables, ", ")); err != nil {
+	if _, err := plain.Exec(bg, `ANALYZE `+strings.Join(tables, ", ")); err != nil {
 		t.Fatalf("ANALYZE: %v", err)
 	}
-	seedTenant(t, plain, newTenant, newTenantRows)
+	seedTenant(t, plain, newTenant, newTenantRows, periods)
 
 	// The premise: the unsampled tenant is outside tenant_id's statistics.
 	var listed bool
@@ -517,11 +584,17 @@ func planEntity(id, code, state string) *spi.Entity {
 // TestUnsampledTenant_PointStatementsReadOnlyTheirRows runs, for a tenant
 // written after the last ANALYZE, the operations that address one entity, one
 // transaction, one task, one job, one model or one key, and the listings of a
-// small model, and fails every statement they execute that reads more than
-// readFactor rows per row it returns or changes (for a listing, per row of
-// the model), plus readSlack, or has a scan over scanBlocksOver's bound.
+// small model, now and at two instants, and fails every statement they execute
+// that reads more than readFactor rows per row it returns or changes (for a
+// listing, listBound), plus readSlack, or has a scan over scanBlocksOver's
+// bound. It does so in both installation modes.
 func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
-	p := newPlanFixture(t)
+	t.Run("with", func(t *testing.T) { testUnsampledTenant(t, true) })
+	t.Run("without", func(t *testing.T) { testUnsampledTenant(t, false) })
+}
+
+func testUnsampledTenant(t *testing.T, periods bool) {
+	p := newPlanFixture(t, periods)
 	f := p.factory
 	es := func(ctx context.Context) spi.EntityStore {
 		s, err := f.EntityStore(ctx)
@@ -846,42 +919,12 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 
 	// Listings of listModel, a small model of the tenant: each statement may
 	// read the model's rows, not the tenant's.
-	p.runListing(t, "GetPage", func(ctx context.Context) error {
-		got, err := es(ctx).GetPage(ctx, listModel, 10, 0, nil)
-		if err == nil && len(got) != 10 {
-			err = fmt.Errorf("page of %d entities, want 10", len(got))
-		}
-		return err
-	})
-	p.runListing(t, "Count and CountByState", func(ctx context.Context) error {
-		n, err := es(ctx).Count(ctx, listModel, nil)
-		if err == nil && n != int64(listRows(newTenantRows)) {
-			err = fmt.Errorf("counted %d entities, want %d", n, listRows(newTenantRows))
-		}
-		if err != nil {
-			return err
-		}
-		_, err = es(ctx).CountByState(ctx, listModel, nil, nil)
-		return err
-	})
-	p.runListing(t, "Search on a field", func(ctx context.Context) error {
-		got, err := es(ctx).Search(ctx, spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "i",
-			Value: 5, Declared: []spi.DataType{spi.Integer}},
-			spi.SearchOptions{ModelName: listModel.EntityName, ModelVersion: listModel.ModelVersion, Limit: 100})
-		if err == nil && len(got) != 1 {
-			err = fmt.Errorf("found %d entities, want 1", len(got))
-		}
-		return err
-	})
-	p.runListing(t, "grouped statistics", func(ctx context.Context) error {
-		ga, ok := es(ctx).(spi.GroupedAggregator)
-		if !ok {
-			return fmt.Errorf("the entity store does not aggregate")
-		}
-		_, err := ga.GroupedAggregate(ctx, listModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
-			spi.GroupedAggregationsOptions{MaxBuckets: 10})
-		return err
-	})
+	for _, read := range []struct {
+		name string
+		at   *time.Time
+	}{{"now", nil}, {"at a recent instant", &planRecent}, {"at an old instant", &planOld}} {
+		p.runModelListings(t, es, read.name, read.at)
+	}
 	p.runListing(t, "DeleteForModel", func(ctx context.Context) error {
 		return sts.DeleteForModel(ctx, tenant, listModel.EntityName, 1, nil)
 	})
@@ -897,6 +940,13 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 	if len(ops) < 20 {
 		t.Fatalf("auto_explain reported statements for %d operations; the check would be vacuous", len(ops))
 	}
+	if got := slices.ContainsFunc(stmts, func(s explainedStmt) bool {
+		return strings.HasPrefix(s.query, "INSERT INTO entity_periods")
+	}); got != periods {
+		t.Errorf("auto_explain reported a period insert: %t, want %t", got, periods)
+	}
+	// A listing may need three rows per live entity: its row in entities, its
+	// period and its version.
 	listBound := float64(3 * listRows(newTenantRows))
 	reported := map[string]bool{}
 	for _, s := range stmts {
@@ -920,6 +970,104 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 			s.op, read, out, strings.Join(append([]string{""}, blocks...), "; "),
 			strings.Join(strings.Fields(s.query), " "), b.String())
 	}
+}
+
+// runModelListings runs every read of a whole model on listModel, over the
+// current state (at nil) or at an instant at which its live entities, and no
+// other, exist.
+func (p *planFixture) runModelListings(t *testing.T, es func(context.Context) spi.EntityStore, when string, at *time.Time) {
+	t.Helper()
+	live := listRows(newTenantRows)
+	opts := spi.SearchOptions{ModelName: listModel.EntityName, ModelVersion: listModel.ModelVersion, PointInTime: at, Limit: 100}
+	byI := spi.Filter{Op: spi.FilterGte, Source: spi.SourceData, Path: "i", Value: live - 4, Declared: []spi.DataType{spi.Integer}}
+	want := func(what string, got, want int) error {
+		if got != want {
+			return fmt.Errorf("%s: %d, want %d", what, got, want)
+		}
+		return nil
+	}
+	list := func(name string, op func(ctx context.Context) error) {
+		t.Helper()
+		p.runListing(t, name+", "+when, op)
+	}
+	list("GetPage", func(ctx context.Context) error {
+		got, err := es(ctx).GetPage(ctx, listModel, 10, 0, at)
+		if err != nil {
+			return err
+		}
+		return want("entities on the page", len(got), 10)
+	})
+	list("Count", func(ctx context.Context) error {
+		n, err := es(ctx).Count(ctx, listModel, at)
+		if err != nil {
+			return err
+		}
+		return want("entities counted", int(n), live)
+	})
+	list("CountByState", func(ctx context.Context) error {
+		states, err := es(ctx).CountByState(ctx, listModel, nil, at)
+		if err != nil {
+			return err
+		}
+		return want("entities in state OPEN", int(states["OPEN"]), live/3)
+	})
+	list("Search on a field", func(ctx context.Context) error {
+		got, err := es(ctx).Search(ctx, byI, opts)
+		if err != nil {
+			return err
+		}
+		return want("entities found", len(got), 5)
+	})
+	for _, by := range []spi.OrderSpec{
+		{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric},
+		{Path: "code", Source: spi.SourceData, Kind: spi.OrderText},
+		{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal},
+	} {
+		list("Search sorted by "+by.Path+" with a limit", func(ctx context.Context) error {
+			sorted := opts
+			sorted.OrderBy = []spi.OrderSpec{by}
+			got, err := es(ctx).Search(ctx, spi.Filter{}, sorted)
+			if err != nil {
+				return err
+			}
+			return want("entities found", len(got), live)
+		})
+	}
+	for name, by := range map[string]spi.GroupExpr{
+		"state":        {Kind: spi.GroupExprState},
+		"a data field": {Kind: spi.GroupExprDataPath, Path: "i", Declared: []spi.DataType{spi.Integer}},
+	} {
+		list("grouped statistics by "+name, func(ctx context.Context) error {
+			ga, ok := es(ctx).(spi.GroupedAggregator)
+			if !ok {
+				return fmt.Errorf("the entity store does not aggregate")
+			}
+			buckets, err := ga.GroupedAggregate(ctx, listModel, []spi.GroupExpr{by}, spi.Filter{},
+				spi.GroupedAggregationsOptions{MaxBuckets: 100, PointInTime: at})
+			if err != nil {
+				return err
+			}
+			n := 0
+			for _, b := range buckets {
+				n += int(b.Count)
+			}
+			return want("entities in the groups", n, live)
+		})
+	}
+	list("Iterate", func(ctx context.Context) error {
+		it, err := es(ctx).Iterate(ctx, listModel, byI, spi.IterateOptions{PointInTime: at})
+		if err != nil {
+			return err
+		}
+		n := 0
+		for it.Next() {
+			n++
+		}
+		if err := errors.Join(it.Err(), it.Close()); err != nil {
+			return err
+		}
+		return want("entities iterated", n, 5)
+	})
 }
 
 // operatorIndex is the data-field index the fixture creates on entities, of

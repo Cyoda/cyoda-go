@@ -137,10 +137,16 @@ func pitChanged(periods bool, v pitVersions) string {
 
 // pitPeriodVersions is the versions of the model's changed entities at the
 // instant, found through the period table, projecting cols of ev.
+//
+// A period starts at its version's valid_time. The comparison of the two rejects
+// no row: it is there for idx_ev_bitemporal, which otherwise finds only the
+// entity and reads its versions one by one. For a tenant the planner has not
+// sampled, that index costs the same as the primary key.
 func pitPeriodVersions(cols string) string {
 	return `SELECT ` + cols + `
                   FROM entity_periods p
                   JOIN entity_versions ev ON ev.entity_id = p.entity_id AND ev.tenant_id = p.tenant_id AND ev.version = p.version
+                    AND ev.valid_time = lower(p.period)
                   WHERE ` + pitPeriodAt
 }
 
@@ -206,8 +212,23 @@ func planAt(filter spi.Filter, current docRoot) (pitPlans, error) {
 type pitPart struct {
 	cols       string // the projection: docOnceScanQuery's cols
 	plan       sqlPlan
-	decompress bool   // whether cols, tail or plan reads the decompressed document
-	tail       string // the part's own ORDER BY and LIMIT, or ""
+	decompress bool   // whether cols or plan reads the decompressed document
+	order      string // the part's own ORDER BY, or ""
+	limit      string // the LIMIT clause at which the part stops, or ""
+}
+
+// cut is the part's query sql, ordered and stopped at its limit.
+//
+// Without an order, the query is a materialized CTE, which runs only as far as
+// its rows are fetched and which the planner plans for all of them. With the
+// LIMIT in the query itself the planner expects to stop early, and reads a
+// whole table to find the first matches; a search that is answered has fewer
+// matches than the limit, and reads it to the end.
+func (p pitPart) cut(sql string) string {
+	if p.limit == "" || p.order != "" {
+		return sql + p.order + p.limit
+	}
+	return `WITH part AS MATERIALIZED (` + sql + `) SELECT * FROM part` + p.limit
 }
 
 // pitDocRows is the model's entities at the instant, both parts, each reading
@@ -216,13 +237,13 @@ type pitPart struct {
 // the installation mode.
 func pitDocRows(periods bool, unchanged, changed pitPart, baseArgs int) (string, []any) {
 	args := append([]any{}, unchanged.plan.args...)
-	sql := `(` + docOnceScanQuery(unchanged.cols, pitUnchanged, unchanged.plan, unchanged.decompress, baseArgs) + unchanged.tail + `)
+	sql := `(` + unchanged.cut(docOnceScanQuery(unchanged.cols, pitUnchanged, unchanged.plan, unchanged.decompress, baseArgs)) + `)
              UNION ALL
-             (` + pitChangedDocs(periods, changed, baseArgs+len(args)) + `)`
+             (` + changed.cut(pitChangedDocs(periods, changed, baseArgs+len(args))) + `)`
 	return sql, append(args, changed.plan.args...)
 }
 
-// pitChangedDocs is the changed part with documents.
+// pitChangedDocs is the changed part with documents, without its limit.
 func pitChangedDocs(periods bool, p pitPart, baseArgs int) string {
 	return pitChanged(periods, pitVersions{
 		cols:       p.cols,
@@ -230,13 +251,21 @@ func pitChangedDocs(periods bool, p pitPart, baseArgs int) string {
 		metaWhere:  shiftPlaceholders(p.plan.metaWhere, baseArgs),
 		docWhere:   shiftPlaceholders(p.plan.docWhere, baseArgs),
 		decompress: p.decompress,
-	}) + p.tail
+	})
 }
 
 // pitScanQuery is the statement Search and Iterate run at an instant: both
 // parts, filtered by plans and merged in order. limit 0 is no limit. With one,
-// each part is ordered and cut on its own, so that an index in the order stops
-// it early, and $5 is the limit. The row is entityColumnList's, in its order.
+// $5 is the limit, and each part stops at it too. The row is
+// entityColumnList's, in its order.
+//
+// A part is ordered on its own only where the first sort key is a data field,
+// which an operator's index can serve. In the order of the id or of a metadata
+// field the planner could walk idx_entities_model_entity_id or
+// idx_entities_model_modified, which hold every entity the model ever had. An
+// unordered part gives the same result: with limit matches or more its rows
+// need not be the first in the order, but then only their number counts, since
+// limit is one more than Search may return, and Search refuses the result.
 //
 // A part projects its sort keys as sk_i, and the merge orders by those. The
 // byte order of a text key is part of its expression (COLLATE "C"), and a
@@ -248,6 +277,7 @@ func (s *entityStore) pitScanQuery(entityName, modelVersion string, at time.Time
 		args = append(args, limit)
 		limitClause = fmt.Sprintf(" LIMIT $%d", len(args))
 	}
+	ordered := limit > 0 && len(order) > 0 && order[0].Source == spi.SourceData
 	var merged []orderTerm // the same for both parts
 	part := func(plan sqlPlan) (pitPart, error) {
 		d := &docReader{root: plan.root}
@@ -255,15 +285,16 @@ func (s *entityStore) pitScanQuery(entityName, modelVersion string, at time.Time
 		if err != nil {
 			return pitPart{}, err
 		}
-		p := pitPart{cols: entityMetaColumnList + ", stored_doc", plan: plan, decompress: plan.reads.or(d.reads).decompressed}
+		p := pitPart{cols: entityMetaColumnList + ", stored_doc", plan: plan,
+			decompress: plan.reads.or(d.reads).decompressed, limit: limitClause}
+		if ordered {
+			p.order = orderByClause(terms)
+		}
 		merged = make([]orderTerm, len(terms))
 		for i, t := range terms {
 			key := fmt.Sprintf("sk_%d", i)
 			p.cols += ", " + t.expr + " AS " + key
 			merged[i] = orderTerm{expr: key, direction: t.direction}
-		}
-		if limit > 0 {
-			p.tail = orderByClause(terms) + limitClause
 		}
 		return p, nil
 	}

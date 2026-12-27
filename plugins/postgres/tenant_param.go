@@ -50,8 +50,10 @@ package postgres
 // that binds the tenant and that column has one path
 // (TestTenantParam_OtherTablesHaveOneTenantPath), and the point keys of
 // entity_versions and sm_audit_events lead with entity_id or transaction_id.
-// No statement on those tables joins them from a list of keys under a bare
-// tenant. The statements are still filtered by the tenant either way;
+// One statement joins them from a list of keys under a bare tenant: a read at
+// an instant takes the versions its rows of entity_periods name
+// (pitPeriodVersions), and either index it can use for that finds one version.
+// The statements are still filtered by the tenant either way;
 // row-level security is unchanged.
 func tenantParam(ph string) string {
 	return "(SELECT " + ph + "::text)"
