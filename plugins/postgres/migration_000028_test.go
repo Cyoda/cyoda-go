@@ -103,14 +103,14 @@ func migrateM28DB(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// m28IndexDef returns idx_entities_model_modified's definition, or "" when
-// there is no such index.
-func m28IndexDef(t *testing.T, pool *pgxpool.Pool) string {
+// m28IndexDef returns the definition of the index name, or "" when there is no
+// such index.
+func m28IndexDef(t *testing.T, pool *pgxpool.Pool, name string) string {
 	t.Helper()
 	var def string
 	if err := pool.QueryRow(context.Background(),
-		`SELECT coalesce(pg_get_indexdef(to_regclass('idx_entities_model_modified')), '')`).Scan(&def); err != nil {
-		t.Fatalf("read idx_entities_model_modified: %v", err)
+		`SELECT coalesce(pg_get_indexdef(to_regclass($1)), '')`, name).Scan(&def); err != nil {
+		t.Fatalf("read %s: %v", name, err)
 	}
 	return def
 }
@@ -146,14 +146,36 @@ func TestMigration000028_CreatesIndex(t *testing.T) {
 		t.Fatalf("migrate to 28: %v", err)
 	}
 	const cols = "(model_name, model_version, tenant_id, last_modified, creation_date)"
-	if def := m28IndexDef(t, pool); !strings.Contains(def, cols) {
+	if def := m28IndexDef(t, pool, "idx_entities_model_modified"); !strings.Contains(def, cols) {
 		t.Errorf("idx_entities_model_modified = %q, want %s", def, cols)
 	}
 	if err := postgres.MigrateToVersionForTest(pool, 27); err != nil {
 		t.Fatalf("migrate down to 27: %v", err)
 	}
-	if def := m28IndexDef(t, pool); def != "" {
+	if def := m28IndexDef(t, pool, "idx_entities_model_modified"); def != "" {
 		t.Errorf("idx_entities_model_modified = %q after the down migration, want none", def)
+	}
+}
+
+// TestMigration000028_IDIndexLeadsWithTheModel: the index a page walks in id
+// order leads with the model, not with the tenant, and still covers deleted
+// entities. The down migration restores its definition.
+func TestMigration000028_IDIndexLeadsWithTheModel(t *testing.T) {
+	const index = "idx_entities_model_entity_id"
+	pool := migrateM28DB(t)
+	before := m28IndexDef(t, pool, index)
+	if err := postgres.MigrateToVersionForTest(pool, 28); err != nil {
+		t.Fatalf("migrate to 28: %v", err)
+	}
+	const cols = `(model_name, model_version, tenant_id, entity_id COLLATE "C")`
+	if def := m28IndexDef(t, pool, index); !strings.HasSuffix(def, cols) {
+		t.Errorf("%s = %q, want %s and no WHERE", index, def, cols)
+	}
+	if err := postgres.MigrateToVersionForTest(pool, 27); err != nil {
+		t.Fatalf("migrate down to 27: %v", err)
+	}
+	if def := m28IndexDef(t, pool, index); def == "" || def != before {
+		t.Errorf("%s = %q after the down migration, want %q", index, def, before)
 	}
 }
 
@@ -217,7 +239,7 @@ func TestMigration000028_RefusesBrokenHistory(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), refusal) {
 				t.Fatalf("migrate = %v, want the refusal naming one entity", err)
 			}
-			if def := m28IndexDef(t, pool); def != "" {
+			if def := m28IndexDef(t, pool, "idx_entities_model_modified"); def != "" {
 				t.Errorf("idx_entities_model_modified = %q after the refused migration, want none", def)
 			}
 			if after := m28Rows(t, pool); !reflect.DeepEqual(after, before) {

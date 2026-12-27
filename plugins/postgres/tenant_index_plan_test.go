@@ -476,8 +476,9 @@ type planFixture struct {
 	listings map[string]bool
 }
 
-// newPlanFixture is the fixture in the installation mode periods.
-func newPlanFixture(t *testing.T, periods bool) *planFixture {
+// newPlanFixture is the fixture in the installation mode periods, with the
+// operator's index or with the shipped indexes only.
+func newPlanFixture(t *testing.T, periods, withOperatorIndex bool) *planFixture {
 	t.Helper()
 	dsn := freshCTDatabase(t)
 	plain := newCTPool(t, dsn, 4, nil)
@@ -497,12 +498,14 @@ func newPlanFixture(t *testing.T, periods bool) *planFixture {
 	}
 	// The index the documentation gives an operator for a sort by a text field.
 	// It serves the searches sorted by code, and holds deleted entities too. It
-	// is another index that leads with tenant_id, which no point statement of
-	// the plugin may be planned through (see fkCheckThroughOperatorIndex for
-	// the one statement the plugin does not write).
-	if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
-		ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
-		t.Fatalf("create the operator index: %v", err)
+	// leads with tenant_id, and no point statement of the plugin may be planned
+	// through it (see fkCheckThroughOperatorIndex for the one statement the
+	// plugin does not write).
+	if withOperatorIndex {
+		if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
+			ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
+			t.Fatalf("create the operator index: %v", err)
+		}
 	}
 	for i := 1; i <= sampledTenants; i++ {
 		seedTenant(t, plain, fmt.Sprintf("sampled-%d", i), sampledRows, periods)
@@ -589,14 +592,17 @@ func planEntity(id, code, state string) *spi.Entity {
 // small model, now and at two instants, and fails every statement they execute
 // that reads more than readFactor rows per row it returns or changes (for a
 // listing, listBound), plus readSlack, or has a scan over scanBlocksOver's
-// bound. It does so in both installation modes.
+// bound. It does so in both installation modes with an operator's index, and
+// once with the shipped indexes only: there PostgreSQL's foreign-key check has
+// no index of the operator's to be planned through, and no statement is exempt.
 func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
-	t.Run("with", func(t *testing.T) { testUnsampledTenant(t, true) })
-	t.Run("without", func(t *testing.T) { testUnsampledTenant(t, false) })
+	t.Run("with", func(t *testing.T) { testUnsampledTenant(t, true, true) })
+	t.Run("without", func(t *testing.T) { testUnsampledTenant(t, false, true) })
+	t.Run("shipped indexes only", func(t *testing.T) { testUnsampledTenant(t, true, false) })
 }
 
-func testUnsampledTenant(t *testing.T, periods bool) {
-	p := newPlanFixture(t, periods)
+func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
+	p := newPlanFixture(t, periods, withOperatorIndex)
 	f := p.factory
 	es := func(ctx context.Context) spi.EntityStore {
 		s, err := f.EntityStore(ctx)
@@ -1097,8 +1103,10 @@ const operatorIndex = "entities_code_idx"
 // hold to the bound: PostgreSQL's own check of entity_versions_entity_fk,
 // planned through the operator's data-field index. The check is
 // SELECT 1 FROM ONLY entities WHERE tenant_id = $1 AND entity_id = $2, and the
-// plugin cannot change its text. For a tenant ANALYZE has not sampled, the
-// primary key and an index bound by the tenant alone are both estimated at
+// plugin cannot change its text. Of the shipped indexes on entities that lead
+// with tenant_id, the primary key is the only one it can use: the others hold
+// live entities only. For a tenant ANALYZE has not sampled, the primary key and
+// an operator's index bound by the tenant alone are both estimated at
 // one row, and PostgreSQL may take the second, which reads every entity of
 // the tenant. That happens only on a custom plan. PostgreSQL keeps a plan per
 // statement per connection, not per tenant: after five custom plans it uses

@@ -9,8 +9,9 @@ package postgres
 // entity id, a task id, the entities of a claim, a model reference) writes
 // its tenant with tenantParam. A statement whose rows are a whole model of
 // the tenant, or the whole tenant (a listing), writes the bare placeholder,
-// with one exception: a listing whose rows are the model's entities changed
-// since an instant, read from entities (pitChanged), writes tenantParam.
+// with two exceptions, which write tenantParam: a listing whose rows are the
+// model's entities changed since an instant, read from entities (pitChanged),
+// and a page of the model at an instant (getPageAtQuery).
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
 // TestTenantParam_SourceFollowsTheRule checks the rule on the statements the
@@ -43,7 +44,10 @@ package postgres
 // which the statistics give for a sampled tenant, and the model's index
 // bounds it for an unsampled one. The entities changed since an instant can be
 // few in a large model, and an index bounds them; with the bare placeholder an
-// unsampled tenant's are planned through an index that reads all its rows.
+// unsampled tenant's are planned through an index that reads all its rows. A
+// page stops after its rows only when it walks the index in id order; with the
+// bare placeholder an unsampled tenant's page at an instant is planned through
+// the primary key or an operator's index, which reads all rows and sorts them.
 //
 // Every other table needs the form only for such a join: each index that
 // leads with tenant_id there has the same column after it, so a statement

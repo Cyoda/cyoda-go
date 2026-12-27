@@ -1306,7 +1306,7 @@ const getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
 
 // getPageCurrent is GetPage's asAt==nil path (see GetPage's doc comment for
 // why tx and non-tx share this one query): idx_entities_model_entity_id
-// (migrations/000008_entities_model_entity_id_index.up.sql) serves both the
+// (migrations/000028_entities_model_modified.up.sql) serves both the
 // WHERE equality filter and the ORDER BY entity_id COLLATE "C" from one
 // index, so the plan needs no separate sort step — asserted by
 // entity_page_plan_test.go via EXPLAIN over getPageCurrentQuery itself.
