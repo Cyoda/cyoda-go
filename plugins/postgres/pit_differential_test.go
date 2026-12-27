@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,10 +26,11 @@ import (
 
 // pitRead is one kind of read. run returns the result as text, one line per
 // entity, group or page row; want is the same text computed from the
-// reference rows, which are in byte order of the entity id.
+// reference rows, which are in byte order of the entity id. run is given that
+// text for a read whose request depends on the size of the result.
 type pitRead struct {
 	name string
-	run  func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error)
+	run  func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, want []string) ([]string, error)
 	want func(rows []refRow) []string
 }
 
@@ -73,7 +75,7 @@ func pitReads() []pitRead {
 	reads := []pitRead{
 		{
 			name: "Count",
-			run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
+			run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
 				n, err := store.Count(ctx, model, &at)
 				return []string{fmt.Sprint(n)}, err
 			},
@@ -91,13 +93,18 @@ func pitReads() []pitRead {
 		}},
 		pitIterate(pitLarge, nil),
 		pitIterate(pitLarge, pitByN),
+		pitIterate(pitResidual, nil),
 		pitGrouped("by state", pitByState, pitAll, nil),
 		pitGrouped("by state", pitByState, pitOpen, nil),
+		pitGrouped("by state", pitByState, pitLarge, nil),
 		pitGrouped("by s", pitByS, pitAll, nil),
 		pitGrouped("by state with sum(n)", pitByState, pitAll, pitSumN),
 	}
 	for _, filter := range []pitFilter{pitAll, pitLarge, pitOpen, pitResidual} {
 		reads = append(reads, pitSearch(filter, nil), pitSearch(filter, pitByN))
+	}
+	for _, filter := range []pitFilter{pitAll, pitLarge} {
+		reads = append(reads, pitSearchAtLimit(filter, nil), pitSearchAtLimit(filter, pitByN))
 	}
 	return reads
 }
@@ -105,7 +112,7 @@ func pitReads() []pitRead {
 func pitCountByState(name string, states []string, counted func(refRow) bool) pitRead {
 	return pitRead{
 		name: name,
-		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
+		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
 			counts, err := store.CountByState(ctx, model, states, &at)
 			return pitCountLines(counts), err
 		},
@@ -133,7 +140,7 @@ func pitCountLines(counts map[string]int64) []string {
 func pitPageLine(page int, r refRow) string { return fmt.Sprintf("page %d: %s", page, r) }
 
 // pitRunPages reads page after page until one is empty.
-func pitRunPages(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
+func pitRunPages(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
 	var out []string
 	for page := 0; ; page++ {
 		if page > pitSearchLimit {
@@ -191,19 +198,51 @@ func pitSelect(rows []refRow, filter pitFilter, order []spi.OrderSpec) []string 
 func pitSearch(filter pitFilter, order []spi.OrderSpec) pitRead {
 	return pitRead{
 		name: "Search " + filter.name + pitOrderName(order),
-		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
-			entities, err := store.Search(ctx, filter.filter, spi.SearchOptions{
-				ModelName: model.EntityName, ModelVersion: model.ModelVersion,
-				PointInTime: &at, Limit: pitSearchLimit, OrderBy: order,
-			})
-			var out []string
-			for _, e := range entities {
-				out = append(out, pitRowOf(e).String())
-			}
-			return out, err
+		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
+			return pitRunSearch(ctx, store, model, at, filter, order, pitSearchLimit)
 		},
 		want: func(rows []refRow) []string { return pitSelect(rows, filter, order) },
 	}
+}
+
+// pitSearchAtLimit is a search whose limit is the size of the result, which
+// returns it all, and, for two rows or more, one whose limit is one less,
+// which is refused.
+func pitSearchAtLimit(filter pitFilter, order []spi.OrderSpec) pitRead {
+	return pitRead{
+		name: "Search at the limit " + filter.name + pitOrderName(order),
+		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, want []string) ([]string, error) {
+			got, err := pitRunSearch(ctx, store, model, at, filter, order, max(len(want), 1))
+			if errors.Is(err, spi.ErrSearchResultLimitExceeded) {
+				return []string{"more rows than the limit"}, nil
+			}
+			if err != nil || len(want) < 2 {
+				return got, err
+			}
+			_, err = pitRunSearch(ctx, store, model, at, filter, order, len(want)-1)
+			if err == nil {
+				return append(got, "no refusal at a limit one below the result"), nil
+			}
+			if !errors.Is(err, spi.ErrSearchResultLimitExceeded) {
+				return nil, err
+			}
+			return got, nil
+		},
+		want: func(rows []refRow) []string { return pitSelect(rows, filter, order) },
+	}
+}
+
+func pitRunSearch(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time,
+	filter pitFilter, order []spi.OrderSpec, limit int) ([]string, error) {
+	entities, err := store.Search(ctx, filter.filter, spi.SearchOptions{
+		ModelName: model.EntityName, ModelVersion: model.ModelVersion,
+		PointInTime: &at, Limit: limit, OrderBy: order,
+	})
+	var out []string
+	for _, e := range entities {
+		out = append(out, pitRowOf(e).String())
+	}
+	return out, err
 }
 
 // pitIterate is a streamed read. Without an order its order is unspecified, so
@@ -217,7 +256,7 @@ func pitIterate(filter pitFilter, order []spi.OrderSpec) pitRead {
 	}
 	return pitRead{
 		name: "Iterate " + filter.name + pitOrderName(order),
-		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
+		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
 			it, err := store.Iterate(ctx, model, filter.filter, spi.IterateOptions{PointInTime: &at, OrderBy: order})
 			if err != nil {
 				return nil, err
@@ -244,7 +283,7 @@ func pitGrouped(name string, by []spi.GroupExpr, filter pitFilter, aggs []spi.Ag
 	}
 	return pitRead{
 		name: "GroupedAggregate " + name + ", " + filter.name,
-		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time) ([]string, error) {
+		run: func(ctx context.Context, store spi.EntityStore, model spi.ModelRef, at time.Time, _ []string) ([]string, error) {
 			buckets, err := store.(spi.GroupedAggregator).GroupedAggregate(ctx, model, by, filter.filter,
 				spi.GroupedAggregationsOptions{PointInTime: &at, MaxBuckets: 100, Aggregations: aggs})
 			var out []string
@@ -329,12 +368,13 @@ func comparePITReads(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool,
 				ctx := ctxWithTenant(c.tenant)
 				diffs[i], errs[i] = make([]string, len(reads)), make([]error, len(reads))
 				for r, read := range reads {
-					got, err := read.run(ctx, stores[c.tenant], c.model, c.at)
+					want := read.want(c.rows)
+					got, err := read.run(ctx, stores[c.tenant], c.model, c.at, want)
 					where := fmt.Sprintf("%s: tenant %s, model %s, at %s, seed %d", read.name, c.tenant,
 						c.model.EntityName, c.at.UTC().Format(time.RFC3339Nano), h.Seed)
 					if err != nil {
 						errs[i][r] = fmt.Errorf("%s: %w", where, err)
-					} else if d := firstDifference(got, read.want(c.rows)); d != "" {
+					} else if d := firstDifference(got, want); d != "" {
 						diffs[i][r] = where + ": " + d
 					}
 				}
@@ -467,7 +507,7 @@ func TestPITReads_RecreatedEntity(t *testing.T) {
 		// transaction records no transaction id.
 		meta := func(version int, changeType string) string {
 			const instant = "2006-01-02T15:04:05.999999Z"
-			return fmt.Sprintf(`created %s, modified %s, transition "transition-%d", %s, user "user-%d" "user", executor "executor" "service", tx ""`,
+			return fmt.Sprintf(`of tenant pit-recreated, model pit-recreated/1, created %s, modified %s, transition "transition-%d", %s, user "user-%d" "user", executor "executor" "service", tx ""`,
 				at[0].UTC().Format(instant), at[version-1].UTC().Format(instant), version, changeType, version)
 		}
 		first := []refRow{{"e", 1, "OPEN", pitDocOne, meta(1, "CREATED")}}

@@ -35,8 +35,8 @@ func (r refRow) String() string {
 // pitMeta spells the metadata refRow has no field for.
 func pitMeta(m spi.EntityMeta) string {
 	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
-	return fmt.Sprintf("created %s, modified %s, transition %q, %s, user %q %q, executor %q %q, tx %q",
-		at(m.CreationDate), at(m.LastModifiedDate), m.TransitionForLatestSave, m.ChangeType,
+	return fmt.Sprintf("of tenant %s, model %s/%s, created %s, modified %s, transition %q, %s, user %q %q, executor %q %q, tx %q",
+		m.TenantID, m.ModelRef.EntityName, m.ModelRef.ModelVersion, at(m.CreationDate), at(m.LastModifiedDate), m.TransitionForLatestSave, m.ChangeType,
 		m.ChangeUser, m.ChangeUserKind, m.ChangeExecutor.ID, m.ChangeExecutor.Kind, m.TransactionID)
 }
 
@@ -63,7 +63,7 @@ func pitJSON(doc []byte) string {
 func referenceAt(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, model spi.ModelRef, at time.Time) []refRow {
 	t.Helper()
 	rows, err := pool.Query(context.Background(),
-		`SELECT entity_id, version, state, doc::text, creation_date, transaction_time, transition,
+		`SELECT entity_id, version, state, doc::text, tenant_id, model_name, model_version, creation_date, transaction_time, transition,
 		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id
 		   FROM (SELECT DISTINCT ON (entity_id) *
 		           FROM entity_versions
@@ -80,8 +80,8 @@ func referenceAt(t *testing.T, pool *pgxpool.Pool, tenant spi.TenantID, model sp
 	for rows.Next() {
 		var r refRow
 		var m spi.EntityMeta
-		if err := rows.Scan(&r.ID, &r.Version, &r.State, &r.Doc, &m.CreationDate, &m.LastModifiedDate,
-			&m.TransitionForLatestSave, &m.ChangeType, &m.ChangeUser, &m.ChangeUserKind,
+		if err := rows.Scan(&r.ID, &r.Version, &r.State, &r.Doc, &m.TenantID, &m.ModelRef.EntityName,
+			&m.ModelRef.ModelVersion, &m.CreationDate, &m.LastModifiedDate, &m.TransitionForLatestSave, &m.ChangeType, &m.ChangeUser, &m.ChangeUserKind,
 			&m.ChangeExecutor.ID, &m.ChangeExecutor.Kind, &m.TransactionID); err != nil {
 			t.Fatalf("reference: scan: %v", err)
 		}
@@ -134,8 +134,8 @@ type pitWriter struct {
 
 // randomHistory writes a random history through the store: two tenants that
 // use the same entity ids, two models, entities created, updated, deleted and
-// created again, alone and up to four to a transaction, and transactions that
-// roll back to a savepoint and write on. The ids mix upper and lower case, so
+// created again, alone and up to four to a transaction, some of them twice in
+// it, and transactions that roll back to a savepoint and write on. The ids mix upper and lower case, so
 // byte order is not the order of a language. The instants are every version's,
 // one microsecond before each, and one hour before and after them all.
 func randomHistory(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, seed uint64) pitHistory {
@@ -252,12 +252,16 @@ func (w *pitWriter) alone() int {
 	return 1
 }
 
-// together writes one to four entities in one transaction.
+// together writes one to four entities in one transaction, and one in two of
+// them again: the transaction stores one version, the second write's.
 func (w *pitWriter) together() int {
 	ids := w.pick(1 + w.rng.IntN(4))
 	w.inTx(func(ctx context.Context, _ string) {
 		for _, id := range ids {
 			w.write(ctx, id)
+			if w.rng.IntN(2) == 0 {
+				w.write(ctx, id)
+			}
 		}
 	})
 	return len(ids)
