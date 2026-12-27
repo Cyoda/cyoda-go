@@ -5,6 +5,7 @@ stability: stable
 see_also:
   - config
   - run
+  - cli.migrate
   - errors.STORAGE_UNAVAILABLE
 ---
 
@@ -64,8 +65,36 @@ version that works.
 - `CYODA_POSTGRES_AUTO_MIGRATE` — run embedded SQL migrations on startup (default: `true`)
 - `CYODA_POSTGRES_SCHEDULER_CONNS` — connections in the scheduler's own pool, kept apart from the main pool so that entity transactions cannot starve scheduled-task claims, run bookkeeping, or the async-search heartbeat and claim. The scheduler heartbeat opens one more connection of its own. At least `2`; a smaller or malformed value fails startup (default: `10`)
 - `CYODA_POSTGRES_MODEL_CONNS` — connections in the model store's own pool, kept apart from the main pool so that entity transactions cannot starve model reads, schema extensions, or model administration. Schema extensions use at most half of them (one extension slot per two connections, at least one), so reads always have connections left. A write that extends waits for a free slot until the request ends; each extension holds its slot for one short transaction. The model pool takes the statement and idle-in-transaction ceilings below from the main pool, and waits for a model's row lock without a lock timeout. At least `2`; a smaller or malformed value fails startup (default: `8`)
+- `CYODA_POSTGRES_ENTITY_PERIODS` — whether the database is installed with the period table (`true`) or without it (`false`); see Period table below. Fixed at installation, and the same on every node. A value that is not a boolean fails startup (default: `true`)
 
 The prefix `CYODA_POSTGRES_` is used to namespace all PostgreSQL configuration variables.
+
+#### Period table
+
+`CYODA_POSTGRES_ENTITY_PERIODS` chooses one of two installation modes. Every read
+returns the same result in both; they differ in cost.
+
+- **`true`** — counts, counts by state, and grouped statistics that group by state only,
+  with no aggregation and with no condition or a condition on state, cost about the same
+  at an old `pointInTime` as at a recent one. Other reads at an old `pointInTime` gain
+  less. In return, each commit writes one more row for every entity version it replaces,
+  about 300 bytes with its indexes, and the database needs the extension `btree_gist`.
+- **`false`** — commits write no such row and no extension is needed. Reads at a recent
+  `pointInTime` cost about the same as with `true`. At an old one, every entity that
+  changed since costs an extra lookup.
+
+Keep `true` if you read counts or statistics at past dates. Choose `false` if you read at
+recent instants only, for example to page a list consistently, or if the extension is not
+available.
+
+**The mode is fixed at installation**: when the schema is created, or when a database of
+v0.9.x or earlier is upgraded. No command changes it later. A node, or `cyoda migrate`,
+whose setting differs from the database stops with an error that names the value to set.
+
+**The extension.** `cyoda migrate`, or the first node that migrates, installs `btree_gist`
+itself when its role has the `CREATE` privilege on the database. Otherwise an administrator
+runs `CREATE EXTENSION btree_gist` in the database before the first start. See
+`cyoda help cli migrate`.
 
 #### Ceilings
 
@@ -148,4 +177,5 @@ CYODA_STORAGE_BACKEND=memory
 
 - config
 - run
+- cli.migrate
 - errors.STORAGE_UNAVAILABLE

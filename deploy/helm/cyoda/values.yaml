@@ -36,6 +36,12 @@ resources:
 postgres:
   existingSecret: ""
   existingSecretKey: dsn
+  # -- Install the database with the period table, which makes counts and
+  # statistics at an old point in time fast. It adds a write to every commit
+  # that changes an entity and needs the PostgreSQL extension btree_gist.
+  # Fixed when the database schema is created, or upgraded from v0.9.x: a
+  # later change fails the migration Job.
+  entityPeriods: true
 
 # -- JWT signing key via operator-managed Secret. REQUIRED.
 # The Secret must have a key (default "signing-key.pem") whose value is

@@ -24,6 +24,8 @@ Same application code, four operational shapes:
 
 Switch by setting `CYODA_STORAGE_BACKEND` — no code changes. The cassandra engine is offered as a commercial backend by Cyoda for workloads that outgrow a single PostgreSQL primary; contact information is on the [cyoda.com](https://cyoda.com) website.
 
+On PostgreSQL, decide `CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) before the first start: `true` makes counts and statistics at an old point in time fast and needs the extension `btree_gist`; `false` saves a write per replaced entity version. It is fixed when the schema is created. See `cyoda help config database`.
+
 ## Try it in 30 seconds
 
 ```bash

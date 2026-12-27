@@ -74,6 +74,13 @@ Full transaction-lifecycle implementation
   `CURRENT_TIMESTAMP`, is fixed at transaction *start*; the commit-phase
   stamp is what dates a write.
   See "Bi-temporal versioning" below for which values move.
+- **Period rows:** on a database installed with the period table, the commit
+  phase inserts, after the stamp, one row into `entity_periods` for every
+  version the commit replaces, unless that version is a deletion (see "Reads
+  of a model at an instant" below). A write outside a transaction does the
+  same in its own commit. When the insert fails, because the replaced version
+  is missing or is not earlier than its successor, the commit fails and
+  nothing is stored.
 - **Submit-time bookkeeping:** the same instant is the transaction's
   submit time. It is recorded both in an in-process map (the fast path)
   and durably in the `submit_times` table, inside the committing
@@ -187,8 +194,9 @@ commit that cannot get the floor mutex fails with `55P03`, rolls back, and is
 a retryable `503 STORAGE_UNAVAILABLE`. The function also lowers
 `idle_in_transaction_session_timeout` to at most 5 s for the rest of the
 transaction: a pause of more than 5 s between the stamp and `COMMIT` aborts
-the commit. After the stamp, the commit touches only rows it wrote itself, so
-it never waits on another transaction's lock, and a fenced read made while the
+the commit. After the stamp, the commit updates only rows it wrote itself and
+inserts period rows only of entities whose row lock it holds, so it never
+waits on another transaction's lock, and a fenced read made while the
 caller holds a transaction cannot deadlock with the commits it waits for.
 
 **Roles.** The plugin connects as the owner of these objects. A non-owner role
@@ -448,7 +456,8 @@ and end `entity_versions`' append-only property.
 
 A statement that evaluates a document decompresses it once per row for the
 expressions no index serves, however many there are; a row it also returns
-has its document read once more for the output. Over the current state, an
+has its document read once more for the output. Over `entities`, which serves
+the current state and the unchanged part of a read at an instant, an
 expression that an index on `entities` serves — a text, number, boolean or
 date condition's comparison, or a sort's key — reads the stored `doc` column
 instead, so that the index can match it. Such an index is a valid, ready
@@ -458,8 +467,8 @@ and for a sort key an order a scan of it gives. Every store factory reads the
 catalog when it is created, and again every 60 seconds until it is closed,
 outside any transaction; statements use its latest answer and never read the
 catalog themselves. So an index created or dropped is used, or no longer used, by
-a direct search, grouped statistics and the selection of a delete by condition
-over the current state from the factory's next successful read. A failed read when the
+a search, grouped statistics and the selection of a delete by condition
+from the factory's next successful read. A failed read when the
 factory is created fails its creation; a failed later read keeps the previous
 answer and is logged at WARN. The answer chooses which of two copies of one
 document an expression reads, never the rows a statement returns. The operator indexes `cyoda help crud`
@@ -471,8 +480,8 @@ index. A descending sort is served by the expression declared
 `DESC NULLS LAST`. Every function such an expression names is `IMMUTABLE`
 and calls nothing outside `pg_catalog` or resolves its names when it is
 created (`BEGIN ATOMIC`), so the index builds, rebuilds and is analysed under
-the search path PostgreSQL uses for maintenance. At a point in time every expression
-reads the decompressed document. A statement that needs only metadata reads
+the search path PostgreSQL uses for maintenance. In the changed part of a read
+at an instant every expression reads the decompressed document. A statement that needs only metadata reads
 no document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
@@ -494,19 +503,74 @@ WHERE change_type <> 'DELETED';
 of one entity do not tie on the two time keys: a transaction writes at most
 one version of each entity, and commit stamps strictly increase.
 
-**A point-in-time read over a model follows entities, not revisions.** The
-base query for `Search`, `Iterate` / grouped statistics and
-`GetPage(asAt)` enumerates the model's rows in `entities` and probes each
-one's revision at the instant through a `CROSS JOIN LATERAL` into
-`idx_ev_bitemporal`, with the same ordering and tiebreak as above. It
-therefore costs one index probe per *entity*, not one per revision, so the
-read cost follows the size of the model rather than the length of its
-history. The result set rests on three properties:
-`entities` keeps a row for every entity that has ever existed (delete is
-a soft delete; nothing removes the row, and the foreign key above makes
-that an enforced invariant rather than a habit), an entity's model
-reference never changes (see below), and an entity created after the
-instant yields no lateral row and drops out.
+**Reads of a model at an instant.** `Count`, `CountByState`, grouped
+statistics, `Search` and `Iterate` at an instant T read two disjoint parts,
+joined by `UNION ALL` in one statement and so on one snapshot:
+
+- **Unchanged:** the rows of `entities` with `NOT deleted AND last_modified
+  <= T`. The current row is the version at T. The state index and an
+  operator's data-field index serve the filter here, and an operator's index
+  a sort.
+- **Changed:** the entities created at or before T and changed since. Their
+  version at T is found in one of two ways, by the installation mode:
+  - with the period table, by the row of `entity_periods` whose period holds
+    T, through a GiST index. The row holds the state, so a read that needs
+    only ids and states reads no version; any other joins `entity_versions`
+    by key.
+  - without it, by the rows of `entities` with `last_modified > T AND
+    creation_date <= T`, found through `idx_entities_model_modified`, and one
+    probe of `idx_ev_bitemporal` for each, with the ordering and tiebreak
+    above. A version that is a deletion drops out.
+
+`GetPage` at T is one statement in both modes. It walks
+`idx_entities_model_entity_id` in id order, skips the entities that do not
+exist at T, takes the current row or probes the history for each other, and
+stops at the end of the page.
+
+The filter is applied inside each part; ordering, grouping and aggregation
+run once above both. A search that the database can evaluate in full has a
+`LIMIT` of one more than the search may return, and each part stops at it.
+Where the first sort key is a data field, each part is also ordered on its
+own, which an operator's index can serve in the unchanged part. `Iterate`,
+which async search uses, has no limit and reads every match.
+
+The split rests on these properties: `entities` keeps a row for every entity
+that has ever existed (delete is a soft delete, and the foreign key above
+enforces it), `last_modified` is the commit instant of the current version and
+`creation_date` that of version 1, versions are numbered without gaps and
+dated in increasing order, and an entity's model reference never changes (see
+below).
+
+**The period table.** `CYODA_POSTGRES_ENTITY_PERIODS` chooses at installation
+whether the database has it. Its existence is the only record of the mode: a
+node or `cyoda migrate` whose setting differs from the database stops with an
+error, and nothing changes the mode of an installed database.
+
+```sql
+CREATE TABLE entity_periods (                                   -- 000029
+    entity_id     TEXT        NOT NULL,
+    tenant_id     TEXT        NOT NULL,
+    version       BIGINT      NOT NULL,
+    model_name    TEXT        NOT NULL,
+    model_version TEXT        NOT NULL,
+    state         TEXT        NOT NULL,
+    model_key     BIGINT      NOT NULL,
+    period        TSTZRANGE   NOT NULL CHECK (NOT isempty(period)),
+    PRIMARY KEY (entity_id, tenant_id, version)
+);
+CREATE INDEX idx_entity_periods_model_period
+    ON entity_periods USING gist (model_key, period);
+```
+
+It has one row per replaced version that is not a deletion. The period runs
+from the version's `valid_time` to its successor's, the end excluded. Rows are
+inserted once, by the commit that replaces the version, and never updated.
+`model_key` is a 64-bit hash of tenant, model name and model version
+(`cyoda_model_key`), so that the index compares an integer; every statement
+also compares the three values, so two models with one key never mix. The
+index needs the extension `btree_gist`, which is a trusted extension: a role
+with `CREATE` on the database can install it. The table takes about 300 bytes
+per replaced version with its indexes.
 
 **Row-level security (RLS) is not supported.** The migrations enable RLS
 on the tenant tables with a policy that compares `tenant_id` against the
@@ -538,6 +602,7 @@ a confident, wrong "not found".
 |-------|---------|-------------|
 | `entities` | Current entity state (one row per entity) | `(tenant_id, entity_id)` |
 | `entity_versions` | Append-only bi-temporal history | `(entity_id, tenant_id, version)` |
+| `entity_periods` | Period of each replaced version; only on a database installed with it | `(entity_id, tenant_id, version)` |
 | `models` | Model descriptors (JSON) | `(tenant_id, model_name, model_version)` |
 | `kv_store` | Generic key-value (workflows, configs) | `(tenant_id, namespace, key)` |
 | `messages` | Edge messages with binary payload | `(tenant_id, message_id)` |
@@ -582,7 +647,10 @@ key:
   one tenant the estimate is the same as for `tenant_id = $1`. A listing (a
   statement over a whole model of the tenant) writes `tenant_id = $1`: the
   planner needs the tenant's statistics for it, and the model's index bounds
-  it. The rule, and the statements it covers, are stated on `tenantParam`
+  it. Two listings write the subquery form: the entities changed since an
+  instant, and a page of a model, now or at an instant. With the bare
+  placeholder, a tenant `ANALYZE` has not sampled gets a plan that reads all
+  its rows. The rule, and the statements it covers, are stated on `tenantParam`
   (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
   statements against it. Every other table has, after `tenant_id`, the same
   column in each index that leads with `tenant_id`, so it has one path for a
@@ -594,7 +662,10 @@ key:
 PostgreSQL's own check of the `entity_versions → entities` foreign key,
 which runs on every insert of a version, is a statement the plugin cannot
 write: `SELECT 1 FROM entities WHERE tenant_id = $1 AND entity_id = $2`.
-With a data-field index on `entities`, the check for a tenant `ANALYZE` has
+The shipped indexes of `entities` that serve a model's rows by id or by last
+change, `idx_entities_model_entity_id` and `idx_entities_model_modified`,
+lead with the model, so the check does not use them. With a data-field index
+on `entities`, the check for a tenant `ANALYZE` has
 not sampled can be planned through that index and read every entity of the
 tenant, but only on a custom plan. PostgreSQL keeps the check's plan per
 statement per connection, not per tenant. After five custom plans on a
@@ -640,13 +711,11 @@ enforced with `COLLATE "C"` on every `entity_id ORDER BY` — the database's
 configured default collation may not be `"C"` and can otherwise reorder
 entity IDs differently from Go's byte-wise string comparison, so `COLLATE
 "C"` is pinned explicitly rather than relied on as a server default. The
-supporting index is `idx_entities_model_entity_id` (migration `000008`,
-rebuilt by `000011`; see those migrations' operator note below). Since
-`000011` the index covers every entity of a model rather than only the
-live ones: a point-in-time read must see an entity deleted *since* the
-instant, whose current row carries `deleted = true`, so the index can no
-longer carry a `WHERE NOT deleted` predicate. Current-state reads keep
-that predicate in the query and filter after the index lookup. This order is stable and
+supporting index is `idx_entities_model_entity_id` on `(model_name,
+model_version, tenant_id, entity_id COLLATE "C")`. It covers every entity of
+a model, deleted ones included: a page at an instant must see an entity
+deleted *since* the instant, whose current row carries `deleted = true`. A
+page of the current state filters on `NOT deleted` after the index lookup. This order is stable and
 deterministic but is **not** guaranteed identical to another storage
 engine's canonical order — each in-house backend documents byte-wise
 ascending as its native behaviour, but a client that depends on
@@ -667,6 +736,7 @@ are rendered in the binary's `--help`.
 | `CYODA_POSTGRES_MIN_CONNS` | `5` | `pgxpool.Pool` minimum (warm) connections. |
 | `CYODA_POSTGRES_MAX_CONN_IDLE_TIME` | `5m` | Idle connection reap threshold (Go duration syntax). |
 | `CYODA_POSTGRES_AUTO_MIGRATE` | `true` | Run embedded SQL migrations on startup. When `false`, the binary refuses to start if the database schema is older than the code. |
+| `CYODA_POSTGRES_ENTITY_PERIODS` | `true` | Whether the database is installed with the period table (see "Reads of a model at an instant"). Fixed when the schema is created or upgraded; the same on every node. A value that is not a boolean fails startup. |
 | `CYODA_POSTGRES_SCHEDULER_CONNS` | `10` | Size of the scheduler pool (see "Scheduled tasks and the scheduler pool"). At least `2`; an invalid value fails startup. The scheduler heartbeat has one more connection of its own. |
 | `CYODA_POSTGRES_MODEL_CONNS` | `8` | Size of the model pool (see "Model store and the model pool"): model reads, schema extensions and model administration. Extensions hold at most half of it. At least `2`; an invalid value fails startup. |
 | `CYODA_SCHEMA_SAVEPOINT_INTERVAL` | `64` | A model's deltas per savepoint of its extension log; bounds how many deltas a read folds. Minimum `1`; a value below it falls back to the default. Shared with the sqlite plugin — not plugin-namespaced. |
@@ -807,6 +877,28 @@ returned an error is closed instead of going back to the pool.
   `idx_entities_model`), each locking its table for a moment. Each file
   locks one table, so a migration never holds one table while it waits for
   another's lock.
+- **Migrations `000028` and `000029` require every node to be stopped.**
+  `000028` first checks the stored history: each entity must have versions
+  numbered from 1 without gaps and dated in increasing order, with
+  `creation_date` equal to the first version's date and `last_modified` to the
+  current version's. History that v0.8.x wrote can break this. The migration
+  then fails, names the number of such entities and changes nothing, and the
+  version is left marked dirty at 28; the database must be created anew. It
+  then builds `idx_entities_model_modified` and rebuilds
+  `idx_entities_model_entity_id` with the model as its leading columns.
+  Writers of `entities` wait for both builds. Dropping the old index and
+  renaming the new one takes `ACCESS EXCLUSIVE` at the end: that waits for
+  every open transaction that has read `entities`, holds up new readers
+  meanwhile, and can deadlock with a transaction that has read `entities` and
+  then writes it. `000029` creates `entity_periods`,
+  fills it from `entity_versions` and builds its index, or creates nothing in
+  the other mode. It blocks nobody. `btree_gist` is installed before the first
+  migration starts, so a refusal leaves the schema version clean. The down
+  migration leaves the extension in place.
+- **Every index on `entities` is written by every save.** The commit stamp
+  changes `last_modified`, which `idx_entities_model_modified` holds, so an
+  update of an entity is never a heap-only (HOT) update, and each one adds an
+  entry to every index of the table, an operator's included.
 
 ## When to use / when not to use
 

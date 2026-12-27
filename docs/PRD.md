@@ -130,20 +130,23 @@ read (`GetAsAt`) is an indexed seek against a dedicated bi-temporal
 composite index (`idx_ev_bitemporal` on
 `(entity_id, tenant_id, valid_time DESC, transaction_time DESC)` in the
 postgres plugin). A model-wide historical read (`GetPage(asAt)`,
-`Iterate(pointInTime)`, point-in-time search and grouped statistics)
-enumerates the model's entities and probes each one's revision at the
-instant through that same index — one seek per entity, bounded by the
-size of the model. No version-chain scan, no rebuild, no reconstruction
-from an event log.
+`Iterate(pointInTime)`, point-in-time search, counts and grouped
+statistics) takes, in the postgres plugin, each entity unchanged since the
+instant from its current row. The version of an entity changed since is
+found through an index: in the period table, which records the period of
+every replaced version, or, on a database installed without that table, by
+one seek per entity in its history. No version-chain scan, no rebuild, no
+reconstruction from an event log.
 
 This combination — transactional safety with no phantom-wide
-trade-offs, plus audit-grade history with no performance penalty —
+trade-offs, plus audit-grade history read through indexes —
 is what an Entity Database Management System is for. Systems that
 bolt on audit trails after the fact typically pay either a write-path
 tax (double-write to an audit table, eventually consistent), a
 read-path tax (reconstruct state from an event log on every historical
-read), or both. Cyoda-Go pays neither: history is the native storage
-model, and the current-state projection is the cache.
+read), or both. In Cyoda-Go history is the native storage model, written
+in the same transaction as the current-state projection, and never
+eventually consistent with it.
 
 ### Cost Model
 
@@ -440,7 +443,7 @@ SUBMIT ──► RUNNING ──► SUCCESSFUL ──► (retrieve results)
 
 **Multi-node persistence:** In PostgreSQL mode, snapshot jobs and results are stored in `search_jobs` and `search_job_results` tables. Any node can create or retrieve snapshots. In memory mode, snapshots are node-local.
 
-**Point-in-time:** The job captures `pointInTime` at submission (caller-specified or wall clock). Result entity IDs are stored; entity data is re-fetched at the job's point-in-time on retrieval.
+**Point-in-time:** The job captures `pointInTime` at submission (caller-specified, or a fresh consistency time). Result entity IDs are stored; entity data is re-fetched at the job's point-in-time on retrieval.
 
 ### Predicate Operators (26)
 
@@ -924,7 +927,7 @@ own envelope (contact Cyoda).
 - **Write-heavy workloads at scale:** All writes go through a single PostgreSQL primary. The PostgreSQL plugin cannot shard writes across storage nodes. The commercial `cassandra` plugin from Cyoda is the answer for deployments that outgrow a single PostgreSQL instance and need horizontal write scalability.
 - **Long-running transactions:** A 10-second processor holds a PG connection for 10+ seconds, limiting concurrency.
 - **Large cluster sizes:** Beyond 10 nodes, the benefits of adding nodes diminish — compute capacity scales, but write capacity does not.
-- **Unbounded version histories:** Append-only entity versioning has no built-in archival. Long-lived entities with frequent updates accumulate version chains that slow point-in-time queries.
+- **Unbounded version histories:** Append-only entity versioning has no built-in archival. Long-lived entities with frequent updates accumulate version chains that take storage and slow the reads of an entity's whole change history.
 
 ### When to Switch Plugins
 

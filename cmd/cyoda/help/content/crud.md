@@ -557,7 +557,7 @@ The type of a stored string is its type on the field (see `predicates`). So the 
 **In-transaction behavior.** Calls made under an active transaction (the request carried a transaction context) route through the streaming-tally path via `EntityStore.Iterate`. The native `GroupedAggregator` pushdown is skipped in this case to preserve read-your-writes semantics. Per backend:
 
 - **memory and sqlite** — Inside a transaction, sqlite streams one merged cursor (committed snapshot on the reader connection plus the transaction's own buffered writes, staged deletes suppressed); memory walks a pointer snapshot of the merged view. Neither copies entity payloads beyond the rows it yields, and `trackingRead` records only yielded rows. Non-tx, non-PIT sqlite queries the live `entities` table directly, with the pushed part of the condition as its WHERE clause (no snapshot involved); non-tx with `pointInTime` queries `entity_versions` with `submit_time <= pointInTime` to read the historical snapshot. A `pointInTime` read is committed-only: it ignores the ambient transaction and its buffer, by contract (see POINT-IN-TIME SEMANTICS). Outside a transaction, `GroupedAggregate` pushes a point-in-time read down: it counts in the store over `entity_versions` (latest version per entity at or before the instant, deleted excluded), so no entity document is streamed out. On sqlite, exceptions stream through `Iterate` at the instant, committed-only: a `stdev` aggregation, and a condition with a residual the SQL cannot apply. The pushdown is skipped in-tx, so the service streams the tally over `Iterate`, which honours RYW without a `pointInTime`.
-- **postgres** — in-tx and non-PIT, `Iterate` selects from the live `entities` table on the transaction's own connection, so it sees that transaction's uncommitted writes on top of its `REPEATABLE READ` snapshot (RYW) and skips soft-deleted rows with `NOT deleted`. With `pointInTime` it is committed-only: it runs off any ambient transaction, enumerates `entities` and probes each entity's revision at the instant with a lateral join into `entity_versions` (`valid_time <= $4`), then drops deletion-marker versions (`change_type = 'DELETED'`). Outside a transaction, `GroupedAggregate` pushes a point-in-time read down over the same lateral base, so the store counts and no entity document leaves the database; a condition with a residual the SQL cannot apply, and any in-tx request, stream through `Iterate` (committed-only at an instant).
+- **postgres** — in-tx and non-PIT, `Iterate` selects from the live `entities` table on the transaction's own connection, so it sees that transaction's uncommitted writes on top of its `REPEATABLE READ` snapshot (RYW) and skips soft-deleted rows with `NOT deleted`. With `pointInTime` it is committed-only: it runs off any ambient transaction, and yields the entities as they were at the instant, without those deleted by then. Outside a transaction, `GroupedAggregate` pushes a point-in-time read down too, so the store counts and no entity document leaves the database; a condition with a residual the SQL cannot apply, and any in-tx request, stream through `Iterate` (committed-only at an instant).
 
 On every backend, a store-computed result holding an aggregate that is not a finite number is computed again by streaming through `Iterate`, which answers it whenever its true value is finite (see Aggregate results).
 
@@ -567,10 +567,10 @@ On every backend, a store-computed result holding an aggregate that is not a fin
 
 - **State grouping/filtering on the non-tx pushdown path is index-backed out of the box.** The shipped migration creates `entities_state_idx` on `(tenant_id, model_name, model_version, state) WHERE NOT deleted`. Queries grouping by or filtering on `state` use this index without operator action.
 - **In-tx reads without `pointInTime` can use the same index.** They read the live `entities` table with `NOT deleted`, as the non-tx path does (see In-transaction behavior above).
-- **The `pointInTime` path is not covered.** It takes the model's `entities` rows and picks each entity's version at the instant from `entity_versions`. A condition on `state` or on a data field applies to the version it picks, so no index on `state` or on a data field serves it.
+- **With `pointInTime`, these indexes serve the entities that have not changed since the instant.** That holds for the state index and for an index you create. Entities changed since the instant are read without them. So an index helps most at a recent instant, where few entities have changed.
 - **A `condition` or a `sort` on a data field can use an index you create.** cyoda-go creates no index on entity data; see Data-field indexes — postgres below.
 
-**Data-field indexes — postgres.** A direct search, grouped statistics and the selection of a delete by condition, each without `pointInTime`, inside a transaction or not, can use an index on one of the expressions below for the uses listed for it. An async search reads at a point in time (see `cyoda help search`), so these indexes do not serve it. Write the expression as shown, with the field's path in place of `p` (a nested field is `doc->'order'->'p'`, as text `doc->'order'->>'p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with no `WHERE` clause: PostgreSQL keeps statistics on an index expression only for an index without one, and without them it does not use the index for a range with one bound.
+**Data-field indexes — postgres.** A search, grouped statistics and the selection of a delete by condition, inside a transaction or not, can use an index on one of the expressions below for the uses listed for it. With `pointInTime`, and in an async search, which always reads at a point in time (see `cyoda help search`), the index serves the entities that have not changed since the instant. An async search reads and stores every match: an index can serve its condition, but no index makes it stop after the first matches of a sort. Write the expression as shown, with the field's path in place of `p` (a nested field is `doc->'order'->'p'`, as text `doc->'order'->>'p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with no `WHERE` clause: PostgreSQL keeps statistics on an index expression only for an index without one, and without them it does not use the index for a range with one bound.
 
 - `STRING`: `((doc->>'p') COLLATE "C")` for `EQUALS`, ranges and `STARTS_WITH`; `(cyoda_string_key(doc->'p') COLLATE "C")` for a sort.
 - A numeric type: `cyoda_jsonb_numeric(doc->'p')` for `EQUALS` and ranges; `cyoda_number_order(doc->'p')` for a sort.
@@ -732,12 +732,14 @@ Per backend, a point-in-time read resolves the requested instant like this:
 - **memory** — walks the version list per entity and takes the newest whose
   submit time is `<=` the instant.
 - **sqlite** — reads `entity_versions` with `submit_time <= ?`.
-- **postgres** — enumerates the model's rows in `entities` and probes each
-  one's revision with a lateral join (`valid_time <= $4`, newest first, ties
-  broken by `transaction_time` then `version`). A single-entity `GetAsAt` uses the
-  same bound and the same tiebreak against one entity's chain. The cost is
-  one index probe per entity of the model, not one per revision of its
-  history.
+- **postgres** — an entity that has not changed since the instant is read as
+  it is; for any other, the version committed last at or before the instant
+  is found in its history. The older the instant, the more entities have
+  changed since, and the more a read of the model costs. On a database
+  installed with the period table, counts, counts by state and count-only
+  grouped statistics by state cost about the same at any instant (see
+  `cyoda help config database`). A single-entity read is one lookup at any
+  instant.
 
 All three implement the same inclusive `<=` rule stated above; the
 differences are in how the version is located, never in which version is

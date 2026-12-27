@@ -73,6 +73,7 @@ Env vars required to move from defaults to a production-shaped deployment.
 - `CYODA_POSTGRES_MODEL_CONNS` = `8` (default) — the model store's own pool; PostgreSQL's `max_connections` must hold every node's main, scheduler, heartbeat and model connections (44 per node with the defaults)
 - `CYODA_POSTGRES_MAX_CONN_IDLE_TIME` = `5m` (default)
 - `CYODA_POSTGRES_AUTO_MIGRATE` = `true` (default)
+- `CYODA_POSTGRES_ENTITY_PERIODS` = `true` (default) — fast counts and statistics at old points in time; needs the extension `btree_gist`. Choose before the first start: it is fixed when the schema is created (see `cyoda help config database`)
 
 **Auth — switch from mock to JWT:**
 

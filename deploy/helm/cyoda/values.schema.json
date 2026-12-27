@@ -34,7 +34,8 @@
       "required": ["existingSecret", "existingSecretKey"],
       "properties": {
         "existingSecret": {"type": "string", "minLength": 1},
-        "existingSecretKey": {"type": "string", "minLength": 1}
+        "existingSecretKey": {"type": "string", "minLength": 1},
+        "entityPeriods": {"type": "boolean"}
       }
     },
     "jwt": {

@@ -115,7 +115,33 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   conditions on entity data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
   lists each change.
 
+- **PostgreSQL: the upgrade needs every node stopped, and refuses some history
+  from before v0.9.0.** Migrations `000028` and `000029` prepare the database
+  for the new reads at a `pointInTime`; a node of an earlier version must not
+  run during or after them. With Helm, scale the StatefulSet to zero before
+  `helm upgrade` (`cyoda help helm`). `000028` refuses a database that holds
+  an entity whose versions are not numbered without gaps and dated in
+  increasing order, as v0.8.x could write them. It changes nothing, but leaves
+  the version marked dirty at 28, and the database must be created anew. Back
+  up the database before the upgrade: the earlier version cannot start on an
+  upgraded one.
+
+- **PostgreSQL: the extension `btree_gist` is needed by default.** The
+  migration installs it when its role has `CREATE` on the database. Otherwise
+  have an administrator run `CREATE EXTENSION btree_gist`, or set
+  `CYODA_POSTGRES_ENTITY_PERIODS=false` before the upgrade. The setting is
+  fixed by the upgrade.
+
 ### Added
+
+- **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
+  or without the period table.** The table makes counts and statistics by state
+  at an old `pointInTime` cost about the same as at a recent one; each commit
+  writes one more row per entity version it replaces. The mode is fixed when the
+  schema is created or upgraded, and a node whose setting differs from the
+  database does not start. The Helm value is `postgres.entityPeriods`. See
+  `cyoda help config database` and
+  [ADR 0006](docs/adr/0006-postgres-point-in-time-reads.md).
 
 - **A search covering a whole unique key is served by the key.** Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
 
@@ -163,6 +189,16 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   declares `STRING`, such a value is accepted as text. Unlocking a model and
   changing its unique keys are done only on an idle system, and operators
   ensure it.
+
+- **PostgreSQL: reads of a model at a `pointInTime` cost less.** A list,
+  search, count, statistics read, conditional delete and async search at an
+  instant looked up the history of every entity the model had ever held. They
+  now take the entities unchanged since the instant from the current state,
+  where the state index and an operator's data-field indexes serve a condition,
+  and look up only those changed since. A page of a list stops at the page's
+  end. Results are unchanged. An async search still reads and stores every
+  match. Every update of an entity writes to one more index
+  (`idx_entities_model_modified`).
 
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is

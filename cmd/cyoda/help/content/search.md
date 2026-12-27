@@ -397,7 +397,7 @@ Both sync and async search accept one or more `sort` query parameters. Repeat th
 
 Async search results use page-number pagination: `pageNumber=0` is the first page, `offset = pageNumber * pageSize`. `pageNumber` and `pageSize` are both string-encoded integers in query parameters.
 
-Synchronous search neither paginates nor truncates: the matched set must fit within `limit` or the request fails `400 SEARCH_RESULT_LIMIT`. Any result set larger than that — including an ordered top-N over a large model (`sort` plus a small `limit`) — belongs on the async path, which snapshots the full result set and pages over it. An async search reads at a point in time, so no operator index serves its condition or its sort (see `cyoda help crud`, Index guidance).
+Synchronous search neither paginates nor truncates: the matched set must fit within `limit` or the request fails `400 SEARCH_RESULT_LIMIT`. Any result set larger than that — including an ordered top-N over a large model (`sort` plus a small `limit`) — belongs on the async path, which snapshots the full result set and pages over it. An async search reads and stores every match, so its cost follows the number of matches, also when you read only the first page. On PostgreSQL an operator's index can serve its condition for the entities that have not changed since the search's point in time (see `cyoda help crud`, Index guidance).
 
 ## ERRORS
 

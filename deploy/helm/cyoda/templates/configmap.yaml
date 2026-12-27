@@ -44,6 +44,9 @@ data:
   # Storage — postgres only for Helm; migration runs in the Job, not the pod.
   CYODA_STORAGE_BACKEND: postgres
   CYODA_POSTGRES_AUTO_MIGRATE: "false"
+  # The Job creates the schema in this mode and every pod checks it, so both
+  # read it here.
+  CYODA_POSTGRES_ENTITY_PERIODS: {{ .Values.postgres.entityPeriods | quote }}
 
   # Cluster mode is always on (matches chart docs). At replicas=1 the
   # binary runs as a "cluster of one" (internal/cluster/registry/gossip.go:100).

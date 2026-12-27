@@ -4,6 +4,7 @@ title: "cyoda migrate — run storage migrations"
 stability: stable
 see_also:
   - config
+  - config.database
   - cli.init
 ---
 
@@ -42,6 +43,7 @@ The primary consumer is the Helm chart's pre-install and pre-upgrade Job, which 
 
 - `CYODA_STORAGE_BACKEND` — Selects the backend to migrate (bare default: `memory`; `sqlite` after `cyoda init` has written its user config, or from the system config the deb and rpm packages install).
 - `CYODA_POSTGRES_URL` — PostgreSQL DSN, required when backend is `postgres`. Accepts `CYODA_POSTGRES_URL_FILE` variant.
+- `CYODA_POSTGRES_ENTITY_PERIODS` — whether the schema is installed with the period table (default: `true`). Set it to the same value here and on every node. See `cyoda help config database`.
 
 ## EXIT CODES
 
@@ -65,6 +67,25 @@ CYODA_STORAGE_BACKEND=postgres \
 # No-op — memory or sqlite backend
 cyoda migrate
 ```
+
+## UPGRADING A POSTGRESQL DATABASE FROM V0.9.X OR EARLIER
+
+1. Choose the value of `CYODA_POSTGRES_ENTITY_PERIODS` (see `cyoda help config database`). The upgrade fixes it.
+2. Stop every node. A node of the earlier version must not run while the database is migrated, or against the upgraded database.
+3. Back up the database. The earlier version cannot start on an upgraded database, also when a later migration of the same run fails.
+4. Run `cyoda migrate`, or start one node with `CYODA_POSTGRES_AUTO_MIGRATE=true`.
+5. Start the nodes of the new version.
+
+## POSTGRESQL INSTALLATION ERRORS
+
+**`the period table needs the extension btree_gist, which could not be installed`** — the role that migrates may not create the extension, or the server does not have it. Migrations have not started, so nothing has to be repaired. Do one of these, then run again:
+
+- have an administrator run `CREATE EXTENSION btree_gist` in this database, or grant the role `CREATE` on the database;
+- set `CYODA_POSTGRES_ENTITY_PERIODS=false`, here and on every node, to install without the period table.
+
+**`CYODA_POSTGRES_ENTITY_PERIODS=true, but this database was installed without the period table`**, or the reverse — the setting differs from the mode the database was installed in. The error names the value to set, on every node. To get the other mode, install a new database.
+
+**`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database. The refusal leaves the database marked dirty at version 28, so the next run, or a node that starts, reports `database migration state is dirty at version 28` instead of this error. Do not reset the version and run again: the same check refuses it again. To keep using the old data with the earlier cyoda-go version, restore the backup.
 
 ## ADDING AN INDEX MIGRATION
 
@@ -110,4 +131,5 @@ Never edit `schema_migrations` while a node may be migrating. If the flag appear
 ## SEE ALSO
 
 - config
+- config.database
 - cli.init
