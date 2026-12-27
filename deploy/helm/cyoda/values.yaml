@@ -29,7 +29,8 @@ resources:
     memory: 512Mi
 
 # -- Postgres DSN for the RUNTIME pods (StatefulSet) via operator-managed
-# Secret. REQUIRED. In the two-role model this is the non-owner runtime role;
+# Secret. REQUIRED. In the two-role model this is the non-owner runtime role
+# (with the attribute BYPASSRLS, see README);
 # the migration Job uses migrate.postgres (falling back to this when unset).
 # The Secret must have a key (default "dsn") whose value is the full
 # connection string: postgres://user:pass@host:5432/db?sslmode=require

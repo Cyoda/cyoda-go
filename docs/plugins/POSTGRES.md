@@ -199,10 +199,13 @@ inserts period rows only of entities whose row lock it holds, so it never
 waits on another transaction's lock, and a fenced read made while the
 caller holds a transaction cannot deadlock with the commits it waits for.
 
-**Roles.** The plugin connects as the owner of these objects. A non-owner role
-needs `SELECT, UPDATE` on `cyoda_stamp_floor`, `SELECT, INSERT` on
+**Roles.** The plugin normally connects as the owner of these objects. A
+non-owner role, which must have `BYPASSRLS` (see "Row-level security"), needs
+`SELECT, UPDATE` on `cyoda_stamp_floor`, `SELECT, INSERT` on
 `consistency_tenant_keys`, `USAGE` on `consistency_tenant_key_seq`, `USAGE` on
 the schema, and `EXECUTE` on both functions (granted to `PUBLIC` by default).
+On a database with the period table it also needs `SELECT, INSERT` on
+`entity_periods` and `EXECUTE` on `cyoda_model_key` (likewise granted).
 Follow standard PostgreSQL practice and give no untrusted role `CREATE` on the
 schemas in cyoda's search path; PostgreSQL does this for the `public` schema by
 default.
@@ -584,14 +587,16 @@ CREATE POLICY tenant_isolation_entities ON entities
 ```
 
 **These policies take no effect.** cyoda connects as the table owner, and
-RLS is `ENABLE`d but not `FORCE`d — an owner bypasses every policy. Tenant
+RLS is `ENABLE`d but not `FORCE`d — an owner bypasses every policy, as does a
+role with `BYPASSRLS`. Tenant
 isolation is the explicit `WHERE tenant_id = $1` predicate every statement
 carries, and nothing else: a tenant-scoping bug in application code
 **would** leak data. The scheduler's three tables have no policy at all;
 see "Scheduled tasks and the scheduler pool".
 
-Running cyoda as a role that does not own the tables, or forcing RLS, is not
-supported either: `app.current_tenant` is set with `set_config(..., true)`,
+Running cyoda under an enforced policy, as a role that neither owns the tables
+nor has the attribute `BYPASSRLS`, or with RLS forced, is not supported:
+`app.current_tenant` is set with `set_config(..., true)`,
 which is transaction-local, so no statement outside a transaction carries
 it, and under an enforced policy those reads would match no row and answer
 a confident, wrong "not found".

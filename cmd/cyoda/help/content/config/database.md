@@ -74,14 +74,15 @@ The prefix `CYODA_POSTGRES_` is used to namespace all PostgreSQL configuration v
 `CYODA_POSTGRES_ENTITY_PERIODS` chooses one of two installation modes. Every read
 returns the same result in both; they differ in cost.
 
-- **`true`** — counts, counts by state, and grouped statistics that group by state only,
-  with no aggregation and with no condition or a condition on state, cost about the same
-  at an old `pointInTime` as at a recent one. Other reads at an old `pointInTime` gain
+- **`true`** — counts, counts by state, and, outside a transaction, grouped statistics that
+  group by state only, with no aggregation and with no condition or a condition on state,
+  cost about the same at an old `pointInTime` as at a recent one. Other reads at an old `pointInTime` gain
   less. In return, each commit writes one more row for every entity version it replaces,
   about 300 bytes with its indexes, and the database needs the extension `btree_gist`.
 - **`false`** — commits write no such row and no extension is needed. Reads at a recent
-  `pointInTime` cost about the same as with `true`. At an old one, every entity that
-  changed since costs an extra lookup.
+  `pointInTime` cost about the same as with `true`. Each entity that existed at the
+  instant and has changed since costs an extra lookup. A read of the whole model looks up
+  all of them, a page of a list only those up to its end.
 
 Keep `true` if you read counts or statistics at past dates. Choose `false` if you read at
 recent instants only, for example to page a list consistently, or if the extension is not

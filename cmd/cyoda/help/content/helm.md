@@ -92,7 +92,7 @@ Name of the Kubernetes Secret containing the Postgres DSN. The Secret must exist
 Key within `postgres.existingSecret` whose value is the Postgres DSN.
 
 **`postgres.entityPeriods`** — boolean — default `true`
-Install the database with the period table, which makes counts and statistics at an old point in time fast and needs the PostgreSQL extension `btree_gist`. Written to the ConfigMap as `CYODA_POSTGRES_ENTITY_PERIODS`, which the migration Job and the pods both read. Fixed when the database schema is created, or upgraded from v0.9.x; if you change it later, the migration Job fails, and you set it back and run `helm upgrade` again. See `config.database` for how to choose.
+Install the database with the period table, which makes counts and statistics at an old point in time fast and needs the PostgreSQL extension `btree_gist`. Written to the ConfigMap as `CYODA_POSTGRES_ENTITY_PERIODS`, which the migration Job and the pods both read. Fixed when the database schema is created, or upgraded from v0.9.x; if you change it later, the migration Job fails, and a pod that restarts does not start either, until you set it back and run `helm upgrade` again. See `config.database` for how to choose.
 
 **`jwt.existingSecret`** — string — default `""` — **REQUIRED**
 Name of the Kubernetes Secret containing the PEM-encoded RSA private key for JWT signing.
@@ -202,7 +202,7 @@ HPA memory utilization target. Uncomment in `values.yaml` to enable memory-based
 HPA `behavior` block for stabilization windows and scale-up/scale-down policies (`autoscaling/v2` schema).
 
 **`migrate.postgres.existingSecret`** — string — default `""`
-Name of a Kubernetes Secret with a separate Postgres DSN for the migration Job: in a two-role database, the role that owns the schema and may run DDL, while `postgres.existingSecret` holds the runtime role. When empty, the migration Job uses `postgres.existingSecret` and `postgres.existingSecretKey`.
+Name of a Kubernetes Secret with a separate Postgres DSN for the migration Job: in a two-role database, the role that owns the schema and may run DDL, while `postgres.existingSecret` holds the runtime role, which needs the attribute `BYPASSRLS` because it does not own the tables. When empty, the migration Job uses `postgres.existingSecret` and `postgres.existingSecretKey`.
 
 **`migrate.postgres.existingSecretKey`** — string — default `dsn`
 Key within `migrate.postgres.existingSecret` whose value is the migration DSN. Used only when `migrate.postgres.existingSecret` is set.
@@ -374,6 +374,7 @@ kubectl scale statefulset cyoda -n cyoda --replicas=0
 kubectl wait statefulset/cyoda -n cyoda --for=jsonpath='{.status.replicas}'=0 --timeout=400s
 # back up the database here
 helm repo update
+# add --set postgres.entityPeriods=false to install without the period table
 helm upgrade cyoda cyoda/cyoda \
   --namespace cyoda \
   --reset-then-reuse-values
@@ -384,7 +385,7 @@ helm upgrade cyoda cyoda/cyoda \
 - With `autoscaling.enabled=true` the chart sets no replica count and the autoscaler does not act on zero replicas. Scale up after the upgrade: `kubectl scale statefulset cyoda -n cyoda --replicas=<minReplicas>`.
 - A release installed with Helm 4 uses server-side apply, where `kubectl scale` takes over the replica count. If `helm upgrade` reports a conflict on `.spec.replicas`, run it again with `--force-conflicts`.
 
-If the migration Job fails, the StatefulSet stays at zero. Read the Job's log, and see `cyoda help cli migrate` for each error.
+If the migration Job fails, the StatefulSet stays at zero. Read the log of the Job's first pod before you run `helm upgrade` again, which deletes the Job; `cyoda help cli migrate` explains each error. Repeat every `--set` on the retry: Helm does not reuse the values of a failed upgrade. If you restore the backup instead, scale the StatefulSet up again: it still runs the earlier version.
 
 **Uninstall:**
 

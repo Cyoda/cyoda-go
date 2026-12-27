@@ -85,7 +85,9 @@ cyoda migrate
 
 **`CYODA_POSTGRES_ENTITY_PERIODS=true, but this database was installed without the period table`**, or the reverse — the setting differs from the mode the database was installed in. The error names the value to set, on every node. To get the other mode, install a new database.
 
-**`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database. The refusal leaves the database marked dirty at version 28, so the next run, or a node that starts, reports `database migration state is dirty at version 28` instead of this error. Do not reset the version and run again: the same check refuses it again. To keep using the old data with the earlier cyoda-go version, restore the backup.
+**`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database, or restore the backup and keep running the earlier version.
+
+The refusal leaves the database marked dirty at version 28, and later runs report only `database migration state is dirty at version 28`. Other failures leave the same mark: a full disk, a lock timeout, a run that was killed. So look for the refusal in the log of the **first** failed run. If it is not there, recover as described under RECOVERING FROM A DIRTY MIGRATION STATE, with every node stopped: migration 28 leaves nothing to undo, so reset the version to 27 and run again. That run succeeds, or shows what is wrong.
 
 ## ADDING AN INDEX MIGRATION
 
@@ -101,7 +103,7 @@ An index created in the same migration as its own table needs no `CONCURRENTLY`:
 
 A migration that dies partway leaves the schema half-applied and the migration state marked dirty. Startup then refuses with `database migration state is dirty at version N`, on both PostgreSQL and SQLite.
 
-Recovery is always the same three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
+A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL version 28, see POSTGRESQL INSTALLATION ERRORS). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
 
 **1. Undo the partial work.** On PostgreSQL the usual cause is a `CREATE INDEX CONCURRENTLY` that failed, which leaves an INVALID index behind. Find it and drop it — concurrently, so live traffic is unaffected:
 

@@ -567,7 +567,7 @@ On every backend, a store-computed result holding an aggregate that is not a fin
 
 - **State grouping/filtering on the non-tx pushdown path is index-backed out of the box.** The shipped migration creates `entities_state_idx` on `(tenant_id, model_name, model_version, state) WHERE NOT deleted`. Queries grouping by or filtering on `state` use this index without operator action.
 - **In-tx reads without `pointInTime` can use the same index.** They read the live `entities` table with `NOT deleted`, as the non-tx path does (see In-transaction behavior above).
-- **With `pointInTime`, these indexes serve the entities that have not changed since the instant.** That holds for the state index and for an index you create. Entities changed since the instant are read without them. So an index helps most at a recent instant, where few entities have changed.
+- **With `pointInTime`, these indexes serve the entities that have not changed since the instant.** That holds for the state index and for an index you create. Entities changed since the instant are read without them. So an index helps most where few entities have changed since.
 - **A `condition` or a `sort` on a data field can use an index you create.** cyoda-go creates no index on entity data; see Data-field indexes — postgres below.
 
 **Data-field indexes — postgres.** A search, grouped statistics and the selection of a delete by condition, inside a transaction or not, can use an index on one of the expressions below for the uses listed for it. With `pointInTime`, and in an async search, which always reads at a point in time (see `cyoda help search`), the index serves the entities that have not changed since the instant. An async search reads and stores every match: an index can serve its condition, but no index makes it stop after the first matches of a sort. Write the expression as shown, with the field's path in place of `p` (a nested field is `doc->'order'->'p'`, as text `doc->'order'->>'p'`), after the shipped prefix `(tenant_id, model_name, model_version)` and with no `WHERE` clause: PostgreSQL keeps statistics on an index expression only for an index without one, and without them it does not use the index for a range with one bound.
@@ -734,11 +734,12 @@ Per backend, a point-in-time read resolves the requested instant like this:
 - **sqlite** — reads `entity_versions` with `submit_time <= ?`.
 - **postgres** — an entity that has not changed since the instant is read as
   it is; for any other, the version committed last at or before the instant
-  is found in its history. The older the instant, the more entities have
-  changed since, and the more a read of the model costs. On a database
-  installed with the period table, counts, counts by state and count-only
-  grouped statistics by state cost about the same at any instant (see
-  `cyoda help config database`). A single-entity read is one lookup at any
+  is found in its history. A read of the whole model therefore costs more,
+  the more of the entities that existed at the instant have changed since; a
+  page of a list looks up only those up to its end. On a database installed
+  with the period table, counts, counts by state and, outside a transaction,
+  count-only grouped statistics by state cost about the same at any instant
+  (see `cyoda help config database`). A single-entity read is one lookup at any
   instant.
 
 All three implement the same inclusive `<=` rule stated above; the

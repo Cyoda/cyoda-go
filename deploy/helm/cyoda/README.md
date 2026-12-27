@@ -88,6 +88,13 @@ helm upgrade cyoda cyoda/cyoda -n cyoda \
 (combine the `--set migrate.postgres.existingSecret=…` flag with the flags
 from your original `helm install` above.)
 
+The runtime role must have the attribute `BYPASSRLS`: the tables carry
+row-level security policies that only their owner bypasses otherwise, and reads
+under them find nothing. Grant it `USAGE` on the schema and its sequences,
+`SELECT, UPDATE` on the sequence `cyoda_stamp_floor`, `SELECT` on
+`schema_migrations`, `SELECT, INSERT` on `entity_periods` (if the period table
+is installed), and `SELECT, INSERT, UPDATE, DELETE` on the other tables.
+
 When `migrate.postgres.existingSecret` is unset, the migration Job falls back
 to `postgres.existingSecret`, so existing single-DSN installs are unchanged.
 
@@ -97,7 +104,8 @@ to `postgres.existingSecret`, so existing single-DSN installs are unchanged.
 that makes counts and statistics at an old point in time fast. Each commit
 writes one more row for every entity version it replaces. The value is fixed
 when the database schema is created, or upgraded from v0.9.x. If you change it
-later, the migration Job fails: set it back and run `helm upgrade` again. See
+later, the migration Job fails, and a pod that restarts does not start either,
+until you set it back and run `helm upgrade` again. See
 `cyoda help config database`.
 
 ### Upgrade from v0.9.x
@@ -111,8 +119,12 @@ kubectl scale statefulset cyoda -n cyoda --replicas=0
 kubectl wait statefulset/cyoda -n cyoda --for=jsonpath='{.status.replicas}'=0 --timeout=400s
 # back up the database here
 helm repo update
+# add --set postgres.entityPeriods=false to install without the period table
 helm upgrade cyoda cyoda/cyoda -n cyoda --reset-then-reuse-values
 ```
+
+Repeat every `--set` when you retry a failed upgrade: Helm does not reuse its
+values.
 
 ### NetworkPolicy (default ON)
 
