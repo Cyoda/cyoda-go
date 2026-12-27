@@ -502,6 +502,9 @@ func pitModes(t *testing.T, run func(t *testing.T, f *postgres.StoreFactory, poo
 func TestPITReads_MatchHistory(t *testing.T) {
 	pitModes(t, func(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool) {
 		h := randomHistory(t, f, pool, 751)
+		if objects, _ := m29Objects(t, pool); slices.Contains(objects, "table") {
+			assertPeriodsMatchHistory(t, pool)
+		}
 		for _, d := range comparePITReads(t, f, pool, h) {
 			t.Error(d)
 		}

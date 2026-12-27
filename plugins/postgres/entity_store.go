@@ -624,10 +624,11 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 	// cyoda_stamp takes this write's in-flight marker and a stamp above the
 	// floor (see stampCommitInstant). Nothing after this statement waits on a
 	// lock: the two UPDATEs below address by primary key rows this transaction
-	// already wrote and locks. s.markerKey was resolved before this
-	// transaction began (see the keys field). The arguments are typed for the
-	// reason given at stampCommitInstant's call; the second is NULL without a
-	// business clock (stampAtArg).
+	// already wrote and locks, and the period insert cannot meet another
+	// transaction's key (see stampCommitInstant). s.markerKey was resolved
+	// before this transaction began (see the keys field). The arguments are
+	// typed for the reason given at stampCommitInstant's call; the second is
+	// NULL without a business clock (stampAtArg).
 	if err := s.q.QueryRow(ctx, `SELECT cyoda_stamp($1::pg_catalog.int4, $2::pg_catalog.int8)`,
 		s.markerKey, stampAtArg(s.clock)).Scan(&instant); err != nil {
 		return fmt.Errorf("failed to read commit instant: %w", classifyStampError(err))
@@ -645,6 +646,9 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 		  WHERE tenant_id = `+tenantParam("$2")+` AND entity_id = $3`,
 		instant, tid, entityID, isNew); err != nil {
 		return fmt.Errorf("failed to stamp entity row: %w", err)
+	}
+	if s.periods {
+		return insertPeriods(ctx, s.q, periodSelector{tenant: tid, entityID: entityID, version: version})
 	}
 	return nil
 }

@@ -119,3 +119,40 @@ func installPeriodExtension(ctx context.Context, db *sql.DB) error {
 		"Have an administrator run CREATE EXTENSION btree_gist in this database, or set "+
 		"CYODA_POSTGRES_ENTITY_PERIODS=false on every node, and start again: %w", err)
 }
+
+// periodSelector names the versions a commit stamped: those of the transaction
+// txID, or, without one, the one version entityID and version give.
+type periodSelector struct {
+	tenant, txID, entityID string
+	version                int64
+}
+
+// insertPeriodsSQL inserts the period of the version before each version the
+// caller's condition on n selects, unless that version is a deletion. It never
+// passes over a history it cannot date: a missing predecessor gives a row of
+// NULLs, which NOT NULL refuses, and a predecessor that is not earlier gives an
+// empty range, which the CHECK refuses, or an invalid one, which is an error.
+const insertPeriodsSQL = `INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
+	SELECT p.entity_id, p.tenant_id, p.version, p.model_name, p.model_version, p.state,
+	       cyoda_model_key(p.tenant_id, p.model_name, p.model_version),
+	       tstzrange(p.valid_time, n.valid_time, '[)')
+	  FROM entity_versions n
+	  LEFT JOIN entity_versions p
+	    ON p.entity_id = n.entity_id AND p.tenant_id = n.tenant_id AND p.version = n.version - 1
+	 WHERE n.version > 1 AND p.change_type IS DISTINCT FROM 'DELETED' AND n.tenant_id = $1 AND `
+
+// insertPeriods writes the period rows of the versions a commit replaces. It
+// runs after the commit instant is stamped on the new versions, which is where
+// the periods end. An error must fail the commit.
+func insertPeriods(ctx context.Context, q Querier, sel periodSelector) error {
+	var err error
+	if sel.txID != "" {
+		_, err = q.Exec(ctx, insertPeriodsSQL+`n.transaction_id = $2`, sel.tenant, sel.txID)
+	} else {
+		_, err = q.Exec(ctx, insertPeriodsSQL+`n.entity_id = $2 AND n.version = $3`, sel.tenant, sel.entityID, sel.version)
+	}
+	if err != nil {
+		return fmt.Errorf("insert entity periods: %w", err)
+	}
+	return nil
+}

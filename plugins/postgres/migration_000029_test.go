@@ -133,6 +133,14 @@ func TestMigratePeriods_FillsFromHistory(t *testing.T) {
 		t.Errorf("model key of %s/%s = %d, want %d", tenant, model, key, want)
 	}
 
+	assertPeriodsMatchHistory(t, pool)
+}
+
+// assertPeriodsMatchHistory compares entity_periods with the rows its history
+// gives: one per replaced version that is not a deletion.
+func assertPeriodsMatchHistory(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
 	rows, err := pool.Query(ctx, `SELECT tenant_id, entity_id, model_name, model_version, state, change_type, version, valid_time
 		FROM entity_versions ORDER BY tenant_id, entity_id, version`)
 	if err != nil {
@@ -227,9 +235,16 @@ func TestMigratePeriods_ExtensionInAnotherSchema(t *testing.T) {
 	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
-	if _, err := commitOneEntityErr(t, f, ctxWithTenant(ctTenant)); err != nil {
-		t.Fatalf("commit: %v", err)
+	// The update writes a period row.
+	ctx := ctxWithTenant(ctTenant)
+	lockModels(t, f, ctx, ctModel)
+	p := periodsFixture{t: t, ctx: ctx, f: f, pool: pool, model: ctModel}
+	for range 2 {
+		if err := p.write(true, func(ctx context.Context) error { return p.save(ctx, "e") }); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
 	}
+	p.wantPeriods("e v1")
 }
 
 // A role that may not install the extension gets an error that says what to do,

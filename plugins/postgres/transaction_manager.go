@@ -453,6 +453,11 @@ func (tm *TransactionManager) commitWrittenClaims(ctx context.Context, tx pgx.Tx
 // (→ spi.ErrConflict) instead of waiting. Audit rows are otherwise
 // append-only, so nothing else ever holds one under a conflicting lock.
 //
+// The period insert (insertPeriods) can only wait for another open transaction
+// that inserted the same key, a version of the same entity. Every write of an
+// entity holds the lock on its entities row, which this transaction has, so
+// there is no such transaction.
+//
 // Five things would break this reasoning: widening any WHERE beyond this
 // transaction's own rows; moving the stamp before the validation while that
 // validation still takes FOR SHARE on rows the stamp updates; adding a
@@ -464,7 +469,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	var instant time.Time
 	// cyoda_stamp takes this transaction's in-flight marker and a stamp above
 	// the floor. Design rule: nothing after this statement waits on a lock —
-	// the statements below touch only rows this transaction wrote (the
+	// the statements below lock only rows this transaction wrote (the
 	// sm_audit_events UPDATE matches this transaction's own label; see its
 	// comment), so a consistency-time call waiting on the marker cannot
 	// deadlock with it. markerKey was resolved at Begin, outside this
@@ -511,6 +516,12 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
 		instant, tid, txID); err != nil {
 		return time.Time{}, fmt.Errorf("stamp entities: %w", err)
+	}
+
+	if tm.periods {
+		if err := insertPeriods(ctx, tx, periodSelector{tenant: tid, txID: txID}); err != nil {
+			return time.Time{}, err
+		}
 	}
 
 	// Audit events LABELLED with this transaction share its instant, so the
