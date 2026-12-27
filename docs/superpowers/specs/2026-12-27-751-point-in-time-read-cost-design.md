@@ -310,7 +310,9 @@ not the reading. A limit on async search is an API addition and is not part of t
   at installation, and the extension requirement. `DefaultConfig()` where the plugin's defaults are
   listed.
 - `cyoda help crud`: how PostgreSQL resolves an instant, grouped statistics at an instant, and which
-  reads at T use operator indexes. `cyoda help helm`: the chart value.
+  reads at T use operator indexes (the text now says async search and reads with `pointInTime` use
+  none). `cyoda help helm`: the chart value and the full stop before an upgrade. `cyoda help cli
+  migrate`: the extension, the mode mismatch and the refusal of history from before v0.9.0.
 - `docs/PRD.md`, `docs/ARCHITECTURE.md`, `docs/plugins/POSTGRES.md`: the descriptions of the
   per-entity walk.
 - `docs/adr/0006`: the decision and its alternatives. `CHANGELOG.md`, with the full stop and the
