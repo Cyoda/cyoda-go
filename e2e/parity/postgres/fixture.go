@@ -88,6 +88,24 @@ var freshDBSeq atomic.Int64
 // its own on the fixture's server, dropped when the test ends.
 func (f *postgresFixture) NewFreshStack(t *testing.T, env map[string]string) parity.FreshStack {
 	t.Helper()
+	return f.launchOn(t, f.newDatabase(t), env)
+}
+
+// launchOn starts a fresh stack on the database at dbURL.
+func (f *postgresFixture) launchOn(t *testing.T, dbURL string, env map[string]string) parity.FreshStack {
+	t.Helper()
+	return fixtureutil.LaunchFreshStack(t, f.keySet, []string{
+		"CYODA_STORAGE_BACKEND=postgres",
+		"CYODA_POSTGRES_URL=" + dbURL,
+		"CYODA_POSTGRES_AUTO_MIGRATE=true",
+	}, env)
+}
+
+// newDatabase creates an empty database on the fixture's server, dropped when
+// the test ends, and returns its connection string. The string carries the
+// password: never log it.
+func (f *postgresFixture) newDatabase(t *testing.T) string {
+	t.Helper()
 	ctx := context.Background()
 	name := fmt.Sprintf("cyoda_fresh_%d_%d", time.Now().UnixNano(), freshDBSeq.Add(1)) // realtime: a unique name
 	psql := func(sql string) {
@@ -111,11 +129,7 @@ func (f *postgresFixture) NewFreshStack(t *testing.T, env map[string]string) par
 		t.Fatalf("parse connection string: %v", errors.Unwrap(err))
 	}
 	u.Path = "/" + name
-	return fixtureutil.LaunchFreshStack(t, f.keySet, []string{
-		"CYODA_STORAGE_BACKEND=postgres",
-		"CYODA_POSTGRES_URL=" + u.String(),
-		"CYODA_POSTGRES_AUTO_MIGRATE=true",
-	}, env)
+	return u.String()
 }
 
 // setup boots a Postgres testcontainer, builds binaries, launches

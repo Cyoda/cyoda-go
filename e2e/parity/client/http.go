@@ -454,6 +454,47 @@ func (c *Client) ListEntitiesByModelAt(t *testing.T, modelName string, modelVers
 	return entities, nil
 }
 
+// ModelCountAt issues GET /api/entity/stats/{name}/{version}?pointInTime=<t>.
+// Returns the number of the model's entities at the given point in time.
+func (c *Client) ModelCountAt(t *testing.T, modelName string, modelVersion int, pointInTime time.Time) (int64, error) {
+	t.Helper()
+	path := fmt.Sprintf("/api/entity/stats/%s/%d?pointInTime=%s",
+		modelName, modelVersion, pointInTime.UTC().Format(time.RFC3339Nano))
+	var stats struct {
+		ModelName    string `json:"modelName"`
+		ModelVersion int    `json:"modelVersion"`
+		Count        int64  `json:"count"`
+	}
+	if _, err := c.doJSON(t, http.MethodGet, path, nil, &stats); err != nil {
+		return 0, err
+	}
+	return stats.Count, nil
+}
+
+// StateCountsAt issues
+// GET /api/entity/stats/states/{name}/{version}?pointInTime=<t>.
+// Returns the number of the model's entities in each state at the given point
+// in time.
+func (c *Client) StateCountsAt(t *testing.T, modelName string, modelVersion int, pointInTime time.Time) (map[string]int64, error) {
+	t.Helper()
+	path := fmt.Sprintf("/api/entity/stats/states/%s/%d?pointInTime=%s",
+		modelName, modelVersion, pointInTime.UTC().Format(time.RFC3339Nano))
+	var stats []struct {
+		ModelName    string `json:"modelName"`
+		ModelVersion int    `json:"modelVersion"`
+		State        string `json:"state"`
+		Count        int64  `json:"count"`
+	}
+	if _, err := c.doJSON(t, http.MethodGet, path, nil, &stats); err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64, len(stats))
+	for _, s := range stats {
+		counts[s.State] = s.Count
+	}
+	return counts, nil
+}
+
 // GetEntityAt issues GET /api/entity/{entityId}?pointInTime=<t>.
 // Returns the entity as it was at the given point in time.
 // Canonical: docs/cyoda/openapi.yml:1055 (getOneEntity with pointInTime query param).
