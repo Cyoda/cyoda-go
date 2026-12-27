@@ -91,8 +91,10 @@ type catalogArgs struct {
 	OldCustomerID string // the customer of an entity at OldAt
 	JobID         string // the search job with the most results
 	JobResults    int
-	WriteIDs      []string // live entities for update repetitions
-	DeleteIDs     []string // live entities for delete repetitions
+	// Live entities for update and delete repetitions. LiveID is in neither:
+	// other entries read it.
+	WriteIDs  []string
+	DeleteIDs []string
 	// UniqueKeys are the model's unique keys: a replayed create claims a
 	// fresh value of each.
 	UniqueKeys []spi.UniqueKey
@@ -171,7 +173,7 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 
 	ids := func(offset int) ([]string, error) {
 		r, err := conn.Query(ctx, `SELECT entity_id FROM entities WHERE tenant_id = $1 AND model_name = $2 AND NOT deleted
-			ORDER BY md5(entity_id) OFFSET $3 LIMIT $4`, tenant, model, offset, writes)
+			AND entity_id <> $5 ORDER BY md5(entity_id) OFFSET $3 LIMIT $4`, tenant, model, offset, writes, a.LiveID)
 		if err != nil {
 			return nil, err
 		}

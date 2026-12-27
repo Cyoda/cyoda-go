@@ -165,14 +165,14 @@ entities per model. Sizes are entities per model, summed over tenants, three
 models. The disk
 model (`estimateDatasetBytes`) was calibrated on generated datasets: about
 38 KB per entity on disk (5.5 versions of ~4.6 KB stored documents plus rows and
-indexes); the estimate adds 15%, and 300 bytes per replaced version for the
+indexes); the estimate adds 15%, and 415 bytes per replaced version for the
 period table. The table below is with it.
 
 | tier | per model | entities | estimate | vs. 256 MB shared_buffers |
 |---|---|---|---|---|
-| S | 7,500 | 22,500 | 0.93 GiB | ~3.6x |
-| M | 25,000 | 75,000 | 3.1 GiB | ~12x |
-| L | 75,000 | 225,000 | 9.4 GiB | ~36x |
+| S | 7,500 | 22,500 | 0.95 GiB | ~3.8x |
+| M | 25,000 | 75,000 | 3.2 GiB | ~13x |
+| L | 75,000 | 225,000 | 9.5 GiB | ~38x |
 
 What the harness measures holds at these sizes. Plan choices (an index or a
 sequential scan, the join order), the planner's statistics sampling, B-tree

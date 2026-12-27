@@ -287,7 +287,7 @@ func insertColumnList(stmt string) []string {
 const (
 	docOverheadFactor = 1.06
 	perVersionBytes   = 620
-	perPeriodBytes    = 300
+	perPeriodBytes    = 415
 	perEntityBytes    = 950
 	estimateSafety    = 1.15
 	walHeadroomBytes  = int64(1536) << 20 // max_wal_size plus a margin
