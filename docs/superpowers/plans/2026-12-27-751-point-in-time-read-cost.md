@@ -71,10 +71,10 @@ Tasks run in sequence: each uses the one before it. Tests are green after every 
 - Modify: `migration_index_guard_test.go` (grandfathered entry), `consistency_time_test.go:822-826` (seed)
 
 **Interfaces:**
-- Produces: `idx_entities_model_modified ON entities (tenant_id, model_name, model_version, last_modified, creation_date)`.
+- Produces: `idx_entities_model_modified ON entities (model_name, model_version, tenant_id, last_modified, creation_date)`.
 
 - [ ] **Step 1: Write the failing tests** in `migration_000028_test.go`. Each uses `newCTPool(t, freshCTDatabase(t), 4, nil)`, `postgres.MigrateToVersionForTest(pool, 27)`, a SQL seed, then `MigrateToVersionForTest(pool, 28)`.
-  - `TestMigration000028_CreatesIndex`: `pg_get_indexdef('idx_entities_model_modified'::regclass)` contains `(tenant_id, model_name, model_version, last_modified, creation_date)`; migrating to 27 again removes it.
+  - `TestMigration000028_CreatesIndex`: `pg_get_indexdef('idx_entities_model_modified'::regclass)` contains `(model_name, model_version, tenant_id, last_modified, creation_date)`; migrating to 27 again removes it.
   - `TestMigration000028_AcceptsSoundHistory`: an entity with versions 1, 2 (deleted), 3 at increasing instants migrates.
   - `TestMigration000028_RefusesBrokenHistory`: a table of one broken entity beside a sound one: `version missing` (1, 3), `first version missing` (2 only), `equal instants`, `decreasing instants`, `last_modified differs from the current version`, `creation_date differs from version 1`, `current version has no row` (entities.version 3, versions 1 and 2). Assert for each:
 

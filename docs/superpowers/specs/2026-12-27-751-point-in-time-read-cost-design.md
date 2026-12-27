@@ -103,8 +103,13 @@ for both.
 
 ```sql
 CREATE INDEX idx_entities_model_modified
-    ON entities (tenant_id, model_name, model_version, last_modified, creation_date);
+    ON entities (model_name, model_version, tenant_id, last_modified, creation_date);
 ```
+
+Every read binds the first three columns, so their order is free for the reads. The tenant does not
+lead: PostgreSQL's own foreign-key check from `entity_versions` looks an entity up by tenant and id,
+its SQL cannot be changed, and for a tenant the planner has not sampled it would choose an index that
+leads with the tenant and read all of that tenant's entities.
 
 `idx_entities_model_entity_id` stays as it is: the page walk (§6.3) needs deleted rows.
 
