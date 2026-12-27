@@ -1135,7 +1135,7 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 		// Committed-only, like every instant read: off the ambient transaction.
 		var count int64
 		args := []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, *asAt}
-		err := s.committedQuerier().QueryRow(ctx, countPITQuery, args...).Scan(&count)
+		err := s.committedQuerier().QueryRow(ctx, countPITQuery(s.periods), args...).Scan(&count)
 		if err != nil {
 			return 0, fmt.Errorf("failed to count entities as at: %w", err)
 		}
@@ -1153,19 +1153,21 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 // countCurrentQuery and countPITQuery are Count's SQL, current and at an
 // instant. Both are metadata-only: they name no document column
 // (metadata_only_sql_test.go). $1 tenant, $2 model name, $3 model version,
-// and for the instant form $4 the instant.
+// and for the instant form $4 the instant. periods is the installation mode.
 const countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 
-var countPITQuery = `SELECT count(*) FROM (` + pitMetaRows(pitStateOnly, "") + `) pit`
+func countPITQuery(periods bool) string {
+	return `SELECT count(*) FROM (` + pitMetaRows(periods, pitStateOnly, "") + `) pit`
+}
 
 // countByStatePITQuery is CountByState's instant SQL, with or without a state
 // filter ($5, text[]). Metadata-only.
-func countByStatePITQuery(filtered bool) string {
+func countByStatePITQuery(periods, filtered bool) string {
 	where := ""
 	if filtered {
 		where = "state = ANY($5)"
 	}
-	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(pitStateOnly, where) + `) pit GROUP BY state`
+	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(periods, pitStateOnly, where) + `) pit GROUP BY state`
 }
 
 // countByStateCurrentQuery and countByStateCurrentFilteredQuery are
@@ -1210,7 +1212,7 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		if states != nil {
 			args = append(args, states)
 		}
-		q = countByStatePITQuery(states != nil)
+		q = countByStatePITQuery(s.periods, states != nil)
 		qr = s.committedQuerier()
 	} else {
 		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion}

@@ -118,25 +118,26 @@ var (
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
 	at := time.Unix(0, 0)
+	periods := false // the installation mode of the statements the builders below give
 	// Every statement is built where an index serves
 	// every index-matchable expression, which then reads the stored column, and
 	// ", no index" where none does.
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
-		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", docOnceModel, pit, filter, order)
+		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", periods, docOnceModel, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return q
 	}
 	unserved := func(filter spi.Filter, order []spi.OrderSpec) string {
-		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, nil, filter, order)
+		q, _, err := postgres.EntityScanQueryForTest("t", periods, docOnceModel, nil, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return q
 	}
 	grouped := func(pit *time.Time) string {
-		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", docOnceModel, pit,
+		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", periods, docOnceModel, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}, {Kind: spi.GroupExprState}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}, {Op: spi.AggAvg, Field: "priority", Alias: "p"}},
 			dataLeaf(spi.FilterNotNull, "amount", nil, spi.Double))
@@ -145,18 +146,21 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		}
 		return q
 	}
-	for name, sql := range map[string]string{
-		"Search/two data leaves, data sort/current":           scan(twoDataLeaves, byAmount, nil),
-		"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
-		"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
-		"Search/two data leaves, data sort/asAt":              scan(twoDataLeaves, byAmount, &at),
-		"Search/metadata and data leaf, meta sort/current":    scan(stateAndAmount, byLastUpdate, nil),
-		"Search/metadata and data leaf, meta sort/asAt":       scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/data leaf, default order/current":            scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
-		"Iterate/data sort only/asAt":                         scan(spi.Filter{}, byAmount, &at),
-		"GroupedStats/data keys and aggregates/current":       grouped(nil),
-		"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
-	} {
+	statements := func() map[string]string {
+		return map[string]string{
+			"Search/two data leaves, data sort/current":           scan(twoDataLeaves, byAmount, nil),
+			"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
+			"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
+			"Search/two data leaves, data sort/asAt":              scan(twoDataLeaves, byAmount, &at),
+			"Search/metadata and data leaf, meta sort/current":    scan(stateAndAmount, byLastUpdate, nil),
+			"Search/metadata and data leaf, meta sort/asAt":       scan(stateAndAmount, byLastUpdate, &at),
+			"Iterate/data leaf, default order/current":            scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
+			"Iterate/data sort only/asAt":                         scan(spi.Filter{}, byAmount, &at),
+			"GroupedStats/data keys and aggregates/current":       grouped(nil),
+			"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
+		}
+	}
+	for name, sql := range statements() {
 		t.Run(name, func(t *testing.T) {
 			if !strings.HasSuffix(name, "/asAt") {
 				assertDocumentReadOnce(t, sql, true)
@@ -167,6 +171,17 @@ func TestDocumentReferencedOnce(t *testing.T) {
 			assertDocumentReadOnce(t, changed, false)
 		})
 	}
+	periods = true
+	for name, sql := range statements() {
+		if !strings.HasSuffix(name, "/asAt") {
+			continue // the mode has no part in it
+		}
+		t.Run(name+", period table", func(t *testing.T) {
+			_, changed := postgres.PITPartsForTest(t, sql)
+			assertDocumentReadOnce(t, changed, false)
+		})
+	}
+	periods = false
 
 	// A number's admission test is a read no index serves: over the current
 	// state too it reads the decompressed document.
@@ -185,19 +200,21 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		}
 	})
 
-	// In the changed part the metadata conjuncts apply inside the version
-	// lateral, before the decompression, and the data conjuncts after it: a row a
-	// metadata conjunct rejects is never decompressed.
+	// In the changed part the metadata conjuncts apply before the
+	// decompression, and the data conjuncts after it: a row a metadata conjunct
+	// rejects is never decompressed.
 	t.Run("asAt/metadata conjuncts before the decompression", func(t *testing.T) {
-		_, sql := postgres.PITPartsForTest(t, scan(stateAndAmount, byLastUpdate, &at))
-		fence := strings.Index(sql, "OFFSET 0")
-		metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
-		dataAt := strings.Index(sql, "doc->'amount'")
-		if fence < 0 || metaAt == nil || dataAt < 0 {
-			t.Fatalf("statement shape not recognised (fence %d, meta %v, data %d):\n%s", fence, metaAt, dataAt, sql)
-		}
-		if metaAt[0] > fence || dataAt < fence {
-			t.Errorf("want the metadata conjunct before the decompression's OFFSET 0 and the data conjunct after it:\n%s", sql)
+		for _, periods = range []bool{true, false} {
+			_, sql := postgres.PITPartsForTest(t, scan(stateAndAmount, byLastUpdate, &at))
+			fence := strings.Index(sql, "OFFSET 0")
+			metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
+			dataAt := strings.Index(sql, "doc->'amount'")
+			if fence < 0 || metaAt == nil || dataAt < 0 {
+				t.Fatalf("statement shape not recognised (fence %d, meta %v, data %d):\n%s", fence, metaAt, dataAt, sql)
+			}
+			if metaAt[0] > fence || dataAt < fence {
+				t.Errorf("want the metadata conjunct before the decompression's OFFSET 0 and the data conjunct after it:\n%s", sql)
+			}
 		}
 	})
 
@@ -351,11 +368,11 @@ func deparseIndexed(t *testing.T, conn *pgxpool.Conn, expr string) indexedPlanEx
 
 var (
 	// decompressedDocOutput is an output column that is the decompressed
-	// document itself: d.doc (current-state) or v.doc (at an instant).
-	decompressedDocOutput = regexp.MustCompile(`^\(?(d|v)\.doc\)?$`)
+	// document itself: d.doc (over entities), or in the changed part of a read
+	// at an instant v.doc, and latest.doc with the period table.
+	decompressedDocOutput = regexp.MustCompile(`^\(?(d|v|latest)\.doc\)?$`)
 	// storedPathRead is a path read on a stored document column: any
-	// <alias>.doc or <alias>.stored_doc other than the decompressed d.doc and
-	// v.doc.
+	// <alias>.doc or <alias>.stored_doc other than the decompressed ones.
 	storedPathRead = regexp.MustCompile(`\b(\w+)\.(stored_doc|doc)\)*\s*->`)
 )
 
@@ -371,8 +388,8 @@ var (
 //     document; a grouped statement's sort carries only its keys and
 //     aggregate inputs.
 //
-// In the changed part, OFFSET 0 in the version lateral (pitChangedDocs) is what
-// keeps the planner from memoizing the lateral on the stored document.
+// In the changed part, OFFSET 0 (pitDecompressed) is what keeps the planner
+// from memoizing the lateral on the stored document.
 //
 // TestPITChangedPart_ProbesPerEntity checks the version probe on a larger
 // fixture.
@@ -426,15 +443,18 @@ func TestDocumentOnce_Plans(t *testing.T) {
 	}
 	// The statements are built where an index serves every index-matchable
 	// expression: the plan check is of the shape, not of index use.
+	// The changed part is planned in both installation modes: the database has
+	// the period table, and the statements of the other mode do not name it.
+	periods := false
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
-		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, mref, pit, filter, order)
+		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, periods, mref, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return stmt{q, args, true, parts(pit), nil}
 	}
 	grouped := func(pit *time.Time) stmt {
-		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, mref, pit,
+		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, periods, mref, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 		if err != nil {
@@ -444,19 +464,29 @@ func TestDocumentOnce_Plans(t *testing.T) {
 	}
 	priorityLeaf := dataLeaf(spi.FilterGte, "priority", json.Number("2"), spi.Integer)
 	indexed := func(s stmt, exprs ...string) stmt { s.indexed = exprs; return s }
-	for name, s := range map[string]stmt{
-		"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
-			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-		// At an instant the sort is above the parts, on the keys they compute,
-		// and EXPLAIN prints such a key as the unchanged part's expression.
-		"Search/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
-			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-		"Search/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
-		"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
-		"Iterate/asAt":          indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
-		"GroupedStats/current":  grouped(nil),
-		"GroupedStats/asAt":     grouped(&at),
-	} {
+	statements := func() map[string]stmt {
+		return map[string]stmt{
+			"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
+			// At an instant the sort is above the parts, on the keys they compute,
+			// and EXPLAIN prints such a key as the unchanged part's expression.
+			"Search/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
+			"Search/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
+			"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/asAt":          indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
+			"GroupedStats/current":  grouped(nil),
+			"GroupedStats/asAt":     grouped(&at),
+		}
+	}
+	all := statements()
+	periods = true
+	for name, s := range statements() {
+		if strings.HasSuffix(name, "/asAt") {
+			all[name+", period table"] = s
+		}
+	}
+	for name, s := range all {
 		t.Run(name, func(t *testing.T) {
 			var raw []byte
 			if err := conn.QueryRow(bg, "EXPLAIN (VERBOSE, FORMAT JSON) "+s.sql, s.args...).Scan(&raw); err != nil {
@@ -498,7 +528,7 @@ func TestDocumentOnce_Plans(t *testing.T) {
 				}
 				for _, c := range conds {
 					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {
-						if !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
+						if !decompressedDocOutput.MatchString(m[1] + "." + m[2]) {
 							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
 						}
 					}

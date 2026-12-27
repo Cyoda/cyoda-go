@@ -234,11 +234,11 @@ const (
 	// searchCeilingSeedRows is not a stress figure — it is what gives the scan a
 	// cost the two ceilings can be placed either side of. Every async search is a
 	// point-in-time read (SubmitAsync stamps one). Every seeded entity has
-	// changed since the instant the scan reads at, so the scan probes the history
-	// for each and takes hundreds of milliseconds. How many hundreds is a
+	// changed since the instant the scan reads at, so the scan reads a
+	// replaced version of each and takes hundreds of milliseconds. How many hundreds is a
 	// property of the machine, which is why the scenario needing a ceiling below
 	// the scan measures instead of assuming — see searchCeilingInteractiveFor.
-	searchCeilingSeedRows = 100000
+	searchCeilingSeedRows = 150_000
 
 	// searchCeilingGenerous is the "not this one" side of each pairing below:
 	// large enough that the ceiling under test is unambiguously the one that
@@ -317,10 +317,10 @@ func searchCeilingCtx() context.Context {
 //
 // The versions are copies of one real Save, so the stored document is exactly
 // the shape the scanner expects rather than hand-written JSON that could
-// drift. Both entity_versions and entities are seeded: the scan finds the
-// entities in entities (pit_read.go), so a synthetic entity_id present only in
-// entity_versions would be invisible to it. The scan reads at the instant of
-// the first versions (searchCeilingScan).
+// drift. The entities, their versions and the periods of the replaced ones are
+// seeded, as a commit writes them: the scan reads at the instant of the first
+// versions (searchCeilingScan), which it finds through their periods
+// (pit_read.go).
 func seedSearchCeilingModel(t *testing.T, dsn string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -369,12 +369,10 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 		}
 	}
 
-	// entities holds one current-state row per entity; the scan under
-	// test starts from it, so each synthetic entity_id below needs a match
-	// here too, or it never enters the scan. This block must run BEFORE the
-	// entity_versions copy that follows: entity_versions_entity_fk (migration
-	// 000012) requires a version row's entities row to already exist, the
-	// same order every real Save keeps.
+	// entities holds one current-state row per entity. This block must run
+	// BEFORE the entity_versions copy that follows: entity_versions_entity_fk
+	// (migration 000012) requires a version row's entities row to already
+	// exist, the same order every real Save keeps.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc,
 		                      state, transition, change_type, change_user, change_user_kind,
@@ -403,20 +401,32 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 		t.Fatalf("seed %d versions: %v", searchCeilingSeedRows, err)
 	}
 
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO entity_periods (tenant_id, entity_id, version, model_name, model_version, state, model_key, period)
+		SELECT tenant_id, entity_id || '-' || g, version, model_name, model_version, state, model_key, period
+		FROM entity_periods, generate_series(1, $1) AS g
+		WHERE tenant_id = $2 AND entity_id = 'seed'`,
+		searchCeilingSeedRows, searchCeilingTenant); err != nil {
+		t.Fatalf("seed %d periods: %v", searchCeilingSeedRows, err)
+	}
+
 	// A real deployment reaches this row count one Save/Delete at a time, so
 	// autovacuum keeps planner statistics current as it goes. This helper
 	// instead lands searchCeilingSeedRows rows in one bulk INSERT, which
 	// autovacuum has had no chance to react to yet — left stale, the planner
 	// plans on the statistics of near-empty tables and can choose a
-	// sequential scan of entity_versions per seeded entity instead of the
-	// idx_ev_bitemporal probe. ANALYZE closes that gap the same way
-	// autovacuum would in production, so the seeded scan measures the
-	// query's real shape rather than an artifact of the seeding method.
+	// sequential scan of entity_versions per seeded entity. ANALYZE closes that
+	// gap the same way autovacuum would in production, so the seeded scan
+	// measures the query's real shape rather than an artifact of the seeding
+	// method.
 	if _, err := pool.Exec(ctx, `ANALYZE entities`); err != nil {
 		t.Fatalf("analyze entities: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `ANALYZE entity_versions`); err != nil {
 		t.Fatalf("analyze entity_versions: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE entity_periods`); err != nil {
+		t.Fatalf("analyze entity_periods: %v", err)
 	}
 }
 

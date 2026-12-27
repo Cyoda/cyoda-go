@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ func pitParseBase(t *testing.T) time.Time {
 // pinVersions moves the commit instants of an entity's versions, from version
 // 1 up, to the given ones, everywhere a commit writes them: a version's
 // valid_time and transaction_time, the creation date (version 1's) and the
-// entity's last change (the current version's).
+// entity's last change (the current version's), and the periods.
 func pinVersions(t *testing.T, pool *pgxpool.Pool, tenant, id string, at ...string) {
 	t.Helper()
 	pin := func(stmt string, args ...any) {
@@ -43,6 +44,24 @@ func pinVersions(t *testing.T, pool *pgxpool.Pool, tenant, id string, at ...stri
 	}
 	pin(`UPDATE entities SET creation_date=$1, last_modified=$2 WHERE tenant_id=$3 AND entity_id=$4 AND version=$5`,
 		at[0], at[len(at)-1], tenant, id, len(at))
+	redatePeriods(t, pool, tenant, id)
+}
+
+// redatePeriods gives the entity's period rows, where the database has the
+// period table, the dates its versions now have.
+func redatePeriods(t *testing.T, pool *pgxpool.Pool, tenant, id string) {
+	t.Helper()
+	if objects, _ := m29Objects(t, pool); !slices.Contains(objects, "table") {
+		return
+	}
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE entity_periods p SET period = tstzrange(v.valid_time, n.valid_time, '[)')
+		   FROM entity_versions v JOIN entity_versions n
+		     ON n.tenant_id = v.tenant_id AND n.entity_id = v.entity_id AND n.version = v.version + 1
+		  WHERE p.tenant_id = v.tenant_id AND p.entity_id = v.entity_id AND p.version = v.version
+		    AND p.tenant_id = $1 AND p.entity_id = $2`, tenant, id); err != nil {
+		t.Fatalf("redate the periods of %s: %v", id, err)
+	}
 }
 
 // pitSetup saves v1 then v2 on one entity, then forces deterministic,

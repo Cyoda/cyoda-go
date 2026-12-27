@@ -10,7 +10,7 @@ package postgres
 // its tenant with tenantParam. A statement whose rows are a whole model of
 // the tenant, or the whole tenant (a listing), writes the bare placeholder,
 // with one exception: a listing whose rows are the model's entities changed
-// since an instant (pitChangedMeta) writes tenantParam.
+// since an instant, read from entities (pitChanged), writes tenantParam.
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
 // TestTenantParam_SourceFollowsTheRule checks the rule on the statements the

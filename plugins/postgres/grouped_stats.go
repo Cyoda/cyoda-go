@@ -403,7 +403,7 @@ func (s *entityStore) GroupedAggregate(
 	if err := validateGroupAndAggregatePaths(groupBy, opts.Aggregations); err != nil {
 		return nil, err
 	}
-	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), s.currentRoot(), model, groupBy, filter, opts)
+	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), s.periods, s.currentRoot(), model, groupBy, filter, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -545,11 +545,11 @@ func isAggregateOverflow(err error) bool {
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
-// the response path of each group key. root is the document root of a
-// statement over entities. A filter with a residual is declined with
+// the response path of each group key. periods is the installation mode, and
+// root the document root of a statement over entities. A filter with a residual is declined with
 // spi.ErrAggregationNotPushdownable: the GROUP BY would count rows the residual
 // rejects, and the streaming tally answers instead.
-func groupedAggregateQuery(tenant string, root docRoot, model spi.ModelRef, groupBy []spi.GroupExpr, filter spi.Filter, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
+func groupedAggregateQuery(tenant string, periods bool, root docRoot, model spi.ModelRef, groupBy []spi.GroupExpr, filter spi.Filter, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
 	// Zero-value Filter means "match all" (same convention as Iterate).
 	// Over the current state there is one plan, plans.unchanged.
 	pit := opts.PointInTime != nil
@@ -583,14 +583,14 @@ func groupedAggregateQuery(tenant string, root docRoot, model spi.ModelRef, grou
 		if stateOnlyFilter(filter) {
 			cols = pitStateOnly
 		}
-		q = groupedMetaQuery(g.keys, pit, cols, plan.where, len(args))
+		q = groupedMetaQuery(g.keys, pit, periods, cols, plan.where, len(args))
 		args = append(args, plan.args...)
 	case pit:
 		changed, err := groupingOver(plans.changed.root, groupBy, opts.Aggregations)
 		if err != nil {
 			return "", nil, nil, err
 		}
-		rows, filterArgs := pitDocRows(
+		rows, filterArgs := pitDocRows(periods,
 			pitPart{cols: g.scalars(), plan: plan, decompress: reads.decompressed},
 			pitPart{cols: changed.scalars(), plan: plans.changed, decompress: plans.changed.reads.or(changed.reads).decompressed},
 			len(args))
@@ -664,10 +664,11 @@ func (g grouping) scalars() string {
 //
 // At an instant the filter is applied inside each part of pitMetaRows, where
 // every column it may name is in scope, and the grouping runs once above them:
-// a group can have members in both. cols is what the parts project.
+// a group can have members in both. cols is what the parts project, and periods
+// the installation mode.
 //
 // baseArgs is the number of placeholders the base consumes; the filter's own placeholders are shifted past them.
-func groupedMetaQuery(groupExprs []string, pit bool, cols pitCols, where string, baseArgs int) string {
+func groupedMetaQuery(groupExprs []string, pit, periods bool, cols pitCols, where string, baseArgs int) string {
 	if where != "" {
 		where = shiftPlaceholders(where, baseArgs)
 	}
@@ -677,7 +678,7 @@ func groupedMetaQuery(groupExprs []string, pit bool, cols pitCols, where string,
 	}
 	q := "SELECT " + strings.Join(append(selectParts, "COUNT(*) AS gs_count"), ", ")
 	if pit {
-		q += " FROM (" + pitMetaRows(cols, where) + ") pit"
+		q += " FROM (" + pitMetaRows(periods, cols, where) + ") pit"
 	} else {
 		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted" + andFilter(where)
 	}

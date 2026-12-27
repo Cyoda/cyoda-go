@@ -80,7 +80,7 @@ func assertFragments(t *testing.T, sql string, res []*regexp.Regexp, whole []str
 
 func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 	t.Run("no index: every read over the decompressed value", func(t *testing.T) {
-		sql, _, err := EntityScanQueryForTest("t", rootModel, nil, rootFilter, rootOrder)
+		sql, _, err := EntityScanQueryForTest("t", false, rootModel, nil, rootFilter, rootOrder)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -93,7 +93,7 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 		}
 	})
 	t.Run("served: index-matchable over the stored column, the rest over the decompressed value", func(t *testing.T) {
-		sql, _, err := EntityScanQueryEveryIndexForTest("t", rootModel, nil, rootFilter, rootOrder)
+		sql, _, err := EntityScanQueryEveryIndexForTest("t", false, rootModel, nil, rootFilter, rootOrder)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -109,7 +109,7 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 		}
 	})
 	t.Run("no index: a boolean EQUALS reads the decompressed value", func(t *testing.T) {
-		sql, _, err := EntityScanQueryForTest("t", rootModel, nil, flagOnly, nil)
+		sql, _, err := EntityScanQueryForTest("t", false, rootModel, nil, flagOnly, nil)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -121,7 +121,7 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 		}
 	})
 	t.Run("served: only index-matchable reads decompress nothing", func(t *testing.T) {
-		sql, _, err := EntityScanQueryEveryIndexForTest("t", rootModel, nil, flagOnly, nil)
+		sql, _, err := EntityScanQueryEveryIndexForTest("t", false, rootModel, nil, flagOnly, nil)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -188,7 +188,7 @@ func TestDocRoot_GroupedShapes(t *testing.T) {
 	regionAndFlag := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{dataFilter(spi.FilterEq, "region", "r-07", spi.String), flagOnly}}
 	grouped := func(t *testing.T, pit *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) string {
 		t.Helper()
-		sql, _, err := GroupedAggregateQueryEveryIndexForTest("t", rootModel, pit, groupBy, aggs, filter)
+		sql, _, err := GroupedAggregateQueryEveryIndexForTest("t", false, rootModel, pit, groupBy, aggs, filter)
 		if err != nil {
 			t.Fatalf("grouped query: %v", err)
 		}
@@ -219,7 +219,7 @@ func TestDocRoot_GroupedShapes(t *testing.T) {
 		}
 	})
 	t.Run("current/state key, boolean EQUALS no index serves", func(t *testing.T) {
-		sql, _, err := GroupedAggregateQueryForTest("t", rootModel, nil, byState, nil, flagOnly)
+		sql, _, err := GroupedAggregateQueryForTest("t", false, rootModel, nil, byState, nil, flagOnly)
 		if err != nil {
 			t.Fatalf("grouped query: %v", err)
 		}

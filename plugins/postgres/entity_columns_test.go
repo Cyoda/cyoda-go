@@ -118,11 +118,11 @@ func TestEntityRow_BuildsMetaFromColumns(t *testing.T) {
 }
 
 // TestMetaFieldColumns_AreVersionColumns: at an instant, pitChangedDocs
-// applies the metadata conjuncts inside the version lateral, where an
-// unqualified column resolves to the version row only if the version row has
-// it. A metaFieldColumn column missing from versionMetaColumnList would
-// resolve to the entity's current row instead: a filter on today's value in
-// an as-at read.
+// applies the metadata conjuncts directly above the choice of the version,
+// inside a lateral where the database has no period table. An unqualified
+// column resolves to the version row there only if the version row has it. A
+// metaFieldColumn column missing from versionMetaColumnList would resolve to
+// the entity's current row instead: a filter on today's value in an as-at read.
 func TestMetaFieldColumns_AreVersionColumns(t *testing.T) {
 	versionCols := map[string]bool{}
 	for _, c := range strings.Split(versionMetaColumnList, ",") {

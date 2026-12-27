@@ -12,13 +12,13 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// TestPITChangedPart_ProbesPerEntity: a read at an instant reaches
-// entity_versions through idx_ev_bitemporal, once for each entity changed since
-// the instant and for no other, and never deduplicates versions. It says
-// nothing about how the entities themselves are found: on a small table a
-// sequential scan is the right choice.
+// TestPITChangedPart_ProbesPerEntity: without the period table, a read at an
+// instant reaches entity_versions through idx_ev_bitemporal, once for each
+// entity changed since the instant and for no other, and never deduplicates
+// versions. It says nothing about how the entities themselves are found: on a
+// small table a sequential scan is the right choice.
 func TestPITChangedPart_ProbesPerEntity(t *testing.T) {
-	factory := setupEntityTest(t)
+	factory, _ := pitDatabase(t, postgres.MigrateWithoutPeriodsForTest)
 	tenant := spi.TenantID("pit-plan-tenant")
 	mref := spi.ModelRef{EntityName: "pit-plan", ModelVersion: "1"}
 	const entities, changed = 200, 100
@@ -50,13 +50,13 @@ func TestPITChangedPart_ProbesPerEntity(t *testing.T) {
 		{"Iterate, no document evaluated", spi.Filter{}, nil},
 		{"Iterate, document once", twoDataLeaves, byAmount},
 	} {
-		sql, args, err := postgres.EntityScanQueryForTest(tenant, mref, &at, c.filter, c.order)
+		sql, args, err := postgres.EntityScanQueryOnFactoryForTest(factory, tenant, mref, &at, c.filter, c.order)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		assertProbes(t, pool, c.name, changed, sql, args)
 	}
-	sql, args, err := postgres.GroupedAggregateQueryForTest(tenant, mref, &at,
+	sql, args, err := postgres.GroupedAggregateQueryForTest(tenant, false, mref, &at,
 		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 		[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 	if err != nil {

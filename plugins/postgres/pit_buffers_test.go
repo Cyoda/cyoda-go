@@ -18,16 +18,19 @@ var (
 	pitBuffersStart = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	// pitBuffersRecent is after every change seedPITBuffers writes.
 	pitBuffersRecent = pitBuffersStart.Add(24 * time.Hour)
+	// pitBuffersOld is after the creation of up to 500 live entities and
+	// before every other change.
+	pitBuffersOld = pitBuffersStart.Add(800 * time.Millisecond)
 )
 
 const pitBuffersLive = 500
 
 // pitBuffersDB is a database of its own with the given numbers of live and of
-// deleted entities of ctTenant in ctModel, analysed. Entities are created one
-// millisecond apart. A live
-// entity was created and updated, a deleted one created and deleted, one
-// second later each. The live ones are written together, so that they fill
-// the same table pages whatever the number of deleted ones.
+// deleted entities of ctTenant in ctModel, analysed, with the period table.
+// Entities are created one millisecond apart, the deleted ones an hour after
+// the live ones. A live entity was created and updated, a deleted one created
+// and deleted, one second later each. The live ones are written together, so
+// that they fill the same table pages whatever the number of deleted ones.
 func pitBuffersDB(t *testing.T, live, deleted int) *pgxpool.Pool {
 	t.Helper()
 	pool := newCTPool(t, freshCTDatabase(t), 2, nil)
@@ -57,18 +60,27 @@ func pitBuffersDB(t *testing.T, live, deleted int) *pgxpool.Pool {
 		       'seed', 'user', 'seed', 'user'
 		  FROM generate_series(1, $6::int) g, generate_series(1, 2) v,
 		       LATERAL (SELECT $4::timestamptz + g * interval '1 ms' + (v - 1) * interval '1 s' AS at) x`
+	// Both kinds have one replaced version, so $7 decides nothing here; the
+	// condition only gives the shared argument a type.
+	const periods = `
+		INSERT INTO entity_periods (tenant_id, entity_id, model_name, model_version, version, state, model_key, period)
+		SELECT $1, $5::text || g, $2, $3, 1, (ARRAY['NEW','OPEN','DONE'])[g % 3 + 1],
+		       cyoda_model_key($1::text, $2::text, $3::text),
+		       tstzrange($4::timestamptz + g * interval '1 ms', $4::timestamptz + g * interval '1 ms' + interval '1 s', '[)')
+		  FROM generate_series(1, $6::int) g WHERE $7::bool IS NOT NULL`
 	for _, group := range []struct {
 		prefix  string
 		n       int
 		deleted bool
-	}{{"live-", live, false}, {"deleted-", deleted, true}} {
-		for _, stmt := range []string{entities, versions} {
+		start   time.Time
+	}{{"live-", live, false, pitBuffersStart}, {"deleted-", deleted, true, pitBuffersStart.Add(time.Hour)}} {
+		for _, stmt := range []string{entities, versions, periods} {
 			if _, err := pool.Exec(ctx, stmt, string(ctTenant), ctModel.EntityName, ctModel.ModelVersion,
-				pitBuffersStart, group.prefix, group.n, group.deleted); err != nil {
+				group.start, group.prefix, group.n, group.deleted); err != nil {
 				t.Fatalf("seed: %v", err)
 			}
 			// Between the two, for the foreign-key check of the versions.
-			if _, err := pool.Exec(ctx, "ANALYZE entities, entity_versions"); err != nil {
+			if _, err := pool.Exec(ctx, "ANALYZE entities, entity_versions, entity_periods"); err != nil {
 				t.Fatalf("analyze: %v", err)
 			}
 		}
@@ -115,34 +127,29 @@ func planIndexLoops(n map[string]any, index string) float64 {
 	return loops
 }
 
-// TestPITReads_BuffersFollowLiveEntities: what a read at a recent instant
-// reads follows the entities that exist then, not those that ever existed. The
-// instant is after every change, so the changed part of the read is empty.
-func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
-	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
-	at := pitBuffersRecent
-	byI := []spi.OrderSpec{{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric}}
-	search, searchArgs, err := postgres.SearchQueryForTest(ctTenant, dataLeaf(spi.FilterEq, "i", json.Number("1"), spi.Integer),
-		spi.SearchOptions{ModelName: ctModel.EntityName, ModelVersion: ctModel.ModelVersion, PointInTime: &at, OrderBy: byI, Limit: pitBuffersLive}, nil)
-	if err != nil {
-		t.Fatalf("search query: %v", err)
-	}
-	stats, statsArgs, err := postgres.GroupedAggregateQueryForTest(ctTenant, ctModel, &at,
-		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "i"}}, nil, spi.Filter{})
-	if err != nil {
-		t.Fatalf("grouped query: %v", err)
-	}
+// pitBuffersRead is a statement at an instant. entities is, over its rows r,
+// the entities it counts or returns.
+type pitBuffersRead struct {
+	name, sql string
+	args      []any
+	entities  string
+}
+
+// pitBuffersCounts are Count and CountByState at the instant.
+func pitBuffersCounts(periods bool, at time.Time) []pitBuffersRead {
 	model := []any{string(ctTenant), ctModel.EntityName, ctModel.ModelVersion, at}
-	for _, c := range []struct {
-		name, sql string
-		args      []any
-		entities  string // over the rows r, the entities the read counts or returns
-	}{
-		{"Count", postgres.CountPITQueryForTest, model, "sum(r.count)"},
-		{"CountByState", postgres.CountByStatePITQueryForTest(false), model, "sum(r.count)"},
-		{"Search with a limit", search, searchArgs, "count(*)"},
-		{"GroupedStats by a data field", stats, statsArgs, "sum(r.gs_count)"},
-	} {
+	return []pitBuffersRead{
+		{"Count", postgres.CountPITQueryForTest(periods), model, "sum(r.count)"},
+		{"CountByState", postgres.CountByStatePITQueryForTest(periods, false), model, "sum(r.count)"},
+	}
+}
+
+// assertBuffersFollowLiveEntities fails unless each read finds the
+// pitBuffersLive entities, and reads at most twice the buffers with 20,000
+// deleted entities (many) that it reads with 500 (few).
+func assertBuffersFollowLiveEntities(t *testing.T, few, many *pgxpool.Pool, reads []pitBuffersRead) {
+	t.Helper()
+	for _, c := range reads {
 		for _, pool := range []*pgxpool.Pool{few, many} {
 			var n int64
 			if err := pool.QueryRow(context.Background(), `SELECT `+c.entities+`::bigint FROM (`+c.sql+`) r`, c.args...).Scan(&n); err != nil {
@@ -159,7 +166,71 @@ func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
 			t.Fatalf("%s: the plan reports no buffers; the check would be vacuous", c.name)
 		}
 		if big > 2*small {
-			t.Errorf("%s at a recent instant reads %.0f buffers with 20,000 deleted entities, %.0f with 500; plan:\n%s", c.name, big, small, plan)
+			t.Errorf("%s reads %.0f buffers with 20,000 deleted entities, %.0f with 500; plan:\n%s", c.name, big, small, plan)
+		}
+	}
+}
+
+// TestPITReads_BuffersFollowLiveEntities: what a read at a recent instant
+// reads follows the entities that exist then, not those that ever existed, in
+// both installation modes. The instant is after every change, so the changed
+// part of the read is empty.
+func TestPITReads_BuffersFollowLiveEntities(t *testing.T) {
+	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
+	withPeriods := postgres.NewStoreFactoryForTest(t, few)
+	at := pitBuffersRecent
+	for name, periods := range map[string]bool{"with": true, "without": false} {
+		t.Run(name, func(t *testing.T) {
+			search := func(filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+				if periods {
+					return postgres.SearchQueryOnFactoryForTest(withPeriods, ctTenant, filter, opts)
+				}
+				return postgres.SearchQueryForTest(ctTenant, filter, opts, nil)
+			}
+			searchSQL, searchArgs, err := search(dataLeaf(spi.FilterEq, "i", json.Number("1"), spi.Integer),
+				spi.SearchOptions{ModelName: ctModel.EntityName, ModelVersion: ctModel.ModelVersion, PointInTime: &at,
+					OrderBy: []spi.OrderSpec{{Path: "i", Source: spi.SourceData, Kind: spi.OrderNumeric}}, Limit: pitBuffersLive})
+			if err != nil {
+				t.Fatalf("search query: %v", err)
+			}
+			stats, statsArgs, err := postgres.GroupedAggregateQueryForTest(ctTenant, periods, ctModel, &at,
+				[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "i"}}, nil, spi.Filter{})
+			if err != nil {
+				t.Fatalf("grouped query: %v", err)
+			}
+			assertBuffersFollowLiveEntities(t, few, many, append(pitBuffersCounts(periods, at),
+				pitBuffersRead{"Search with a limit", searchSQL, searchArgs, "count(*)"},
+				pitBuffersRead{"GroupedStats by a data field", stats, statsArgs, "sum(r.gs_count)"}))
+		})
+	}
+}
+
+// TestPITReads_OldInstantFollowsLiveEntities: with the period table, a count
+// at an old instant reads what the entities alive then need, not those created
+// and deleted since. Every entity alive then has changed since, so all of them
+// are in the changed part.
+func TestPITReads_OldInstantFollowsLiveEntities(t *testing.T) {
+	few, many := pitBuffersDB(t, pitBuffersLive, 500), pitBuffersDB(t, pitBuffersLive, 20000)
+	assertBuffersFollowLiveEntities(t, few, many, pitBuffersCounts(true, pitBuffersOld))
+}
+
+// TestPITCount_ReadsNoVersionRow: with the period table, a read at an instant
+// that needs only the state does not touch entity_versions.
+func TestPITCount_ReadsNoVersionRow(t *testing.T) {
+	pool := pitBuffersDB(t, pitBuffersLive, 0)
+	at := pitBuffersOld
+	stats, statsArgs, err := postgres.GroupedAggregateQueryForTest(ctTenant, true, ctModel, &at, pitByState, nil, pitOpen.filter)
+	if err != nil {
+		t.Fatalf("grouped query: %v", err)
+	}
+	reads := append(pitBuffersCounts(true, at),
+		pitBuffersRead{name: "statistics by state with a condition on it", sql: stats, args: statsArgs},
+		pitBuffersRead{name: "CountByState of two states", sql: postgres.CountByStatePITQueryForTest(true, true),
+			args: append(pitBuffersCounts(true, at)[0].args, pitTwoStates)})
+	for _, read := range reads {
+		if plan := planText(pitExplain(t, pool, read.sql, read.args...)); strings.Contains(plan, "entity_versions") ||
+			!strings.Contains(plan, "entity_periods") {
+			t.Errorf("%s must read entity_periods and not entity_versions; plan:\n%s", read.name, plan)
 		}
 	}
 }

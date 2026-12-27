@@ -14,11 +14,17 @@ import (
 //     entities is its version at T; a deleted row is no entity at T. An index
 //     an operator created on entities serves its filter and sort.
 //   - changed: an entity created at or before T and changed since. Its version
-//     at T is in entity_versions.
+//     at T is in entity_versions. Where the database has the period table
+//     (entityStore.periods), the row of entity_periods whose period holds T
+//     names that version; where it has not, the history of each such entity
+//     is probed for it.
 //
 // An entity created after T is in neither. The split rests on what every
 // commit writes: entities.last_modified is the commit instant of the entity's
-// current version, creation_date that of its version 1.
+// current version, creation_date that of its version 1, and a period ends at
+// the commit instant of the version that follows. A period holds its start and
+// not its end, so at that instant the entity is in the unchanged part or in
+// its next period, never in two.
 //
 // Placeholders, in every statement here: $1 tenant, $2 model name, $3 model
 // version, $4 the instant. In a two-part statement the filter's follow the
@@ -28,6 +34,13 @@ import (
 // pitUnchanged is the condition of the unchanged part on the entities row.
 const pitUnchanged = `last_modified <= $4`
 
+// pitPeriodAt is the condition on a row p of entity_periods that p is the
+// version at the instant of an entity of the model. Two models can share a
+// model_key, so the tenant and the model are compared too.
+const pitPeriodAt = `p.model_key = cyoda_model_key($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.text)
+                  AND p.tenant_id = $1 AND p.model_name = $2 AND p.model_version = $3
+                  AND p.period @> $4::timestamptz`
+
 // pitCols is the projection of a read at an instant that returns no document.
 type pitCols int
 
@@ -36,9 +49,10 @@ const (
 	pitMeta                     // entityMetaColumnList
 )
 
-// lists are the projection as column names, and as the version lateral
-// projects them. change_type is in every lateral: pitLivenessFilter reads it.
-func (c pitCols) lists() (names, lateral string) {
+// lists are the projection as column names, and as columns of the row ev of
+// entity_versions. change_type is always among the latter: pitLivenessFilter
+// reads it.
+func (c pitCols) lists() (names, version string) {
 	if c == pitStateOnly {
 		return "entity_id, version, state", "ev.entity_id, ev.version, ev.state, ev.change_type"
 	}
@@ -54,6 +68,15 @@ func andFilter(where string) string {
 	return " AND (" + where + ")"
 }
 
+// whereFilter is a filter fragment as a WHERE clause of its own; "" is no
+// filter.
+func whereFilter(where string) string {
+	if where == "" {
+		return ""
+	}
+	return "WHERE " + where
+}
+
 // pitUnchangedMeta is the unchanged part. where names bare columns, those of
 // the entities row.
 func pitUnchangedMeta(cols pitCols, where string) string {
@@ -63,14 +86,44 @@ func pitUnchangedMeta(cols pitCols, where string) string {
                AND ` + pitUnchanged + andFilter(where)
 }
 
-// pitChanged is the changed part: the entities changed since the instant,
-// found through idx_entities_model_modified, and one probe of the history for
-// each. version is the lateral that gives the version of an entity e, and
-// where the WHERE clause above it. cols and where name bare columns: only the
-// lateral's are in scope there, so state, version and last_modified are those
-// at the instant, never the entity's current ones.
-func pitChanged(cols, version, where string) string {
-	return `SELECT ` + cols + ` FROM (
+// pitVersions is what the changed part takes from the version of an entity at
+// the instant.
+type pitVersions struct {
+	cols       string // the projection over the version's columns, and over doc
+	version    string // the columns read from entity_versions ev
+	metaWhere  string // the filter's conjuncts on metadata columns
+	docWhere   string // those on doc, which decompress must provide
+	decompress bool   // whether doc, the decompressed ev.doc AS stored_doc, is read
+}
+
+// pitChanged is the changed part that reads entity_versions. The cols and the
+// filter name bare columns: only the version's are in scope there, so state,
+// version and last_modified are those at the instant, never the entity's
+// current ones.
+//
+// With the period table, the rows whose period holds the instant are joined to
+// their versions by primary key; a deletion has no such row. Without it, the
+// entities changed since the instant are found through
+// idx_entities_model_modified, with one probe of the history for each, and
+// pitLivenessFilter drops the deletions.
+//
+// The decompression sits directly above the choice of the version, behind
+// pitDecompressed's fence. Without the period table that is inside the lateral.
+func pitChanged(periods bool, v pitVersions) string {
+	version, where := pitVersionAt(v.version), pitLivenessFilter+andFilter(v.metaWhere)
+	if periods {
+		version, where = pitPeriodVersions(v.version), whereFilter(v.metaWhere)
+	}
+	if v.decompress {
+		version, where = pitDecompressed(version, where), whereFilter(v.docWhere)
+	}
+	if periods {
+		return `SELECT ` + v.cols + ` FROM (
+                ` + version + `
+             ) latest
+             ` + where
+	}
+	return `SELECT ` + v.cols + ` FROM (
                 SELECT v.*
                 FROM entities e
                 CROSS JOIN LATERAL (
@@ -82,19 +135,51 @@ func pitChanged(cols, version, where string) string {
              ` + where
 }
 
-// pitChangedMeta is the changed part without documents, filtered by where.
-func pitChangedMeta(cols pitCols, where string) string {
-	names, lateral := cols.lists()
-	return pitChanged(names, pitVersionAt(lateral), pitLivenessFilter+andFilter(where))
+// pitPeriodVersions is the versions of the model's changed entities at the
+// instant, found through the period table, projecting cols of ev.
+func pitPeriodVersions(cols string) string {
+	return `SELECT ` + cols + `
+                  FROM entity_periods p
+                  JOIN entity_versions ev ON ev.entity_id = p.entity_id AND ev.tenant_id = p.tenant_id AND ev.version = p.version
+                  WHERE ` + pitPeriodAt
+}
+
+// pitDecompressed is the rows of version that meet the WHERE clause where, each
+// with its stored_doc decompressed once, as doc.
+//
+// OFFSET 0 keeps the planner from pulling the decompression up, where it would
+// run on every version, including those a metadata conjunct rejects, and from
+// memoizing a lateral on the stored document. The bare columns of where resolve
+// to the version row y, never to an entity's current row, because every
+// metaFieldColumn column is a column of versionMetaColumnList
+// (TestMetaFieldColumns_AreVersionColumns).
+func pitDecompressed(version, where string) string {
+	return `SELECT y.*, ` + decompressedDoc("y.stored_doc") + ` AS doc FROM (
+                  ` + version + `
+                  ) y
+                  ` + where + `
+                  OFFSET 0`
+}
+
+// pitChangedMeta is the changed part without documents, filtered by where. With
+// the period table, pitStateOnly reads no version: the period row has the state.
+func pitChangedMeta(periods bool, cols pitCols, where string) string {
+	names, version := cols.lists()
+	if periods && cols == pitStateOnly {
+		return `SELECT ` + names + ` FROM entity_periods p
+             WHERE ` + pitPeriodAt + andFilter(where)
+	}
+	return pitChanged(periods, pitVersions{cols: names, version: version, metaWhere: where})
 }
 
 // pitMetaRows is the model's entities at the instant without their documents:
 // both parts, each filtered by where, whose placeholders are numbered after
-// the base's. With pitStateOnly, where may name only state.
-func pitMetaRows(cols pitCols, where string) string {
+// the base's. With pitStateOnly, where may name only state. periods is the
+// installation mode.
+func pitMetaRows(periods bool, cols pitCols, where string) string {
 	return pitUnchangedMeta(cols, where) + `
              UNION ALL
-             ` + pitChangedMeta(cols, where)
+             ` + pitChangedMeta(periods, cols, where)
 }
 
 // pitPlans are the plans of one filter for the two parts, which name the
@@ -127,40 +212,25 @@ type pitPart struct {
 
 // pitDocRows is the model's entities at the instant, both parts, each reading
 // every row's document once, and the arguments of their filters. baseArgs is
-// the number of placeholders the statement consumes before them.
-func pitDocRows(unchanged, changed pitPart, baseArgs int) (string, []any) {
+// the number of placeholders the statement consumes before them, and periods
+// the installation mode.
+func pitDocRows(periods bool, unchanged, changed pitPart, baseArgs int) (string, []any) {
 	args := append([]any{}, unchanged.plan.args...)
 	sql := `(` + docOnceScanQuery(unchanged.cols, pitUnchanged, unchanged.plan, unchanged.decompress, baseArgs) + unchanged.tail + `)
              UNION ALL
-             (` + pitChangedDocs(changed, baseArgs+len(args)) + `)`
+             (` + pitChangedDocs(periods, changed, baseArgs+len(args)) + `)`
 	return sql, append(args, changed.plan.args...)
 }
 
 // pitChangedDocs is the changed part with documents.
-//
-// The decompression sits inside the version lateral, after the liveness filter
-// and plan.metaWhere, behind OFFSET 0 so the planner neither pulls it up nor
-// memoizes the lateral on the stored document. plan.docWhere applies above it.
-// Pulled up, the decompression would run on every version, including those a
-// metadata conjunct rejects. metaWhere's bare columns resolve to the version
-// row y, never to the entity's current row e, because every metaFieldColumn
-// column is a column of versionMetaColumnList
-// (TestMetaFieldColumns_AreVersionColumns).
-func pitChangedDocs(p pitPart, baseArgs int) string {
-	version := pitVersionAt(versionMetaColumnList + ", ev.doc AS stored_doc")
-	live := pitLivenessFilter + andFilter(shiftPlaceholders(p.plan.metaWhere, baseArgs))
-	if !p.decompress {
-		return pitChanged(p.cols, version, live) + p.tail
-	}
-	where := ""
-	if p.plan.docWhere != "" {
-		where = `WHERE ` + shiftPlaceholders(p.plan.docWhere, baseArgs)
-	}
-	return pitChanged(p.cols, `SELECT y.*, `+decompressedDoc("y.stored_doc")+` AS doc FROM (
-                  `+version+`
-                  ) y
-                  `+live+`
-                  OFFSET 0`, where) + p.tail
+func pitChangedDocs(periods bool, p pitPart, baseArgs int) string {
+	return pitChanged(periods, pitVersions{
+		cols:       p.cols,
+		version:    versionMetaColumnList + ", ev.doc AS stored_doc",
+		metaWhere:  shiftPlaceholders(p.plan.metaWhere, baseArgs),
+		docWhere:   shiftPlaceholders(p.plan.docWhere, baseArgs),
+		decompress: p.decompress,
+	}) + p.tail
 }
 
 // pitScanQuery is the statement Search and Iterate run at an instant: both
@@ -205,7 +275,7 @@ func (s *entityStore) pitScanQuery(entityName, modelVersion string, at time.Time
 	if err != nil {
 		return "", nil, err
 	}
-	rows, filterArgs := pitDocRows(unchanged, changed, len(args))
+	rows, filterArgs := pitDocRows(s.periods, unchanged, changed, len(args))
 	return `SELECT ` + entityMetaColumnList + `, stored_doc FROM (` + rows + `) u` + orderByClause(merged) + limitClause,
 		append(args, filterArgs...), nil
 }
@@ -232,7 +302,9 @@ func stateOnlyFilter(f spi.Filter) bool {
 // documents: $5 limit, $6 offset. It walks idx_entities_model_entity_id, which
 // holds deleted entities too, in id order and stops at the page's end. The two
 // parts are the arms of the lateral, each under a condition on the entity
-// alone, so that an unchanged entity's row costs no probe of the history.
+// alone, so that an unchanged entity's row costs no probe of the history. It is
+// the same statement in both installation modes: it finds its entities by id,
+// and the period table's index finds them by period.
 //
 // In both arms a bare column is the one at the instant: the first has no FROM
 // clause, so its names are those of e. r.* is entityColumnList, in its order.

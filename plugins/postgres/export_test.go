@@ -240,7 +240,7 @@ var GetPageAtQueryForTest = getPageAtQuery
 // exact. The plan and the statement are the ones Search runs, without its
 // LIMIT.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
 	query, args, residual, err := s.iterateQuery(s.currentRoot(), model, filter, spi.IterateOptions{PointInTime: at})
 	if err != nil {
 		return nil, false, err
@@ -375,12 +375,15 @@ const (
 	PITLivenessFilterForTest        = pitLivenessFilter
 )
 
-var (
-	CountPITQueryForTest = countPITQuery
-	PITMetaRowsForTest   = pitMetaRows(pitMeta, "")
-)
+// The statements at an instant depend on the installation mode, periods.
 
-func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }
+func CountPITQueryForTest(periods bool) string { return countPITQuery(periods) }
+
+func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, "") }
+
+func CountByStatePITQueryForTest(periods, filtered bool) string {
+	return countByStatePITQuery(periods, filtered)
+}
 
 func CompareTxIDQueryForTest(forUpdate bool) string { return compareTxIDQuery(forUpdate) }
 
@@ -395,8 +398,8 @@ func VersionMetadataQueryForTest() string {
 // GroupedStateCountQueryForTest is GroupedAggregate's statement for a
 // grouping by state with no aggregates, current or at an instant, with a
 // meta filter fragment.
-func GroupedStateCountQueryForTest(pit bool) string {
-	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+func GroupedStateCountQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, nil,
 		spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s", Declared: []spi.DataType{spi.String}})
 	if err != nil {
@@ -407,8 +410,8 @@ func GroupedStateCountQueryForTest(pit bool) string {
 
 // GroupedDataPathQueryForTest is the same statement grouped by a data path:
 // it legitimately reads the document.
-func GroupedDataPathQueryForTest(pit bool) string {
-	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+func GroupedDataPathQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
 		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "tag"}}, nil, spi.Filter{})
 	if err != nil {
 		panic(err)
@@ -417,27 +420,27 @@ func GroupedDataPathQueryForTest(pit bool) string {
 }
 
 // EntityScanQueryForTest is the statement and arguments Iterate runs for
-// filter and order, current-state (at == nil) or as of *at, built by the
-// production builder, where no index on entities serves an expression.
-func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	return entityScanQueryOver(statementRoot(false), tenant, model, at, filter, order)
+// filter and order, current-state (at == nil) or as of *at in the installation
+// mode periods, built by the production builder, where no index on entities serves an expression.
+func EntityScanQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(statementRoot(false), tenant, periods, model, at, filter, order)
 }
 
 // EntityScanQueryEveryIndexForTest is EntityScanQueryForTest's statement
 // where an index on entities serves every index-matchable expression.
-func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	return entityScanQueryOver(everyIndex(), tenant, model, at, filter, order)
+func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(everyIndex(), tenant, periods, model, at, filter, order)
 }
 
 // EntityScanQueryOnFactoryForTest is EntityScanQueryForTest's statement with
 // f's answer of the indexes on entities, as Search reads it.
 func EntityScanQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
-	return entityScanQueryOver(s.currentRoot(), tenant, model, at, filter, order)
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	return entityScanQueryOver(s.currentRoot(), tenant, f.periods, model, at, filter, order)
 }
 
-func entityScanQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	s := &entityStore{tenantID: tenant}
+func entityScanQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
 	q, args, _, err := s.iterateQuery(root, model, filter, spi.IterateOptions{PointInTime: at, OrderBy: order})
 	return q, args, err
 }
@@ -462,22 +465,22 @@ func PITPartsForTest(t testing.TB, sql string) (unchanged, changed string) {
 
 // GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
 // for the given grouping, aggregates and filter, current-state (at == nil) or
-// as of *at, built by the production builder, where no index on entities
+// as of *at in the installation mode periods, built by the production builder, where no index on entities
 // serves an expression.
-func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	return groupedAggregateQueryOver(statementRoot(false), tenant, model, at, groupBy, aggs, filter)
+func GroupedAggregateQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(statementRoot(false), tenant, periods, model, at, groupBy, aggs, filter)
 }
 
 // GroupedAggregateQueryEveryIndexForTest is GroupedAggregateQueryForTest's
 // statement where an index on entities serves every index-matchable
 // expression.
-func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	return groupedAggregateQueryOver(everyIndex(), tenant, model, at, groupBy, aggs, filter)
+func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(everyIndex(), tenant, periods, model, at, groupBy, aggs, filter)
 }
 
-func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
 	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
-	q, args, _, err := groupedAggregateQuery(string(tenant), root, model, groupBy, filter, opts)
+	q, args, _, err := groupedAggregateQuery(string(tenant), periods, root, model, groupBy, filter, opts)
 	return q, args, err
 }
 
@@ -509,7 +512,7 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 // outside a transaction for filter and opts in tenant, with f's answer of the
 // indexes on entities, as Search reads it.
 func SearchQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
 	q, args, _, err := s.searchQuery(s.currentRoot(), filter, opts, func() ([]string, bool) { return nil, true })
 	return q, args, err
 }

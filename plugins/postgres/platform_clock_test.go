@@ -35,6 +35,12 @@ var clockStart = time.Date(2015, 3, 1, 0, 0, 0, 0, time.UTC)
 // database. It takes no *testing.T: the conformance harness calls it from its
 // subtests through ClockFactory.
 func openClockFactory(c spi.Clock, ddl ...string) (*postgres.StoreFactory, func() error, error) {
+	return openClockFactoryMigrated(postgres.Migrate, c, ddl...)
+}
+
+// openClockFactoryMigrated is openClockFactory on a database migrated by
+// migrate, which chooses the installation mode.
+func openClockFactoryMigrated(migrate func(*pgxpool.Pool) error, c spi.Clock, ddl ...string) (*postgres.StoreFactory, func() error, error) {
 	dsn, drop, err := postgres.CreateTestDatabase(os.Getenv("CYODA_TEST_DB_URL"), "cyoda_clock_")
 	if err != nil {
 		return nil, nil, err
@@ -54,7 +60,7 @@ func openClockFactory(c spi.Clock, ddl ...string) (*postgres.StoreFactory, func(
 	if err != nil {
 		return fail(fmt.Errorf("create the clock pool: %w", err))
 	}
-	if err := postgres.Migrate(pool); err != nil {
+	if err := migrate(pool); err != nil {
 		pool.Close()
 		return fail(fmt.Errorf("migrate the clock database: %w", err))
 	}

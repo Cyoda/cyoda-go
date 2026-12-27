@@ -474,8 +474,6 @@ func firstDifference(got, want []string) string {
 }
 
 // pitModes runs run once per installation mode, each on a database of its own.
-// The database's default collation is a language's, not byte order, so an
-// ordering by id that does not ask for byte order gives another result.
 func pitModes(t *testing.T, run func(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool)) {
 	t.Helper()
 	for _, mode := range []struct {
@@ -486,17 +484,26 @@ func pitModes(t *testing.T, run func(t *testing.T, f *postgres.StoreFactory, poo
 		{"without", postgres.MigrateWithoutPeriodsForTest},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			pool := newCTPool(t, freshICUDatabase(t), 10, nil)
-			if err := mode.migrate(pool); err != nil {
-				t.Fatalf("migrate: %v", err)
-			}
-			f := postgres.NewStoreFactoryForTest(t, pool)
-			f.InitTransactionManager(newTestUUIDGenerator())
-			t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
-			t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
+			f, pool := pitDatabase(t, mode.migrate)
 			run(t, f, pool)
 		})
 	}
+}
+
+// pitDatabase is a factory on a database of its own, migrated by migrate. The
+// database's default collation is a language's, not byte order, so an ordering
+// by id that does not ask for byte order gives another result.
+func pitDatabase(t *testing.T, migrate func(*pgxpool.Pool) error) (*postgres.StoreFactory, *pgxpool.Pool) {
+	t.Helper()
+	pool := newCTPool(t, freshICUDatabase(t), 10, nil)
+	if err := migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	f := postgres.NewStoreFactoryForTest(t, pool)
+	f.InitTransactionManager(newTestUUIDGenerator())
+	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
+	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
+	return f, pool
 }
 
 func TestPITReads_MatchHistory(t *testing.T) {
@@ -625,6 +632,7 @@ func TestPITReads_ComparisonHasTeeth(t *testing.T) {
 				if err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("move the version: %v, %d rows", err, tag.RowsAffected())
 				}
+				redatePeriods(t, pool, string(tenant), "Moved")
 			}
 			return rows
 		}
@@ -642,4 +650,43 @@ func TestPITReads_ComparisonHasTeeth(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestPITReads_PeriodsHaveTeeth: with the period table, a period row that does
+// not match the history makes every kind of read differ, but for the page,
+// which does not read the table.
+func TestPITReads_PeriodsHaveTeeth(t *testing.T) {
+	f, pool := pitDatabase(t, postgres.Migrate)
+	const tenant spi.TenantID = "pit-periods"
+	model := spi.ModelRef{EntityName: "pit-periods", ModelVersion: "1"}
+	recreateEntity(t, f, pool, tenant, model, "e")
+	// One millisecond apart, so that version 3 is updated lately at t4 too.
+	pinVersions(t, pool, string(tenant), "e", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.001Z",
+		"2026-01-01T00:00:00.002Z", "2026-01-01T00:00:00.003Z")
+	t3 := time.Date(2026, 1, 1, 0, 0, 0, 2_000_000, time.UTC)
+	t4 := t3.Add(time.Millisecond)
+	h := pitHistory{Tenants: []spi.TenantID{tenant}, Models: []spi.ModelRef{model}, Instants: []time.Time{t3, t4}}
+	if d := comparePITReads(t, f, pool, h); len(d) > 0 {
+		t.Fatalf("differences before a period is damaged:\n%s", strings.Join(d, "\n"))
+	}
+	for _, damage := range []struct {
+		name, sql string
+		at        time.Time
+	}{
+		{"the period ends one microsecond late", `UPDATE entity_periods
+			SET period = tstzrange(lower(period), upper(period) + interval '1 microsecond', '[)') WHERE version = 3`, t4},
+		{"the period is missing", `DELETE FROM entity_periods WHERE version = 3`, t3},
+	} {
+		if tag, err := pool.Exec(context.Background(), damage.sql); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("%s: %v, %d rows", damage.name, err, tag.RowsAffected())
+		}
+		h.Instants = []time.Time{damage.at}
+		diffs := comparePITReads(t, f, pool, h)
+		for _, read := range pitReads(damage.at) {
+			differs := slices.ContainsFunc(diffs, func(d string) bool { return strings.HasPrefix(d, read.name+": ") })
+			if want := read.name != "GetPage"; differs != want {
+				t.Errorf("%s: %s differs %t, want %t", damage.name, read.name, differs, want)
+			}
+		}
+	}
 }
