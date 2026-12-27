@@ -90,6 +90,7 @@ func TestEntityPeriodsFalse_ReadsAtAnInstant(t *testing.T) {
 	updated := create(1)
 	deletedLater := create(2)
 	deletedBefore := create(3)
+	untouched := create(5)
 	if err := c.DeleteEntity(t, deletedBefore); err != nil {
 		t.Fatalf("DeleteEntity: %v", err)
 	}
@@ -111,6 +112,7 @@ func TestEntityPeriodsFalse_ReadsAtAnInstant(t *testing.T) {
 	oldDocs := map[string]doc{
 		updated.String():      {"CREATED", 1},
 		deletedLater.String(): {"CREATED", 2},
+		untouched.String():    {"CREATED", 5},
 	}
 	docs := func(read string, got []client.EntityResult, err error) map[string]doc {
 		t.Helper()
@@ -141,14 +143,14 @@ func TestEntityPeriodsFalse_ReadsAtAnInstant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count at the instant: %v", err)
 	}
-	if count != 2 {
-		t.Errorf("count at the instant: got %d, want 2", count)
+	if count != 3 {
+		t.Errorf("count at the instant: got %d, want 3", count)
 	}
 	states, err := c.StateCountsAt(t, model, version, instant)
 	if err != nil {
 		t.Fatalf("statistics by state at the instant: %v", err)
 	}
-	if want := map[string]int64{"CREATED": 2}; !maps.Equal(states, want) {
+	if want := map[string]int64{"CREATED": 3}; !maps.Equal(states, want) {
 		t.Errorf("statistics by state at the instant: got %v, want %v", states, want)
 	}
 	buckets, err := c.QueryGroupedStats(t, model, version, client.GroupedStatsRequest{
@@ -160,13 +162,17 @@ func TestEntityPeriodsFalse_ReadsAtAnInstant(t *testing.T) {
 		t.Fatalf("grouped statistics at the instant: %v", err)
 	}
 	if len(buckets) != 1 || len(buckets[0].GroupKey) != 1 || buckets[0].GroupKey[0].Value != "CREATED" ||
-		buckets[0].Count != 2 || buckets[0].Aggregations["total"] != float64(3) {
-		t.Errorf("grouped statistics at the instant: got %+v, want CREATED: 2, total 3", buckets)
+		buckets[0].Count != 3 || buckets[0].Aggregations["total"] != float64(8) {
+		t.Errorf("grouped statistics at the instant: got %+v, want CREATED: 3, total 8", buckets)
 	}
 
 	// The current state differs, so the reads above did not answer from it.
 	current, err := c.ListEntitiesByModel(t, model, version)
-	wantNow := map[string]doc{updated.String(): {"APPROVED", 10}, createdLater.String(): {"CREATED", 4}}
+	wantNow := map[string]doc{
+		updated.String():      {"APPROVED", 10},
+		untouched.String():    {"CREATED", 5},
+		createdLater.String(): {"CREATED", 4},
+	}
 	if got := docs("current list", current, err); !maps.Equal(got, wantNow) {
 		t.Errorf("current list: got %v, want %v", got, wantNow)
 	}

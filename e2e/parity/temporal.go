@@ -2,6 +2,7 @@ package parity
 
 import (
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -245,9 +246,9 @@ func RunTemporalGetAsAtPopulatesFullMeta(t *testing.T, fixture BackendFixture) {
 }
 
 // RunPITDeletedSinceInstant asserts that an entity deleted AFTER a captured
-// instant is still part of the model's snapshot at that instant, and one
-// deleted BEFORE it is not: in the list, the search, the count and the
-// statistics by state. A since-deleted entity has no live row to enumerate
+// instant is still part of the model's snapshot at that instant, beside one
+// unchanged since, and one deleted BEFORE it is not: in the list, the search,
+// the count and the statistics by state. A since-deleted entity has no live row to enumerate
 // today, so a read that starts from the live entities must still surface it
 // for an instant that predates the delete.
 func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
@@ -267,6 +268,7 @@ func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
 		return id
 	}
 	id := create()
+	untouched := create()
 	gone := create()
 	if err := c.DeleteEntity(t, gone); err != nil {
 		t.Fatalf("DeleteEntity (before the instant): %v", err)
@@ -281,38 +283,41 @@ func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("DeleteEntity (after the instant): %v", err)
 	}
 
-	onlyFirst := func(read string, got []client.EntityResult, err error) {
+	alive := []string{id.String(), untouched.String()}
+	slices.Sort(alive)
+	onlyAlive := func(read string, got []client.EntityResult, err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatalf("%s at the instant: %v", read, err)
 		}
-		if len(got) != 1 || got[0].Meta.ID != id.String() {
-			ids := make([]string, len(got))
-			for i, e := range got {
-				ids[i] = e.Meta.ID
-			}
-			t.Errorf("%s at the instant: got entities %v, want only %s", read, ids, id)
+		ids := make([]string, len(got))
+		for i, e := range got {
+			ids[i] = e.Meta.ID
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, alive) {
+			t.Errorf("%s at the instant: got entities %v, want %v", read, ids, alive)
 		}
 	}
 	listed, err := c.ListEntitiesByModelAt(t, modelName, modelVersion, instant)
-	onlyFirst("list", listed, err)
+	onlyAlive("list", listed, err)
 	found, err := c.SyncSearchAt(t, modelName, modelVersion,
 		`{"type":"simple","jsonPath":"$.name","operatorType":"EQUALS","value":"Temporal"}`, instant)
-	onlyFirst("search", found, err)
+	onlyAlive("search", found, err)
 
 	count, err := c.ModelCountAt(t, modelName, modelVersion, instant)
 	if err != nil {
 		t.Fatalf("count at the instant: %v", err)
 	}
-	if count != 1 {
-		t.Errorf("count at the instant: got %d, want 1", count)
+	if count != 2 {
+		t.Errorf("count at the instant: got %d, want 2", count)
 	}
 
 	states, err := c.StateCountsAt(t, modelName, modelVersion, instant)
 	if err != nil {
 		t.Fatalf("statistics by state at the instant: %v", err)
 	}
-	if want := map[string]int64{"CREATED": 1}; !maps.Equal(states, want) {
+	if want := map[string]int64{"CREATED": 2}; !maps.Equal(states, want) {
 		t.Errorf("statistics by state at the instant: got %v, want %v", states, want)
 	}
 
@@ -323,16 +328,16 @@ func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
 	if err != nil {
 		t.Fatalf("grouped statistics at the instant: %v", err)
 	}
-	if len(buckets) != 1 || buckets[0].Count != 1 {
-		t.Errorf("grouped statistics at the instant: got %+v, want one bucket of 1", buckets)
+	if len(buckets) != 1 || buckets[0].Count != 2 {
+		t.Errorf("grouped statistics at the instant: got %+v, want one bucket of 2", buckets)
 	}
 
 	now, err := c.ListEntitiesByModel(t, modelName, modelVersion)
 	if err != nil {
 		t.Fatalf("ListEntitiesByModel (current): %v", err)
 	}
-	if len(now) != 0 {
-		t.Fatalf("now (after both deletes): got %d entities, want 0", len(now))
+	if len(now) != 1 || now[0].Meta.ID != untouched.String() {
+		t.Fatalf("now (after both deletes): got %+v, want only %s", now, untouched)
 	}
 }
 
