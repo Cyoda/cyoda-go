@@ -160,6 +160,20 @@ func TestMigrations_IndexesOnExistingTablesAreConcurrent(t *testing.T) {
 		// both tables wait for that span whatever the index build does, so
 		// the plain build inside it adds no lock period of its own.
 		"000019_entity_meta_columns.up.sql": true,
+		// The point keys of entity_versions and sm_audit_events re-keyed to
+		// lead with entity_id or transaction_id. Many statements under one
+		// implicit transaction (two primary-key rebuilds, index drops and
+		// builds), so CONCURRENTLY cannot run here (clause (b)); a separate
+		// file per index would not help, because golang-migrate's advisory
+		// lock spans the whole Up() run — the cycle proven for 000008.
+		//
+		// Lock profile, derived for this file: the ALTER TABLE that rebuilds
+		// each primary key, and each DROP INDEX, take ACCESS EXCLUSIVE on
+		// their table and hold it until the file commits. Readers and
+		// writers of entity_versions and sm_audit_events wait for the
+		// rebuild of their indexes; entities and search_jobs are locked only
+		// for the drop of one index each, with nothing built.
+		"000024_point_keys_lead.up.sql": true,
 	}
 
 	for _, v := range checkIndexRules(upMigrations(t), grandfathered) {

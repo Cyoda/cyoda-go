@@ -35,6 +35,7 @@ func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.Searc
 	b := &binder{counter: &counter}
 	ref := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
 	plan.and(keyLookupSQL(s.tenantID, ref, l, ids, b), b.args)
+	plan.byKey = true
 	return plan, nil
 }
 
@@ -70,7 +71,7 @@ func (s *entityStore) keyLookup(filter spi.Filter, opts spi.SearchOptions, writt
 // probes them by id, but evaluates an OR of an IN on every row of the model.
 func keyLookupSQL(tenant spi.TenantID, ref spi.ModelRef, l spi.KeyLookup, written []string, b *binder) string {
 	ids := `SELECT entity_id FROM unique_claims` +
-		` WHERE tenant_id = ` + b.bind(string(tenant)) +
+		` WHERE tenant_id = (SELECT ` + b.bind(string(tenant)) + `::text)` +
 		` AND model_name = ` + b.bind(ref.EntityName) +
 		` AND model_version = ` + b.bind(ref.ModelVersion) +
 		` AND key_id = ` + b.bind(l.KeyID) +

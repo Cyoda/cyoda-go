@@ -85,6 +85,35 @@
 // The scheduler heartbeat has one more connection of its own. See
 // scheduler_pool.go.
 //
+// # Tenant predicates and indexes
+//
+// All tenants share the tables, and PostgreSQL estimates a tenant's rows
+// from the most-common-values list of tenant_id. When every tenant the last
+// ANALYZE sampled is in that list, a tenant that is not (a new one, or one
+// that has grown since) is estimated at one row, and every index that leads
+// with tenant_id looks equally cheap for it. A statement that finds one row
+// can then be planned through an index that reads all of the tenant's rows.
+//
+// Two forms keep a point statement on its own key:
+//
+//   - The point indexes of entity_versions and sm_audit_events lead with
+//     entity_id or transaction_id, which the planner estimates without the
+//     tenant (migration 000024).
+//   - entities, unique_claims and scheduled_tasks keep tenant-first indexes
+//     that serve a tenant's listings and scans, and operators add data-field
+//     indexes of the same shape to entities. Their point statements state the
+//     tenant as an uncorrelated subquery, tenant_id = (SELECT $1::text). The
+//     planner estimates a subquery's value as it estimates any unknown
+//     value, from the number of distinct tenants rather than the list, so an
+//     index bound by the tenant alone is estimated at a tenant's share of the
+//     table and the point index wins. With one tenant the estimate is the
+//     same as for the literal. A search that finds its rows by a unique key
+//     does the same (currentTenantTerm).
+//
+// tenant_index_plan_test.go runs the plugin's point operations for a tenant
+// ANALYZE has not sampled and fails a statement that reads many more rows
+// than it returns.
+//
 // Registration:
 //
 //	import _ "github.com/cyoda/cyoda-go/plugins/postgres"

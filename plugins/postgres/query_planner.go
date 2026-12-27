@@ -37,6 +37,10 @@ type sqlPlan struct {
 	// where is rendered over; reads is which of root's documents where reads.
 	root  docRoot
 	reads docReads
+	// byKey marks a plan that finds its rows by a unique key
+	// (keyLookupSQL): its statement states the tenant as a value the
+	// planner does not look up in tenant_id's statistics (currentTenantTerm).
+	byKey bool
 }
 
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)

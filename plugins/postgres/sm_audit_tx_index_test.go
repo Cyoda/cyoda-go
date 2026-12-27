@@ -9,15 +9,16 @@ import (
 )
 
 // TestSMAuditEvents_HasTenantTransactionIndex asserts sm_audit_events carries an
-// index whose leading columns are (tenant_id, transaction_id) — the WHERE the
+// index whose leading columns are (transaction_id, tenant_id) — the WHERE the
 // commit phase stamps audit events by (TransactionManager.stampCommitInstant).
 //
-// The original idx_sm_events_tx is (tenant_id, entity_id, transaction_id).
-// entity_id sits between the two columns the stamp actually constrains, and a
-// B-tree can only use a leading prefix, so that index degrades the stamp to a
-// scan of every audit row the tenant owns — on EVERY commit, including a
-// read-only one. The stamp is new; the whole-tenant scan it implied was new
-// with it.
+// idx_sm_events_tx, which leads with entity_id, cannot serve it: entity_id
+// is not constrained by the stamp, and a B-tree can only use a leading
+// prefix, so that index degrades the stamp to a scan — on EVERY commit,
+// including a read-only one. transaction_id leads rather than tenant_id so
+// that the planner estimates the lookup from transaction_id, which does not
+// depend on whether ANALYZE has sampled the tenant (see the package
+// documentation, Tenant predicates and indexes).
 //
 // This is a schema property, deliberately not a planner assertion: on a small,
 // freshly-ANALYZEd table a sequential scan is the planner's correct choice no
@@ -56,15 +57,15 @@ func TestSMAuditEvents_HasTenantTransactionIndex(t *testing.T) {
 		t.Fatal("sm_audit_events has no indexes at all; the assertion below would be vacuous")
 	}
 
-	// (tenant_id, transaction_id, ...) — the two stamped columns as the
+	// (transaction_id, tenant_id, ...) — the two stamped columns as the
 	// leading prefix, in that order, with anything or nothing after them.
-	prefix := regexp.MustCompile(`\(\s*tenant_id\s*,\s*transaction_id\s*[,)]`)
+	prefix := regexp.MustCompile(`\(\s*transaction_id\s*,\s*tenant_id\s*[,)]`)
 	for _, def := range defs {
 		if prefix.MatchString(def) {
 			return
 		}
 	}
-	t.Errorf("sm_audit_events has no index whose leading columns are (tenant_id, transaction_id); "+
+	t.Errorf("sm_audit_events has no index whose leading columns are (transaction_id, tenant_id); "+
 		"the commit-phase stamp filters on exactly those two, so without one every commit scans "+
 		"every audit row of the tenant. Indexes present:\n%v", defs)
 }

@@ -125,15 +125,29 @@ func pitMetaBaseQuery() string { return pitBaseQuery(entityMetaColumnList, versi
 //
 // A statement that evaluates the document is built by docOnceScanQuery
 // instead, which keeps this base's rows and placeholders.
-func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time.Time) (string, []any) {
+func (s *entityStore) searchBaseQuery(entityName, modelVersion string, pit *time.Time, byKey bool) (string, []any) {
 	tid := string(s.tenantID)
 	if pit != nil {
 		return pitBaseQueryTemplate, []any{tid, entityName, modelVersion, *pit}
 	}
 	baseQuery := `SELECT ` + entityColumnList + `
 		             FROM entities
-		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+		             WHERE ` + currentTenantTerm(byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
 	return baseQuery, []any{tid, entityName, modelVersion}
+}
+
+// currentTenantTerm is the tenant predicate of a statement over the model's
+// current entities: tenant_id = $1, or, for a statement that finds its rows
+// by a unique key (byKey), the tenant as an uncorrelated subquery. The
+// planner estimates a subquery's value without tenant_id's statistics, so a
+// tenant they do not list is not estimated at one row, which would make a
+// scan of the model look as cheap as the lookup by key. See the package
+// documentation, Tenant predicates and indexes.
+func currentTenantTerm(byKey bool) string {
+	if byKey {
+		return "tenant_id = (SELECT $1::text)"
+	}
+	return "tenant_id = $1"
 }
 
 // entityScanQuery is the statement Search and Iterate run: the model's
@@ -149,7 +163,7 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, pit *time
 		return "", nil, err
 	}
 	reads := plan.reads.or(d.reads)
-	query, args := s.searchBaseQuery(entityName, modelVersion, pit)
+	query, args := s.searchBaseQuery(entityName, modelVersion, pit, plan.byKey)
 	switch {
 	case reads.any():
 		// The stored document is the output column; the statement evaluates
@@ -291,7 +305,7 @@ func docOnceScanQuery(cols string, pit bool, plan sqlPlan, decompress bool, base
 		             CROSS JOIN LATERAL ` + decompressedDoc("e.stored_doc") + ` AS d(doc)`
 		}
 		q += `
-		             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
+		             WHERE ` + currentTenantTerm(plan.byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
 		if plan.where != "" {
 			q += " AND (" + shiftPlaceholders(plan.where, baseArgs) + ")"
 		}

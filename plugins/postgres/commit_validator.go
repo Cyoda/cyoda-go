@@ -39,7 +39,7 @@ func (tm *TransactionManager) validateInChunks(
 		rows, err := tx.Query(ctx, `
 			SELECT entity_id, version
 			  FROM entities
-			 WHERE tenant_id = $1
+			 WHERE tenant_id = (SELECT $1::text)
 			   AND entity_id = ANY($2::text[])
 			 FOR SHARE
 		`, string(tenantID), chunk)

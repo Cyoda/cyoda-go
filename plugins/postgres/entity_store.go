@@ -453,7 +453,7 @@ const saveTimesQuery = `WITH pending AS (
 	      FROM entities e
 	      JOIN entity_versions v
 	        ON v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id AND v.version = e.version
-	     WHERE e.tenant_id = $2 AND e.entity_id = $3 AND $4 <> '' AND v.transaction_id = $4)
+	     WHERE e.tenant_id = (SELECT $2::text) AND e.entity_id = $3 AND $4 <> '' AND v.transaction_id = $4)
 	SELECT coalesce($1::pg_catalog.timestamptz,
 		CURRENT_TIMESTAMP), -- realtime: no test clock configured; production's business clock is the database clock, a test clock is passed as $1
 		clock_timestamp(), -- realtime: wall_clock_time is the physical insertion time, kept for analysis
@@ -484,7 +484,7 @@ func (s *entityStore) insertVersion(ctx context.Context, tid, entityID string, m
 		                              state, transition, change_type, change_user, change_user_kind,
 		                              change_executor_id, change_executor_kind)
 		 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8,
-		         (SELECT creation_date FROM entities WHERE tenant_id = $1 AND entity_id = $2),
+		         (SELECT creation_date FROM entities WHERE tenant_id = (SELECT $1::text) AND entity_id = $2),
 		         $9, $10, $11, $12, $13, $14, $15, $16)`,
 		tid, entityID, mref.EntityName, mref.ModelVersion, version,
 		dbNow, wallClockTime, cols.TransactionID, docArg(doc),
@@ -557,7 +557,7 @@ func (s *entityStore) replacePendingSave(ctx context.Context, entity *spi.Entity
 		        state = $7, transition = $8, change_type = $9, change_user = $10,
 		        change_user_kind = $11, change_executor_id = $12, change_executor_kind = $13,
 		        transaction_id = $14
-		  WHERE tenant_id = $3 AND entity_id = $4
+		  WHERE tenant_id = (SELECT $3::text) AND entity_id = $4
 		    AND model_name = $5 AND model_version = $6`,
 		doc, dbNow, tid, eid,
 		entity.Meta.ModelRef.EntityName, entity.Meta.ModelRef.ModelVersion,
@@ -639,7 +639,7 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 	if _, err := s.q.Exec(ctx,
 		`UPDATE entities SET last_modified = $1,
 		        creation_date = CASE WHEN $4 THEN $1 ELSE creation_date END
-		  WHERE tenant_id = $2 AND entity_id = $3`,
+		  WHERE tenant_id = (SELECT $2::text) AND entity_id = $3`,
 		instant, tid, entityID, isNew); err != nil {
 		return fmt.Errorf("failed to stamp entity row: %w", err)
 	}
@@ -761,7 +761,7 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 
 // compareTxIDQuery is compareTxID's statement; it reads the transaction_id column only.
 func compareTxIDQuery(forUpdate bool) string {
-	query := `SELECT transaction_id FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`
+	query := `SELECT transaction_id FROM entities WHERE tenant_id = (SELECT $1::text) AND entity_id = $2 AND NOT deleted`
 	if forUpdate {
 		query += ` FOR UPDATE`
 	}
@@ -806,7 +806,7 @@ func (s *entityStore) compareTxID(ctx context.Context, q Querier, entityID, expe
 
 func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, error) {
 	entity, err := scanEntity(s.q.QueryRow(ctx,
-		`SELECT `+entityColumnList+` FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted`,
+		`SELECT `+entityColumnList+` FROM entities WHERE tenant_id = (SELECT $1::text) AND entity_id = $2 AND NOT deleted`,
 		string(s.tenantID), entityID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -948,7 +948,7 @@ func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 		                 WHERE v.tenant_id = e.tenant_id AND v.entity_id = e.entity_id
 		                   AND v.version = e.version AND $3 <> '' AND v.transaction_id = $3)
 		   FROM entities e
-		  WHERE e.tenant_id = $1 AND e.entity_id = $2 AND NOT e.deleted
+		  WHERE e.tenant_id = (SELECT $1::text) AND e.entity_id = $2 AND NOT e.deleted
 		    FOR UPDATE OF e`,
 		tid, entityID, ambientTxID).Scan(&maxVersion, &mref.EntityName, &mref.ModelVersion, &state, &replacesPending)
 	if err != nil {
@@ -1037,7 +1037,7 @@ func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 		`UPDATE entities SET version = $1, deleted = true, change_type = 'DELETED', transition = '',
 		        state = $5, transaction_id = $6, change_user = $7, change_user_kind = $8,
 		        change_executor_id = $9, change_executor_kind = $10, last_modified = $4
-		  WHERE tenant_id = $2 AND entity_id = $3`,
+		  WHERE tenant_id = (SELECT $2::text) AND entity_id = $3`,
 		nextVersion, tid, entityID, dbNow,
 		cols.State, cols.TransactionID, cols.ChangeUser, cols.ChangeUserKind,
 		cols.ChangeExecutorID, cols.ChangeExecutorKind)
@@ -1114,7 +1114,7 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 func (s *entityStore) Exists(ctx context.Context, entityID string) (bool, error) {
 	var exists bool
 	err := s.q.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = $1 AND entity_id = $2 AND NOT deleted)`,
+		`SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = (SELECT $1::text) AND entity_id = $2 AND NOT deleted)`,
 		string(s.tenantID), entityID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("failed to check existence of entity %s: %w", entityID, err)
@@ -1338,7 +1338,7 @@ func (s *entityStore) getPageCurrent(ctx context.Context, modelRef spi.ModelRef,
 // connection (the same read-your-own-writes behavior getPageCurrent relies
 // on, here the wrong thing).
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
-	query, args := s.searchBaseQuery(modelRef.EntityName, modelRef.ModelVersion, &asAt)
+	query, args := s.searchBaseQuery(modelRef.EntityName, modelRef.ModelVersion, &asAt, false)
 	query += fmt.Sprintf(` ORDER BY entity_id COLLATE "C" LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
 
@@ -1376,8 +1376,8 @@ const getVersionByTransactionQuery = `SELECT ev.valid_time, ` + versionColumnLis
 // a transaction — txID itself included — never sees txID's pending version.
 //
 // The lookup is on the transaction_id column, the one the commit phase finds
-// a transaction's rows by, through idx_ev_transaction (tenant_id,
-// transaction_id, entity_id, version) rather than a scan of the entity's
+// a transaction's rows by, through idx_ev_transaction (transaction_id,
+// tenant_id, entity_id, version) rather than a scan of the entity's
 // history — asserted by entity_page_plan_test.go via EXPLAIN over
 // getVersionByTransactionQuery itself. A transaction writes one version of an
 // entity, so at most one row matches. Deliberately not tracked in readSet:

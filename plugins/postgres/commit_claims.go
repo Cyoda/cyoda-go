@@ -61,7 +61,7 @@ func releaseClaims(ctx context.Context, q Querier, tenantID spi.TenantID, ids []
 		return nil
 	}
 	if _, err := q.Exec(ctx,
-		`DELETE FROM unique_claims WHERE tenant_id = $1 AND entity_id = ANY($2::text[])`,
+		`DELETE FROM unique_claims WHERE tenant_id = (SELECT $1::text) AND entity_id = ANY($2::text[])`,
 		string(tenantID), ids); err != nil {
 		return fmt.Errorf("failed to release unique claims: %w", err)
 	}
