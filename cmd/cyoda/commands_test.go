@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +27,7 @@ func TestResolveCommand_SelectsCommand(t *testing.T) {
 		{[]string{"init", "--force"}, "init", []string{"--force"}},
 		{[]string{"health"}, "health", nil},
 		{[]string{"migrate", "--timeout", "1m"}, "migrate", []string{"--timeout", "1m"}},
+		{[]string{"index", "--timeout", "1m", "REINDEX"}, "index", []string{"--timeout", "1m", "REINDEX"}},
 		{[]string{"token", "--tenant", "t1"}, "token", []string{"--tenant", "t1"}},
 		{[]string{"help", "cli", "serve"}, "help", []string{"cli", "serve"}},
 		{[]string{"--help"}, "--help", nil},
@@ -216,5 +219,44 @@ func TestSubcommandHelpFlag_Exits0(t *testing.T) {
 	}
 	if code := runMigrate([]string{"-h"}); code != 0 {
 		t.Errorf("runMigrate(-h) exit code = %d; want 0", code)
+	}
+}
+
+// TestRunCommand_PanicExits1: a command whose run panics exits 1, the code of
+// a runtime error, and logs the panic and the command's name at ERROR. A
+// command that returns passes its code through.
+func TestRunCommand_PanicExits1(t *testing.T) {
+	panics := command{names: []string{"boom"}, run: func([]string) int { panic("the driver broke") }}
+	var code int
+	records := captureLog(t, slog.LevelInfo, func() { code = runCommand(panics, []string{"secret-arg"}) })
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1", code)
+	}
+	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["command"] != "boom" ||
+		!strings.Contains(fmt.Sprint(records[0]["panic"]), "the driver broke") {
+		t.Errorf("log = %v; want one ERROR record naming the command and the panic", records)
+	}
+	if len(records) == 1 {
+		// The stack locates the fault: it holds the frame that panicked.
+		if stack := fmt.Sprint(records[0]["stack"]); !strings.Contains(stack, "TestRunCommand_PanicExits1") {
+			t.Errorf("stack = %q; want the goroutine's stack, with the frame that panicked", stack)
+		}
+		for key := range records[0] {
+			switch key {
+			case "time", "level", "msg", "command", "panic", "stack":
+			default:
+				t.Errorf("the log carries %q; want only the command, the panic and the stack", key)
+			}
+		}
+	}
+	if strings.Contains(fmt.Sprint(records), "secret-arg") {
+		t.Errorf("the log carries the command's arguments: %v", records)
+	}
+
+	for _, want := range []int{0, 1, 2} {
+		returns := command{names: []string{"fine"}, run: func([]string) int { return want }}
+		if got := runCommand(returns, nil); got != want {
+			t.Errorf("runCommand of a command returning %d = %d", want, got)
+		}
 	}
 }

@@ -57,7 +57,7 @@ func pitAcquireID(n int) string { return fmt.Sprintf("pit-acquire-%d", n) }
 func newPITAcquireFixture(t *testing.T, maxConns int32, acquire time.Duration, seed, padBytes int) (*postgres.StoreFactory, *postgres.TransactionManager, context.Context) {
 	t.Helper()
 	tm, pool := newTestTxManager(t, withMaxConns(maxConns), withAcquireTimeout(acquire))
-	factory := postgres.NewStoreFactoryWithTMAndAcquireTimeoutForTest(pool, tm, acquire)
+	factory := postgres.NewStoreFactoryWithTMAndAcquireTimeoutForTest(t, pool, tm, acquire)
 	ctx := ctxWithTenant(pitAcquireTenant)
 	lockModels(t, factory, ctx, pitAcquireModel)
 

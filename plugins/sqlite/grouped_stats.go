@@ -97,7 +97,7 @@ func (s *entityStore) Iterate(
 	}
 
 	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, rowsAt(opts.PointInTime))
 	if err != nil {
 		return nil, fmt.Errorf("Iterate: %w", err)
 	}
@@ -236,7 +236,7 @@ func (s *entityStore) GroupedAggregate(
 	// unknown meta path, an operand fitting no declared type, ...). It too
 	// comes before the stdev decline, for the same reason as path validation.
 	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, rowsAt(opts.PointInTime))
 	if err != nil {
 		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
@@ -382,7 +382,7 @@ func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, sele
 		queryDB = s.readDB
 	} else {
 		q = "SELECT " + strings.Join(selectParts, ", ") +
-			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0"
+			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND " + liveRowTerm
 		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
 	}
 	if plan.where != "" {

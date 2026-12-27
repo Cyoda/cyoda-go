@@ -99,7 +99,7 @@ func newConformancePool(t *testing.T) (spi.StoreFactory, *pgxpool.Pool) {
 		t.Fatalf("failed to ping conformance pool: %v", err)
 	}
 
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 
 	// Close the pool in t.Cleanup (LIFO: runs before migration cleanup because
@@ -143,7 +143,7 @@ func newTestFactory(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 	return factory
 }

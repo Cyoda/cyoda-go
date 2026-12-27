@@ -112,7 +112,7 @@ func TestPushdownSoundness_NonCCollation(t *testing.T) {
 	if err := postgres.Migrate(pool); err != nil {
 		t.Fatalf("migrate ICU-collated database: %v", err)
 	}
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 	t.Cleanup(func() {
 		postgres.CloseSchedulerPoolsForTest(factory)

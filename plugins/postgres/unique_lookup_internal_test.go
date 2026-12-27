@@ -81,7 +81,7 @@ func TestKeyLookupSQL(t *testing.T) {
 				reads++
 				return []string{"e1"}, c.known
 			}
-			plan, err := s.searchPlan(c.filter, c.opts, written)
+			plan, err := s.searchPlan(statementRoot(c.opts.PointInTime != nil), c.filter, c.opts, written)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -16,7 +16,7 @@ func setupKVTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	return postgres.NewStoreFactory(pool)
+	return postgres.NewStoreFactoryForTest(t, pool)
 }
 
 func TestKVStore_PutAndGet(t *testing.T) {

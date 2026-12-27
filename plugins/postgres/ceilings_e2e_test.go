@@ -348,7 +348,7 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 		}
 	})
 
-	factory := newStoreFactoryWithConfig(pool, defaultStoreConfig())
+	factory := newTestStoreFactory(t, pool, defaultStoreConfig(), newTenantKeys())
 	t.Cleanup(factory.closeModelPool)
 	ref := spi.ModelRef{EntityName: searchCeilingModel, ModelVersion: "1"}
 	spitest.EnsureLockedModel(t, factory, searchCeilingCtx(), ref)
@@ -430,7 +430,7 @@ func searchCeilingStores(t *testing.T, dsn string, overrides map[string]string) 
 		t.Fatalf("parseConfig: %v", err)
 	}
 	pool := openCeilingPool(t, getenv)
-	f := newStoreFactoryWithConfig(pool, cfg)
+	f := newTestStoreFactory(t, pool, cfg, newTenantKeys())
 	es, err := f.EntityStore(searchCeilingCtx())
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)

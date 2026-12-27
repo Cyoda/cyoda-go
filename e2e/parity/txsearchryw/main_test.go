@@ -36,18 +36,17 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/cyoda/cyoda-go/internal/testpg"
-	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// pgPool is the shared PostgreSQL pool for the postgres backend, or nil when a
-// container could not be started (short mode / Docker unavailable). When nil,
-// the postgres sub-test skips; memory and sqlite always run.
-var pgPool *pgxpool.Pool
+// pgURL is the URL of the shared PostgreSQL database for the postgres backend,
+// or empty when a container could not be started (short mode / Docker
+// unavailable). When empty, the postgres sub-test skips; memory and sqlite
+// always run.
+var pgURL string
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -79,15 +78,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		log.Fatalf("txsearchryw: connection string: %v", err)
 	}
-	pool, err := postgres.NewPool(ctx, postgres.DBConfig{URL: connStr, MaxConns: 5, MinConns: 1})
-	if err != nil {
-		log.Fatalf("txsearchryw: pool: %v", err)
-	}
-	defer pool.Close()
-	if err := postgres.Migrate(pool); err != nil {
-		log.Fatalf("txsearchryw: migrate: %v", err)
-	}
-	pgPool = pool
+	pgURL = connStr
 
 	os.Exit(m.Run())
 }

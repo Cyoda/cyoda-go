@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 305 scenarios in this package: the entries of its literal
+// allTests holds 307 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -394,6 +394,7 @@ var allTests = []NamedTest{
 	{"SearchSortDataText", RunSearchSortDataText},
 	{"SearchSortDataDate", RunSearchSortDataDate},
 	{"SearchSortDataNumeric", RunSearchSortDataNumeric},
+	{"SearchSortDataNumericBeyondFloat", RunSearchSortDataNumericBeyondFloat},
 	{"SearchSortDataBool", RunSearchSortDataBool},
 	{"SearchSortMetaCreationDate", RunSearchSortMetaCreationDate},
 	{"SearchSortMetaState", RunSearchSortMetaState},
@@ -515,6 +516,11 @@ var allTests = []NamedTest{
 	{"SearchSubMillisecondDates", RunSearchSubMillisecondDates},
 	{"GroupedStats_MixedValues", RunParityGroupedStats_MixedValues},
 	{"GroupedStats_AggregatesAtFloat64Limits", RunParityGroupedStats_AggregatesAtFloat64Limits},
+
+	// Date conditions on entity data, which the SQL backends evaluate in the
+	// database: the same rows on every backend (search_date_pushdown.go, which
+	// also holds SearchSortDataNumericBeyondFloat).
+	{"SearchDateRangeOnData", RunSearchDateRangeOnData},
 
 	// Async-search result ordering: per-backend
 	// deterministic order respecting the requested sort key, with entity-ID

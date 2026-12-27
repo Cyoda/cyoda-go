@@ -76,7 +76,7 @@ func newCTFactory(t *testing.T) (*postgres.StoreFactory, context.Context) {
 	t.Helper()
 	pool := newCTPool(t, testDBURL(t), 10, nil)
 	resetSchema(t, pool)
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	return f, ctxWithTenant(ctTenant)
 }
@@ -89,7 +89,7 @@ func newCTFactoryWithStatementTimeout(t *testing.T, d time.Duration) (*postgres.
 	t.Helper()
 	pool := newCTPool(t, testDBURL(t), 10, nil)
 	resetSchema(t, pool)
-	f := postgres.NewStoreFactoryWithStatementTimeoutForTest(pool, d)
+	f := postgres.NewStoreFactoryWithStatementTimeoutForTest(t, pool, d)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	return f, ctxWithTenant(ctTenant)
 }
@@ -119,7 +119,7 @@ func newCTFactoryOwnDB(t *testing.T) (*postgres.StoreFactory, context.Context) {
 	if err := postgres.Migrate(pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	return f, ctxWithTenant(ctTenant)
 }
@@ -130,7 +130,7 @@ func newCTFactoryTinyPool(t *testing.T) (*postgres.StoreFactory, context.Context
 	t.Helper()
 	pool := newCTPool(t, testDBURL(t), 1, nil)
 	resetSchema(t, pool)
-	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(pool, 200*time.Millisecond)
+	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(t, pool, 200*time.Millisecond)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	return f, ctxWithTenant(ctTenant)
 }
@@ -649,7 +649,7 @@ func TestConsistencyTime_ClientCancelAs57014IsTheContextError(t *testing.T) {
 		}
 	})
 	resetSchema(t, pool)
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	ctx := ctxWithTenant(ctTenant)
 	holdStamp(t, pool, ctTenant)
@@ -672,7 +672,7 @@ func TestConsistencyTime_StatementTimeoutIsUnavailable(t *testing.T) {
 		c.ConnConfig.RuntimeParams["statement_timeout"] = "300"
 	})
 	resetSchema(t, pool)
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	ctx := ctxWithTenant(ctTenant)
 	holdStamp(t, pool, ctTenant)
@@ -692,7 +692,7 @@ func TestConsistencyTime_StatementTimeoutIsUnavailable(t *testing.T) {
 func TestConsistencyTime_ErrorClosesConnection(t *testing.T) {
 	ctPool := newCTPool(t, testDBURL(t), 1, nil)
 	resetSchema(t, ctPool)
-	f := postgres.NewStoreFactoryWithStatementTimeoutForTest(ctPool, 300*time.Millisecond)
+	f := postgres.NewStoreFactoryWithStatementTimeoutForTest(t, ctPool, 300*time.Millisecond)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	ctx := ctxWithTenant(ctTenant)
 	holdStamp(t, newCTPool(t, testDBURL(t), 2, nil), ctTenant)
@@ -842,7 +842,7 @@ func TestConsistencyTimeMigration_SeedsFloorFromStoredStamps(t *testing.T) {
 			if err := postgres.Migrate(pool); err != nil {
 				t.Fatalf("migrate: %v", err)
 			}
-			f := postgres.NewStoreFactory(pool)
+			f := postgres.NewStoreFactoryForTest(t, pool)
 			f.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant)
 			c, err := ctTM(t, f, ctx).ConsistencyTime(ctx)
@@ -965,7 +965,7 @@ func TestStamp_ErrorClosesConnection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := newCTPool(t, testDBURL(t), 1, nil)
 			resetSchema(t, pool)
-			f := postgres.NewStoreFactory(pool)
+			f := postgres.NewStoreFactoryForTest(t, pool)
 			f.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant)
 			lockModels(t, f, ctx, ctModel)
@@ -1050,7 +1050,7 @@ func TestTenantKeys_DistinctPerTenantAndStable(t *testing.T) {
 		if err := postgres.Migrate(pool); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
-		f := postgres.NewStoreFactory(pool)
+		f := postgres.NewStoreFactoryForTest(t, pool)
 		f.InitTransactionManager(newTestUUIDGenerator())
 		return pool, f
 	}
@@ -1176,7 +1176,7 @@ func TestTenantKeys_LookupFailureFailsClosed(t *testing.T) {
 		`ALTER TABLE consistency_tenant_keys RENAME TO consistency_tenant_keys_gone`); err != nil {
 		t.Fatalf("hide the key table: %v", err)
 	}
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	tm := ctTM(t, f, ctx)
 

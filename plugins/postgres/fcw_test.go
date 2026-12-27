@@ -37,7 +37,7 @@ func setupFCWTest(t *testing.T) (*postgres.StoreFactory, *postgres.TransactionMa
 
 	uuids := newTestUUIDGenerator()
 	tm := postgres.NewTransactionManager(pool, uuids)
-	factory := postgres.NewStoreFactoryWithTMForTest(pool, tm)
+	factory := postgres.NewStoreFactoryWithTMForTest(t, pool, tm)
 	return factory, tm
 }
 

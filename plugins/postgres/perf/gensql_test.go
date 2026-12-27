@@ -90,6 +90,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     'region', 'r-' || lpad(floor(perf_harness.u(s, m, i, 19 + k * 1000) * 20)::int::text, 2, '0'),
     'category', 'cat-' || floor(perf_harness.u(s, m, i, 20) * 10)::int,
     'active', perf_harness.u(s, m, i, 21 + k * 1000) < 0.8,
+    'dueDate', to_char(date '2025-01-01' + floor(perf_harness.u(s, m, i, 28 + k * 1000) * 730)::int, 'YYYY-MM-DD'),
     'tags', jsonb_build_array('t' || floor(perf_harness.u(s, m, i, 22) * 50)::int,
                               't' || floor(perf_harness.u(s, m, i, 23 + k * 1000) * 50)::int),
     'lines', (SELECT jsonb_agg(jsonb_build_object(
@@ -98,7 +99,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
                  'price', round((perf_harness.u(s, m * 100 + g, i, 26 + k * 1000) * 500)::numeric, 2),
                  'desc', perf_harness.filler(s, m * 100 + g, i * 1000 + k, 64)) ORDER BY g)
                 FROM generate_series(1, p.nl) g),
-    'notes', perf_harness.filler(s, m * 1000003 + i, 100000 + k, size - 1070 - 150 * p.nl))
+    'notes', perf_harness.filler(s, m * 1000003 + i, 100000 + k, size - 1095 - 150 * p.nl))
   FROM p
 $$;
 

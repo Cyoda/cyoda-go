@@ -21,6 +21,8 @@ type runResult struct {
 	Container string    `json:"container"`
 	ColdMode  string    `json:"coldMode"`
 	Reps      int       `json:"reps"`
+	// Build is the commit the harness ran from, when git could tell.
+	Build *buildInfo `json:"build,omitempty"`
 	// OtherContainers is the number of other containers running on the
 	// Docker host when the measurement started.
 	OtherContainers int               `json:"otherRunningContainers"`
@@ -54,8 +56,8 @@ func createRunDir(dir string) error {
 	return nil
 }
 
-// writeResults writes results.json and report.md into dir, the run's
-// directory; each file is created exclusively (0600).
+// writeResults writes results.json, report.md and summary.md into dir, the
+// run's directory; each file is created exclusively (0600).
 func writeResults(dir string, r *runResult) error {
 	j, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -64,7 +66,10 @@ func writeResults(dir string, r *runResult) error {
 	if err := createFile(filepath.Join(dir, "results.json"), j); err != nil {
 		return err
 	}
-	return createFile(filepath.Join(dir, "report.md"), []byte(markdown(r)))
+	if err := createFile(filepath.Join(dir, "report.md"), []byte(markdown(r))); err != nil {
+		return err
+	}
+	return createFile(filepath.Join(dir, "summary.md"), []byte(summaryText(r, dir)))
 }
 
 // createFile writes b to a new file at path; an existing file or link there

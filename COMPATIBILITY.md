@@ -76,13 +76,16 @@ fail there while `go.work` keeps every local run green (`make repin-plugins`).
 
 At the release cut the window closes: all four manifests are re-pinned to the
 real tag, checked by `make check-spi-pin-sync`. **Currently pinned:
-`v0.9.2-0.20261224033058-601a607070e0`**, a pseudo-version of `cyoda-go-spi`
-`main` for the `v0.10.0` milestone (it adds the pushdown split for storage
+`v0.9.2-0.20261226041223-bd3febb5a29d`**, a pseudo-version of `cyoda-go-spi`
+for the `v0.10.0` milestone (it adds the pushdown split for storage
 plugins, typed values in search conditions, sorting and grouped statistics,
 the async search runner for a store that runs its own jobs, unique keys that
 compare values (the key's date-type record `UniqueKey.DateTypes` and typed
 claim tokens for dates) and the key lookup for searches (`PlanKeyLookup`,
-`SearchOptions.UniqueKeys`), with their conformance cases, all breaking; it
+`SearchOptions.UniqueKeys`), one sort order for every class with values of
+another kind after the class's own (`NumberSortValue`, `SortSoundness`), and
+date and time conditions on entity data rendered by every planner, with their
+conformance cases, all breaking; it
 contains the `v0.9.1` release; the SPI CHANGELOG lists each change and its
 migration).
 This module ships breaking changes without a major

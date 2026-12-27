@@ -22,8 +22,8 @@ func TestMigration21_DateOrder(t *testing.T) {
 		t.Fatal("cyoda_epoch_millis does not exist at version 20")
 	}
 
-	if err := postgres.Migrate(pool); err != nil {
-		t.Fatalf("migrate: %v", err)
+	if err := postgres.MigrateToVersionForTest(pool, 21); err != nil {
+		t.Fatalf("migrate to 21: %v", err)
 	}
 	if functionSource(t, pool, "cyoda_epoch_millis") != "" {
 		t.Error("cyoda_epoch_millis still exists")

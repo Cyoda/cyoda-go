@@ -101,20 +101,26 @@ func RunSearchSortDataText(t *testing.T, fixture BackendFixture) {
 }
 
 // RunSearchSortDataDate: a data field declared as one date type sorts
-// chronologically on every backend, with and without a limit. LIMIT is the
-// exact matched count: one below it is bounded-or-fail territory, not a
-// truncated page (ordered top-N lives in async search).
-// RunSearchSubMillisecondDates covers precision and offsets.
+// chronologically on every backend, in both directions and with and without a
+// limit; a JSON null and an absent value, which are no date, come last in
+// both directions, in entity id order. LIMIT is the exact matched count: one
+// below it is bounded-or-fail territory, not a truncated page (ordered top-N
+// lives in async search). RunSearchSubMillisecondDates covers precision and
+// offsets.
 func RunSearchSortDataDate(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 
 	const modelName = "parity-sort-data-temporal"
 	const modelVersion = 1
-	// Sample "2020-01-01" content-sniffs to LocalDate, so $.when is declared
-	// [LocalDate] — a data temporal field.
+	// Sample "2020-01-01" content-sniffs to LocalDate, and the second sample
+	// adds null, so $.when is declared [LocalDate, Null] — a data temporal
+	// field, which may hold null.
+	if err := c.ImportModel(t, modelName, modelVersion, `{"name":"seed","amount":0,"status":"new","when":"2020-01-01"}`); err != nil {
+		t.Fatalf("ImportModel (date sample): %v", err)
+	}
 	setupSortModelWithSample(t, c, modelName, modelVersion,
-		`{"name":"seed","amount":0,"status":"new","when":"2020-01-01"}`)
+		`{"name":"seed","amount":0,"status":"new","when":null}`)
 
 	// Inserted out of chronological order to prove the sort is applied.
 	janID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"jan","amount":1,"status":"new","when":"2024-01-15"}`)
@@ -134,21 +140,39 @@ func RunSearchSortDataDate(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity 2025-06-01: %v", err)
 	}
 
-	// Ascending: 2023-12-31, 2024-01-15, 2024-09-09, 2025-06-01.
-	ascWant := []string{decID.String(), janID.String(), sepID.String(), junID.String()}
+	nullID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"null","amount":5,"status":"new","when":null}`)
+	if err != nil {
+		t.Fatalf("CreateEntity when null: %v", err)
+	}
+	absentID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"absent","amount":6,"status":"new"}`)
+	if err != nil {
+		t.Fatalf("CreateEntity when absent: %v", err)
+	}
+	// The values that are no date, in entity id order in both directions.
+	last := []string{nullID.String(), absentID.String()}
+	sort.Strings(last)
+
+	// Ascending: 2023-12-31, 2024-01-15, 2024-09-09, 2025-06-01, then null
+	// and absent.
+	ascWant := append([]string{decID.String(), janID.String(), sepID.String(), junID.String()}, last...)
 	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:asc"}, "when:asc", ascWant)
 
-	// DESC is the exact reverse.
-	descWant := []string{junID.String(), sepID.String(), janID.String(), decID.String()}
+	// Descending reverses the dates; null and absent stay last.
+	descWant := append([]string{junID.String(), sepID.String(), janID.String(), decID.String()}, last...)
 	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:desc"}, "when:desc", descWant)
 
-	// LIMIT equal to the matched count (4) → the pushed LIMIT still succeeds
-	// and returns the full chronological order, on every backend.
-	atLimit, err := c.SyncSearchSortedLimit(t, modelName, modelVersion, sortMatchAll, []string{"when:asc"}, 4)
-	if err != nil {
-		t.Fatalf("SyncSearchSortedLimit when:asc LIMIT 4: %v", err)
+	// LIMIT equal to the matched count (6) → the pushed LIMIT still succeeds
+	// and returns the full order, on every backend, in both directions.
+	for _, tc := range []struct {
+		key  string
+		want []string
+	}{{"when:asc", ascWant}, {"when:desc", descWant}} {
+		atLimit, err := c.SyncSearchSortedLimit(t, modelName, modelVersion, sortMatchAll, []string{tc.key}, len(tc.want))
+		if err != nil {
+			t.Fatalf("SyncSearchSortedLimit %s LIMIT %d: %v", tc.key, len(tc.want), err)
+		}
+		assertSortedIDs(t, tc.key+" at the limit", atLimit, tc.want)
 	}
-	assertSortedIDs(t, "when:asc LIMIT 4", atLimit, ascWant)
 }
 
 // RunSearchSortDataNumeric seeds entities with amounts 9, 100, 10 and asserts

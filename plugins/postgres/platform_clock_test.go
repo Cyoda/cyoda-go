@@ -29,10 +29,12 @@ var clockStart = time.Date(2015, 3, 1, 0, 0, 0, 0, time.UTC)
 // has the conformance pool's settings — health check off, for the pgxpool
 // close race newConformancePool describes — and the clock goes in through the
 // internal constructor Plugin.NewFactory uses; TestPlugin_NewFactoryPassesClock
-// covers that wiring. The returned func closes the factory and drops the
+// covers that wiring. ddl runs after the migrations and before the factory is
+// created, so the factory's answer of which indexes exist includes the indexes
+// it creates. The returned func closes the factory and drops the
 // database. It takes no *testing.T: the conformance harness calls it from its
 // subtests through ClockFactory.
-func openClockFactory(c spi.Clock) (*postgres.StoreFactory, func() error, error) {
+func openClockFactory(c spi.Clock, ddl ...string) (*postgres.StoreFactory, func() error, error) {
 	dsn, drop, err := postgres.CreateTestDatabase(os.Getenv("CYODA_TEST_DB_URL"), "cyoda_clock_")
 	if err != nil {
 		return nil, nil, err
@@ -56,13 +58,20 @@ func openClockFactory(c spi.Clock) (*postgres.StoreFactory, func() error, error)
 		pool.Close()
 		return fail(fmt.Errorf("migrate the clock database: %w", err))
 	}
-	f := postgres.NewStoreFactoryWithClockForTest(pool, c)
+	for _, stmt := range ddl {
+		if _, err := pool.Exec(context.Background(), stmt); err != nil {
+			pool.Close()
+			return fail(fmt.Errorf("%s: %w", stmt, err))
+		}
+	}
+	f, err := postgres.NewStoreFactoryWithClockForTest(pool, c)
+	if err != nil {
+		pool.Close()
+		return fail(err)
+	}
 	f.InitTransactionManager(newTestUUIDGenerator())
 	closeF := func() error {
-		postgres.CloseSchedulerPoolsForTest(f)
-		postgres.CloseModelPoolForTest(f)
-		pool.Close()
-		return drop()
+		return errors.Join(f.Close(), drop())
 	}
 	return f, closeF, nil
 }
@@ -87,6 +96,13 @@ func mustOpenClockFactory(t *testing.T, c spi.Clock) *postgres.StoreFactory {
 // of its own.
 func mustOpenPluginFactory(t *testing.T, opts ...spi.FactoryOption) spi.StoreFactory {
 	t.Helper()
+	return mustOpenPluginFactoryOn(t, freshPluginDatabase(t), opts...)
+}
+
+// freshPluginDatabase is the DSN of a database of the test's own, dropped when
+// the test ends.
+func freshPluginDatabase(t *testing.T) string {
+	t.Helper()
 	dsn, drop, err := postgres.CreateTestDatabase(testDBURL(t), "cyoda_plugin_")
 	if err != nil {
 		t.Fatalf("fresh database: %v", err)
@@ -96,6 +112,12 @@ func mustOpenPluginFactory(t *testing.T, opts ...spi.FactoryOption) spi.StoreFac
 			t.Errorf("%v", err)
 		}
 	})
+	return dsn
+}
+
+// mustOpenPluginFactoryOn is mustOpenPluginFactory on the database at dsn.
+func mustOpenPluginFactoryOn(t *testing.T, dsn string, opts ...spi.FactoryOption) spi.StoreFactory {
+	t.Helper()
 	env := map[string]string{
 		"CYODA_POSTGRES_URL":             dsn,
 		"CYODA_POSTGRES_MAX_CONNS":       "10",

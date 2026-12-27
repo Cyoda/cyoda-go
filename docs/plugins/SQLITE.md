@@ -10,11 +10,15 @@ containerised single-node production.
 
 Search predicate pushdown to SQL, for `EQUALS`, the ordering operators,
 `BETWEEN`, `BETWEEN_INCLUSIVE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`,
-`IS_NULL` and `NOT_NULL`. On text, booleans and metadata SQL answers the
-condition alone. On numbers SQL selects a slightly wider range, and the
-filter kernel re-checks those rows in Go. Every other operator, a `NOT`, a
-`[*]` path and a date or UUID comparison on a data field are left to the
-kernel.
+`IS_NULL` and `NOT_NULL`. On text, booleans, metadata and dates and times in
+entity data SQL answers the condition alone; a date or time compares by its
+date key (`cyoda_date_key`), the instant to the nanosecond. On numbers SQL
+selects a slightly wider range, and the filter kernel re-checks those rows in
+Go. The kernel also re-checks the rows of a text operand under any operator
+but `EQUALS` on a field that also declares a date or time type: SQL compares
+the stored text, which also selects the stored dates, and the kernel drops
+them. Every other operator, a `NOT`, a `[*]` path and a UUID comparison on a
+data field are left to the kernel.
 
 ## Concurrency model
 
@@ -80,6 +84,57 @@ model_name, model_version, state) WHERE deleted = 0`. `entities_readable` and
 serves, has its `data` read once more for the output. An `ORDER BY entity_id`
 over current state is served by `idx_entities_model_id` and reads each
 document once.
+
+**Operator indexes.** The plugin creates no index on entity data; `cyoda help
+crud` (Index guidance — sqlite) lists the expressions an operator indexes per
+field type. Each documented index has the prefix `(tenant_id, model_name,
+model_version)` and the predicate `WHERE deleted = 0`, the live-row term of
+every current-state statement (Search, Iterate, grouped statistics). The
+predicate lets the planner match the index to that term on an analysed file.
+Without it, on a file where one model holds every row, `ANALYZE` has run and
+the documented indexes exist, SQLite reads the whole table and sorts it for a
+numeric sort in either direction rather than read the index on
+`cyoda_number_order`; on that file the date sorts and the conditions are
+served without it. SQLite matches a partial index to each term of an OR by
+that term alone, so a condition rendered for the current state repeats
+`deleted = 0` in every OR term: the two terms of a numeric condition, each
+served by one of its two indexes, and the terms of an OR of conditions or of a
+field's declared types. A condition rendered over `entity_versions` (a point
+in time, a transaction's snapshot) has no such term. A data sort renders the
+class's key, then one `cyoda_sort_tail` term (the kind of a value of another
+kind, the value, and the entity id), so that SQLite reads the order from the
+key's index and sorts only within equal keys. A Boolean `EQUALS` renders
+`json_extract(data, '$.p') = 1` (`= 0` for false) beside a `json_type` test
+that keeps numbers out, which an index on `json_extract(data, '$.p')` serves.
+
+The key functions (`cyoda_date_key`, `cyoda_number_order`,
+`cyoda_string_key`, `cyoda_bool_key`) and `cyoda_sort_tail` are Go functions
+registered `DETERMINISTIC` and `INNOCUOUS` on every connection the plugin
+opens. SQLite holds no copy of them, so a connection without them cannot
+create an index over one, and once such an index exists it cannot write
+`entities`, `REINDEX` the index, or `ANALYZE`, `VACUUM` or run `PRAGMA
+integrity_check` on the file (`unknown function`); it can still read the
+table. A database file with such an index is written only through cyoda-go.
+An index holds the functions' results, so a change to what one returns is a
+change to stored data; `TestFunctions_Golden` pins them.
+
+**`cyoda index`.** An operator creates the documented indexes, and runs those
+maintenance statements on a file with one, through `cyoda index <statement>`
+(`RunIndexStatement`): one `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`,
+`ANALYZE`, `VACUUM [schema-name]` (not `VACUUM INTO`) or `PRAGMA
+[schema-name.]integrity_check` statement, classified by its leading keywords
+(any letter case, comments skipped; a schema name bare or quoted as SQLite
+quotes an identifier), run on one connection from `openDB` with the pragmas
+the writer applies. Any other
+statement is refused with `ErrStatementNotAccepted` before the file is opened;
+a second statement in the text, which SQLite's prepare finds in the first
+statement's tail, is refused before the first runs. It takes the file lock
+(`<path>.lock`) the store takes, so it runs only while cyoda-go is stopped. It
+opens the file `mode=rw`, so it never creates one, runs no migration, and
+refuses a dirty migration state, a schema newer than the binary (as the store
+does) and one older (start cyoda-go once with `CYODA_SQLITE_AUTO_MIGRATE=true`,
+the default, to migrate it). A `PRAGMA integrity_check` whose report is not
+`ok` fails with the report.
 
 **Models.** `models` holds each model's state, change level and base
 schema; `model_schema_extensions` is the append-only log of its schema

@@ -49,7 +49,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	for name := range metaFieldColumn {
 		for _, b := range bases {
 			t.Run(b.name+"/"+name, func(t *testing.T) {
-				plan, err := planFor(spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: name})
+				plan, err := planFor(spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: name}, rowsAt(b.pointInTime))
 				if err != nil {
 					t.Fatalf("planFor: %v", err)
 				}
@@ -130,7 +130,7 @@ func TestGroupedByState_ReadsStateIndexOnly(t *testing.T) {
 		"unfiltered":   {},
 		"state filter": {Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "S", Declared: []spi.DataType{spi.String}},
 	} {
-		plan, err := planFor(filter)
+		plan, err := planFor(filter, currentRows)
 		if err != nil {
 			t.Fatalf("%s: planFor: %v", name, err)
 		}

@@ -16,7 +16,15 @@ import (
 // its scheduler pools when the test ends.
 func newSchedulerTestFactory(t *testing.T, getenv func(string) string) *StoreFactory {
 	t.Helper()
-	f := newStoreFactoryWithConfig(openCeilingPool(t, getenv), defaultStoreConfig())
+	pool := openCeilingPool(t, getenv)
+	if err := DropSchemaForTest(pool); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	if err := Migrate(pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	t.Cleanup(func() { _ = DropSchemaForTest(pool) })
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), newTenantKeys())
 	t.Cleanup(f.closeSchedulerPools)
 	return f
 }

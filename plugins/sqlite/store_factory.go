@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -90,13 +91,9 @@ func newStoreFactory(ctx context.Context, cfg config, opts ...Option) (*StoreFac
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	fl := flock.New(cfg.Path + ".lock")
-	locked, err := fl.TryLock()
+	fl, err := lockDatabase(cfg.Path)
 	if err != nil {
-		return nil, fmt.Errorf("acquire file lock on %s: %w", cfg.Path, err)
-	}
-	if !locked {
-		return nil, fmt.Errorf("another cyoda-go instance is using %s", cfg.Path)
+		return nil, err
 	}
 
 	dsn := fmt.Sprintf("file:%s?_txlock=immediate", cfg.Path)
@@ -209,6 +206,24 @@ func newStoreFactory(ctx context.Context, cfg config, opts ...Option) (*StoreFac
 	}
 	f.startWALMaintenance()
 	return f, nil
+}
+
+// errDatabaseInUse is the refusal of a database file another process has open.
+var errDatabaseInUse = errors.New("another cyoda-go instance is using")
+
+// lockDatabase takes the exclusive lock on the database file at path, held by
+// whichever process has the file open: a second opener is refused with
+// errDatabaseInUse.
+func lockDatabase(path string) (*flock.Flock, error) {
+	fl := flock.New(path + ".lock")
+	locked, err := fl.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("acquire file lock on %s: %w", path, err)
+	}
+	if !locked {
+		return nil, fmt.Errorf("%w %s", errDatabaseInUse, path)
+	}
+	return fl, nil
 }
 
 // defaultReaderPoolSize returns how many connections readDB holds open when

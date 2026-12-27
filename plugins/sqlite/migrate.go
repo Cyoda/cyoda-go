@@ -75,25 +75,39 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 //   - schema matches → proceed
 //   - dirty state → fatal, manual intervention required
 func checkSchemaCompat(ctx context.Context, db *sql.DB, autoMigrate bool) error {
+	dbVersion, maxVersion, err := schemaVersions(ctx, db)
+	if err != nil {
+		return err
+	}
+	if dbVersion < maxVersion && !autoMigrate {
+		return fmt.Errorf("schema compat: database schema version %d is older than code (%d) and CYODA_SQLITE_AUTO_MIGRATE=false — set CYODA_SQLITE_AUTO_MIGRATE=true and restart, or apply migrations out-of-band", dbVersion, maxVersion)
+	}
+	return nil
+}
+
+// schemaVersions returns the database's migration version (0 for a fresh
+// database) and the highest this binary embeds. It refuses, for every opener
+// of the file, a dirty migration state and a schema newer than the binary.
+func schemaVersions(ctx context.Context, db *sql.DB) (dbVersion, maxVersion uint, err error) {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("schema compat: context cancelled: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: context cancelled: %w", err)
 	}
 	driver, err := sqlitemigrate.WithInstance(db, &sqlitemigrate.Config{NoTxWrap: true})
 	if err != nil {
-		return fmt.Errorf("schema compat: create driver: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: create driver: %w", err)
 	}
 	src, err := iofs.New(migrationFS, "migrations")
 	if err != nil {
-		return fmt.Errorf("schema compat: open migration source: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: open migration source: %w", err)
 	}
 	m, err := migrate.NewWithInstance("iofs", src, "sqlite", driver)
 	if err != nil {
-		return fmt.Errorf("schema compat: create migrator: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: create migrator: %w", err)
 	}
 
-	maxVersion, err := maxMigrationVersion(src)
+	maxVersion, err = maxMigrationVersion(src)
 	if err != nil {
-		return fmt.Errorf("schema compat: scan embedded migrations: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: scan embedded migrations: %w", err)
 	}
 
 	dbVersion, dirty, err := m.Version()
@@ -101,7 +115,7 @@ func checkSchemaCompat(ctx context.Context, db *sql.DB, autoMigrate bool) error 
 	case errors.Is(err, migrate.ErrNilVersion):
 		dbVersion = 0 // fresh database — treat as older-than-code
 	case err != nil:
-		return fmt.Errorf("schema compat: read DB version: %w", err)
+		return 0, 0, fmt.Errorf("schema compat: read DB version: %w", err)
 	}
 	// This refusal and the newer-than-binary one below are kept word for word in
 	// step with the postgres plugin's dirtySchemaError and
@@ -110,17 +124,13 @@ func checkSchemaCompat(ctx context.Context, db *sql.DB, autoMigrate bool) error 
 	// backend as well — clearing the dirty flag is not something to be
 	// reverse-engineered from a bare statement of the condition.
 	if dirty {
-		return fmt.Errorf("schema compat: database migration state is dirty at version %d — "+
+		return 0, 0, fmt.Errorf("schema compat: database migration state is dirty at version %d — "+
 			"manual intervention required; run `cyoda help cli migrate` for the recovery procedure", dbVersion)
 	}
-
-	switch {
-	case dbVersion > maxVersion:
-		return fmt.Errorf("schema compat: database schema version %d is newer than this binary's max migration version %d — refusing to start to avoid data corruption", dbVersion, maxVersion)
-	case dbVersion < maxVersion && !autoMigrate:
-		return fmt.Errorf("schema compat: database schema version %d is older than code (%d) and CYODA_SQLITE_AUTO_MIGRATE=false — set CYODA_SQLITE_AUTO_MIGRATE=true and restart, or apply migrations out-of-band", dbVersion, maxVersion)
+	if dbVersion > maxVersion {
+		return 0, 0, fmt.Errorf("schema compat: database schema version %d is newer than this binary's max migration version %d — refusing to start to avoid data corruption", dbVersion, maxVersion)
 	}
-	return nil
+	return dbVersion, maxVersion, nil
 }
 
 // maxMigrationVersion walks the embedded migration source and returns

@@ -77,7 +77,7 @@ func setupModelExtTest(t *testing.T) *postgres.StoreFactory {
 // it opens when the test ends.
 func newClosingStoreFactory(t *testing.T, pool *pgxpool.Pool) *postgres.StoreFactory {
 	t.Helper()
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
 	return f
 }
@@ -240,7 +240,7 @@ func TestGet_WithExtensions_ButNoApplyFunc_Errors(t *testing.T) {
 }
 
 func TestStoreFactory_SetApplyFuncTwicePanics(t *testing.T) {
-	factory := postgres.NewStoreFactory(nil)
+	factory := setupEntityTest(t)
 	factory.SetApplyFunc(jsonRecordingApplyFunc())
 	defer func() {
 		if r := recover(); r == nil {

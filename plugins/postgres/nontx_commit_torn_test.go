@@ -100,7 +100,7 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			direct := newCTPool(t, testDBURL(t), 4, nil)
 			resetSchema(t, direct)
-			seed := postgres.NewStoreFactory(direct)
+			seed := postgres.NewStoreFactoryForTest(t, direct)
 			seed.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant)
 			lockModels(t, seed, ctx, ctModel)
@@ -151,7 +151,7 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 			proxy := newTearProxy(t, u.Host)
 			u.Host = proxy.ln.Addr().String()
 			proxied := newCTPool(t, u.String(), 2, nil)
-			es, err := postgres.NewStoreFactory(proxied).EntityStore(ctx)
+			es, err := postgres.NewStoreFactoryForTest(t, proxied).EntityStore(ctx)
 			if err != nil {
 				t.Fatalf("EntityStore: %v", err)
 			}

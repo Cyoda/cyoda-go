@@ -177,3 +177,24 @@ func TestFailedEntryIsNotMeasured(t *testing.T) {
 		t.Errorf("report does not mark the entry failed:\n%s", md)
 	}
 }
+
+// TestEveryReadEntryRuns: every read entry of the catalog runs on a sample
+// dataset without an error. An entry whose call fails is marked FAILED in a
+// real run, which is found only after the dataset has been generated; this
+// finds it on a sample of a few seconds.
+func TestEveryReadEntryRuns(t *testing.T) {
+	ctx := context.Background()
+	c, _, sdb := sampleDB(t, "cyoda-perf-read-entries-test", 60)
+	args, err := resolveArgs(ctx, sdb.conn, genSampleTenant, c.Models[0], time.Now(), 2) // realtime: every sample entity was created before now
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range buildCatalog(func() *session { return sdb.sess }, args) {
+		if e.Write {
+			continue
+		}
+		if err := e.Run(ctx, 0); err != nil {
+			t.Errorf("%s: %v", e.Name, err)
+		}
+	}
+}

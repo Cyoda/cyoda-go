@@ -103,11 +103,11 @@ func prepareShapeDB(ctx context.Context, pc *pgContainer, c Config, perModel int
 	if err != nil {
 		return nil, err
 	}
+	if err := migrateDatabase(ctx, dsn); err != nil {
+		return nil, fmt.Errorf("migrate scratch database: %w", err)
+	}
 	if sdb.sess, err = openSession(ctx, dsn, 16); err != nil {
 		return nil, err
-	}
-	if err := sdb.sess.migrate(); err != nil {
-		return nil, fmt.Errorf("migrate scratch database: %w", err)
 	}
 	if sdb.conn, err = connect(ctx, dsn); err != nil {
 		return nil, err

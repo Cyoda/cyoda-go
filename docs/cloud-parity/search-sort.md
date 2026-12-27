@@ -94,7 +94,7 @@ to each backend via `OrderSpec.Kind`:
 | Kind | Comparison | Schema types |
 |---|---|---|
 | `OrderText` | Byte order (BINARY / `COLLATE "C"` / `bytes.Compare`) | `string`, `uuid`; and a data field that declares several string-kind types (two date or time types, or a date or time type and `string`), which has no single chronological order |
-| `OrderNumeric` | IEEE-754 double | All numeric types (`integer`, `long`, `float`, `double`, `bigDecimal`, …) |
+| `OrderNumeric` | By the nearest IEEE-754 double (ties to even): ±Inf from 2^1024 − 2^970 in magnitude, 0 (never −0) up to 2^-1075 in magnitude; a literal of any length is read correctly rounded (`0.<100000 zeros>25e100001` is 2.5). Numbers with one nearest double tie | All numeric types (`integer`, `long`, `float`, `double`, `bigDecimal`, …) |
 | `OrderBool` | `false < true` | `boolean` |
 | `OrderTemporal` | Chronological at full precision, to the nanosecond, never cut to milliseconds; a `zonedDateTime` by its instant | the meta date fields (`creationDate`, `lastUpdateTime`, at the precision the store stamps and reports), and a data field whose declared types, null aside, are exactly one of `localDate`, `localDateTime`, `localTime`, `zonedDateTime`, `year`, `yearMonth`; the engine passes that type in `OrderSpec.Type` |
 
@@ -132,6 +132,26 @@ Two rules apply to every sort, regardless of direction:
    **not** make cross-backend order identical when explicit sort keys tie.
 
 These rules are not configurable; Cloud must apply them unconditionally.
+
+### Values of another kind
+
+A data field's sort class follows its declared types, so its own values are
+the numbers (`OrderNumeric`), the strings (`OrderText`), the booleans
+(`OrderBool`), or the strings that parse as the field's one date or time type
+(`OrderTemporal`). Any other present value is of another kind; a sort meets
+one only on a node whose copy of the model is not current. Every class orders
+by one rule:
+
+1. its own values, by the class's comparison;
+2. then the values of another kind, grouped by JSON kind in this fixed order:
+   numbers by their nearest double, strings by bytes, booleans `false` before
+   `true`, then objects and arrays, which tie (the tiebreaker decides);
+3. then absent and `null` values.
+
+The groups keep their order in both directions; the requested direction
+applies inside each group. Values are grouped by kind rather than ordered by
+their text because no SQL backend reproduces the evaluator's text of such a
+value (`1e400`, a re-serialised object).
 
 ## 6. Backend support
 

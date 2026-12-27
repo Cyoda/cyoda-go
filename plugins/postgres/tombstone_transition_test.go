@@ -22,7 +22,7 @@ func TestPostgres_TombstoneClear_EarlierVersionReadUnchanged(t *testing.T) {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	const tenant spi.TenantID = "tenant-tombstone-transition"
 	ctx := ctxWithTenant(tenant)
 	ref := spi.ModelRef{EntityName: "m-tombstone-transition", ModelVersion: "1"}

@@ -135,7 +135,7 @@ func newAttrFactory(t *testing.T) (*postgres.StoreFactory, *postgres.Transaction
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
 
 	tm := postgres.NewTransactionManager(pool, newTestUUIDGenerator())
-	factory := postgres.NewStoreFactoryWithTMForTest(pool, tm)
+	factory := postgres.NewStoreFactoryWithTMForTest(t, pool, tm)
 	return factory, tm
 }
 

@@ -18,7 +18,7 @@ import (
 // as of its snapshot, and a value a later commit moved would have the claims
 // name its new holder and miss the one the snapshot holds.
 func (s *entityStore) committedPlan(filter spi.Filter, opts spi.SearchOptions) (sqlPlan, error) {
-	plan, err := planFor(filter)
+	plan, err := planFor(filter, rowsAt(opts.PointInTime))
 	if err != nil || opts.PointInTime != nil {
 		return plan, err
 	}

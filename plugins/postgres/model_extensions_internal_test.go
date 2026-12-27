@@ -154,7 +154,7 @@ func newPGFixtureSized(t *testing.T, interval int, maxConns int32) *pgFixture {
 // open builds the factory and the model store from f.cfg on f.pool.
 func (f *pgFixture) open(t *testing.T) {
 	t.Helper()
-	f.factory = newStoreFactoryWithConfig(f.pool, f.cfg)
+	f.factory = newTestStoreFactory(t, f.pool, f.cfg, newTenantKeys())
 	f.factory.SetApplyFunc(fixtureApplyFunc())
 	t.Cleanup(f.factory.closeModelPool)
 	ms, err := f.factory.ModelStore(f.ctx)

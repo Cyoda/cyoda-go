@@ -52,23 +52,26 @@ func (p *plugin) NewFactory(
 		return nil, err
 	}
 
-	factory := newStoreFactory(pool, cfg, spi.ApplyFactoryOptions(opts).Clock())
-	if err := factory.openSchedulerPools(ctx); err != nil {
+	factory, err := newStoreFactory(ctx, pool, cfg, spi.ApplyFactoryOptions(opts).Clock())
+	if err != nil {
 		pool.Close()
+		return nil, fmt.Errorf("postgres: %w", err)
+	}
+	// From here a failure closes the factory: Close stops the refresh of the
+	// indexes the factory started, and closes whatever pools are open.
+	if err := factory.openSchedulerPools(ctx); err != nil {
+		_ = factory.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	factory.models, err = newModelPool(ctx, pool.Config(), cfg.ModelConns, cfg.AcquireTimeout)
 	if err != nil {
-		factory.closeSchedulerPools()
-		pool.Close()
+		_ = factory.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	factory.initTransactionManager(&defaultUUIDGenerator{})
 	unregister, err := registerPoolMetrics(otel.Meter(meterName), pool, &factory.sched, factory.openModelPoolOrNil)
 	if err != nil {
-		factory.closeSchedulerPools()
-		factory.models.close()
-		pool.Close()
+		_ = factory.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	factory.unregisterMetrics = unregister
