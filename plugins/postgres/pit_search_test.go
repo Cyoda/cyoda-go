@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -92,9 +93,10 @@ func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 	}
 }
 
-// pitHalfChanged saves the documents in turn under the ids, updates every
-// second entity to a document and state that no read at the returned instant
-// may see, and returns the instant between the two.
+// pitHalfChanged saves the documents in turn under the ids, in the states of
+// pitStates in turn, updates every second entity to a document and state that
+// no read at the returned instant may see, and returns the instant between the
+// two.
 func pitHalfChanged(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, tenant spi.TenantID, model spi.ModelRef, ids, docs []string) (spi.EntityStore, time.Time) {
 	t.Helper()
 	ctx := ctxWithTenant(tenant)
@@ -104,7 +106,7 @@ func pitHalfChanged(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool, 
 		t.Fatalf("EntityStore: %v", err)
 	}
 	for i, id := range ids {
-		pitSave(t, ctx, store, spi.EntityMeta{ID: id, ModelRef: model, State: "OPEN"}, docs[i])
+		pitSave(t, ctx, store, spi.EntityMeta{ID: id, ModelRef: model, State: pitStates[i%len(pitStates)]}, docs[i])
 	}
 	var at time.Time
 	if err := pool.QueryRow(context.Background(), `SELECT max(last_modified) FROM entities WHERE tenant_id = $1`,
@@ -141,6 +143,11 @@ func TestPITSearch_MergedOrder(t *testing.T) {
 			{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}},
 			{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText}},
 			{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText, Desc: true}},
+			// The entities changed since have another time and state now.
+			{{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal}},
+			{{Path: "lastUpdateTime", Source: spi.SourceMeta, Kind: spi.OrderTemporal, Desc: true}},
+			{{Path: "state", Source: spi.SourceMeta, Kind: spi.OrderText}},
+			{{Path: "state", Source: spi.SourceMeta, Kind: spi.OrderText, Desc: true}},
 		} {
 			got, err := pitRunSearch(ctxWithTenant(tenant), store, model, at, pitAll, order, len(rows))
 			if err != nil {
@@ -164,7 +171,7 @@ func TestPITStats_GroupInBothParts(t *testing.T) {
 			[]string{`{"g":"x","n":1}`, `{"g":"x","n":6}`, `{"g":"y","n":3}`, `{"g":"y","n":4}`})
 		stats := func(maxBuckets int) ([]string, error) {
 			opts := spi.GroupedAggregationsOptions{PointInTime: &at, MaxBuckets: maxBuckets}
-			for _, op := range []spi.AggregateOp{spi.AggSum, spi.AggAvg, spi.AggMin, spi.AggMax} {
+			for _, op := range []spi.AggregateOp{spi.AggSum, spi.AggAvg, spi.AggMin, spi.AggMax, spi.AggStdev} {
 				opts.Aggregations = append(opts.Aggregations, spi.AggregateExpr{Op: op, Field: "n", Alias: string(op)})
 			}
 			buckets, err := store.(spi.GroupedAggregator).GroupedAggregate(ctxWithTenant(tenant), model,
@@ -181,7 +188,7 @@ func TestPITStats_GroupInBothParts(t *testing.T) {
 			return out, err
 		}
 		got, err := stats(2)
-		if want := "x: 2 7 3.5 1 6\ny: 2 7 3.5 3 4"; err != nil || strings.Join(got, "\n") != want {
+		if want := fmt.Sprintf("x: 2 7 3.5 1 6 %v\ny: 2 7 3.5 3 4 %v", math.Sqrt(12.5), math.Sqrt(0.5)); err != nil || strings.Join(got, "\n") != want {
 			t.Errorf("groups:\n%s\nwant:\n%s\n%v", strings.Join(got, "\n"), want, err)
 		}
 		if _, err := stats(1); !errors.Is(err, spi.ErrGroupCardinalityExceeded) {

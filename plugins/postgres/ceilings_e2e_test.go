@@ -235,9 +235,9 @@ const (
 	// cost the two ceilings can be placed either side of. Every async search is a
 	// point-in-time read (SubmitAsync stamps one). Every seeded entity has
 	// changed since the instant the scan reads at, so the scan probes the history
-	// for each and takes hundreds of milliseconds. How many hundreds is a property of the machine, which is why
-	// the scenario needing a ceiling below the scan measures instead of assuming —
-	// see searchCeilingInteractiveFor.
+	// for each and takes hundreds of milliseconds. How many hundreds is a
+	// property of the machine, which is why the scenario needing a ceiling below
+	// the scan measures instead of assuming — see searchCeilingInteractiveFor.
 	searchCeilingSeedRows = 100000
 
 	// searchCeilingGenerous is the "not this one" side of each pairing below:
@@ -311,16 +311,16 @@ func searchCeilingCtx() context.Context {
 }
 
 // seedSearchCeilingModel migrates a clean schema and puts searchCeilingSeedRows
-// entities (one version each) behind one model. It runs on a plain pool so
+// entities (two versions each) behind one model. It runs on a plain pool so
 // neither the migration nor the seeding is subject to the ceilings a scenario
 // configures.
 //
 // The versions are copies of one real Save, so the stored document is exactly
 // the shape the scanner expects rather than hand-written JSON that could
-// drift. Both entity_versions and entities are seeded: the scan finds
-// the entities in entities (pit_read.go), so a synthetic entity_id present only
-// in entity_versions would be invisible to it. Each entity has two versions,
-// and the scan reads at the instant of the first (searchCeilingScan).
+// drift. Both entity_versions and entities are seeded: the scan finds the
+// entities in entities (pit_read.go), so a synthetic entity_id present only in
+// entity_versions would be invisible to it. The scan reads at the instant of
+// the first versions (searchCeilingScan).
 func seedSearchCeilingModel(t *testing.T, dsn string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)

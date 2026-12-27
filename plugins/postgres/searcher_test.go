@@ -542,7 +542,8 @@ func TestPGSearcher_OrderByTiebreaker(t *testing.T) {
 }
 
 // TestPGSearcher_OrderByPointInTime verifies that ORDER BY works correctly
-// for point-in-time queries (the doc column comes from entity_versions).
+// at an instant over an entity changed since, which is read from
+// entity_versions, and one that was not.
 func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	const tenant = "pit-orderby-tenant"
 
@@ -554,7 +555,7 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	}
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	lockModels(t, factory, ctx, ref)
-	for _, id := range []string{"pit-1", "pit-2"} {
+	for _, id := range []string{"pit-1", "pit-2", "pit-1"} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
 			Data: []byte(`{"v":1}`),
@@ -562,10 +563,9 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 			t.Fatalf("Save %s: %v", id, err)
 		}
 	}
-	// Distinct creation dates before the instant make the order deterministic.
 	pool := factory.Pool()
-	pinVersions(t, pool, tenant, "pit-1", "2020-01-01T00:00:00Z")
-	pinVersions(t, pool, tenant, "pit-2", "2020-06-01T00:00:00Z")
+	pinVersions(t, pool, tenant, "pit-1", "2020-06-01T00:00:00Z", "2026-06-01T00:00:00Z")
+	pinVersions(t, pool, tenant, "pit-2", "2020-01-01T00:00:00Z")
 	pit, _ := time.Parse(time.RFC3339, "2026-05-01T00:00:00Z")
 	sr := store
 	results, err := sr.Search(ctx,
@@ -580,8 +580,8 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search PIT: %v", err)
 	}
-	// pit-1 has earlier creationDate → should appear first.
-	assertIDOrder(t, results, []string{"pit-1", "pit-2"})
+	// pit-2 was created first, against the order of the ids.
+	assertIDOrder(t, results, []string{"pit-2", "pit-1"})
 }
 
 // TestPGSearcher_ValidateOrderSpecsRejectsUnknownMetaPath verifies that an

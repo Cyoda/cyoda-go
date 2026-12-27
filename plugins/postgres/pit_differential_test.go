@@ -223,7 +223,7 @@ func pitSelect(rows []refRow, filter pitFilter, order []spi.OrderSpec) []string 
 		}
 	}
 	entity := func(r refRow) *spi.Entity {
-		return &spi.Entity{Meta: spi.EntityMeta{ID: r.ID, State: r.State}, Data: []byte(r.Doc)}
+		return &spi.Entity{Meta: spi.EntityMeta{ID: r.ID, State: r.State, LastModifiedDate: r.Modified}, Data: []byte(r.Doc)}
 	}
 	slices.SortFunc(matched, func(a, b refRow) int {
 		switch {

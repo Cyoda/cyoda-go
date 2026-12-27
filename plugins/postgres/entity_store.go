@@ -1382,8 +1382,8 @@ const getVersionByTransactionQuery = `SELECT ev.valid_time, ` + versionColumnLis
 // Timestamp is valid_time — the instant this version became effective. The
 // embedded Entity's LastModifiedDate is transaction_time, the instant the
 // transaction that wrote it committed (spi.EntityMeta.LastModifiedDate), as
-// GetAsAt and the reads of a model at an instant report it. The two are equal for every
-// write today; valid_time is reserved for a backdated write.
+// GetAsAt and the reads of a model at an instant report it. The two are equal
+// for every write today; valid_time is reserved for a backdated write.
 func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txID string) (*spi.EntityVersion, error) {
 	if txID == "" {
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)

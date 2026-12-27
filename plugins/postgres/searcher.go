@@ -305,8 +305,8 @@ func orderByClause(terms []orderTerm) string {
 }
 
 // orderTerms are the ORDER BY terms of order, reading the document through d.
-// Shared by Search (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
-// are the same []spi.OrderSpec type.
+// Shared by Search (SearchOptions.OrderBy) and Iterate
+// (IterateOptions.OrderBy) — both fields are the same []spi.OrderSpec type.
 //
 //   - Empty → the one term `entity_id COLLATE "C"` (unique, deterministic).
 //     For Search this is the documented canonical default; for Iterate an

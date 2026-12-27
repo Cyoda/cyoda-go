@@ -54,9 +54,9 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 //
 // PointInTime (when non-nil) reads the entities unchanged since the instant
 // from entities, and the version at the instant of those changed since from
-// entity_versions (pitScanQuery). It is committed-only — it ignores any ambient transaction and runs through
-// committedQuerier (search_base.go), like GetAsAt/GetPage(asAt) and Search
-// with a PointInTime.
+// entity_versions (pitScanQuery). It is committed-only — it ignores any
+// ambient transaction and runs through committedQuerier (search_base.go), like
+// GetAsAt/GetPage(asAt) and Search with a PointInTime.
 //
 // Ordering: empty OrderBy means unspecified (a deterministic entity_id
 // COLLATE "C" order is still emitted — a conformant, if stronger-than-
