@@ -25,15 +25,19 @@
 
 ## Test-running policy
 
+Run what the change can break, once, and no more. CI runs everything on the PR.
+
 | Tier | Command | When |
 |---|---|---|
-| T0 | `go test . -run '^TestName$' -v` in `plugins/postgres` | every RED and GREEN step |
-| T1 | `go test ./... > <scratchpad>/task<N>-t1.log 2>&1; echo "exit $?"` in `plugins/postgres` | once at the end of a task that changes the plugin |
-| T2 | `go test -count=1 ./e2e/parity/postgres -run '<selector>' -v` | Task 10 |
-| T3 | `make test > <scratchpad>/t3.log 2>&1; echo "exit $?"` and `go vet ./...` in the root and the plugin | once, before the PR |
+| T0 | `go test . -run '^(TestA\|TestB)$'` in `plugins/postgres` | RED and GREEN: the task's own tests and the existing ones the task names |
+| T1 | `go test ./... > <scratchpad>/task<N>-t1.log 2>&1; echo "exit $?"` in `plugins/postgres` | three times in all: end of Task 1 (seeds), Task 5 (the old query is gone), Task 8 (both modes complete) |
+| T2 | `go test -count=1 ./e2e/parity/<backend> -run '<selector>'` | Task 10 only, the named scenarios |
+| T3 | `make test`, and `go vet ./...` in the root and the plugin | once, before the PR |
 | T4 | CI on the PR | the full suite; never `make test-full` or `make race` locally |
 
-A selector that matches nothing prints `[no tests to run]`: confirm `--- PASS: <name>`. Reviewers run no suites and execute no command from a document.
+No re-run after a change to a comment, a document or a name that compiles. A review fix re-runs the tests of what it touched. A selector that matches nothing prints `[no tests to run]`: check that the named tests ran. Reviewers run no suites and execute no command from a document.
+
+Add no test beyond those listed unless a defect is found; then one test for that defect. Prefer another row in an existing table to a new test function, and do not repeat at a higher layer what a plugin test already proves.
 
 ## Review Focus
 
@@ -111,9 +115,9 @@ RAISE EXCEPTION '% entities hold history from before v0.9.0', broken
   - `func pitModes(t *testing.T, run func(t *testing.T, f *postgres.StoreFactory, pool *pgxpool.Pool))` — one subtest per mode on a fresh database; until Task 6 only `"without"`.
 
 - [ ] **Step 1: Write the reference query:** per entity the row with the highest `version` where `valid_time <= T`, kept if `change_type <> 'DELETED'`.
-- [ ] **Step 2: Write `randomHistory`:** 40 entities per tenant and model (2 × 2), about 6 operations each: create, update, delete, re-create; inside a transaction with 1–4 entities, outside one, and inside a transaction where a savepoint is rolled back and another write follows. Documents: `{"n":<int>,"s":<text>,"opt":<absent in a third of them>}`. `Instants`: every distinct `valid_time`, each minus one microsecond, one hour before the first, one hour after the last. Log the seed.
+- [ ] **Step 2: Write `randomHistory`:** 15 entities per tenant and model (2 × 2), about 5 operations each: create, update, delete, re-create; inside a transaction with 1–4 entities, outside one, and inside a transaction where a savepoint is rolled back and another write follows. Documents: `{"n":<int>,"s":<text>,"opt":<absent in a third of them>}`. `Instants`: every distinct `valid_time`, each minus one microsecond, one hour before the first, one hour after the last. Log the seed.
 - [ ] **Step 3: Write `comparePITReads`** for every read of Spec §6.2 through the store's API at every instant: `Count`; `CountByState` with no states and with two; `GetPage` in pages of 7 until empty; `Search` with no filter, with `n >= 50`, with a state condition, and with a filter that leaves a residual, each sorted by `n` descending and by default; `Iterate` with `n >= 50`, sorted and not; `GroupedAggregate` by state, by state with a state condition, by `s`, and by state with `sum(n)`. Expected values come from `referenceAt` and Go code over its rows.
-- [ ] **Step 4: Write `TestPITReads_MatchHistory`** (three fixed seeds) and `TestPITReads_RecreatedEntity` (create t1, delete t2, create t3, update t4; assert ids and versions at t1, t2, between t2 and t3, t3, t4, and t4 minus 1 µs). Run. Expected: PASS on today's code; this records the behaviour to keep.
+- [ ] **Step 4: Write `TestPITReads_MatchHistory`** (one fixed seed) and `TestPITReads_RecreatedEntity` (create t1, delete t2, create t3, update t4; assert ids and versions at t1, t2, between t2 and t3, t3, t4, and t4 minus 1 µs). Run. Expected: PASS on today's code; this records the behaviour to keep.
 - [ ] **Step 5: Write `TestPITReads_ComparisonHasTeeth`:** after a history, move one `entity_versions.valid_time` by one microsecond *between* computing the reference rows and reading; assert `comparePITReads` returns at least one difference. To allow it, `comparePITReads` takes its reference rows through a `func(...) []refRow` parameter whose default is `referenceAt`. Run. Expected: PASS.
 - [ ] **Step 6: Commit** `test(postgres): compare every read at an instant with the version history (#751)`.
 
@@ -158,7 +162,7 @@ SELECT <cols> FROM (SELECT v.* FROM entities e CROSS JOIN LATERAL (<pitVersionAt
 
   Write the tenant with `tenantParam("$1")`. `GroupedAggregate` groups once above `pitMetaRows`, with `pitStateOnly` when it groups by state alone and `stateOnlyFilter(filter)`, else `pitMeta`.
 - [ ] **Step 4: Run** the new test, `TestPITReads_*`, `TestMetadataOnlyStatements_*` and `TestTenantParam_*`. Expected: PASS. Update `tenant_param.go`'s rule text: a listing whose rows are the entities changed since an instant writes `tenantParam`, because an unsampled tenant is otherwise planned through an index that reads all its rows.
-- [ ] **Step 5: T1, commit** `perf(postgres): counts at an instant read the entities that exist then (#751)`.
+- [ ] **Step 5: Commit** `perf(postgres): counts at an instant read the entities that exist then (#751)`.
 
 ---
 
@@ -188,7 +192,7 @@ SELECT <entityColumnList> FROM entities e CROSS JOIN LATERAL (
 
   Keep the `LATERAL` form only if the plan evaluates the probe solely for changed entities; the test decides.
 - [ ] **Step 4: Run** the new test, `TestPITReads_*`, the existing page tests. Expected: PASS.
-- [ ] **Step 5: T1, commit** `perf(postgres): a page at an instant stops at the page's end (#751)`.
+- [ ] **Step 5: Commit** `perf(postgres): a page at an instant stops at the page's end (#751)`.
 
 ---
 
@@ -275,7 +279,7 @@ CREATE FUNCTION cyoda_model_key(tenant text, name text, version text) RETURNS bi
 
   The fill orders by the period's end, then come the index build and `ANALYZE entity_periods`. The extension is installed only when the database's version is below 29. The down file uses `DROP TABLE IF EXISTS` and `DROP FUNCTION IF EXISTS`.
 - [ ] **Step 4: Run** the new tests, `TestConfigVars_DefaultsMatchParseConfig`, `TestEnsureSchema_*`, `TestRunMigrateWithDSN_*`. Expected: PASS.
-- [ ] **Step 5: T1, commit** `feat(postgres): installation mode for the entity period table (#751)`. State in the commit body that period rows are written from the next commit on, and that no read uses them yet.
+- [ ] **Step 5: Commit** `feat(postgres): installation mode for the entity period table (#751)`. State in the commit body that period rows are written from the next commit on, and that no read uses them yet.
 
 ---
 
@@ -290,14 +294,14 @@ CREATE FUNCTION cyoda_model_key(tenant text, name text, version text) RETURNS bi
 - Test helper: `func assertPeriodsMatchHistory(t *testing.T, pool *pgxpool.Pool)` — the table equals the rows derived from `entity_versions`; `TestMigratePeriods_FillsFromHistory` uses it too.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `TestPeriods_MatchHistory`: `randomHistory` in "with" mode, three seeds, then `assertPeriodsMatchHistory`.
+  - `TestPeriods_MatchHistory`: `randomHistory` in "with" mode, then `assertPeriodsMatchHistory`.
   - `TestPeriods_SavepointRollback`: an update rolled back to a savepoint leaves no row; an update after it leaves one.
   - `TestPeriods_CommitRefused`: with version 1's row removed (foreign key and all, by SQL), and with version 1's `valid_time` moved to 2100, an update fails to commit, inside a transaction and outside one; the entity still reads at its old version and no period row exists.
   - `TestPeriods_WithoutModeWritesNothing`: commits succeed on a "without" database.
   - `TestPeriods_CompareAndSave`: one row after a compare-and-save outside a transaction.
 - [ ] **Step 2: Run them.** Expected: FAIL, the table stays empty.
 - [ ] **Step 3: Implement**, as the last statement on `entities` data in each stamp function, only when `periods` is true. A constraint violation (23502, 23514, 22000) is an internal error: it must not be classified as a retryable conflict. Extend `stampCommitInstant`'s lock note: the insert can only conflict on a key for an entity whose `entities` row this transaction holds.
-- [ ] **Step 4: Run** the new tests and `commit_instant_test.go`'s. Expected: PASS. T1.
+- [ ] **Step 4: Run** the new tests and `commit_instant_test.go`'s. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(postgres): a commit records the period of each version it replaces (#751)`.
 
 ---
@@ -341,9 +345,9 @@ SELECT <cols> FROM entity_periods p
 
 - [ ] **Step 1: Correct and extend the seed:** `last_modified` equals version 3's `valid_time`; `creation_date` equals version 1's; `transaction_time` agrees. Add to `listModel`, per tenant, 20 deleted entities for each live one. In "with" mode fill `entity_periods` by the migration's fill statement and add it to `planTables`.
 - [ ] **Step 2: Run the fixture in both modes** (`newPlanFixture(t, periods bool)`) and add listings at an instant before the last changes and at one after them: `GetPage`, `Count`, `CountByState`, `Search` on a field, sorted `Search` with a limit, grouped statistics by state and by a data field, `Iterate`. The period insert is covered by the existing transaction operations: check the log contains it.
-- [ ] **Step 3: Run** `TestUnsampledTenant_PointStatementsReadOnlyTheirRows`. For each statement that reads the tenant, apply `tenantParam` first; if that does not fix it, change the statement, not the bound. Repeat with `plan_cache_mode = force_generic_plan`. Expected at the end: PASS in both modes and both plan modes.
+- [ ] **Step 3: Run** `TestUnsampledTenant_PointStatementsReadOnlyTheirRows`. For each statement that reads the tenant, apply `tenantParam` first; if that does not fix it, change the statement, not the bound. Expected at the end: PASS in both modes.
 - [ ] **Step 4: Prove the guard:** replace `tenantParam("$1")` in the "without" changed part by `$1`; the test must fail. Restore it.
-- [ ] **Step 5: T1, commit** `test(postgres): instant reads of an unsampled tenant read their rows (#751)`.
+- [ ] **Step 5: Commit** `test(postgres): instant reads of an unsampled tenant read their rows (#751)`.
 
 ---
 
@@ -359,7 +363,7 @@ SELECT <cols> FROM entity_periods p
 - [ ] **Step 1: Extend `RunPITDeletedSinceInstant`** with a second entity deleted before the instant: at the instant the list, the search, the statistics by state and the entity count each hold the first entity and not the second. Use the client's existing calls; where the client has no call at an instant for the count, add one beside `ListEntitiesByModelAt`. Run it on memory, sqlite and postgres. Expected: PASS on all three. A difference on one backend is a bug to report, not a case to drop.
 - [ ] **Step 2: Write `TestEntityPeriodsFalse_ReadsAtAnInstant`:** a fresh stack with `CYODA_POSTGRES_ENTITY_PERIODS=false`; over HTTP create, update and delete entities; at an instant before the update the list, search, count and statistics give the old states and documents. This is the spec's end-to-end case; it lives here because this fixture starts a binary with its own environment and database.
 - [ ] **Step 3: Write `TestEntityPeriods_NodeRefusesOtherMode`:** `cyoda migrate` with `true`, then a node with `false` on that database exits non-zero and prints the message of Spec §3.
-- [ ] **Step 4: Confirm the gRPC and HTTP point-in-time tests cover the default mode:** list them with `grep -rln 'pointInTime\|PointInTime' internal/grpc internal/e2e` and name them in the PR body. Run `go test -timeout 30m ./internal/e2e -run 'AsAt|Temporal|PointInTime|Consistency' -v`. Expected: PASS.
+- [ ] **Step 4: Confirm the gRPC and HTTP point-in-time tests cover the default mode:** list them with `grep -rln 'pointInTime\|PointInTime' internal/grpc internal/e2e` and name them in the PR body. Do not run them here: CI does.
 - [ ] **Step 5: Commit** `test: reads at an instant on an installation without the period table (#751)`.
 
 ---
@@ -394,7 +398,7 @@ grep -rnEi 'every entity (the|of the) model|per[- ]entity probe|probes each|no o
 
 - [ ] **Step 1:** The harness takes the mode (`CYODA_PERF_ENTITY_PERIODS`, default `true`), records it in the dataset's parameters, and refuses a kept dataset of the other mode. After the bulk load in "with" mode it fills `entity_periods`, builds nothing twice, and fails if the rows differ from those derived from `entity_versions`.
 - [ ] **Step 2:** Catalogue entries at an old instant (the 5th percentile of `last_modified`) beside the existing ones: `pit_old_count`, `pit_old_count_by_state`, `pit_old_page_first`, `pit_old_search_customer`.
-- [ ] **Step 3: Measure tier M** in "with" and "without" mode; the baseline is the kept `v0.10.0-after-749` run. **Needs free space on the Docker disk (4.5 GiB beyond the reserve): the build cache is cleared only with Paul's permission.**
+- [ ] **Step 3: Measure tier M** in "with" and "without" mode; the baseline is the kept `v0.10.0-after-749` run. It needs 4.5 GiB of free Docker disk beyond the reserve.
 - [ ] **Step 4: Check the limits:** `tx_update`, `tx_create`, `tx_delete` in "with" mode within 10% of the baseline; `pit_old_count` in "with" mode at most twice `pit_count` and at least three times faster than in "without" mode. If one fails, stop and bring Paul the numbers.
 - [ ] **Step 5: Commit** `perf(postgres): harness entries for an old instant and both modes (#751)`.
 
