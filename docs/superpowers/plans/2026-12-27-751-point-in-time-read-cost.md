@@ -273,8 +273,8 @@ grep -rnE 'pitLatest|pitBaseQuery|pitMetaBase|pitModelQuery|PITBaseQueryForTest|
 ```sql
 CREATE FUNCTION cyoda_model_key(tenant text, name text, version text) RETURNS bigint
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    RETURN ('x' || substr(md5(length(tenant) || ':' || tenant || length(name) || ':' || name
-                              || length(version) || ':' || version), 1, 16))::bit(64)::bigint;
+    RETURN ('x' || substr(md5(length(tenant)::text || ':' || tenant || length(name)::text || ':' || name
+                              || length(version)::text || ':' || version), 1, 16))::bit(64)::bigint;
 ```
 
   The fill orders by the period's end, then come the index build and `ANALYZE entity_periods`. The extension is installed only when the database's version is below 29. The down file uses `DROP TABLE IF EXISTS` and `DROP FUNCTION IF EXISTS`.
@@ -327,7 +327,7 @@ CREATE FUNCTION cyoda_model_key(tenant text, name text, version text) RETURNS bi
 ```sql
 SELECT <cols> FROM entity_periods p
   JOIN entity_versions ev ON ev.entity_id = p.entity_id AND ev.tenant_id = p.tenant_id AND ev.version = p.version
- WHERE p.model_key = cyoda_model_key($1, $2, $3) AND p.tenant_id = $1
+ WHERE p.model_key = cyoda_model_key($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.text) AND p.tenant_id = $1
    AND p.model_name = $2 AND p.model_version = $3 AND p.period @> $4::timestamptz
 ```
 
