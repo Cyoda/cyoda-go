@@ -1,0 +1,275 @@
+# PostgreSQL: point-in-time reads cost the entities at the instant — design
+
+Issue: #751. Milestone v0.10.0. Branch `feat/751-pit-read-cost` from release/v0.10.0 12a89a54.
+
+## 1. Intent
+
+A read of a model at an instant T (list, search, count, count by state, grouped statistics,
+the selection of a conditional delete, async search) reads each entity the model has **ever**
+held and probes its history (`pitVersionAt`, `pitLatest` in `plugins/postgres/search_base.go`).
+Clients page consistently by passing the consistency time as `pointInTime` on every page, so this
+is the ordinary paging path. After this change the cost follows the entities that exist at T.
+
+**Goals**
+
+- Fast reads at recent instants on every installation.
+- Fast counts and statistics at old instants on an installation with the period table.
+- The same rows, order, values and errors as today, in both modes.
+
+**Non-goals**
+
+- Any change to the API, the SPI, or the memory, SQLite and Cassandra backends (#752, #753).
+- A limit on async search (§9).
+- Reading one entity at T (`GetAsAt`): already one index lookup.
+
+**Anti-goals.** A read that is wrong because a period row is missing. A node that behaves
+differently from its peers. A mode that can be switched on an existing installation.
+
+## 2. Facts the design rests on
+
+1. `entities` keeps one row per entity ever created; delete is soft. The foreign key from
+   `entity_versions` is `ON DELETE RESTRICT`.
+2. `entities.last_modified` is the commit instant of the entity's current version. Both commit paths
+   stamp it, deletes included: `stampCommitInstant` (`transaction_manager.go`) and
+   `stampOwnCommitInstant` (`entity_store.go`).
+3. `entities.creation_date` is the commit instant of version 1 and never changes, also when a
+   deleted entity is saved again.
+4. A transaction writes at most one version of an entity; versions are numbered without gaps; an
+   entity's model never changes.
+5. Commit stamps strictly increase (`cyoda_stamp`), so an entity's versions are ordered alike by
+   version and by `valid_time`.
+6. Nothing in a commit waits on a lock after `cyoda_stamp`.
+
+So at T: an entity with `creation_date > T` does not exist yet; one with `last_modified <= T` is
+its current row (absent if deleted); any other had a different version, which history holds.
+
+## 3. Two installation modes
+
+`CYODA_POSTGRES_ENTITY_PERIODS`, boolean, default `true`. A value that is not a boolean is a
+configuration error, not the default.
+
+| | `true` ("with") | `false` ("without") |
+|---|---|---|
+| Table `entity_periods` | exists | does not exist |
+| Extension `btree_gist` | required | not used |
+| Commit | also inserts period rows (§5) | unchanged |
+| Entities changed since T | from `entity_periods` | from `entities` and a version probe |
+
+The mode is fixed when the schema is created, or, for a database from an earlier version, when it
+is upgraded. **The table's existence is the mode**; nothing else records it. There is no command to
+change it.
+
+**Schema setup.** One migration covers both modes. The migration connection carries the mode as a
+session setting, `cyoda.entity_periods` = `on` or `off`, beside the settings
+`migrationRuntimeParams` already sends. The migration reads it with `current_setting(..., true)`,
+creates the objects for `on`, does nothing for `off`, and raises an error for anything else, a
+missing setting included. `cyoda migrate` and a booting node read the variable through one function.
+
+**Startup check.** After the schema check, `ensureSchema` compares the variable with the table's
+existence in the schema the migrations ran in. If they differ the node does not start:
+
+> `CYODA_POSTGRES_ENTITY_PERIODS=true, but this database was installed without the period table. The
+> mode is fixed at installation: set CYODA_POSTGRES_ENTITY_PERIODS=false on every node.`
+
+and the reverse for the other case. `cyoda migrate` makes the same check. The store factory gets its
+mode from the database's answer, never from the variable.
+
+**Extension.** `btree_gist` is a trusted extension: a role with `CREATE` on the database can install
+it. The migration runs `CREATE EXTENSION IF NOT EXISTS`; when that fails the migration fails, and the
+error names the extension and the variable. The down migration drops the table and leaves the
+extension, which others may use.
+
+**Helm.** The migration Job and the pods read one ConfigMap, so one chart value sets the variable
+for both.
+
+## 4. Schema
+
+**Both modes** — an index that finds the entities changed since T:
+
+```sql
+CREATE INDEX idx_entities_model_modified
+    ON entities (tenant_id, model_name, model_version, last_modified, creation_date);
+```
+
+`idx_entities_model_entity_id` stays as it is: the page walk (§6.3) needs deleted rows.
+
+**"With" only:**
+
+```sql
+CREATE TABLE entity_periods (
+    entity_id     text        NOT NULL,
+    tenant_id     text        NOT NULL,
+    version       bigint      NOT NULL,
+    model_name    text        NOT NULL,
+    model_version text        NOT NULL,
+    state         text        NOT NULL,
+    model_key     bigint      NOT NULL,
+    period        tstzrange   NOT NULL CHECK (NOT isempty(period)),
+    PRIMARY KEY (entity_id, tenant_id, version)
+);
+CREATE INDEX idx_entity_periods_model_period ON entity_periods USING gist (model_key, period);
+```
+
+- One row per version that is not a deletion and has been replaced. Its period is
+  `[its valid_time, its successor's valid_time)`. Rows are inserted once and never updated.
+- The current version has no row: `entities` holds it. A deletion has none.
+- `model_key` is `cyoda_model_key(tenant, name, version)`: 64 bits of an MD5 over the three values,
+  each length-prefixed. It exists so that the GiST index compares an integer. It is not an
+  identity: every statement also compares `tenant_id`, `model_name` and `model_version`, so two
+  models with one key cost a few extra rows and never mix.
+- Row-level security is enabled with the tenant policy, as on every tenant table.
+- The key order follows the rule of migration 000024: a table read by entity id leads with it.
+
+The migration fills the table from `entity_versions`, in order of the period's end, then builds the
+index and analyses the table. It takes one table's lock per file, as 000024–000027 do.
+
+## 5. Writing period rows
+
+One statement, in one Go function called by both commit paths, after their stamp statements:
+
+```sql
+INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
+SELECT p.entity_id, p.tenant_id, p.version, p.model_name, p.model_version, p.state,
+       cyoda_model_key(p.tenant_id, p.model_name, p.model_version),
+       tstzrange(p.valid_time, n.valid_time, '[)')
+  FROM entity_versions n
+  LEFT JOIN entity_versions p
+    ON p.entity_id = n.entity_id AND p.tenant_id = n.tenant_id AND p.version = n.version - 1
+ WHERE <the versions this commit stamped> AND n.version > 1
+   AND p.change_type IS DISTINCT FROM 'DELETED'
+```
+
+- **Fails closed.** A missing predecessor gives a row of NULLs, which `NOT NULL` refuses, and a
+  predecessor not before its successor gives an empty or invalid range, which is refused too. The
+  commit fails; it never commits without its period row.
+- **Which versions.** The transaction path selects by `transaction_id`, the other path by the
+  primary key of the version it wrote, as their stamp statements do. A savepoint rollback therefore
+  removes the version and with it the period row.
+- **No lock wait after the stamp.** The insert can only conflict on a primary key another open
+  transaction inserted for the same entity, and every write holds that entity's `entities` row lock.
+
+## 6. Reading at T
+
+### 6.1 Two parts
+
+Every model-wide read at T is `unchanged UNION ALL changed`:
+
+- **unchanged:** `entities` with `NOT deleted AND last_modified <= T`.
+- **changed, "with":** `entity_periods` with `period @> T`. A read that needs more than the entity id,
+  version, model and state joins `entity_versions` by primary key.
+- **changed, "without":** `entities` with `last_modified > T AND creation_date <= T`, the version
+  probe of today (`pitVersionAt`), and the deletion filter.
+
+The parts are disjoint and one statement reads both, on one snapshot. The changed part has one
+builder per mode behind one function; nothing else in the package depends on the mode except §5 and
+the startup check. Today's walk over every entity (`pitLatest` and what is built on it) is deleted.
+
+### 6.2 Which read uses what
+
+| Read | Statement |
+|---|---|
+| `Count`, `CountByState`, statistics by state alone with no condition or a condition on state | both parts, no document; "with" reads no version row |
+| other statistics, `Search`, `Iterate` | both parts; the filter is applied inside each part |
+| `GetPage` at T | the page walk (§6.3) |
+
+- **Documents** are read at most once per row, as today (`docOnceScanQuery`), in each part.
+- **Operator indexes** serve the unchanged part. It reads `entities`, so its filter and sort are
+  rendered over `currentRoot`, as a current-state read is. The changed part never uses them.
+- **Limits.** Where a statement has a `LIMIT`, each part is ordered and limited on its own and the
+  outer statement merges them. A search with a residual has no `LIMIT`, as today.
+- A filter is planned once per part, because the two parts name the document differently. Both
+  plans have the same residual; the builder takes the residual from one and a unit test pins the
+  equality.
+
+### 6.3 The page walk
+
+`GetPage` at T walks `idx_entities_model_entity_id` in entity-id order, skips entities that do not
+exist at T by `creation_date`, `deleted` and `last_modified`, takes the current row or probes the
+history per entity, and stops at offset + limit. It is the same statement in both modes.
+
+Its cost is offset + limit plus the entities it skips. A model that holds many more dead entities
+than live ones skips many: 13–18 ms for a first page with 1,000,000 entities ever and 5,000 live
+(§8). A current-state page skips deleted rows in the same way.
+
+## 7. Correctness
+
+**The reference.** A test-only query answers "the entities of model M at T" from `entity_versions`
+alone: per entity the highest version with `valid_time <= T`, if it is not a deletion. It uses
+neither `entities` nor `entity_periods`.
+
+**The differential test** runs through the store's own API, in both modes: random histories of
+creates, updates, deletes and re-creates, inside and outside transactions, with savepoint rollbacks,
+over two models and two tenants. At every version's instant, one microsecond before it, and before
+and after all history, each reader of §6.2 is compared with the reference: ids, versions, states,
+documents and order. It is shown to fail when the period's end is moved by one microsecond and when
+one period row is removed.
+
+**Coverage matrix.** The change adds no endpoint, status or error code, so there is no error table;
+the only new errors are at startup and in `cyoda migrate`.
+
+| Scenario | plugin tests | parity | e2e |
+|---|---|---|---|
+| differential test, both modes | ✓ | | |
+| SPI conformance suite, both modes | ✓ | | |
+| existing point-in-time scenarios, HTTP and gRPC, default mode | | ✓ (existing) | ✓ (existing) |
+| an HTTP list, search, count and statistics at T, "without" | | | ✓ one test |
+| entity deleted after T is in list, search, count and statistics at T; deleted before T is not | ✓ | ✓ if no scenario has it | |
+| commit refused when a predecessor version is missing or not earlier | ✓ | | |
+| migration: fresh and filled database, both modes; missing setting; down | ✓ | | |
+| startup check: both mismatches, with and without auto-migrate; malformed value | ✓ | | |
+| tenant isolation with two models forced onto one `model_key` | ✓ | | |
+| plans: §8 | ✓ | | |
+
+## 8. Cost
+
+Measured on PostgreSQL 18 with SQL of these shapes (scripts archived outside the repository). Times
+are medians, warm. Median of the milliseconds for count and count by state:
+
+| | today | "with" | "without" |
+|---|---|---|---|
+| 7,500 entities per model, recent T | not measured | 2–3 | 2–4 |
+| 7,500 entities per model, old T | not measured | 2–4 | 13–25 |
+| 25,000 entities per model, recent T | 177–203 | 9–12 (joining the version) | 12–13 |
+| 25,000 entities per model, old T | 79–198 | 28–47 (joining the version) | 82–131 |
+| 1,000,000 ever, 5,000 live, recent T | 13,400–20,500 | 1.4–1.9 (joining) | 1.4–11 |
+| 1,000,000 ever, 5,000 live, old T | 2,450–6,400 | 43–560 (joining) | 63–772 |
+
+- Fresh and reused (generic) plans had the same shape; the first row pair covers both.
+- A first page by the walk: about 0.45 ms at any T with 25,000 entities per model.
+- The new index on `entities` added about 0.05–0.2 ms to a write transaction, and ends HOT updates of
+  `entities`: each update adds an entry to every index of the table, an operator's included.
+- `entity_periods` takes about 300 bytes per replaced version with its indexes. Filling it took
+  1.1 s for 103,047 rows.
+
+**Plan tests.** `tenant_index_plan_test.go` gains the new statements in both modes, for a tenant the
+planner has not sampled, and the period insert. A separate test fixes the live set, multiplies the
+history, and fails if the buffers of a count at a recent T grow (both modes), or at an old T ("with").
+
+**Before the PR.** `scripts/perf.sh`, tier M, before and after, both modes, with entries added for an
+old instant. Required: writes (`tx_update`, `tx_create`, `tx_delete`) in "with" mode within 10% of
+the current ones; otherwise the numbers go to Paul before merging.
+
+## 9. What this does not give
+
+An async search records every match; `IterateOptions` has no limit. So a "latest 10 orders" at T
+still reads and stores every order. The operator index helps its condition and can save the sort,
+not the reading. A limit on async search is an API addition and is not part of this design.
+
+## 10. Documentation
+
+- `cyoda help config database` and `README.md`: the variable, the two modes, that the mode is fixed
+  at installation, and the extension requirement. `DefaultConfig()` where the plugin's defaults are
+  listed.
+- `cyoda help crud`: how PostgreSQL resolves an instant, grouped statistics at an instant, and which
+  reads at T use operator indexes. `cyoda help helm`: the chart value.
+- `docs/PRD.md`, `docs/ARCHITECTURE.md`, `docs/plugins/POSTGRES.md`: the descriptions of the
+  per-entity walk.
+- `docs/adr/0006`: the decision and its alternatives. `CHANGELOG.md`. `COMPATIBILITY.md` if the
+  chart version changes.
+- No `docs/cloud-parity/` entry: the contract does not change.
+
+## 11. Left to the builder
+
+File layout, names of Go functions, the exact SQL of each statement as long as §6 holds, whether
+the state condition is also applied to the period row, and the order of the work, except that the
+two-part read in "without" mode comes first: it is the smaller step and the base of the other.
