@@ -11,9 +11,9 @@ import (
 const pitLivenessFilter = `WHERE change_type <> 'DELETED'`
 
 // The point-in-time base SELECT is built by pitBaseQuery below and held in
-// package-level values (pitBaseQueryTemplate, pitMetaBaseQuery) for the same
-// reason getPageCurrentQuery is a constant: a later EXPLAIN assertion needs to
-// plan the query that ACTUALLY runs, not a copy that drifts from it.
+// the package-level value pitBaseQueryTemplate for the same reason
+// getPageCurrentQuery is a constant: a later EXPLAIN assertion needs to plan
+// the query that ACTUALLY runs, not a copy that drifts from it.
 //
 // Shape: one index probe per entity via idx_ev_bitemporal, instead of
 // DISTINCT ON walking every revision of every entity up to the instant.
@@ -50,11 +50,9 @@ const pitLivenessFilter = `WHERE change_type <> 'DELETED'`
 // chosen that version — filtering inside would return the version before the
 // delete.
 //
-// pitBaseQuery is the one point-in-time base: outerCols is the projection of the
-// outer SELECT, lateralCols the projection inside the lateral. The pair is
-// (entityColumnList, versionColumnList) for a read that returns documents and
-// (entityMetaColumnList, versionMetaColumnList) for one that does not; the
-// lateral, the model predicates and the liveness filter exist only here.
+// pitBaseQuery is the point-in-time base of a read that returns documents:
+// outerCols is the projection of the outer SELECT, lateralCols the projection
+// inside the lateral. A read that names no document runs over pitMetaRows.
 func pitBaseQuery(outerCols, lateralCols string) string {
 	return pitLatest(outerCols, pitVersionAt(lateralCols)) + `
              ` + pitLivenessFilter
@@ -87,13 +85,6 @@ func pitLatest(outerCols, lateral string) string {
 
 // pitBaseQueryTemplate is the point-in-time base with the document.
 var pitBaseQueryTemplate = pitBaseQuery(entityColumnList, versionColumnList)
-
-// pitMetaBaseQuery is the point-in-time base without the document: the same
-// rows and bind arguments, the columns of entityMetaColumnList. A statement that
-// reads metadata only (Count, CountByState, a grouping by state) is built over
-// it, so the plan never reads a document. The outer SELECT alone would not do:
-// the lateral projects none either.
-func pitMetaBaseQuery() string { return pitBaseQuery(entityMetaColumnList, versionMetaColumnList) }
 
 // currentModelQuery and pitModelQuery build the base SELECT over a model for
 // current-state and point-in-time reads. The outer projection is

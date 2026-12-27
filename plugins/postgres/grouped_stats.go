@@ -399,7 +399,7 @@ func (s *entityStore) GroupedAggregate(
 		return nil, spi.ErrAggregationNotPushdownable
 	}
 
-	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), model, groupBy, plan, opts)
+	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), model, groupBy, filter, plan, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -541,9 +541,9 @@ func isAggregateOverflow(err error) bool {
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
-// the response path of each group key. plan carries no residual, and the
-// statement is rendered over its root.
-func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.GroupExpr, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
+// the response path of each group key. plan is filter's; it carries no
+// residual, and the statement is rendered over its root.
+func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.GroupExpr, filter spi.Filter, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
 	d := &docReader{root: plan.root}
 	groupExprs := make([]string, len(groupBy))
 	groupPaths := make([]string, len(groupBy))
@@ -571,7 +571,12 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 	if reads := plan.reads.or(d.reads); reads.any() {
 		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, reads.decompressed, len(args))
 	} else {
-		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
+		// No data path is grouped by, so the state is the only group key.
+		cols := pitMeta
+		if stateOnlyFilter(filter) {
+			cols = pitStateOnly
+		}
+		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, cols, plan.where, len(args))
 	}
 	args = append(args, plan.args...)
 	// Cardinality detection: select one over the cap so we can detect
@@ -601,35 +606,28 @@ func groupedBaseArgs(tenant, modelName, modelVersion string, pointInTime *time.T
 // groupedMetaQuery is GroupedAggregate's statement, up to (not including) its
 // LIMIT, for a request that reads no document: no aggregates, and neither a
 // group expression nor the filter reads one. It runs over the current-state
-// table or the point-in-time base that projects no document, so the plan reads
-// none.
+// table or, at an instant, over pitMetaRows, committed-only; neither projects
+// a document, so the plan reads none.
 //
-// At an instant: group over the version each entity had as of the instant (the
-// lateral base every point-in-time read shares), committed-only. The filter
-// attaches to the base itself, at the level of its `latest` derived table — as
-// Search does — not around it: that level exposes entity_id, version and the
-// model columns a filter may resolve to (a meta "id" filter is the entity_id
-// column).
+// At an instant the filter is applied inside each part of pitMetaRows, where
+// every column it may name is in scope, and the grouping runs once above them:
+// a group can have members in both. cols is what the parts project.
 //
 // baseArgs is the number of placeholders the base consumes (len of
 // groupedBaseArgs); the filter's own placeholders are shifted past them.
-func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int) string {
+func groupedMetaQuery(groupExprs []string, pit bool, cols pitCols, where string, baseArgs int) string {
+	if where != "" {
+		where = shiftPlaceholders(where, baseArgs)
+	}
 	selectParts := make([]string, 0, len(groupExprs)+1)
 	for i, expr := range groupExprs {
 		selectParts = append(selectParts, fmt.Sprintf("%s AS gk_%d", expr, i))
 	}
 	q := "SELECT " + strings.Join(append(selectParts, "COUNT(*) AS gs_count"), ", ")
 	if pit {
-		base := pitMetaBaseQuery()
-		if where != "" {
-			base += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
-		}
-		q += " FROM (" + base + ") pit"
+		q += " FROM (" + pitMetaRows(cols, where) + ") pit"
 	} else {
-		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted"
-		if where != "" {
-			q += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
-		}
+		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted" + andFilter(where)
 	}
 	if len(groupExprs) > 0 {
 		// GROUP BY uses full expressions (not aliases) for portability.

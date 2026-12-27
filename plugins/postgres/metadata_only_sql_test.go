@@ -28,7 +28,7 @@ func TestMetadataOnlyStatements_ReferenceNoDocument(t *testing.T) {
 		"compareTxID":                 postgres.CompareTxIDQueryForTest(false),
 		"compareTxID/forUpdate":       postgres.CompareTxIDQueryForTest(true),
 		"GetVersionMetadata":          postgres.VersionMetadataQueryForTest(),
-		"PIT meta base":               postgres.PITMetaBaseQueryForTest,
+		"PIT metadata rows":           postgres.PITMetaRowsForTest,
 		"PIT liveness filter":         postgres.PITLivenessFilterForTest,
 	}
 	for name, sql := range cases {
@@ -53,7 +53,7 @@ func TestMetadataOnlyStatements_Guard(t *testing.T) {
 			t.Errorf("%s: expected the statement to name the document column:\n%s", name, sql)
 		}
 	}
-	if !strings.Contains(postgres.CountPITQueryForTest, "latest") {
-		t.Error("Count asAt must run over the point-in-time base")
+	if !strings.Contains(postgres.CountPITQueryForTest, "UNION ALL") {
+		t.Error("Count asAt must run over the two parts of a read at an instant")
 	}
 }

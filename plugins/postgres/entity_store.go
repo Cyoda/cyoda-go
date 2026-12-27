@@ -1149,16 +1149,16 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 // and for the instant form $4 the instant.
 const countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 
-var countPITQuery = `SELECT count(*) FROM (` + pitMetaBaseQuery() + `) pit`
+var countPITQuery = `SELECT count(*) FROM (` + pitMetaRows(pitStateOnly, "") + `) pit`
 
-// countByStatePITQuery is CountByState's instant SQL, over the point-in-time
-// base, with or without a state filter ($5, text[]). Metadata-only.
+// countByStatePITQuery is CountByState's instant SQL, with or without a state
+// filter ($5, text[]). Metadata-only.
 func countByStatePITQuery(filtered bool) string {
-	q := `SELECT state, COUNT(*) FROM (` + pitMetaBaseQuery() + `) pit`
+	where := ""
 	if filtered {
-		q += ` WHERE state = ANY($5)`
+		where = "state = ANY($5)"
 	}
-	return q + ` GROUP BY state`
+	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(pitStateOnly, where) + `) pit GROUP BY state`
 }
 
 // countByStateCurrentQuery and countByStateCurrentFilteredQuery are

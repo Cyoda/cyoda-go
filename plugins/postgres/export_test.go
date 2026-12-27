@@ -369,8 +369,8 @@ const (
 )
 
 var (
-	CountPITQueryForTest    = countPITQuery
-	PITMetaBaseQueryForTest = pitMetaBaseQuery()
+	CountPITQueryForTest = countPITQuery
+	PITMetaRowsForTest   = pitMetaRows(pitMeta, "")
 )
 
 func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }
@@ -470,7 +470,7 @@ func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, model spi.Mode
 		return "", nil, err
 	}
 	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
-	q, args, _, err := groupedAggregateQuery(string(tenant), model, groupBy, plan, opts)
+	q, args, _, err := groupedAggregateQuery(string(tenant), model, groupBy, filter, plan, opts)
 	return q, args, err
 }
 
