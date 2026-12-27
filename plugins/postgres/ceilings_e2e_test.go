@@ -405,12 +405,11 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 	// autovacuum keeps planner statistics current as it goes. This helper
 	// instead lands searchCeilingSeedRows rows in one bulk INSERT, which
 	// autovacuum has had no chance to react to yet — left stale, the planner
-	// under-costs the per-entity lateral probe against idx_ev_model (an
-	// index that can't use entity_id as a search key) instead of
-	// idx_ev_bitemporal, turning it into an unselective scan repeated once
-	// per seeded entity. ANALYZE closes that gap the same way autovacuum
-	// would in production, so the seeded scan measures the query's real
-	// shape rather than an artifact of the seeding method.
+	// plans on the statistics of near-empty tables and can choose a
+	// sequential scan of entity_versions per seeded entity instead of the
+	// idx_ev_bitemporal probe. ANALYZE closes that gap the same way
+	// autovacuum would in production, so the seeded scan measures the
+	// query's real shape rather than an artifact of the seeding method.
 	if _, err := pool.Exec(ctx, `ANALYZE entities`); err != nil {
 		t.Fatalf("analyze entities: %v", err)
 	}

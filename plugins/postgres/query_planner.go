@@ -38,8 +38,8 @@ type sqlPlan struct {
 	root  docRoot
 	reads docReads
 	// byKey marks a plan that finds its rows by a unique key
-	// (keyLookupSQL): its statement states the tenant as a value the
-	// planner does not look up in tenant_id's statistics (currentTenantTerm).
+	// (keyLookupSQL): its statement writes the tenant with tenantParam
+	// (currentTenantTerm).
 	byKey bool
 }
 

@@ -71,7 +71,7 @@ func (s *entityStore) keyLookup(filter spi.Filter, opts spi.SearchOptions, writt
 // probes them by id, but evaluates an OR of an IN on every row of the model.
 func keyLookupSQL(tenant spi.TenantID, ref spi.ModelRef, l spi.KeyLookup, written []string, b *binder) string {
 	ids := `SELECT entity_id FROM unique_claims` +
-		` WHERE tenant_id = (SELECT ` + b.bind(string(tenant)) + `::text)` +
+		` WHERE tenant_id = ` + tenantParam(b.bind(string(tenant))) +
 		` AND model_name = ` + b.bind(ref.EntityName) +
 		` AND model_version = ` + b.bind(ref.ModelVersion) +
 		` AND key_id = ` + b.bind(l.KeyID) +

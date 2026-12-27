@@ -121,7 +121,7 @@ func (s *modelStore) Delete(ctx context.Context, modelRef spi.ModelRef) error {
 	err := s.q.QueryRow(ctx, `
 		WITH m AS (
 			DELETE FROM models
-			WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3
+			WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3
 			RETURNING 1
 		), ext AS (
 			DELETE FROM model_schema_extensions
@@ -187,7 +187,7 @@ func (s *modelStore) Unlock(ctx context.Context, modelRef spi.ModelRef) error {
 		}
 		if _, err := q.Exec(ctx,
 			`UPDATE models SET doc = $4
-			 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3`,
+			 WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3`,
 			string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, updated); err != nil {
 			return fmt.Errorf("Unlock: store folded schema for %s: %w", modelRef, err)
 		}
@@ -198,7 +198,7 @@ func (s *modelStore) Unlock(ctx context.Context, modelRef spi.ModelRef) error {
 func (s *modelStore) IsLocked(ctx context.Context, modelRef spi.ModelRef) (bool, error) {
 	var raw []byte
 	err := s.q.QueryRow(ctx,
-		`SELECT doc FROM models WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3`,
+		`SELECT doc FROM models WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3`,
 		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion).Scan(&raw)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -218,7 +218,7 @@ func (s *modelStore) SetChangeLevel(ctx context.Context, modelRef spi.ModelRef, 
 	tag, err := s.q.Exec(ctx,
 		`UPDATE models
 		 SET doc = jsonb_set(doc, '{changeLevel}', to_jsonb($4::text))
-		 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3`,
+		 WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3`,
 		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, string(level))
 	if err != nil {
 		return fmt.Errorf("failed to set change level for model %s: %w", modelRef, err)
@@ -234,7 +234,7 @@ func updateStateField(ctx context.Context, q Querier, tenantID spi.TenantID, mod
 	tag, err := q.Exec(ctx,
 		`UPDATE models
 		 SET doc = jsonb_set(doc, '{state}', to_jsonb($4::text))
-		 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3`,
+		 WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3`,
 		string(tenantID), modelRef.EntityName, modelRef.ModelVersion, string(state))
 	if err != nil {
 		return fmt.Errorf("failed to %s model %s: %w", op, modelRef, err)
@@ -338,7 +338,7 @@ func (s *modelStore) extend(ctx context.Context, q Querier, ref spi.ModelRef, de
 	var one int
 	err := q.QueryRow(ctx,
 		`SELECT 1 FROM models
-		 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3
+		 WHERE tenant_id = `+tenantParam("$1")+` AND model_name = $2 AND model_version = $3
 		 FOR NO KEY UPDATE`,
 		string(s.tenantID), ref.EntityName, ref.ModelVersion).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {

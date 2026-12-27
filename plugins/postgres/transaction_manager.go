@@ -503,7 +503,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	if _, err := tx.Exec(ctx,
 		`UPDATE entities e SET last_modified = $1,
 		        creation_date = CASE WHEN e.version = 1 THEN $1 ELSE e.creation_date END
-		  WHERE e.tenant_id = (SELECT $2::text) AND e.entity_id IN (
+		  WHERE e.tenant_id = `+tenantParam("$2")+` AND e.entity_id IN (
 		            SELECT entity_id FROM entity_versions
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
 		instant, tid, txID); err != nil {

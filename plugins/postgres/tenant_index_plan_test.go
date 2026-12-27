@@ -17,9 +17,11 @@ package postgres_test
 // for the unsampled tenant. auto_explain, loaded on every connection of the
 // pool the plugin runs on, reports the plan of every statement the plugin
 // executes (statements inside the plugin's functions and foreign-key checks
-// included) with the rows each scan read; no SQL is copied here. A statement
-// that reads many more rows than it returns or changes fails the test, named
-// with its plan.
+// included) with the rows and buffers each scan read; no SQL is copied here.
+// A statement that reads many more rows than it returns or changes, or a scan
+// that touches many more buffers than the rows it reads need, fails the test,
+// named with its plan. A listing of a small model of the tenant may read that
+// model's rows.
 
 import (
 	"context"
@@ -56,15 +58,28 @@ const (
 	// tenants. A scan of the unsampled tenant reads thousands.
 	readFactor = 4
 	readSlack  = 64
+
+	// A scan may touch blockFactor buffers per row it reads or index search
+	// it makes, plus blockSlack: a descent of an index and the row's heap
+	// page. A walk of the unsampled tenant's index entries touches one leaf
+	// page per hundred or so entries, about fifty for its six thousand
+	// entities, whatever rows it reads from the heap.
+	blockFactor = 8
+	blockSlack  = 16
 )
 
 // planTables are the tables the seed writes; autovacuum is off on them, so no
 // background ANALYZE samples the unsampled tenant between seed and test.
 var planTables = []string{"entities", "entity_versions", "sm_audit_events", "unique_claims",
 	"scheduled_tasks", "scheduled_task_marks", "search_jobs", "search_job_results",
-	"kv_store", "messages", "submit_times"}
+	"kv_store", "messages", "submit_times", "models", "model_schema_extensions"}
 
-var planModel = spi.ModelRef{EntityName: "tenant-plan", ModelVersion: "1"}
+// planModel holds most of each tenant's entities; listModel a few, which the
+// listing operations read.
+var (
+	planModel = spi.ModelRef{EntityName: "tenant-plan", ModelVersion: "1"}
+	listModel = spi.ModelRef{EntityName: "tenant-plan-list", ModelVersion: "1"}
+)
 
 var planKey = spi.UniqueKey{ID: "k", Fields: []string{"$.code"}, DateTypes: []spi.DateTypeSet{spi.NewDateTypeSet()}}
 
@@ -72,9 +87,11 @@ var planKey = spi.UniqueKey{ID: "k", Fields: []string{"$.code"}, DateTypes: []sp
 // versions (ten versions to a transaction), an audit event per version, a
 // claim of planKey, a scheduled task not due for a year and a submit time per
 // transaction; and a search job of ten results, a key-value entry, a message
-// and a running scheduled task per ten entities. The rows are bulk SQL in the plugin's column shapes:
-// they are there to be walked past, and the operations under test address
-// entities the plugin writes itself.
+// and a running scheduled task per ten entities; listRows(n) entities of
+// listModel, with three versions and a scheduled task each; and a model per
+// ten entities, with two schema extensions each. The rows are bulk SQL in the
+// plugin's column shapes: they are there to be walked past, and the operations
+// under test address entities the plugin writes itself, or listModel.
 func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
 	t.Helper()
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -133,6 +150,31 @@ func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
 		`INSERT INTO search_job_results (job_id, tenant_id, seq, entity_id)
 		 SELECT $1 || '-job-' || g, $1, s, $1 || '-e-' || s
 		   FROM generate_series(1, $2::int / 10) g, generate_series(1, 10) s`,
+		`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc,
+		        creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
+		        change_executor_id, change_executor_kind, transaction_id)
+		 SELECT $1, $1 || '-l-' || g, $7, $4, 3, false, jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
+		        $5::timestamptz, $5::timestamptz, (ARRAY['NEW','OPEN','DONE'])[g % 3 + 1], 'loopback', 'UPDATED',
+		        'seed', 'user', 'seed', 'user', $1 || '-ltx-' || g
+		   FROM generate_series(1, $8::int) g`,
+		`INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version, valid_time,
+		        transaction_time, wall_clock_time, doc, transaction_id, creation_date, state, transition,
+		        change_type, change_user, change_user_kind, change_executor_id, change_executor_kind)
+		 SELECT $1, $1 || '-l-' || g, $7, $4, v, $5::timestamptz + v * interval '1 s',
+		        $5::timestamptz + v * interval '1 s', $5::timestamptz, jsonb_build_object('code', $1 || '-lc-' || g, 'i', g),
+		        $1 || '-ltx-' || g, $5::timestamptz, 'NEW', 'loopback', 'UPDATED',
+		        'seed', 'user', 'seed', 'user'
+		   FROM generate_series(1, $8::int) g, generate_series(1, 3) v`,
+		`INSERT INTO scheduled_tasks (id, tenant_id, type, scheduled_time, entity_id, model_name, model_version,
+		        transition, source_state, armed_at, armed_by_id, armed_by_kind, arm_token, status, next_attempt_time)
+		 SELECT $1 || '-ltask-' || g, $1, 'fire-transition', $6::bigint + g, $1 || '-l-' || g, $7, 1,
+		        'T', 'NEW', 0, 'seed', 'user', gen_random_uuid(), 'WAITING', $6::bigint + g
+		   FROM generate_series(1, $8::int) g`,
+		`INSERT INTO models (tenant_id, model_name, model_version, doc)
+		 SELECT $1, $3 || '-other-' || g, $4, '{}'::jsonb FROM generate_series(1, $2::int / 10) g`,
+		`INSERT INTO model_schema_extensions (tenant_id, model_name, model_version, kind, payload)
+		 SELECT $1, $3 || '-other-' || g, $4, 'delta', '{}'::jsonb
+		   FROM generate_series(1, $2::int / 10) g, generate_series(1, 2) x`,
 		`INSERT INTO kv_store (tenant_id, namespace, key, value)
 		 SELECT $1, 'ns', 'key-' || g, '\x00'::bytea FROM generate_series(1, $2::int / 10) g`,
 		`INSERT INTO messages (tenant_id, message_id, header, metadata, payload)
@@ -140,13 +182,19 @@ func seedTenant(t *testing.T, pool *pgxpool.Pool, tenant string, n int) {
 	} {
 		// The leading CTE types every argument, so a statement may leave some
 		// of them unused.
-		const params = `WITH params AS (SELECT $1::text, $2::int, $3::text, $4::text, $5::timestamptz, $6::bigint) `
+		const params = `WITH params AS (SELECT $1::text, $2::int, $3::text, $4::text, $5::timestamptz, $6::bigint,
+			$7::text, $8::int) `
 		if _, err := pool.Exec(context.Background(), params+stmt,
-			tenant, n, planModel.EntityName, planModel.ModelVersion, at, notDue); err != nil {
+			tenant, n, planModel.EntityName, planModel.ModelVersion, at, notDue, listModel.EntityName,
+			listRows(n)); err != nil {
 			t.Fatalf("seed tenant %s: %v\n%s", tenant, err, stmt)
 		}
 	}
 }
+
+// listRows is the number of listModel's entities seedTenant writes for a
+// tenant of n entities.
+func listRows(n int) int { return n / 100 }
 
 // explainedStmt is one statement auto_explain reported while an operation ran.
 type explainedStmt struct {
@@ -224,6 +272,7 @@ func explainedPool(t *testing.T, dsn string, log *explainLog) *pgxpool.Pool {
 				`SET auto_explain.log_min_duration = 0`,
 				`SET auto_explain.log_analyze = on`,
 				`SET auto_explain.log_timing = off`,
+				`SET auto_explain.log_buffers = on`,
 				`SET auto_explain.log_nested_statements = on`,
 				`SET auto_explain.log_format = json`,
 				`SET auto_explain.log_level = notice`,
@@ -268,6 +317,35 @@ func rowsRead(n map[string]any) float64 {
 	return sum
 }
 
+// scanBlocksOver returns the scans of planTables in the plan that touch more
+// than blockFactor buffers per row they read or index search they make, plus
+// blockSlack, with minRows the rows each may read whatever it returns.
+func scanBlocksOver(n map[string]any, minRows float64) []string {
+	if n == nil {
+		return nil
+	}
+	var out []string
+	if scanNodes[fmt.Sprint(n["Node Type"])] && slices.Contains(planTables, fmt.Sprint(n["Relation Name"])) {
+		loops := max(planNum(n["Actual Loops"]), 1)
+		read := (planNum(n["Actual Rows"]) + planNum(n["Rows Removed by Filter"]) +
+			planNum(n["Rows Removed by Index Recheck"])) * loops
+		units := max(read, minRows) + max(planNum(n["Index Searches"]), loops)
+		blocks := planNum(n["Shared Hit Blocks"]) + planNum(n["Shared Read Blocks"])
+		if blocks > blockFactor*units+blockSlack {
+			out = append(out, fmt.Sprintf("%v on %v touched %.0f buffers for %.0f rows and %.0f searches",
+				n["Node Type"], n["Relation Name"], blocks, read, units-max(read, minRows)))
+		}
+	}
+	if kids, ok := n["Plans"].([]any); ok {
+		for _, k := range kids {
+			if m, ok := k.(map[string]any); ok {
+				out = append(out, scanBlocksOver(m, minRows)...)
+			}
+		}
+	}
+	return out
+}
+
 // rowsOut is what the statement returns or changes: the root's rows, or for a
 // data-modifying root the rows fed to it.
 func rowsOut(n map[string]any) float64 {
@@ -303,6 +381,12 @@ func renderPlan(n map[string]any, depth int, b *strings.Builder) {
 	if v := planNum(n["Rows Removed by Filter"]); v > 0 {
 		fmt.Fprintf(b, " removed=%.0f", v*loops)
 	}
+	if v := planNum(n["Shared Hit Blocks"]) + planNum(n["Shared Read Blocks"]); v > 0 {
+		fmt.Fprintf(b, " blocks=%.0f", v)
+	}
+	if v := planNum(n["Index Searches"]); v > 0 {
+		fmt.Fprintf(b, " searches=%.0f", v)
+	}
 	for _, k := range []string{"Index Cond", "Filter", "Recheck Cond"} {
 		if v, ok := n[k]; ok {
 			fmt.Fprintf(b, " [%s: %v]", k, v)
@@ -324,6 +408,9 @@ type planFixture struct {
 	log     *explainLog
 	factory *postgres.StoreFactory
 	ctx     context.Context // the unsampled tenant's
+	// listings are the operations that read a model of the tenant, not a
+	// row of it.
+	listings map[string]bool
 }
 
 func newPlanFixture(t *testing.T) *planFixture {
@@ -375,7 +462,8 @@ func newPlanFixture(t *testing.T) *planFixture {
 	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
 	ctx := ctxWithTenant(newTenant)
 	spitest.EnsureLockedModel(t, f, ctx, planModel, planKey)
-	return &planFixture{log: log, factory: f, ctx: ctx}
+	spitest.EnsureLockedModel(t, f, ctx, listModel)
+	return &planFixture{log: log, factory: f, ctx: ctx, listings: map[string]bool{}}
 }
 
 // run runs op under name, failing the test if it fails.
@@ -387,6 +475,14 @@ func (p *planFixture) run(t *testing.T, name string, op func(ctx context.Context
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
+}
+
+// runListing runs op under name, as run does, as an operation that reads
+// listModel: its statements are bounded by the rows of that model.
+func (p *planFixture) runListing(t *testing.T, name string, op func(ctx context.Context) error) {
+	t.Helper()
+	p.listings[name] = true
+	p.run(t, name, op)
 }
 
 // inTx runs f in one transaction of the plugin's manager and commits it,
@@ -420,9 +516,10 @@ func planEntity(id, code, state string) *spi.Entity {
 
 // TestUnsampledTenant_PointStatementsReadOnlyTheirRows runs, for a tenant
 // written after the last ANALYZE, the operations that address one entity, one
-// transaction, one task, one job or one key, and fails every statement they
-// execute that reads more than readFactor rows per row it returns or changes,
-// plus readSlack.
+// transaction, one task, one job, one model or one key, and the listings of a
+// small model, and fails every statement they execute that reads more than
+// readFactor rows per row it returns or changes (for a listing, per row of
+// the model), plus readSlack, or has a scan over scanBlocksOver's bound.
 func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 	p := newPlanFixture(t)
 	f := p.factory
@@ -496,6 +593,25 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 			return err
 		}
 		return es(ctx).Delete(ctx, "zz-plain-2")
+	})
+	p.run(t, "save twice in a transaction", func(ctx context.Context) error {
+		_, err := p.inTx(ctx, func(ctx context.Context) error {
+			if _, err := es(ctx).Save(ctx, planEntity("zz-tx-3", "zz-code-tx-3", "NEW")); err != nil {
+				return err
+			}
+			_, err := es(ctx).Save(ctx, planEntity("zz-tx-3", "zz-code-tx-3b", "OPEN"))
+			return err
+		})
+		return err
+	})
+	p.run(t, "save then delete in a transaction", func(ctx context.Context) error {
+		_, err := p.inTx(ctx, func(ctx context.Context) error {
+			if _, err := es(ctx).Save(ctx, planEntity("zz-tx-4", "zz-code-tx-4", "NEW")); err != nil {
+				return err
+			}
+			return es(ctx).Delete(ctx, "zz-tx-4")
+		})
+		return err
 	})
 	p.run(t, "Get", func(ctx context.Context) error {
 		_, err := es(ctx).Get(ctx, "zz-tx-1")
@@ -728,6 +844,51 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 		return sts.DeleteForEntities(ctx, tenant, []string{"zz-plain-1"})
 	})
 
+	// Listings of listModel, a small model of the tenant: each statement may
+	// read the model's rows, not the tenant's.
+	p.runListing(t, "GetPage", func(ctx context.Context) error {
+		got, err := es(ctx).GetPage(ctx, listModel, 10, 0, nil)
+		if err == nil && len(got) != 10 {
+			err = fmt.Errorf("page of %d entities, want 10", len(got))
+		}
+		return err
+	})
+	p.runListing(t, "Count and CountByState", func(ctx context.Context) error {
+		n, err := es(ctx).Count(ctx, listModel, nil)
+		if err == nil && n != int64(listRows(newTenantRows)) {
+			err = fmt.Errorf("counted %d entities, want %d", n, listRows(newTenantRows))
+		}
+		if err != nil {
+			return err
+		}
+		_, err = es(ctx).CountByState(ctx, listModel, nil, nil)
+		return err
+	})
+	p.runListing(t, "Search on a field", func(ctx context.Context) error {
+		got, err := es(ctx).Search(ctx, spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "i",
+			Value: 5, Declared: []spi.DataType{spi.Integer}},
+			spi.SearchOptions{ModelName: listModel.EntityName, ModelVersion: listModel.ModelVersion, Limit: 100})
+		if err == nil && len(got) != 1 {
+			err = fmt.Errorf("found %d entities, want 1", len(got))
+		}
+		return err
+	})
+	p.runListing(t, "grouped statistics", func(ctx context.Context) error {
+		ga, ok := es(ctx).(spi.GroupedAggregator)
+		if !ok {
+			return fmt.Errorf("the entity store does not aggregate")
+		}
+		_, err := ga.GroupedAggregate(ctx, listModel, []spi.GroupExpr{{Kind: spi.GroupExprState}}, spi.Filter{},
+			spi.GroupedAggregationsOptions{MaxBuckets: 10})
+		return err
+	})
+	p.runListing(t, "DeleteForModel", func(ctx context.Context) error {
+		return sts.DeleteForModel(ctx, tenant, listModel.EntityName, 1, nil)
+	})
+	p.runListing(t, "DeleteAll", func(ctx context.Context) error {
+		return es(ctx).DeleteAll(ctx, listModel)
+	})
+
 	stmts := p.log.list()
 	ops := map[string]bool{}
 	for _, s := range stmts {
@@ -736,10 +897,16 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 	if len(ops) < 20 {
 		t.Fatalf("auto_explain reported statements for %d operations; the check would be vacuous", len(ops))
 	}
+	listBound := float64(3 * listRows(newTenantRows))
 	reported := map[string]bool{}
 	for _, s := range stmts {
 		read, out := rowsRead(s.plan), rowsOut(s.plan)
-		if read <= readFactor*out+readSlack || fkCheckThroughOperatorIndex(s) {
+		allowed, minRows := out, 0.0
+		if p.listings[s.op] {
+			allowed, minRows = max(out, listBound), listBound
+		}
+		blocks := scanBlocksOver(s.plan, minRows)
+		if (read <= readFactor*allowed+readSlack && len(blocks) == 0) || fkCheckThroughOperatorIndex(s) {
 			continue
 		}
 		key := s.op + "\x00" + s.query
@@ -749,8 +916,9 @@ func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
 		reported[key] = true
 		var b strings.Builder
 		renderPlan(s.plan, 1, &b)
-		t.Errorf("%s: a statement read %.0f rows to return or change %.0f:\n  %s\n%s",
-			s.op, read, out, strings.Join(strings.Fields(s.query), " "), b.String())
+		t.Errorf("%s: a statement read %.0f rows to return or change %.0f%s:\n  %s\n%s",
+			s.op, read, out, strings.Join(append([]string{""}, blocks...), "; "),
+			strings.Join(strings.Fields(s.query), " "), b.String())
 	}
 }
 
@@ -765,10 +933,12 @@ const operatorIndex = "entities_code_idx"
 // plugin cannot change its text. For a tenant ANALYZE has not sampled, the
 // primary key and an index bound by the tenant alone are both estimated at
 // one row, and PostgreSQL may take the second, which reads every entity of
-// the tenant. Only a schema change avoids it (see the PostgreSQL plugin
-// documentation). Under the default plan_cache_mode the check uses the
-// generic plan from its sixth execution on a connection, which takes the
-// primary key; this test forces custom plans throughout.
+// the tenant. That happens only on a custom plan. PostgreSQL keeps a plan per
+// statement per connection, not per tenant: after five custom plans it uses
+// the generic plan when that is estimated no more expensive, and the generic
+// plan takes the primary key; measured, it did so from the sixth check. This
+// test forces custom plans throughout. The PostgreSQL plugin documentation
+// gives the exposure.
 //
 // A check planned through any other index is held to the bound like every
 // statement.
@@ -791,4 +961,28 @@ func planUsesIndex(n map[string]any, name string) bool {
 		}
 	}
 	return false
+}
+
+// TestScanBlocksOver_CatchesAnIndexWalk: the buffer bound fails a scan that
+// walks a tenant's index entries and reads one row of the heap, which the row
+// bound passes, and passes a descent to one row.
+func TestScanBlocksOver_CatchesAnIndexWalk(t *testing.T) {
+	scan := func(blocks float64) map[string]any {
+		return map[string]any{"Node Type": "Index Only Scan", "Relation Name": "entities",
+			"Actual Rows": 1.0, "Actual Loops": 1.0, "Index Searches": 1.0, "Shared Hit Blocks": blocks}
+	}
+	walk := scan(48)
+	if read := rowsRead(walk); read > readFactor*1+readSlack {
+		t.Fatalf("the row bound fails the walk (%v rows); the case does not test the buffer bound", read)
+	}
+	if got := scanBlocksOver(walk, 0); len(got) != 1 {
+		t.Errorf("a walk of 48 index pages for one row passed the buffer bound: %v", got)
+	}
+	if got := scanBlocksOver(scan(4), 0); len(got) != 0 {
+		t.Errorf("a descent of 4 pages to one row failed the buffer bound: %v", got)
+	}
+	nested := map[string]any{"Node Type": "Nested Loop", "Plans": []any{walk}}
+	if got := scanBlocksOver(nested, 0); len(got) != 1 {
+		t.Errorf("the bound did not reach a scan under a join: %v", got)
+	}
 }

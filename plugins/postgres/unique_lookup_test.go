@@ -125,8 +125,8 @@ func TestKeyLookup_UsesClaimsIndex(t *testing.T) {
 				t.Errorf("the search does not read unique_claims_uq; plan:\n%s", plan)
 			}
 			// The entities are probed by id, not walked over the model.
-			if !strings.Contains(plan, "entities_pkey") || strings.Contains(plan, "idx_entities_model") ||
-				strings.Contains(plan, "Seq Scan on entities") {
+			if !strings.Contains(plan, "entities_pkey") || strings.Contains(plan, "idx_entities_model_entity_id") ||
+				strings.Contains(plan, "entities_state_idx") || strings.Contains(plan, "Seq Scan on entities") {
 				t.Errorf("the search does not probe entities by id; plan:\n%s", plan)
 			}
 		})
