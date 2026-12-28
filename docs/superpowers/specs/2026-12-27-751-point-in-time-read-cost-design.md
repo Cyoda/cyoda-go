@@ -209,8 +209,9 @@ the startup check. Today's walk over every entity (`pitLatest` and what is built
 - **Documents** are read at most once per row, as today (`docOnceScanQuery`), in each part.
 - **Operator indexes** serve the filter of the unchanged part. It reads `entities`, so its filter is
   rendered over `currentRoot`, as a current-state read is. The changed part never uses them. No
-  operator's index gives the order of a direct search, now or at T: the search returns every match
-  or is refused, so it cannot stop early. Its sort keys read the decompressed document.
+  operator's index gives the order of a sort, now or at T: a direct search returns every match or
+  is refused and `Iterate` has no limit, so neither can stop early. Sort keys read the decompressed
+  document.
 - **Limits.** Where `Search` has a `LIMIT`, each part stops at it and the outer statement orders the
   merged rows. A part is not ordered on its own: the planner could then walk an index that holds
   every entity the model ever had. A search of the current state has the same form, with one part.

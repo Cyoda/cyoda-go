@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,14 +45,6 @@ var (
 			`|\(e\.stored_doc(` + jsonPath + `)?->>('\w+'|\d+)\) COLLATE "C" (=|<|>|<=|>=|\^@) \$\d+` +
 			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\) (=|<|>|<=|>=) \$\d+` +
 			`|e\.stored_doc` + jsonPath + ` = '(true|false)'::jsonb`)
-	// indexedStoredSortKey is the key of a data sort over the stored column:
-	// the term the stray tail's rank follows, which the replacement keeps.
-	// A part at an instant projects the terms as sk_i.
-	indexedStoredSortKey = regexp.MustCompile(
-		`(cyoda_number_order\(e\.stored_doc` + jsonPath + `\)` +
-			`|cyoda_string_key\(e\.stored_doc` + jsonPath + `\) COLLATE "C"` +
-			`|cyoda_bool_key\(e\.stored_doc` + jsonPath + `\)` +
-			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\))(( DESC)? NULLS LAST| AS sk_\d+), CASE jsonb_typeof\(`)
 	// admissionRead is a number's admission test, and the document it reads.
 	admissionRead = regexp.MustCompile(`(trunc|trim_scale|cyoda_numeric_digits)\(cyoda_jsonb_numeric\(((\w+)\.)?(\w+)->`)
 
@@ -72,10 +65,10 @@ func assertDocumentReadOnce(t *testing.T, sql string, overEntities bool) {
 	if n := len(decompressDoc.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is decompressed %d times, want once (jsonb_concat(stored_doc, '{}')):\n%s", n, sql)
 	}
-	if !overEntities && (indexedStoredRead.MatchString(sql) || indexedStoredSortKey.MatchString(sql)) {
+	if !overEntities && indexedStoredRead.MatchString(sql) {
 		t.Errorf("the changed part reads a path from the stored column:\n%s", sql)
 	}
-	unindexed := indexedStoredSortKey.ReplaceAllString(indexedStoredRead.ReplaceAllString(sql, ""), ", CASE jsonb_typeof(")
+	unindexed := indexedStoredRead.ReplaceAllString(sql, "")
 	if storedDocPath.MatchString(unindexed) {
 		t.Errorf("a path no index serves is read from the stored document instead of the decompressed one:\n%s", sql)
 	}
@@ -318,7 +311,6 @@ func decompressions(root planNode) int {
 type indexedPlanExpr struct {
 	expr     string
 	compared *regexp.Regexp
-	sortKey  *regexp.Regexp
 	seen     int
 }
 
@@ -330,15 +322,6 @@ func (e *indexedPlanExpr) stripComparisons(cond string) string {
 		e.seen++
 	}
 	return out
-}
-
-// isSortKey reports whether a sort key is the expression.
-func (e *indexedPlanExpr) isSortKey(key string) bool {
-	if e.sortKey.MatchString(key) {
-		e.seen++
-		return true
-	}
-	return false
 }
 
 // deparseIndexed is expr, written over doc, as EXPLAIN prints it over the
@@ -372,7 +355,6 @@ func deparseIndexed(t *testing.T, conn *pgxpool.Conn, expr string) indexedPlanEx
 	return indexedPlanExpr{
 		expr:     expr,
 		compared: regexp.MustCompile(quoted + ` (=|<>|<|>|<=|>=|~>=~|~<~|\^@) `),
-		sortKey:  regexp.MustCompile(`^\(?` + quoted + `\)?( DESC)?( NULLS (FIRST|LAST))?$`),
 	}
 }
 
@@ -391,8 +373,8 @@ var (
 //   - the document is decompressed in exactly one plan node, at an instant in
 //     one per part;
 //   - no filter, sort key or group key reads a path from the stored column but
-//     the index-matchable ones over entities (TestDocumentReferencedOnce pins
-//     that the changed part has none);
+//     the index-matchable conditions over entities (TestDocumentReferencedOnce
+//     pins that the changed part has none);
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
@@ -485,19 +467,16 @@ func TestDocumentOnce_Plans(t *testing.T) {
 	statements := func() map[string]stmt {
 		return map[string]stmt{
 			"Iterate/filter and sort/current": indexed(scan(twoDataLeaves, byAmount, nil),
-				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-			// At an instant the sort is above the parts, on the keys they compute,
-			// and EXPLAIN prints such a key as the unchanged part's expression.
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
 			"Iterate/filter and sort/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
-				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
 			"Iterate/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
-			// A search reads its sort keys from the decompressed document.
 			"Search/current": indexed(search(twoDataLeaves, byAmount, nil),
 				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
 			"Search/asAt": indexed(search(twoDataLeaves, byAmount, &at),
 				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
 			"Iterate/current":      indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
-			"Iterate/asAt":         indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
+			"Iterate/asAt":         scan(spi.Filter{}, byAmount, &at),
 			"GroupedStats/current": grouped(nil),
 			"GroupedStats/asAt":    grouped(&at),
 		}
@@ -527,27 +506,18 @@ func TestDocumentOnce_Plans(t *testing.T) {
 				t.Errorf("the plan evaluates jsonb_concat %d times, want %d:\n%s", n, s.parts, raw)
 			}
 			// Over entities the index-matchable expressions read the
-			// stored column: compared with an operand in a filter, or as a
-			// sort key. Those reads, and no other, are exempt.
+			// stored column, compared with an operand in a filter. Those
+			// reads, and no other, are exempt.
 			exempt := make([]indexedPlanExpr, len(s.indexed))
 			for i, e := range s.indexed {
 				exempt[i] = deparseIndexed(t, conn, e)
 			}
 			walkPlan(root, func(n planNode) {
-				conds := append([]string{n.Filter, n.JoinFilter}, n.GroupKey...)
+				conds := slices.Concat([]string{n.Filter, n.JoinFilter}, n.GroupKey, n.SortKey)
 				for i := range conds {
 					for j := range exempt {
 						conds[i] = exempt[j].stripComparisons(conds[i])
 					}
-				}
-			sortKeys:
-				for _, k := range n.SortKey {
-					for j := range exempt {
-						if exempt[j].isSortKey(k) {
-							continue sortKeys
-						}
-					}
-					conds = append(conds, k)
 				}
 				for _, c := range conds {
 					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {

@@ -16,12 +16,12 @@ import (
 //
 // Over entities an expression an index on the table serves
 // reads the stored column, e.stored_doc: a String EQUALS, range or
-// STARTS_WITH, a numeric comparison, a boolean EQUALS, a date key, and the key
-// of a sort Iterate runs. The keys of a sort Search runs, every other read of the document, and every one of those no index
-// serves, read the value decompressed once per row, doc. That holds for the
-// current state and for the unchanged part of a read at an instant. In the
-// changed part every read is of the decompressed value at the level of the
-// derived table latest, where no entities index serves.
+// STARTS_WITH, a numeric comparison, a boolean EQUALS and a date key. Every
+// other read of the document, the keys of a sort included, and every one of
+// those no index serves, reads the value decompressed once per row, doc. That
+// holds for the current state and for the unchanged part of a read at an
+// instant. In the changed part every read is of the decompressed value at the
+// level of the derived table latest, where no entities index serves.
 
 var (
 	rootModel = spi.ModelRef{EntityName: "m", ModelVersion: "1"}
@@ -49,16 +49,6 @@ func filterFragments(root string) []*regexp.Regexp {
 	}
 }
 
-// rootFragments are the reads of rootFilter and of rootOrder, as an ORDER BY
-// over the document, an index can match, over a root.
-func rootFragments(root string) []*regexp.Regexp {
-	q := regexp.QuoteMeta
-	return append(filterFragments(root),
-		regexp.MustCompile(q(` ORDER BY cyoda_number_order(`+root+`->'amount') DESC NULLS LAST, CASE jsonb_typeof(doc->'amount')`)),
-		regexp.MustCompile(q(`, cyoda_date_key(`+root+`->'when', 'LOCAL_DATE') NULLS LAST, CASE jsonb_typeof(doc->'when')`)),
-	)
-}
-
 // wholeFilterFragments are the reads of rootFilter no index serves: the test of
 // the kind, the admission of the number and CONTAINS.
 var wholeFilterFragments = []string{
@@ -68,8 +58,10 @@ var wholeFilterFragments = []string{
 }
 
 // wholeFragments are the reads of rootFilter and rootOrder no index serves:
-// those of the filter and the stray tail of a sort.
+// those of the filter and the terms of the sort.
 var wholeFragments = append(slices.Clone(wholeFilterFragments),
+	` ORDER BY cyoda_number_order(doc->'amount') DESC NULLS LAST, CASE jsonb_typeof(doc->'amount')`,
+	`, cyoda_date_key(doc->'when', 'LOCAL_DATE') NULLS LAST, CASE jsonb_typeof(doc->'when')`,
 	`CASE WHEN cyoda_date_key(doc->'when', 'LOCAL_DATE') IS NULL THEN 2 END`,
 	`cyoda_string_key(doc->'amount') COLLATE "C" DESC NULLS LAST, cyoda_bool_key(doc->'amount') DESC NULLS LAST`,
 	`cyoda_number_order(doc->'when') NULLS LAST, CASE WHEN cyoda_date_key(doc->'when', 'LOCAL_DATE') IS NULL THEN cyoda_string_key(doc->'when') END COLLATE "C" NULLS LAST, cyoda_bool_key(doc->'when') NULLS LAST`,
@@ -102,7 +94,7 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
-		assertFragments(t, sql, rootFragments("doc"), wholeFragments)
+		assertFragments(t, sql, filterFragments("doc"), wholeFragments)
 		if strings.Contains(sql, "e.stored_doc->") {
 			t.Errorf("a statement no index serves reads the stored column:\n%s", sql)
 		}
@@ -115,7 +107,7 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
-		assertFragments(t, sql, rootFragments("e.stored_doc"), wholeFragments)
+		assertFragments(t, sql, filterFragments("e.stored_doc"), wholeFragments)
 		// Every condition is in the one entities-level WHERE.
 		where, order := strings.Index(sql, "AND NOT deleted"), strings.Index(sql, " ORDER BY ")
 		stored := strings.Index(sql, "(e.stored_doc->>'region')")

@@ -262,11 +262,6 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 // claims hold the current committed state. With no residual the statement asks
 // for limit+1 rows: the extra row is the proof that the matched set does not
 // fit, which bounded-or-fail must report instead of truncating to limit.
-//
-// The conditions read the stored column where an index serves them, the sort
-// keys never (docRoot.unserved): a search returns every match or is refused, so
-// a walk of an index in the order of the sort could not stop early. No index on
-// a data field matches a key over the decompressed document.
 func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
 	if opts.PointInTime != nil {
@@ -274,7 +269,6 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 		if err != nil {
 			return "", nil, nil, err
 		}
-		plans.unchanged.root = plans.unchanged.root.unserved()
 		residual, limit := plans.unchanged.residual, 0
 		if residual == nil {
 			limit = opts.Limit + 1
@@ -286,7 +280,6 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 	if err != nil {
 		return "", nil, nil, err
 	}
-	plan.root = plan.root.unserved()
 	if plan.residual == nil {
 		query, args, err := s.limitedScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy, opts.Limit+1)
 		return query, args, nil, err
@@ -381,10 +374,10 @@ func orderTerms(order []spi.OrderSpec, d *docReader) ([]orderTerm, error) {
 //     two spellings of one date) tie here too, and a term that is NULL for
 //     every value of the field (the own kind's) is left out.
 //
-// The key is written as an operator indexes it, over the stored column where
-// an index on entities serves it (docReader.indexed); the strays' terms
-// order only what the key leaves tied or NULL, and read the decompressed
-// document (docReader.whole).
+// The strays' terms order only what the key leaves tied or NULL. Every term
+// reads the decompressed document (docReader.whole), which no index on a data
+// field matches: a read returns every match, or is refused, so a walk of an
+// index in the order of the sort could not stop early.
 //
 // Safety invariant: a data spec.Path is interpolated into a JSON-key literal
 // and MUST have been validated by validateOrderSpecs at the Search() boundary.
@@ -407,8 +400,6 @@ func orderSpecTerms(spec spi.OrderSpec, d *docReader) ([]orderTerm, error) {
 		return []orderTerm{{col, direction}}, nil
 	}
 
-	// v is the field in the decompressed document, which the strays read; the
-	// key reads the stored column where an index on entities serves it.
 	v := jsonbExtractJSONB(d.whole(), spec.Path)
 	text := func(value string) string { return "cyoda_string_key(" + value + `) COLLATE "C"` }
 	boolean := func(value string) string { return "cyoda_bool_key(" + value + ")" }
@@ -420,22 +411,22 @@ func orderSpecTerms(spec spi.OrderSpec, d *docReader) ([]orderTerm, error) {
 	var strays []string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		key = numberOrderSQL(v)
 		delete(ranks, "number")
 		strays = []string{text(v), boolean(v)}
 	case spi.OrderBool:
-		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		key = boolean(v)
 		delete(ranks, "boolean")
 		strays = []string{numberOrderSQL(v), text(v)}
 	case spi.OrderTemporal:
 		// The type's name is one of spi.DataType's own. A string that is no
 		// value of the type is a stray.
-		key = d.indexed(dateKeyAt(spec.Path, spec.Type).sorted(spec.Desc))
-		notOwn := "CASE WHEN " + dateKeySQL(v, spec.Type) + " IS NULL THEN "
+		key = dateKeySQL(v, spec.Type)
+		notOwn := "CASE WHEN " + key + " IS NULL THEN "
 		ranks["string"] = notOwn + "2 END"
 		strays = []string{numberOrderSQL(v), notOwn + "cyoda_string_key(" + v + `) END COLLATE "C"`, boolean(v)}
 	default: // OrderText (zero value)
-		key = d.indexed(sortKeyAt(spec.Path, spec.Kind).sorted(spec.Desc))
+		key = text(v)
 		delete(ranks, "string")
 		strays = []string{numberOrderSQL(v), boolean(v)}
 	}

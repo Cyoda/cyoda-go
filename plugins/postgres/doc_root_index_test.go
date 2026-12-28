@@ -15,10 +15,9 @@ import (
 
 // TestDocRoot_StoredOnlyWithIndex: over the current state an index-matchable
 // expression reads the stored column only when a valid, ready btree index on
-// entities has it as a key column, with its collation, no predicate but NOT
-// deleted, and for a sort key an order a scan of the index gives. Without one
-// it reads the document decompressed once per row, as every other expression
-// does. At an instant that holds for the unchanged part, and the changed part
+// entities has it as a key column, with its collation, and no predicate but NOT
+// deleted. Without one it reads the document decompressed once per row, as
+// every other expression does. At an instant that holds for the unchanged part, and the changed part
 // reads no stored column.
 func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	factory := setupEntityTest(t)
@@ -61,9 +60,9 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	// read now: a factory reads it when it is created, and each case changes
 	// them.
 	fresh := func(t *testing.T) *postgres.StoreFactory { return postgres.NewStoreFactoryForTest(t, pool) }
-	statement := func(t *testing.T, at *time.Time, filter spi.Filter, order []spi.OrderSpec) string {
+	statement := func(t *testing.T, at *time.Time, filter spi.Filter) string {
 		t.Helper()
-		sql, _, err := postgres.EntityScanQueryOnFactoryForTest(fresh(t), tenant, mref, at, filter, order)
+		sql, _, err := postgres.EntityScanQueryOnFactoryForTest(fresh(t), tenant, mref, at, filter, nil)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
@@ -76,13 +75,8 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 		storedText   = `(e.stored_doc->>'region') COLLATE "C" = $`
 		wholeText    = `(doc->>'region') COLLATE "C" = $`
 		storedNumber = `cyoda_jsonb_numeric(e.stored_doc->'amount') >= $`
-		storedKey    = `ORDER BY cyoda_number_order(e.stored_doc->'amount')`
-		wholeKey     = `ORDER BY cyoda_number_order(doc->'amount')`
 		prefix       = `(tenant_id, model_name, model_version, `
 	)
-	byAmount := func(desc bool) []spi.OrderSpec {
-		return []spi.OrderSpec{{Path: "amount", Source: spi.SourceData, Desc: desc, Kind: spi.OrderNumeric}}
-	}
 	want := func(t *testing.T, sql string, contains ...string) {
 		t.Helper()
 		for _, c := range contains {
@@ -99,13 +93,13 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	}
 
 	t.Run("no index", func(t *testing.T) {
-		sql := statement(t, nil, region, byAmount(false))
-		want(t, sql, wholeText, wholeKey)
+		sql := statement(t, nil, region)
+		want(t, sql, wholeText)
 		noStored(t, sql)
 	})
 	t.Run("matching index", func(t *testing.T) {
 		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
-			sql := statement(t, nil, region, nil)
+			sql := statement(t, nil, region)
 			want(t, sql, storedText, `jsonb_typeof(doc->'region') = 'string'`)
 			// The statement as rendered is one the planner serves from it.
 			conn, err := pool.Acquire(bg)
@@ -133,7 +127,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	t.Run("matching index, at an instant", func(t *testing.T) {
 		withIndex(t, prefix+`((doc->>'region') COLLATE "C")) WHERE NOT deleted`, func() {
 			at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-			unchanged, changed := postgres.PITPartsForTest(t, statement(t, &at, region, nil))
+			unchanged, changed := postgres.PITPartsForTest(t, statement(t, &at, region))
 			want(t, unchanged, storedText)
 			want(t, changed, wholeText)
 			noStored(t, changed)
@@ -141,12 +135,12 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	})
 	t.Run("an index without the prefix or predicate", func(t *testing.T) {
 		withIndex(t, `(((doc->>'region') COLLATE "C"))`, func() {
-			want(t, statement(t, nil, region, nil), storedText)
+			want(t, statement(t, nil, region), storedText)
 		})
 	})
 	t.Run("matching numeric index; the admission stays decompressed", func(t *testing.T) {
 		withIndex(t, prefix+`cyoda_jsonb_numeric(doc->'amount')) WHERE NOT deleted`, func() {
-			sql := statement(t, nil, amount, nil)
+			sql := statement(t, nil, amount)
 			want(t, sql, storedNumber, `(cyoda_jsonb_numeric(doc->'amount')) = trunc(cyoda_jsonb_numeric(doc->'amount'))`)
 		})
 	})
@@ -155,35 +149,25 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	flag := dataLeaf(spi.FilterEq, "flag", true, spi.Boolean)
 	when := spi.Filter{Op: spi.FilterBetween, Source: spi.SourceData, Path: "when",
 		Values: []any{"2024-01-01", "2024-12-31"}, Declared: []spi.DataType{spi.LocalDate}}
-	by := func(path string, kind spi.OrderKind, typ spi.DataType) []spi.OrderSpec {
-		return []spi.OrderSpec{{Path: path, Source: spi.SourceData, Kind: kind, Type: typ}}
-	}
 	for _, c := range []struct {
 		name, def string
 		filter    spi.Filter
-		order     []spi.OrderSpec
 		stored    string
 	}{
-		{"boolean EQUALS", `(doc->'flag')`, flag, nil,
+		{"boolean EQUALS", `(doc->'flag')`, flag,
 			`e.stored_doc->'flag' = 'true'::jsonb`},
-		{"boolean sort key", `cyoda_bool_key(doc->'flag')`, spi.Filter{}, by("flag", spi.OrderBool, 0),
-			`ORDER BY cyoda_bool_key(e.stored_doc->'flag')`},
-		{"text sort key", `cyoda_string_key(doc->'region') COLLATE "C"`, spi.Filter{}, by("region", spi.OrderText, 0),
-			`ORDER BY cyoda_string_key(e.stored_doc->'region') COLLATE "C"`},
-		{"date key condition", `cyoda_date_key(doc->'when', 'LOCAL_DATE')`, when, nil,
+		{"date key condition", `cyoda_date_key(doc->'when', 'LOCAL_DATE')`, when,
 			`cyoda_date_key(e.stored_doc->'when', 'LOCAL_DATE') > $`},
-		{"date sort key", `cyoda_date_key(doc->'when', 'LOCAL_DATE')`, spi.Filter{}, by("when", spi.OrderTemporal, spi.LocalDate),
-			`ORDER BY cyoda_date_key(e.stored_doc->'when', 'LOCAL_DATE')`},
-		{"nested path", `((doc->'a'->>'b') COLLATE "C")`, dataLeaf(spi.FilterEq, "a.b", "x", spi.String), nil,
+		{"nested path", `((doc->'a'->>'b') COLLATE "C")`, dataLeaf(spi.FilterEq, "a.b", "x", spi.String),
 			`(e.stored_doc->'a'->>'b') COLLATE "C" = $`},
-		{"array position", `((doc->'tags'->>0) COLLATE "C")`, dataLeaf(spi.FilterEq, "tags[0]", "x", spi.String), nil,
+		{"array position", `((doc->'tags'->>0) COLLATE "C")`, dataLeaf(spi.FilterEq, "tags[0]", "x", spi.String),
 			`(e.stored_doc->'tags'->>0) COLLATE "C" = $`},
-		{"nested numeric path", `cyoda_jsonb_numeric(doc->'a'->'n')`, dataLeaf(spi.FilterGte, "a.n", json.Number("1"), spi.Integer), nil,
+		{"nested numeric path", `cyoda_jsonb_numeric(doc->'a'->'n')`, dataLeaf(spi.FilterGte, "a.n", json.Number("1"), spi.Integer),
 			`cyoda_jsonb_numeric(e.stored_doc->'a'->'n') >= $`},
 	} {
 		t.Run("matching index: "+c.name, func(t *testing.T) {
 			withIndex(t, prefix+c.def+`) WHERE NOT deleted`, func() {
-				want(t, statement(t, nil, c.filter, c.order), c.stored)
+				want(t, statement(t, nil, c.filter), c.stored)
 			})
 		})
 	}
@@ -196,7 +180,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			withIndex(t, def, func() {
-				sql := statement(t, nil, region, nil)
+				sql := statement(t, nil, region)
 				want(t, sql, wholeText)
 				noStored(t, sql)
 			})
@@ -213,7 +197,7 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 		if err := pool.QueryRow(bg, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'doc_root_ix'::regclass`).Scan(&valid); err != nil || valid {
 			t.Fatalf("indisvalid = %v, %v; want an invalid index", valid, err)
 		}
-		sql := statement(t, nil, region, nil)
+		sql := statement(t, nil, region)
 		want(t, sql, wholeText)
 		noStored(t, sql)
 	})
@@ -226,36 +210,11 @@ func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 			if err := pool.QueryRow(bg, `SELECT indisready, indisvalid FROM pg_index WHERE indexrelid = 'doc_root_ix'::regclass`).Scan(&ready, &valid); err != nil || !ready || valid {
 				t.Fatalf("indisready = %v, indisvalid = %v, %v; want a ready index that is not valid", ready, valid, err)
 			}
-			sql := statement(t, nil, region, nil)
+			sql := statement(t, nil, region)
 			want(t, sql, wholeText)
 			noStored(t, sql)
 		})
 	})
-	for name, c := range map[string]struct {
-		def    string
-		desc   bool
-		stored bool
-	}{
-		"ascending sort, ascending index":                     {`cyoda_number_order(doc->'amount'))`, false, true},
-		"descending sort, ascending index":                    {`cyoda_number_order(doc->'amount'))`, true, false},
-		"descending sort, descending index with NULLS LAST":   {`cyoda_number_order(doc->'amount') DESC NULLS LAST)`, true, true},
-		"descending sort, descending index with NULLS FIRST":  {`cyoda_number_order(doc->'amount') DESC)`, true, false},
-		"descending sort, ascending index with NULLS FIRST":   {`cyoda_number_order(doc->'amount') NULLS FIRST)`, true, true},
-		"ascending sort, descending index with NULLS FIRST":   {`cyoda_number_order(doc->'amount') DESC)`, false, true},
-		"ascending sort, a key of another class on the field": {`cyoda_bool_key(doc->'amount'))`, false, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			withIndex(t, prefix+c.def+` WHERE NOT deleted`, func() {
-				sql := statement(t, nil, spi.Filter{}, byAmount(c.desc))
-				if c.stored {
-					want(t, sql, storedKey)
-				} else {
-					want(t, sql, wholeKey)
-					noStored(t, sql)
-				}
-			})
-		})
-	}
 }
 
 // TestDocRoot_IndexDroppedDuringLookup: an index dropped after a statement's

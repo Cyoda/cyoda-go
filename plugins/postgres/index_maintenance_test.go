@@ -55,12 +55,8 @@ func TestIndexMaintenance_RebuildAndAnalyze(t *testing.T) {
 		`cyoda_jsonb_numeric(doc->'v')`,
 		`(doc->'v')`,
 	}
-	for _, key := range []string{`(cyoda_string_key(doc->'v') COLLATE "C")`, `cyoda_number_order(doc->'v')`, `cyoda_bool_key(doc->'v')`} {
-		columns = append(columns, key, key+" DESC NULLS LAST")
-	}
 	for _, typ := range indexedDateTypes {
-		key := fmt.Sprintf(`cyoda_date_key(doc->'v', '%s')`, typ)
-		columns = append(columns, key, key+" DESC NULLS LAST")
+		columns = append(columns, fmt.Sprintf(`cyoda_date_key(doc->'v', '%s')`, typ))
 	}
 	pool := postgres.PoolForTest(factory)
 	bg := context.Background()

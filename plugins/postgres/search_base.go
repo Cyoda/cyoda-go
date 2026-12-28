@@ -105,11 +105,11 @@ type scanPart struct {
 // a subquery keeps the collation of its expression.
 //
 // The part itself is not ordered, with a limit or without. Ordered, the planner
-// could walk an index that gives the order: one an operator created on the data
-// field, or idx_entities_model_entity_id or idx_entities_model_modified, all of
-// which can hold every entity the model ever had. A search that is answered has
-// fewer matches than its limit, so the walk would not stop early. The result is
-// the same: with limit matches or more the part's rows need not be the first in
+// could walk an index that gives the order of the id or of a metadata field:
+// idx_entities_model_entity_id or idx_entities_model_modified, which hold every
+// entity the model ever had. A search that is answered has fewer matches than
+// its limit, so the walk would not stop early. The result is the same: with
+// limit matches or more the part's rows need not be the first in
 // the order, but then only their number counts, since limit is one more than
 // Search may return, and Search refuses the result.
 func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, []orderTerm, error) {
@@ -174,11 +174,10 @@ func (s *entityStore) limitedScanQuery(entityName, modelVersion string, plan sql
 // index on the table serves reads, so that the index can match it.
 //
 // served reports whether an index on entities serves an index-matchable
-// expression (indexColumns.serves); nil where none does, for the sort keys of a
-// search (unserved), and over the history, where the stored column is not in
-// scope and stored is "". An expression no index serves reads the decompressed
-// document like every other: read from the stored column, it would detoast the
-// document again for every row tested.
+// expression (indexColumns.serves); nil where none does, and over the history,
+// where the stored column is not in scope and stored is "". An expression no
+// index serves reads the decompressed document like every other: read from the
+// stored column, it would detoast the document again for every row tested.
 //
 // decompressed is the document decompressed once per row (decompressedDoc).
 // The two are one jsonb value, so an expression gives the same result over
@@ -209,13 +208,6 @@ func (s *entityStore) currentRoot() docRoot {
 	root := statementRoot(false)
 	root.served = s.indexes.columns().serves
 	return root
-}
-
-// unserved is r where no index serves an expression: every one reads the
-// decompressed document.
-func (r docRoot) unserved() docRoot {
-	r.served = nil
-	return r
 }
 
 // docReads is which of a root's two documents a fragment reads.

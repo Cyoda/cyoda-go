@@ -54,11 +54,10 @@ func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 	}
 }
 
-// TestSearch_DoesNotOrderThroughIndex: a search, now or at an instant, sorted
-// by a data field with an index does not read the index for the order, since it
-// returns every match or is refused. An index still serves a condition, on the
+// TestSort_ReadsNoIndex: Search and Iterate, now or at an instant, sorted by a
+// data field with an index do not read the index for the order. An index still serves a condition, on the
 // field the search is sorted by too.
-func TestSearch_DoesNotOrderThroughIndex(t *testing.T) {
+func TestSort_ReadsNoIndex(t *testing.T) {
 	factory := setupEntityTest(t)
 	const tenant spi.TenantID = "sort-index"
 	model := spi.ModelRef{EntityName: "sort-index", ModelVersion: "1"}
@@ -107,10 +106,19 @@ func TestSearch_DoesNotOrderThroughIndex(t *testing.T) {
 			dataLeaf(spi.FilterMatchesRegex, "code", "c-0[78].*", spi.String)}}, byCode, "", []string{"s-02007", "s-01007"}},
 		{"a condition on the field of the sort", days, byDay, "by_day", []string{"s-00001", "s-00002", "s-00003"}},
 	} {
-		for when, pit := range map[string]*time.Time{"now": nil, "at an instant": &at} {
-			t.Run(c.name+"/"+when, func(t *testing.T) {
-				opts := spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: pit, OrderBy: c.order, Limit: 10}
+		for read, r := range map[string]struct {
+			pit     *time.Time
+			iterate bool
+		}{
+			"Search now": {nil, false}, "Search at an instant": {&at, false},
+			"Iterate now": {nil, true}, "Iterate at an instant": {&at, true},
+		} {
+			t.Run(c.name+"/"+read, func(t *testing.T) {
+				opts := spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: r.pit, OrderBy: c.order, Limit: 10}
 				sql, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, c.filter, opts)
+				if r.iterate {
+					sql, args, err = postgres.EntityScanQueryOnFactoryForTest(indexed, tenant, model, r.pit, c.filter, c.order)
+				}
 				if err != nil {
 					t.Fatalf("statement: %v", err)
 				}
@@ -145,8 +153,11 @@ func TestSearch_DoesNotOrderThroughIndex(t *testing.T) {
 					t.Errorf("%d keys are read from the stored column, want %d:\n%s", n, stored, sql)
 				}
 				found, err := indexedStore.Search(ctx, c.filter, opts)
+				if r.iterate {
+					found, err = iterateAll(ctx, indexedStore, model, c.filter, spi.IterateOptions{PointInTime: r.pit, OrderBy: c.order})
+				}
 				if err != nil {
-					t.Fatalf("Search: %v", err)
+					t.Fatalf("%s: %v", read, err)
 				}
 				var ids []string
 				for _, e := range found {
@@ -158,6 +169,20 @@ func TestSearch_DoesNotOrderThroughIndex(t *testing.T) {
 			})
 		}
 	}
+}
+
+// iterateAll is every entity Iterate yields.
+func iterateAll(ctx context.Context, store spi.EntityStore, model spi.ModelRef, filter spi.Filter, opts spi.IterateOptions) ([]*spi.Entity, error) {
+	it, err := store.Iterate(ctx, model, filter, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []*spi.Entity
+	for it.Next() {
+		out = append(out, it.Entity())
+	}
+	return out, it.Err()
 }
 
 // pitHalfChanged saves the documents in turn under the ids, in the states of

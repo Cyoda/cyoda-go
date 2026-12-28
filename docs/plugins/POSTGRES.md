@@ -458,37 +458,35 @@ transaction wrote, which would roughly double a transaction's write volume
 and end `entity_versions`' append-only property.
 
 A statement that evaluates a document decompresses it once per row for the
-expressions no index serves, however many there are; a row it also returns
-has its document read once more for the output. Over `entities`, which serves
-the current state and the unchanged part of a read at an instant, an
-expression that an index on `entities` serves — a text, number, boolean or
-date condition's comparison — reads the stored `doc` column instead, so that
-the index can match it. The keys of a direct search's sort always read the
-decompressed document, so no operator's index gives the order: such a search
-returns every match or is refused, and a walk of the index in that order could
-not stop early. The key of an ordered `Iterate` reads the stored column where an
-index has it in that order; the engine orders an `Iterate` only at an instant,
-where the sort is above the two parts and no index serves it. An index serves an
-expression when it is a valid, ready btree index on `entities` that has the
-expression as a key column, with its collation and default operator class, and
-no predicate other than `NOT deleted`. Every store factory reads the catalog when it is created, and again every 60 seconds until it is closed,
-outside any transaction; statements use its latest answer and never read the
-catalog themselves. So an index created or dropped is used, or no longer used, by
-a search, grouped statistics and the selection of a delete by condition
-from the factory's next successful read. A failed read when the
-factory is created fails its creation; a failed later read keeps the previous
-answer and is logged at WARN. The answer chooses which of two copies of one
-document an expression reads, never the rows a statement returns. The operator indexes `cyoda help crud`
-documents (Index guidance — postgres) have the prefix `(tenant_id,
-model_name, model_version)` and no predicate: PostgreSQL keeps statistics on
-an index expression only for an index without one, and without them a range
-with one bound is estimated at a third of the rows and not served from the
-index. Every function such an expression names is `IMMUTABLE`
-and calls nothing outside `pg_catalog` or resolves its names when it is
-created (`BEGIN ATOMIC`), so the index builds, rebuilds and is analysed under
-the search path PostgreSQL uses for maintenance. In the changed part of a read
-at an instant every expression reads the decompressed document. A statement that needs only metadata reads
-no document. The state index is
+expressions no index serves, however many there are; a row it also returns has
+its document read once more for the output. Over `entities`, which serves the
+current state and the unchanged part of a read at an instant, an expression
+that an index on `entities` serves — a text, number, boolean or date
+condition's comparison — reads the stored `doc` column instead, so that the
+index can match it. The keys of a sort always read the decompressed document,
+so no operator's index gives the order: a direct search returns every match or
+is refused and an async search stores every match, so a walk of the index in
+that order could not stop early. An index serves an expression when it is a
+valid, ready btree index on `entities` that has the expression as a key column,
+with its collation and default operator class, and no predicate other than
+`NOT deleted`. Every store factory reads the catalog when it is created, and again
+every 60 seconds until it is closed, outside any transaction; statements use
+its latest answer and never read the catalog themselves. So an index created or
+dropped is used, or no longer used, by a search, grouped statistics and the
+selection of a delete by condition from the factory's next successful read. A
+failed read when the factory is created fails its creation; a failed later read
+keeps the previous answer and is logged at WARN. The answer chooses which of
+two copies of one document an expression reads, never the rows a statement
+returns. The operator indexes `cyoda help crud` documents (Index guidance —
+postgres) have the prefix `(tenant_id, model_name, model_version)` and no
+predicate: PostgreSQL keeps statistics on an index expression only for an index
+without one, and without them a range with one bound is estimated at a third of
+the rows and not served from the index. Every function such an expression names
+is `IMMUTABLE` and calls nothing outside `pg_catalog` or resolves its names
+when it is created (`BEGIN ATOMIC`), so the index builds, rebuilds and is
+analysed under the search path PostgreSQL uses for maintenance. In the changed
+part of a read at an instant every expression reads the decompressed document.
+A statement that needs only metadata reads no document. The state index is
 `entities_state_idx ON entities (tenant_id, model_name, model_version, state)
 WHERE NOT deleted`.
 

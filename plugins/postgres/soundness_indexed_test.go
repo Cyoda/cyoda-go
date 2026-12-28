@@ -3,8 +3,6 @@ package postgres_test
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,16 +14,13 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// The soundness suites again, on a database whose entities table has an index
+// The soundness suite of conditions again, on a database whose entities table has an index
 // for every expression an index can serve, at the paths the suite reads. Each
 // such expression then reads the stored column, and the answers still have to
 // be the kernel's.
 
 // indexedPath is a path of a corpus, as jsonb and as text.
 type indexedPath struct{ jsonb, text string }
-
-// storedSortKey is an ORDER BY whose first key reads the stored column.
-var storedSortKey = regexp.MustCompile(`ORDER BY cyoda_\w+\(e\.stored_doc->`)
 
 var indexedDateTypes = []spi.DataType{spi.Year, spi.YearMonth, spi.LocalDate, spi.LocalTime, spi.LocalDateTime, spi.ZonedDateTime}
 
@@ -39,24 +34,6 @@ func conditionColumns(p indexedPath) []string {
 	}
 	for _, typ := range indexedDateTypes {
 		columns = append(columns, fmt.Sprintf(`cyoda_date_key(%s, '%s')`, p.jsonb, typ))
-	}
-	return columns
-}
-
-// sortColumns are the index columns that serve every sort at p, in both
-// directions.
-func sortColumns(p indexedPath) []string {
-	keys := []string{
-		fmt.Sprintf(`cyoda_number_order(%s)`, p.jsonb),
-		fmt.Sprintf(`cyoda_string_key(%s) COLLATE "C"`, p.jsonb),
-		fmt.Sprintf(`cyoda_bool_key(%s)`, p.jsonb),
-	}
-	for _, typ := range indexedDateTypes {
-		keys = append(keys, fmt.Sprintf(`cyoda_date_key(%s, '%s')`, p.jsonb, typ))
-	}
-	var columns []string
-	for _, k := range keys {
-		columns = append(columns, k, k+" DESC NULLS LAST")
 	}
 	return columns
 }
@@ -133,66 +110,6 @@ func TestPushdownSoundness_EveryIndex(t *testing.T) {
 	for name, form := range forms {
 		if !seen[name] {
 			t.Errorf("no statement read the stored column as %s: %s", name, form)
-		}
-	}
-}
-
-// iterateSearchFactory is a factory whose stores answer Search with what
-// Iterate gives in the same order: only Iterate sorts by a key over the stored
-// column.
-type iterateSearchFactory struct{ *postgres.StoreFactory }
-
-func (f iterateSearchFactory) EntityStore(ctx context.Context) (spi.EntityStore, error) {
-	store, err := f.StoreFactory.EntityStore(ctx)
-	return iterateSearchStore{store}, err
-}
-
-type iterateSearchStore struct{ spi.EntityStore }
-
-func (s iterateSearchStore) Search(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	it, err := s.Iterate(ctx, spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}, filter,
-		spi.IterateOptions{PointInTime: opts.PointInTime, OrderBy: opts.OrderBy})
-	if err != nil {
-		return nil, err
-	}
-	defer it.Close()
-	var out []*spi.Entity
-	for it.Next() {
-		out = append(out, it.Entity())
-	}
-	return out, it.Err()
-}
-
-// The sort keys over the stored column, which Iterate reads, order as the
-// kernel does, as over the decompressed document. An ordered Iterate runs
-// outside a transaction only.
-func TestPostgres_SortSoundness_EveryIndex(t *testing.T) {
-	// The paths the sort corpus stores its values at.
-	columns := slices.Concat(sortColumns(indexedPath{jsonb: `doc->'v'`}), sortColumns(indexedPath{jsonb: `doc->'in'->'v'`}))
-	factory := openIndexedFactory(t, columns)
-	const tenant spi.TenantID = "sort-tenant"
-	spitest.SortSoundness(t, spitest.SortHarness{Factory: iterateSearchFactory{factory}, Ctx: ctxWithTenant(tenant)})
-
-	// Every order of the suite read its key from the stored column.
-	model := spi.ModelRef{EntityName: "sort-any", ModelVersion: "1"}
-	for _, path := range []string{"v", "in.v"} {
-		for _, desc := range []bool{false, true} {
-			specs := []spi.OrderSpec{
-				{Kind: spi.OrderText}, {Kind: spi.OrderNumeric}, {Kind: spi.OrderBool},
-			}
-			for _, typ := range indexedDateTypes {
-				specs = append(specs, spi.OrderSpec{Kind: spi.OrderTemporal, Type: typ})
-			}
-			for _, spec := range specs {
-				spec.Source, spec.Path, spec.Desc = spi.SourceData, path, desc
-				sql, _, err := postgres.EntityScanQueryOnFactoryForTest(factory, tenant, model, nil, spi.Filter{}, []spi.OrderSpec{spec})
-				if err != nil {
-					t.Fatalf("statement: %v", err)
-				}
-				if !storedSortKey.MatchString(sql) {
-					t.Errorf("%+v: the sort key does not read the stored column:\n%s", spec, sql)
-				}
-			}
 		}
 	}
 }
