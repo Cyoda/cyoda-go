@@ -264,7 +264,7 @@ func TestPGSearcher_OrderByDataPathAsc(t *testing.T) {
 func TestPGSearcher_OrderByMetaDirectColumn(t *testing.T) {
 	// "id" is the canonical meta sort name for the entity identifier; the
 	// implementation maps it to the entity_id column directly (not a JSONB
-	// extraction). Exercises the special-case branch in orderByTerms.
+	// extraction). Exercises the special-case branch in orderSpecTerms.
 	store, ctx := setupSearcher(t)
 	opts := baseOpts()
 	opts.OrderBy = []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta, Kind: spi.OrderText}}
@@ -542,10 +542,10 @@ func TestPGSearcher_OrderByTiebreaker(t *testing.T) {
 }
 
 // TestPGSearcher_OrderByPointInTime verifies that ORDER BY works correctly
-// for point-in-time queries (the doc column comes from entity_versions).
+// at an instant over an entity changed since, which is read from
+// entity_versions, and one that was not.
 func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	const tenant = "pit-orderby-tenant"
-	const baseTS = "2026-04-01T00:00:00Z"
 
 	factory := setupEntityTest(t)
 	ctx := ctxWithTenant(spi.TenantID(tenant))
@@ -555,7 +555,7 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	}
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	lockModels(t, factory, ctx, ref)
-	for _, id := range []string{"pit-1", "pit-2"} {
+	for _, id := range []string{"pit-1", "pit-2", "pit-1"} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
 			Data: []byte(`{"v":1}`),
@@ -563,24 +563,9 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 			t.Fatalf("Save %s: %v", id, err)
 		}
 	}
-	// Patch entity_versions: set valid_time before the PIT snapshot and set
-	// distinct creation_date COLUMN values so temporal ordering is
-	// deterministic. The column is the source of truth; the PIT base query's
-	// lateral projects ev.creation_date directly (search_base.go).
 	pool := factory.Pool()
-	for _, pair := range []struct{ id, ts, createdAt string }{
-		{"pit-1", baseTS, "2020-01-01T00:00:00Z"},
-		{"pit-2", baseTS, "2020-06-01T00:00:00Z"},
-	} {
-		if _, err := pool.Exec(ctx,
-			`UPDATE entity_versions
-			 SET valid_time = $1,
-			     creation_date = $2::timestamptz
-			 WHERE tenant_id = $3 AND entity_id = $4`,
-			pair.ts, pair.createdAt, tenant, pair.id); err != nil {
-			t.Fatalf("patch entity_versions %s: %v", pair.id, err)
-		}
-	}
+	pinVersions(t, pool, tenant, "pit-1", "2020-06-01T00:00:00Z", "2026-06-01T00:00:00Z")
+	pinVersions(t, pool, tenant, "pit-2", "2020-01-01T00:00:00Z")
 	pit, _ := time.Parse(time.RFC3339, "2026-05-01T00:00:00Z")
 	sr := store
 	results, err := sr.Search(ctx,
@@ -595,8 +580,8 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search PIT: %v", err)
 	}
-	// pit-1 has earlier creationDate → should appear first.
-	assertIDOrder(t, results, []string{"pit-1", "pit-2"})
+	// pit-2 was created first, against the order of the ids.
+	assertIDOrder(t, results, []string{"pit-2", "pit-1"})
 }
 
 // TestPGSearcher_ValidateOrderSpecsRejectsUnknownMetaPath verifies that an
@@ -810,16 +795,7 @@ func pitSearchSetup(t *testing.T) (spi.EntityStore, context.Context, time.Time) 
 		t.Fatalf("Save v2: %v", err)
 	}
 	pool := factory.Pool()
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=1`, baseTS, tenant, "pp1"); err != nil {
-		t.Fatalf("pin v1: %v", err)
-	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=2`, nextTS, tenant, "pp1"); err != nil {
-		t.Fatalf("pin v2: %v", err)
-	}
+	pinVersions(t, pool, tenant, "pp1", baseTS, nextTS)
 	base, err := time.Parse(time.RFC3339Nano, "2026-02-01T00:00:00Z")
 	if err != nil {
 		t.Fatalf("parse base: %v", err)

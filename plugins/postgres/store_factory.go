@@ -42,6 +42,11 @@ type StoreFactory struct {
 	// creation (newStoreFactoryWithKeys) until Close.
 	indexes          *indexLookup
 	stopIndexRefresh func()
+	// periods is the database's installation mode: whether it has the table
+	// entity_periods. Read from the database at construction, never from the
+	// configuration; the entity stores and the transaction manager get it from
+	// here.
+	periods bool
 	// clock is the business clock given by spi.WithClock: the time of commit
 	// stamps, consistency times, placeholder dates and the retention and
 	// reaping cutoffs. nil — production — leaves those on the database clock
@@ -84,16 +89,20 @@ func newStoreFactoryWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg conf
 // cache from the start. A test that pairs a factory with a transaction
 // manager it built on its own passes the manager's cache here.
 //
-// It reads which expressions the indexes on entities serve through pool
-// (loadIndexLookup), and fails when that read fails. Then it starts the
-// refresh of that answer, which Close stops.
+// It reads which expressions the indexes on entities serve (loadIndexLookup)
+// and the installation mode (hasEntityPeriods) through pool, and fails when a
+// read fails. Then it starts the refresh of the indexes, which Close stops.
 func newStoreFactoryWithKeys(ctx context.Context, pool *pgxpool.Pool, cfg config, keys *tenantKeys) (*StoreFactory, error) {
 	indexes, err := loadIndexLookup(ctx, pool)
 	if err != nil {
 		return nil, fmt.Errorf("create the store factory: %w", err)
 	}
+	periods, err := hasEntityPeriods(ctx, pool)
+	if err != nil {
+		return nil, fmt.Errorf("create the store factory: %w", err)
+	}
 	return &StoreFactory{
-		pool: pool, cfg: cfg, keys: keys,
+		pool: pool, cfg: cfg, keys: keys, periods: periods,
 		indexes: indexes, stopIndexRefresh: indexes.refresh(pool),
 	}, nil
 }
@@ -118,6 +127,7 @@ func defaultStoreConfig() config {
 		SearchStatementTimeout: defaultSearchStatementTimeout,
 		SchedulerConns:         defaultSchedulerConns,
 		ModelConns:             defaultModelConns,
+		EntityPeriods:          defaultEntityPeriods,
 	}
 }
 
@@ -141,7 +151,8 @@ func (f *StoreFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDelt
 
 // setTransactionManager wires tm into the factory, setting both tm and
 // uuids (mirrored from tm.uuids so StateMachineAuditStore.Record can read
-// the generator without going through the TransactionManager). Called by
+// the generator without going through the TransactionManager), and gives tm
+// the factory's installation mode. Called by
 // InitTransactionManager at construction time, and by test helpers that wire
 // a TM of their own (e.g. NewStoreFactoryWithTMForTest); each call fully
 // replaces both fields. tm must use this factory's tenant-key cache:
@@ -152,6 +163,7 @@ func (f *StoreFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDelt
 func (f *StoreFactory) setTransactionManager(tm *TransactionManager) {
 	f.tm = tm
 	f.uuids = tm.uuids
+	tm.periods = f.periods
 }
 
 // Pool returns the underlying connection pool.
@@ -270,6 +282,7 @@ func (f *StoreFactory) EntityStore(ctx context.Context) (spi.EntityStore, error)
 		keys:           f.keys,
 		indexes:        f.indexes,
 		clock:          f.clock,
+		periods:        f.periods,
 	}, nil
 }
 

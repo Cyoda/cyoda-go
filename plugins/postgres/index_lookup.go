@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -38,36 +39,19 @@ type indexable struct {
 	// collation is the collation the index column needs, "" for a type that
 	// has none.
 	collation string
-	// sort is set for the key of a sort, whose direction is desc. A condition
-	// is served in either direction.
-	sort, desc bool
 }
 
 // indexColumn is a key column of an index on entities whose expression could
 // serve an indexable one.
-type indexColumn struct {
-	printed, collation     string
-	descending, nullsFirst bool
-}
+type indexColumn struct{ printed, collation string }
 
 // indexColumns are the expression key columns of the indexes on entities.
 type indexColumns []indexColumn
 
-// serves reports whether a column of cs is e's expression, with its
-// collation, and for a sort key in an order a scan of the index gives: every
-// sort is NULLS LAST, which a forward scan of an index in the same direction
-// with NULLS LAST gives, and a backward scan of one in the other direction
-// with NULLS FIRST.
+// serves reports whether a column of cs is e's expression, with its collation.
+// A condition is served in either direction of the column.
 func (cs indexColumns) serves(e indexable) bool {
-	for _, c := range cs {
-		if c.printed != e.printed || c.collation != e.collation {
-			continue
-		}
-		if !e.sort || (c.descending == e.desc) != c.nullsFirst {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(cs, indexColumn{e.printed, e.collation})
 }
 
 // indexColumnsQuery lists the expression key columns of the indexes on the
@@ -77,8 +61,7 @@ func (cs indexColumns) serves(e indexable) bool {
 // over the current state has. An index dropped after the statement's snapshot
 // is still listed, but pg_get_indexdef no longer prints it, and it is left
 // out. The statement takes no parameter and names no value from a request.
-const indexColumnsQuery = `SELECT def.printed, COALESCE(co.collname, ''),
-       (i.indoption[k.n - 1] & 1) <> 0, (i.indoption[k.n - 1] & 2) <> 0
+const indexColumnsQuery = `SELECT def.printed, COALESCE(co.collname, '')
   FROM pg_index i
   JOIN pg_class ic ON ic.oid = i.indexrelid
   JOIN pg_am am ON am.oid = ic.relam AND am.amname = 'btree'
@@ -170,7 +153,7 @@ func indexColumnsOn(ctx context.Context, q Querier) (indexColumns, error) {
 	var cs indexColumns
 	for rows.Next() {
 		var c indexColumn
-		if err := rows.Scan(&c.printed, &c.collation, &c.descending, &c.nullsFirst); err != nil {
+		if err := rows.Scan(&c.printed, &c.collation); err != nil {
 			return nil, fmt.Errorf("read the indexes on entities: %w", err)
 		}
 		cs = append(cs, c)
@@ -183,8 +166,8 @@ func indexColumnsOn(ctx context.Context, q Querier) (indexColumns, error) {
 
 // printedPath is the field at path in doc as pg_get_indexdef prints it: as
 // jsonb, or with text set, as text. The path is one the renderer has already
-// parsed (validateFilterPaths and validateOrderSpecs refuse any other at the
-// search boundary), so it parses here.
+// parsed (validateFilterPaths refuses any other at the search boundary), so it
+// parses here.
 func printedPath(path string, text bool) string {
 	hops, _ := spi.ParseFilterPath(path)
 	steps := pathAccessors(hops)
@@ -229,38 +212,11 @@ func jsonbAt(path string) indexable {
 	}
 }
 
-// dateKeyAt is the date key of a field as a value of t, under a condition or
-// as a sort key: cyoda_date_key(doc->'p', 'T').
+// dateKeyAt is the date key of a field as a value of t under a condition:
+// cyoda_date_key(doc->'p', 'T').
 func dateKeyAt(path string, t spi.DataType) indexable {
 	return indexable{
 		render:  func(root string) string { return dateKeySQL(jsonbExtractJSONB(root, path), t) },
 		printed: fmt.Sprintf("cyoda_date_key(%s, '%s'::text)", printedPath(path, false), t),
 	}
-}
-
-// sortKeyAt is the key of a sort of class kind on a field, other than a date.
-func sortKeyAt(path string, kind spi.OrderKind) indexable {
-	switch kind {
-	case spi.OrderNumeric:
-		return indexable{
-			render:  func(root string) string { return numberOrderSQL(jsonbExtractJSONB(root, path)) },
-			printed: "cyoda_number_order(" + printedPath(path, false) + ")",
-		}
-	case spi.OrderBool:
-		return indexable{
-			render:  func(root string) string { return "cyoda_bool_key(" + jsonbExtractJSONB(root, path) + ")" },
-			printed: "cyoda_bool_key(" + printedPath(path, false) + ")",
-		}
-	}
-	return indexable{
-		render:    func(root string) string { return "cyoda_string_key(" + jsonbExtractJSONB(root, path) + `) COLLATE "C"` },
-		printed:   "cyoda_string_key(" + printedPath(path, false) + ")",
-		collation: "C",
-	}
-}
-
-// sorted is e as the key of a sort in the direction desc.
-func (e indexable) sorted(desc bool) indexable {
-	e.sort, e.desc = true, desc
-	return e
 }

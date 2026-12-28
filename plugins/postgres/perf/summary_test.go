@@ -60,6 +60,11 @@ func summaryText(r *runResult, dir string) string {
 			strings.Join(d.Params.Models, ", "))
 		field("", "%d live entities, %d versions, %s on disk", d.Stats["liveEntities"], d.Stats["versions"],
 			gib(d.DatabaseBytes))
+		mode := "without"
+		if d.Params.EntityPeriods {
+			mode = "with"
+		}
+		field("", "installed %s the period table", mode)
 		origin := fmt.Sprintf("generated in %.0f s", d.GenerateSecs)
 		if d.Reused {
 			origin = fmt.Sprintf("reused (generated %s in %.0f s)", d.GeneratedAt.Format(time.RFC3339), d.GenerateSecs)
@@ -87,14 +92,20 @@ func summaryText(r *runResult, dir string) string {
 		field(name, "%s: %s applied in %.1f s, %s", l.Name, filepath.Base(l.Overlay), l.ApplySec, after)
 	}
 
-	p("\nWarm wall time of the plugin call in ms: median (min-max)")
+	p("\nWall time of the plugin call in ms, warm: median (min-max). First calls: a connection's\n"+
+		"calls from call %d on (%d unrecorded calls precede them), custom plans forced. Settled: another\n"+
+		"connection's calls from call %d on (%d unrecorded), with the plans the server chose; always timed\n"+
+		"second, on buffers the first calls have warmed.\n",
+		firstUnrecorded+1, firstUnrecorded, settlingCalls+1, settlingCalls)
 	if len(r.Layouts) > 1 {
-		p("; ratio: the layout's median over %s's", r.Layouts[0].Name)
+		p("Ratio: the layout's median over %s's.\n", r.Layouts[0].Name)
 	}
-	p(".\n")
 	for _, role := range tenantRoles(r.Results) {
 		p("\ntenant %s\n\n", role)
-		p("%s", timingTable(r, role))
+		p("%s", timingTable(r, role, "first calls", func(e entryResult) (timing, string) { return e.First, "" }))
+		p("\n%s", timingTable(r, role, "settled", func(e entryResult) (timing, string) {
+			return timing{Ms: e.MethodMs, MinMs: e.MethodMinMs, MaxMs: e.MethodMaxMs}, e.planKind()
+		}))
 	}
 
 	var failed []string
@@ -110,10 +121,10 @@ func summaryText(r *runResult, dir string) string {
 	return b.String()
 }
 
-// timingTable is one tenant's rows: an entry each and a column per layout;
-// each layout after the first is followed by the ratio of its median to the
-// first layout's.
-func timingTable(r *runResult, role string) string {
+// timingTable is one tenant's rows under title: an entry each and a column per
+// layout with the time get returns and its note; each layout after the first is
+// followed by the ratio of its median to the first layout's.
+func timingTable(r *runResult, role, title string, get func(entryResult) (timing, string)) string {
 	type key struct{ layout, entry string }
 	byKey := map[key]entryResult{}
 	var entries []string
@@ -128,7 +139,7 @@ func timingTable(r *runResult, role string) string {
 			entries = append(entries, e.Entry)
 		}
 	}
-	header := []string{"entry"}
+	header := []string{title}
 	for i, l := range r.Layouts {
 		header = append(header, l.Name)
 		if i > 0 {
@@ -147,16 +158,19 @@ func timingTable(r *runResult, role string) string {
 			case e.Failed:
 				row = append(row, "FAILED")
 			default:
-				row = append(row, fmt.Sprintf("%.2f (%.2f-%.2f)", e.MethodMs, e.MethodMinMs, e.MethodMaxMs))
+				t, note := get(e)
+				row = append(row, strings.TrimSpace(fmt.Sprintf("%.2f (%.2f-%.2f) %s", t.Ms, t.MinMs, t.MaxMs, note)))
 			}
 			if i == 0 {
 				continue
 			}
-			if !ok || !hasBase || e.Failed || base.Failed || base.MethodMs <= 0 {
+			t, _ := get(e)
+			b, _ := get(base)
+			if !ok || !hasBase || e.Failed || base.Failed || b.Ms <= 0 {
 				row = append(row, "")
 				continue
 			}
-			row = append(row, fmt.Sprintf("%.2f", e.MethodMs/base.MethodMs))
+			row = append(row, fmt.Sprintf("%.2f", t.Ms/b.Ms))
 		}
 		rows = append(rows, row)
 	}

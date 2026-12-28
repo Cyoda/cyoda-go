@@ -23,7 +23,7 @@ import (
 //   - GroupedAggregate pushes COUNT/SUM/AVG/MIN/MAX *and* STDDEV_SAMP as a
 //     native SQL GROUP BY. STDDEV_SAMP is numerically stable, so every request
 //     shape is pushable as long as no residual is involved. At a point in time
-//     the same GROUP BY runs over the point-in-time lateral base,
+//     the same GROUP BY runs once over the two parts of the read (pit_read.go),
 //     committed-only.
 //
 // Decline case (return spi.ErrAggregationNotPushdownable):
@@ -52,17 +52,16 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // Returns an iterator over entities in the model matching filter. Pushable
 // filter parts go into SQL WHERE; the residual is matched inside Next().
 //
-// PointInTime (when non-nil) follows entities: a lateral join probes
-// entity_versions once per row in entities to surface the latest version
-// visible at the requested snapshot, then excludes deletion-marker versions.
-// It is committed-only — it ignores any ambient transaction and runs through
-// committedQuerier (search_base.go), like GetAsAt/GetPage(asAt) and Search
-// with a PointInTime.
+// PointInTime (when non-nil) reads the entities unchanged since the instant
+// from entities, and the version at the instant of those changed since from
+// entity_versions (pitScanQuery). It is committed-only — it ignores any
+// ambient transaction and runs through committedQuerier (search_base.go), like
+// GetAsAt/GetPage(asAt) and Search with a PointInTime.
 //
 // Ordering: empty OrderBy means unspecified (a deterministic entity_id
 // COLLATE "C" order is still emitted — a conformant, if stronger-than-
 // required, choice within "unspecified"); a non-empty OrderBy is honoured via
-// orderByClause, shared with Search. A non-empty OrderBy with an ambient
+// orderTerms, shared with Search. A non-empty OrderBy with an ambient
 // transaction is unsupported per the spi.EntityStore.Iterate doc — rejected up front,
 // before any query is built. Postgres runs every transaction as a real
 // pgx.Tx and could technically order an in-tx scan natively, but the SPI
@@ -100,13 +99,7 @@ func (s *entityStore) Iterate(
 		return nil, fmt.Errorf("Iterate: ordered iteration inside a transaction is unsupported")
 	}
 
-	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
-	plan, err := planFor(filter, s.currentRoot(opts.PointInTime != nil))
-	if err != nil {
-		return nil, fmt.Errorf("Iterate: %w", err)
-	}
-
-	baseQuery, baseArgs, err := s.entityScanQuery(model.EntityName, model.ModelVersion, opts.PointInTime, plan, opts.OrderBy)
+	baseQuery, baseArgs, residual, err := s.iterateQuery(s.currentRoot(), model, filter, opts)
 	if err != nil {
 		return nil, fmt.Errorf("Iterate: %w", err)
 	}
@@ -122,7 +115,7 @@ func (s *entityStore) Iterate(
 	}
 
 	if ceiling, ok := searchScanCeiling(ctx); ok && s.pool != nil && spi.GetTransaction(ctx) == nil {
-		return s.iterateUnderOwnCeiling(ctx, ceiling, baseQuery, baseArgs, plan.residual)
+		return s.iterateUnderOwnCeiling(ctx, ceiling, baseQuery, baseArgs, residual)
 	}
 
 	// A point-in-time iteration is committed-only, so it runs OFF any ambient
@@ -142,9 +135,31 @@ func (s *entityStore) Iterate(
 	return &postgresIter{
 		ctx:        ctx,
 		rows:       rows,
-		residual:   plan.residual,
+		residual:   residual,
 		recordRead: recordRead,
 	}, nil
+}
+
+// iterateQuery is the statement Iterate runs and the filter its rows are
+// matched against again in Go, nil when the statement decides the filter on
+// its own. root is the document root of a statement over entities. The
+// statement has no LIMIT: the caller stops the stream.
+func (s *entityStore) iterateQuery(root docRoot, model spi.ModelRef, filter spi.Filter, opts spi.IterateOptions) (string, []any, *spi.PreparedFilter, error) {
+	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
+	if opts.PointInTime != nil {
+		plans, err := planAt(filter, root)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		query, args, err := s.pitScanQuery(model.EntityName, model.ModelVersion, *opts.PointInTime, plans, opts.OrderBy, 0)
+		return query, args, plans.unchanged.residual, err
+	}
+	plan, err := planFor(filter, root)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	query, args, err := s.entityScanQuery(model.EntityName, model.ModelVersion, plan, opts.OrderBy)
+	return query, args, plan.residual, err
 }
 
 // iterateUnderOwnCeiling runs the scan in a transaction whose first
@@ -388,18 +403,7 @@ func (s *entityStore) GroupedAggregate(
 	if err := validateGroupAndAggregatePaths(groupBy, opts.Aggregations); err != nil {
 		return nil, err
 	}
-	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter, s.currentRoot(opts.PointInTime != nil))
-	if err != nil {
-		return nil, fmt.Errorf("GroupedAggregate: %w", err)
-	}
-	if plan.residual != nil {
-		// The GROUP BY would count rows the residual rejects. Defer to the
-		// streaming tally.
-		return nil, spi.ErrAggregationNotPushdownable
-	}
-
-	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), model, groupBy, plan, opts)
+	q, args, groupPaths, err := groupedAggregateQuery(string(s.tenantID), s.periods, s.currentRoot(), model, groupBy, filter, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -541,39 +545,61 @@ func isAggregateOverflow(err error) bool {
 }
 
 // groupedAggregateQuery is GroupedAggregate's statement and arguments, with
-// the response path of each group key. plan carries no residual, and the
-// statement is rendered over its root.
-func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.GroupExpr, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
-	d := &docReader{root: plan.root}
-	groupExprs := make([]string, len(groupBy))
-	groupPaths := make([]string, len(groupBy))
-	for i, g := range groupBy {
-		expr, path, err := groupExprToSQL(g, d)
-		if err != nil {
-			return "", nil, nil, err
-		}
-		groupExprs[i] = expr
-		groupPaths[i] = path
-	}
-
-	aggFormats := make([]string, len(opts.Aggregations))
-	aggArgs := make([]string, len(opts.Aggregations))
-	for i, a := range opts.Aggregations {
-		format, arg, err := aggregateExprToSQL(a, d)
-		if err != nil {
-			return "", nil, nil, err
-		}
-		aggFormats[i], aggArgs[i] = format, arg
-	}
-
-	args := groupedBaseArgs(tenant, model.EntityName, model.ModelVersion, opts.PointInTime)
-	var q string
-	if reads := plan.reads.or(d.reads); reads.any() {
-		q = groupedDocOnceQuery(groupExprs, aggFormats, aggArgs, opts.PointInTime != nil, plan, reads.decompressed, len(args))
+// the response path of each group key. periods is the installation mode, and
+// root the document root of a statement over entities. A filter with a residual
+// is declined with spi.ErrAggregationNotPushdownable: the GROUP BY would count
+// rows the residual rejects, and the streaming tally answers instead.
+func groupedAggregateQuery(tenant string, periods bool, root docRoot, model spi.ModelRef, groupBy []spi.GroupExpr, filter spi.Filter, opts spi.GroupedAggregationsOptions) (string, []any, []string, error) {
+	// Zero-value Filter means "match all" (same convention as Iterate).
+	// Over the current state there is one plan, plans.unchanged.
+	pit := opts.PointInTime != nil
+	args := []any{tenant, model.EntityName, model.ModelVersion}
+	var plans pitPlans
+	var err error
+	if pit {
+		args = append(args, *opts.PointInTime)
+		plans, err = planAt(filter, root)
 	} else {
-		q = groupedMetaQuery(groupExprs, opts.PointInTime != nil, plan.where, len(args))
+		plans.unchanged, err = planFor(filter, root)
 	}
-	args = append(args, plan.args...)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("GroupedAggregate: %w", err)
+	}
+	plan := plans.unchanged
+	if plan.residual != nil {
+		return "", nil, nil, spi.ErrAggregationNotPushdownable
+	}
+	g, err := groupingOver(root, groupBy, opts.Aggregations)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	var q string
+	reads := plan.reads.or(g.reads)
+	switch {
+	case !reads.any():
+		// No data path is grouped by, so the state is the only group key.
+		cols := pitMeta
+		if stateOnlyFilter(filter) {
+			cols = pitStateOnly
+		}
+		q = groupedMetaQuery(g.keys, pit, periods, cols, plan.where, len(args))
+		args = append(args, plan.args...)
+	case pit:
+		changed, err := groupingOver(plans.changed.root, groupBy, opts.Aggregations)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		rows, filterArgs := pitDocRows(periods,
+			scanPart{cols: g.scalars(), plan: plan, decompress: reads.decompressed},
+			scanPart{cols: changed.scalars(), plan: plans.changed, decompress: plans.changed.reads.or(changed.reads).decompressed},
+			len(args))
+		q = groupedDocOnceQuery(g, rows)
+		args = append(args, filterArgs...)
+	default:
+		q = groupedDocOnceQuery(g, docOnceScanQuery(g.scalars(), "", plan, reads.decompressed, len(args)))
+		args = append(args, plan.args...)
+	}
 	// Cardinality detection: select one over the cap so we can detect
 	// overflow without an extra COUNT(DISTINCT) round-trip.
 	limit := opts.MaxBuckets + 1
@@ -584,52 +610,77 @@ func groupedAggregateQuery(tenant string, model spi.ModelRef, groupBy []spi.Grou
 		q += fmt.Sprintf(" LIMIT $%d", len(args)+1)
 		args = append(args, limit)
 	}
-	return q, args, groupPaths, nil
+	return q, args, g.paths, nil
 }
 
-// groupedBaseArgs are the arguments GroupedAggregate binds ahead of the
-// filter's: tenant, model name, model version, and at an instant the instant.
-// Its length is the number of placeholders the statement's base consumes.
-func groupedBaseArgs(tenant, modelName, modelVersion string, pointInTime *time.Time) []any {
-	args := []any{tenant, modelName, modelVersion}
-	if pointInTime != nil {
-		args = append(args, *pointInTime)
+// grouping is a request's group keys and aggregates in SQL, over one document
+// root.
+type grouping struct {
+	keys, paths         []string // each group key's expression and response path
+	aggFormats, aggArgs []string // each aggregate, as aggregateExprToSQL gives it
+	reads               docReads
+}
+
+// groupingOver renders groupBy and aggs over root.
+func groupingOver(root docRoot, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr) (grouping, error) {
+	d := &docReader{root: root}
+	var g grouping
+	for _, by := range groupBy {
+		expr, path, err := groupExprToSQL(by, d)
+		if err != nil {
+			return grouping{}, err
+		}
+		g.keys, g.paths = append(g.keys, expr), append(g.paths, path)
 	}
-	return args
+	for _, a := range aggs {
+		format, arg, err := aggregateExprToSQL(a, d)
+		if err != nil {
+			return grouping{}, err
+		}
+		g.aggFormats, g.aggArgs = append(g.aggFormats, format), append(g.aggArgs, arg)
+	}
+	g.reads = d.reads
+	return g, nil
+}
+
+// scalars is the projection of the rows groupedDocOnceQuery groups: the group
+// keys gk_i and the aggregate arguments ag_j.
+func (g grouping) scalars() string {
+	cols := make([]string, 0, len(g.keys)+len(g.aggArgs))
+	for i, expr := range g.keys {
+		cols = append(cols, fmt.Sprintf("%s AS gk_%d", expr, i))
+	}
+	for j, arg := range g.aggArgs {
+		cols = append(cols, fmt.Sprintf("%s AS ag_%d", arg, j))
+	}
+	return strings.Join(cols, ", ")
 }
 
 // groupedMetaQuery is GroupedAggregate's statement, up to (not including) its
 // LIMIT, for a request that reads no document: no aggregates, and neither a
 // group expression nor the filter reads one. It runs over the current-state
-// table or the point-in-time base that projects no document, so the plan reads
-// none.
+// table or, at an instant, over pitMetaRows, committed-only; neither projects
+// a document, so the plan reads none.
 //
-// At an instant: group over the version each entity had as of the instant (the
-// lateral base every point-in-time read shares), committed-only. The filter
-// attaches to the base itself, at the level of its `latest` derived table — as
-// Search does — not around it: that level exposes entity_id, version and the
-// model columns a filter may resolve to (a meta "id" filter is the entity_id
-// column).
+// At an instant the filter is applied inside each part of pitMetaRows, where
+// every column it may name is in scope, and the grouping runs once above them:
+// a group can have members in both. cols is what the parts project, and periods
+// the installation mode.
 //
-// baseArgs is the number of placeholders the base consumes (len of
-// groupedBaseArgs); the filter's own placeholders are shifted past them.
-func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int) string {
+// baseArgs is the number of placeholders the base consumes; the filter's own placeholders are shifted past them.
+func groupedMetaQuery(groupExprs []string, pit, periods bool, cols pitCols, where string, baseArgs int) string {
+	if where != "" {
+		where = shiftPlaceholders(where, baseArgs)
+	}
 	selectParts := make([]string, 0, len(groupExprs)+1)
 	for i, expr := range groupExprs {
 		selectParts = append(selectParts, fmt.Sprintf("%s AS gk_%d", expr, i))
 	}
 	q := "SELECT " + strings.Join(append(selectParts, "COUNT(*) AS gs_count"), ", ")
 	if pit {
-		base := pitMetaBaseQuery()
-		if where != "" {
-			base += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
-		}
-		q += " FROM (" + base + ") pit"
+		q += " FROM (" + pitMetaRows(periods, cols, where) + ") pit"
 	} else {
-		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted"
-		if where != "" {
-			q += " AND (" + shiftPlaceholders(where, baseArgs) + ")"
-		}
+		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted" + andFilter(where)
 	}
 	if len(groupExprs) > 0 {
 		// GROUP BY uses full expressions (not aliases) for portability.
@@ -639,28 +690,23 @@ func groupedMetaQuery(groupExprs []string, pit bool, where string, baseArgs int)
 }
 
 // groupedDocOnceQuery is GroupedAggregate's statement, up to (not including)
-// its LIMIT, for a request that reads the document. The inner query reads
-// each row's document once (docOnceScanQuery, which decompresses it when
-// decompress is set) and projects only scalars: the group keys gk_i and the
-// aggregate arguments ag_j. The grouping above it, sorted or hashed, therefore
-// never carries a document. OFFSET 0 keeps the planner from pulling the inner
-// query up into the grouping.
-func groupedDocOnceQuery(groupExprs, aggFormats, aggArgs []string, pit bool, plan sqlPlan, decompress bool, baseArgs int) string {
-	inner := make([]string, 0, len(groupExprs)+len(aggArgs))
-	outer := make([]string, 0, len(groupExprs)+1+len(aggArgs))
-	keys := make([]string, 0, len(groupExprs))
-	for i, expr := range groupExprs {
-		inner = append(inner, fmt.Sprintf("%s AS gk_%d", expr, i))
+// its LIMIT, for a request that reads the document. rows reads each row's
+// document once (docOnceScanQuery, and at an instant pitDocRows) and projects
+// only g's scalars. The grouping above it, sorted or hashed, therefore never
+// carries a document, and at an instant it groups the members of both parts
+// together. OFFSET 0 keeps the planner from pulling rows up into the grouping.
+func groupedDocOnceQuery(g grouping, rows string) string {
+	outer := make([]string, 0, len(g.keys)+1+len(g.aggArgs))
+	keys := make([]string, 0, len(g.keys))
+	for i := range g.keys {
 		outer = append(outer, fmt.Sprintf("gk_%d::text", i))
 		keys = append(keys, fmt.Sprintf("gk_%d", i))
 	}
 	outer = append(outer, "COUNT(*) AS gs_count")
-	for j, arg := range aggArgs {
-		inner = append(inner, fmt.Sprintf("%s AS ag_%d", arg, j))
-		outer = append(outer, fmt.Sprintf(aggFormats[j], fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
+	for j, format := range g.aggFormats {
+		outer = append(outer, fmt.Sprintf(format, fmt.Sprintf("ag_%d", j))+fmt.Sprintf(" AS agg_%d", j))
 	}
-	q := "SELECT " + strings.Join(outer, ", ") +
-		" FROM (" + docOnceScanQuery(strings.Join(inner, ", "), pit, plan, decompress, baseArgs) + " OFFSET 0) g"
+	q := "SELECT " + strings.Join(outer, ", ") + " FROM (" + rows + " OFFSET 0) g"
 	if len(keys) > 0 {
 		q += " GROUP BY " + strings.Join(keys, ", ")
 	}
@@ -687,7 +733,7 @@ var ErrInvalidGroupExpr = errors.New("invalid group expression")
 func groupExprToSQL(g spi.GroupExpr, d *docReader) (string, string, error) {
 	switch g.Kind {
 	case spi.GroupExprState:
-		// The state column, which both bases expose.
+		// The state column, which every statement has in scope.
 		return "state", "state", nil
 	case spi.GroupExprDataPath:
 		if err := validateJSONPath(g.Path); err != nil {

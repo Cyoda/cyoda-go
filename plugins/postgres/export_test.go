@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,12 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 	return migrateDown(pool, defaultMigrateLockTimeout)
 }
 
+// MigrateWithoutPeriodsForTest is Migrate for an installation without the
+// period table.
+func MigrateWithoutPeriodsForTest(pool *pgxpool.Pool) error {
+	return runMigrations(context.Background(), pool, defaultMigrateLockTimeout, false)
+}
+
 // MigrateToVersionForTest applies migrations up to (or rolls back down to)
 // exactly the given schema_migrations version. A backfill migration's
 // behavior on pre-existing rows is only exercisable by stopping short of it,
@@ -50,9 +57,11 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 // migrating the one remaining step and inspecting the result — every other
 // test in this package migrates an empty database, so a migration's own
 // backfill logic runs against zero rows and is never actually exercised.
+// It migrates in the "with" mode, and installs the extension as the production
+// path does when the period table is among the steps.
 // Use only in tests; never in production code.
 func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
-	db := openDB(pool, defaultMigrateLockTimeout)
+	db := openDB(pool, defaultMigrateLockTimeout, true)
 	defer db.Close()
 
 	driver, err := pgxmigrate.WithInstance(db, &pgxmigrate.Config{})
@@ -66,6 +75,11 @@ func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
 	m, err := migrate.NewWithInstance("iofs", src, "pgx5", driver)
 	if err != nil {
 		return fmt.Errorf("create migrator: %w", err)
+	}
+	if version >= entityPeriodsVersion {
+		if err := prepareEntityPeriods(context.Background(), db, driver, m); err != nil {
+			return err
+		}
 	}
 	if err := m.Migrate(version); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 		return fmt.Errorf("migrate to version %d: %w", version, err)
@@ -218,23 +232,16 @@ const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
 // plan shape a hand-copied flat SELECT cannot stand in for.
 const GetResultIDsQueryForTest = getResultIDsQuery
 
-// PITBaseQueryForTest hands pit_plan_test.go the production point-in-time
-// base SELECT, for the same reason as the queries above: a plan assertion
-// must describe the query that actually runs, not a re-typed copy that can
-// silently drift from it.
-var PITBaseQueryForTest = pitBaseQueryTemplate
+// GetPageAtQueryForTest is the statement of a page at an instant.
+var GetPageAtQueryForTest = getPageAtQuery
 
 // SearchCandidateIDsForTest returns the ids the pushed WHERE of filter selects,
 // as of *at when at is set, before any re-check in Go, and whether the plan is
 // exact. The plan and the statement are the ones Search runs, without its
 // LIMIT.
 func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
-	plan, err := planFor(filter, s.currentRoot(at != nil))
-	if err != nil {
-		return nil, false, err
-	}
-	query, args, err := s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, nil)
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	query, args, residual, err := s.iterateQuery(s.currentRoot(), model, filter, spi.IterateOptions{PointInTime: at})
 	if err != nil {
 		return nil, false, err
 	}
@@ -250,7 +257,7 @@ func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.
 		}
 		ids = append(ids, e.Meta.ID)
 	}
-	return ids, plan.residual == nil, rows.Err()
+	return ids, residual == nil, rows.Err()
 }
 
 // NewStoreFactoryWithAcquireTimeoutForTest builds a factory whose stores carry a
@@ -368,12 +375,15 @@ const (
 	PITLivenessFilterForTest        = pitLivenessFilter
 )
 
-var (
-	CountPITQueryForTest    = countPITQuery
-	PITMetaBaseQueryForTest = pitMetaBaseQuery()
-)
+// The statements at an instant depend on the installation mode, periods.
 
-func CountByStatePITQueryForTest(filtered bool) string { return countByStatePITQuery(filtered) }
+func CountPITQueryForTest(periods bool) string { return countPITQuery(periods) }
+
+func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, "") }
+
+func CountByStatePITQueryForTest(periods, filtered bool) string {
+	return countByStatePITQuery(periods, filtered)
+}
 
 func CompareTxIDQueryForTest(forUpdate bool) string { return compareTxIDQuery(forUpdate) }
 
@@ -388,8 +398,8 @@ func VersionMetadataQueryForTest() string {
 // GroupedStateCountQueryForTest is GroupedAggregate's statement for a
 // grouping by state with no aggregates, current or at an instant, with a
 // meta filter fragment.
-func GroupedStateCountQueryForTest(pit bool) string {
-	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+func GroupedStateCountQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
 		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, nil,
 		spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s", Declared: []spi.DataType{spi.String}})
 	if err != nil {
@@ -400,8 +410,8 @@ func GroupedStateCountQueryForTest(pit bool) string {
 
 // GroupedDataPathQueryForTest is the same statement grouped by a data path:
 // it legitimately reads the document.
-func GroupedDataPathQueryForTest(pit bool) string {
-	q, _, err := GroupedAggregateQueryForTest("t", spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+func GroupedDataPathQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
 		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "tag"}}, nil, spi.Filter{})
 	if err != nil {
 		panic(err)
@@ -409,68 +419,69 @@ func GroupedDataPathQueryForTest(pit bool) string {
 	return q
 }
 
-// EntityScanQueryForTest is the statement and arguments Search and Iterate
-// run for filter and order, current-state (at == nil) or as of *at, built by
-// the production builder, where no index on entities serves an expression.
-func EntityScanQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	return entityScanQueryOver(statementRoot(at != nil), tenant, model, at, filter, order)
+// EntityScanQueryForTest is the statement and arguments Iterate runs for
+// filter and order, current-state (at == nil) or as of *at in the installation
+// mode periods, built by the production builder, where no index on entities
+// serves an expression.
+func EntityScanQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(statementRoot(false), tenant, periods, model, at, filter, order)
 }
 
 // EntityScanQueryEveryIndexForTest is EntityScanQueryForTest's statement
 // where an index on entities serves every index-matchable expression.
-func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	return entityScanQueryOver(everyIndex(at != nil), tenant, model, at, filter, order)
+func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(everyIndex(), tenant, periods, model, at, filter, order)
 }
 
 // EntityScanQueryOnFactoryForTest is EntityScanQueryForTest's statement with
 // f's answer of the indexes on entities, as Search reads it.
 func EntityScanQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
-	return entityScanQueryOver(s.currentRoot(at != nil), tenant, model, at, filter, order)
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	return entityScanQueryOver(s.currentRoot(), tenant, f.periods, model, at, filter, order)
 }
 
-func entityScanQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
-	plan, err := planFor(filter, root)
-	if err != nil {
-		return "", nil, err
-	}
-	s := &entityStore{tenantID: tenant}
-	return s.entityScanQuery(model.EntityName, model.ModelVersion, at, plan, order)
+func entityScanQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
+	q, args, _, err := s.iterateQuery(root, model, filter, spi.IterateOptions{PointInTime: at, OrderBy: order})
+	return q, args, err
 }
 
-// everyIndex is the root of a statement over the current state (pit false)
-// where an index on entities serves every index-matchable expression, or of
-// one at an instant, where no index is consulted.
-func everyIndex(pit bool) docRoot {
-	root := statementRoot(pit)
-	if !pit {
-		root.served = func(indexable) bool { return true }
-	}
+// everyIndex is the root of a statement over entities where an index serves
+// every index-matchable expression.
+func everyIndex() docRoot {
+	root := statementRoot(false)
+	root.served = func(indexable) bool { return true }
 	return root
+}
+
+// PITPartsForTest splits a two-part statement at an instant between its parts.
+func PITPartsForTest(t testing.TB, sql string) (unchanged, changed string) {
+	t.Helper()
+	unchanged, changed, ok := strings.Cut(sql, "UNION ALL")
+	if !ok || strings.Contains(changed, "UNION ALL") {
+		t.Fatalf("not a statement of two parts:\n%s", sql)
+	}
+	return unchanged, changed
 }
 
 // GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
 // for the given grouping, aggregates and filter, current-state (at == nil) or
-// as of *at, built by the production builder, where no index on entities
-// serves an expression.
-func GroupedAggregateQueryForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	return groupedAggregateQueryOver(statementRoot(at != nil), tenant, model, at, groupBy, aggs, filter)
+// as of *at in the installation mode periods, built by the production builder,
+// where no index on entities serves an expression.
+func GroupedAggregateQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(statementRoot(false), tenant, periods, model, at, groupBy, aggs, filter)
 }
 
 // GroupedAggregateQueryEveryIndexForTest is GroupedAggregateQueryForTest's
 // statement where an index on entities serves every index-matchable
 // expression.
-func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	return groupedAggregateQueryOver(everyIndex(at != nil), tenant, model, at, groupBy, aggs, filter)
+func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(everyIndex(), tenant, periods, model, at, groupBy, aggs, filter)
 }
 
-func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
-	plan, err := planFor(filter, root)
-	if err != nil {
-		return "", nil, err
-	}
+func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
 	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
-	q, args, _, err := groupedAggregateQuery(string(tenant), model, groupBy, plan, opts)
+	q, args, _, err := groupedAggregateQuery(string(tenant), periods, root, model, groupBy, filter, opts)
 	return q, args, err
 }
 
@@ -494,7 +505,16 @@ func AdmissionSQLForTest(expr string, t spi.DataType) string {
 // transaction wrote, nil outside one.
 func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
 	s := &entityStore{tenantID: tenant}
-	q, args, _, err := s.searchQuery(statementRoot(opts.PointInTime != nil), filter, opts, func() ([]string, bool) { return written, true })
+	q, args, _, err := s.searchQuery(statementRoot(false), filter, opts, func() ([]string, bool) { return written, true })
+	return q, args, err
+}
+
+// SearchQueryEveryIndexForTest is SearchQueryForTest's statement outside a
+// transaction, in the installation mode periods, where an index on entities
+// serves every index-matchable expression.
+func SearchQueryEveryIndexForTest(tenant spi.TenantID, periods bool, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
+	q, args, _, err := s.searchQuery(everyIndex(), filter, opts, func() ([]string, bool) { return nil, true })
 	return q, args, err
 }
 
@@ -502,8 +522,8 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 // outside a transaction for filter and opts in tenant, with f's answer of the
 // indexes on entities, as Search reads it.
 func SearchQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
-	s := &entityStore{tenantID: tenant, indexes: f.indexes}
-	q, args, _, err := s.searchQuery(s.currentRoot(opts.PointInTime != nil), filter, opts, func() ([]string, bool) { return nil, true })
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	q, args, _, err := s.searchQuery(s.currentRoot(), filter, opts, func() ([]string, bool) { return nil, true })
 	return q, args, err
 }
 

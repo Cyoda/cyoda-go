@@ -233,6 +233,21 @@ const insertVersionsSQL = `INSERT INTO entity_versions (tenant_id, entity_id, mo
    WHERE p.stamp_us >= $1 AND p.stamp_us < $2 AND p.tenant_id = ANY($3::text[])
    ORDER BY p.stamp_us`
 
+// insertPeriodsSQL fills entity_periods from the loaded versions, as migration
+// 000029 fills it from a stored history: a row per version that is not a
+// deletion and has been replaced, in the order of the period's end, which is
+// the order commits write them in. The table's indexes exist, as they do when
+// commits write it. $1 the tenants.
+const insertPeriodsSQL = `INSERT INTO entity_periods (entity_id, tenant_id, version, model_name, model_version, state, model_key, period)
+  SELECT p.entity_id, p.tenant_id, p.version, p.model_name, p.model_version, p.state,
+         cyoda_model_key(p.tenant_id, p.model_name, p.model_version),
+         tstzrange(p.valid_time, n.valid_time, '[)')
+    FROM entity_versions p
+    JOIN entity_versions n
+      ON n.entity_id = p.entity_id AND n.tenant_id = p.tenant_id AND n.version = p.version + 1
+   WHERE p.change_type <> 'DELETED' AND p.tenant_id = ANY($1::text[])
+   ORDER BY n.valid_time`
+
 // claimColumns are the unique_claims columns loadClaims writes.
 var claimColumns = []string{"tenant_id", "model_name", "model_version", "key_id", "signature", "entity_id"}
 
@@ -242,6 +257,7 @@ func bulkColumns() map[string][]string {
 	return map[string][]string{
 		"entities":        insertColumnList(insertEntitiesSQL),
 		"entity_versions": insertColumnList(insertVersionsSQL),
+		"entity_periods":  insertColumnList(insertPeriodsSQL),
 		"unique_claims":   claimColumns,
 	}
 }
@@ -265,11 +281,13 @@ func insertColumnList(stmt string) []string {
 
 // Disk model of a dataset, calibrated on generated datasets (README.md). Per
 // stored document: its JSON text plus TOAST chunk overhead. Per version row:
-// heap tuple, TOAST pointer and the four entity_versions indexes. Per entity:
-// the entities heap tuple and its five indexes, plus a claim row.
+// heap tuple, TOAST pointer and the entity_versions indexes. Per replaced
+// version, with the period table: its row there and the two indexes. Per
+// entity: the entities heap tuple and its indexes, plus a claim row.
 const (
 	docOverheadFactor = 1.06
 	perVersionBytes   = 620
+	perPeriodBytes    = 415
 	perEntityBytes    = 950
 	estimateSafety    = 1.15
 	walHeadroomBytes  = int64(1536) << 20 // max_wal_size plus a margin
@@ -293,6 +311,9 @@ func expectedVersions(c Config) float64 {
 func estimateDatasetBytes(c Config, entitiesPerModel int) int64 {
 	v := expectedVersions(c)
 	perEntity := (v+1)*meanDocBytes*docOverheadFactor + v*perVersionBytes + perEntityBytes
+	if c.EntityPeriods {
+		perEntity += (v - 1) * perPeriodBytes
+	}
 	total := float64(entitiesPerModel*len(c.Models)) * perEntity * estimateSafety
 	return int64(total)
 }

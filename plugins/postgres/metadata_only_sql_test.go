@@ -17,19 +17,23 @@ var docIdentifier = regexp.MustCompile(`(?i)\bdoc\b`)
 // compare, GetVersionMetadata and the point-in-time liveness filter.
 func TestMetadataOnlyStatements_ReferenceNoDocument(t *testing.T) {
 	cases := map[string]string{
-		"Count/current":               postgres.CountCurrentQueryForTest,
-		"Count/asAt":                  postgres.CountPITQueryForTest,
-		"CountByState/current":        postgres.CountByStateCurrentQueryForTest,
-		"CountByState/current+filter": postgres.CountByStateCurrentFilteredQueryForTest,
-		"CountByState/asAt":           postgres.CountByStatePITQueryForTest(false),
-		"CountByState/asAt+filter":    postgres.CountByStatePITQueryForTest(true),
-		"GroupedStats/state/current":  postgres.GroupedStateCountQueryForTest(false),
-		"GroupedStats/state/asAt":     postgres.GroupedStateCountQueryForTest(true),
-		"compareTxID":                 postgres.CompareTxIDQueryForTest(false),
-		"compareTxID/forUpdate":       postgres.CompareTxIDQueryForTest(true),
-		"GetVersionMetadata":          postgres.VersionMetadataQueryForTest(),
-		"PIT meta base":               postgres.PITMetaBaseQueryForTest,
-		"PIT liveness filter":         postgres.PITLivenessFilterForTest,
+		"Count/current":                     postgres.CountCurrentQueryForTest,
+		"Count/asAt":                        postgres.CountPITQueryForTest(false),
+		"Count/asAt, periods":               postgres.CountPITQueryForTest(true),
+		"CountByState/current":              postgres.CountByStateCurrentQueryForTest,
+		"CountByState/current+filter":       postgres.CountByStateCurrentFilteredQueryForTest,
+		"CountByState/asAt":                 postgres.CountByStatePITQueryForTest(false, false),
+		"CountByState/asAt+filter":          postgres.CountByStatePITQueryForTest(false, true),
+		"CountByState/asAt+filter, periods": postgres.CountByStatePITQueryForTest(true, true),
+		"GroupedStats/state/current":        postgres.GroupedStateCountQueryForTest(false, false),
+		"GroupedStats/state/asAt":           postgres.GroupedStateCountQueryForTest(true, false),
+		"GroupedStats/state/asAt, periods":  postgres.GroupedStateCountQueryForTest(true, true),
+		"compareTxID":                       postgres.CompareTxIDQueryForTest(false),
+		"compareTxID/forUpdate":             postgres.CompareTxIDQueryForTest(true),
+		"GetVersionMetadata":                postgres.VersionMetadataQueryForTest(),
+		"PIT metadata rows":                 postgres.PITMetaRowsForTest(false),
+		"PIT metadata rows, periods":        postgres.PITMetaRowsForTest(true),
+		"PIT liveness filter":               postgres.PITLivenessFilterForTest,
 	}
 	for name, sql := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -41,19 +45,18 @@ func TestMetadataOnlyStatements_ReferenceNoDocument(t *testing.T) {
 }
 
 // TestMetadataOnlyStatements_Guard keeps the check honest: the statements that
-// do need the document still name it, so the regexp is not vacuous, and the
-// document-carrying base is the one that projects it.
+// do need the document still name it, so the regexp is not vacuous.
 func TestMetadataOnlyStatements_Guard(t *testing.T) {
 	for name, sql := range map[string]string{
-		"PIT base":                      postgres.PITBaseQueryForTest,
-		"GroupedStats/dataPath/asAt":    postgres.GroupedDataPathQueryForTest(true),
-		"GroupedStats/dataPath/current": postgres.GroupedDataPathQueryForTest(false),
+		"GetPage/asAt":                  postgres.GetPageAtQueryForTest,
+		"GroupedStats/dataPath/asAt":    postgres.GroupedDataPathQueryForTest(true, false),
+		"GroupedStats/dataPath/current": postgres.GroupedDataPathQueryForTest(false, false),
 	} {
 		if !docIdentifier.MatchString(sql) {
 			t.Errorf("%s: expected the statement to name the document column:\n%s", name, sql)
 		}
 	}
-	if !strings.Contains(postgres.CountPITQueryForTest, "latest") {
-		t.Error("Count asAt must run over the point-in-time base")
+	if !strings.Contains(postgres.CountPITQueryForTest(false), "UNION ALL") {
+		t.Error("Count asAt must run over the two parts of a read at an instant")
 	}
 }

@@ -6,116 +6,84 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// TestPITBaseQuery_ProbesPerEntity asserts the property that bounds the cost:
-// the point-in-time read reaches entity_versions through idx_ev_bitemporal,
-// one probe per entity, rather than deduplicating every revision.
-//
-// It deliberately does NOT assert anything about the outer scan of `entities`
-// (seq scan vs index scan): on a small, freshly-ANALYZEd table every row
-// qualifies, so a seq scan there is the planner's CORRECT choice, and pinning
-// the outer access method would make this test flaky/meaningless rather than
-// a real regression guard. What must never regress is the inner lateral
-// shape — Task 2's fix from a DISTINCT-ON-over-every-revision scan to one
-// idx_ev_bitemporal probe per entity.
-//
-// It plans pitBaseQueryTemplate itself — the constant the production path
-// runs — so a query edit moves the assertion with it.
-func TestPITBaseQuery_ProbesPerEntity(t *testing.T) {
-	factory := setupEntityTest(t)
+// TestPITChangedPart_ProbesPerEntity: without the period table, a read at an
+// instant reaches entity_versions through idx_ev_bitemporal, once for each
+// entity changed since the instant and for no other, and never deduplicates
+// versions. It says nothing about how the entities themselves are found: on a
+// small table a sequential scan is the right choice.
+func TestPITChangedPart_ProbesPerEntity(t *testing.T) {
+	factory, _ := pitDatabase(t, postgres.MigrateWithoutPeriodsForTest)
 	tenant := spi.TenantID("pit-plan-tenant")
 	mref := spi.ModelRef{EntityName: "pit-plan", ModelVersion: "1"}
-
-	// 200 entities is enough that a per-entity O(n) probe plan and an O(n^2)
-	// scan-every-revision plan would visibly diverge in EXPLAIN's cost
-	// estimate, and enough for ANALYZE to produce real (non-degenerate)
-	// statistics on entity_versions instead of the near-empty-table numbers
-	// that steered a related fixture onto the wrong index earlier in this
-	// branch.
-	seedPagePlanEntities(t, factory, tenant, mref, 200)
+	const entities, changed = 200, 100
+	seedPagePlanEntities(t, factory, tenant, mref, entities)
 
 	pool := postgres.PoolForTest(factory)
 	ctx := context.Background()
-	// Stale statistics are the known trap here: a bulk INSERT with no
-	// ANALYZE leaves the planner on the statistics of the empty tables, which
-	// makes a sequential scan of entity_versions per entity look cheapest
-	// (measured: the plan below then has no idx_ev_bitemporal probe). ANALYZE
-	// both tables the query touches so the plan asserted below is the plan a
-	// real (analyzed) workload gets.
-	if _, err := pool.Exec(ctx, "ANALYZE entities"); err != nil {
-		t.Fatalf("ANALYZE entities: %v", err)
+	var at time.Time
+	if err := pool.QueryRow(ctx, `SELECT max(last_modified) FROM entities`).Scan(&at); err != nil {
+		t.Fatalf("read the instant: %v", err)
 	}
-	if _, err := pool.Exec(ctx, "ANALYZE entity_versions"); err != nil {
-		t.Fatalf("ANALYZE entity_versions: %v", err)
-	}
-
-	conn, err := pool.Acquire(ctx)
+	store, err := factory.EntityStore(ctxWithTenant(tenant))
 	if err != nil {
-		t.Fatalf("acquire: %v", err)
+		t.Fatalf("EntityStore: %v", err)
 	}
-	defer conn.Release()
-
-	plan := explainPlan(t, ctx, conn, postgres.PITBaseQueryForTest,
-		string(tenant), mref.EntityName, mref.ModelVersion, time.Now())
-
-	if !strings.Contains(plan, "idx_ev_bitemporal") {
-		t.Errorf("point-in-time read must probe idx_ev_bitemporal per entity; plan was:\n%s", plan)
+	for i := range changed {
+		pitSave(t, ctxWithTenant(tenant), store, spi.EntityMeta{ID: idForPlanTest(i), ModelRef: mref}, `{}`)
 	}
-	if strings.Contains(plan, "Unique") {
-		t.Errorf("plan still deduplicates revisions (DISTINCT ON shape); plan was:\n%s", plan)
+	// Without statistics a scan of entity_versions per entity looks cheapest.
+	if _, err := pool.Exec(ctx, "ANALYZE entities, entity_versions"); err != nil {
+		t.Fatalf("ANALYZE: %v", err)
 	}
 
-	// The point-in-time statements that read each document once
-	// (docOnceScanQuery) probe the same way. OFFSET 0 in their version
-	// lateral is what keeps the planner from memoizing it on the stored
-	// document.
-	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-	search, searchArgs, err := postgres.EntityScanQueryForTest(tenant, mref, &at, twoDataLeaves, byAmount)
-	if err != nil {
-		t.Fatalf("entity scan query: %v", err)
+	for _, c := range []struct {
+		name   string
+		filter spi.Filter
+		order  []spi.OrderSpec
+	}{
+		{"Iterate, no document evaluated", spi.Filter{}, nil},
+		{"Iterate, document once", twoDataLeaves, byAmount},
+	} {
+		sql, args, err := postgres.EntityScanQueryOnFactoryForTest(factory, tenant, mref, &at, c.filter, c.order)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		assertProbes(t, pool, c.name, changed, sql, args)
 	}
-	grouped, groupedArgs, err := postgres.GroupedAggregateQueryForTest(tenant, mref, &at,
+	sql, args, err := postgres.GroupedAggregateQueryForTest(tenant, false, mref, &at,
 		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 		[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 	if err != nil {
 		t.Fatalf("grouped query: %v", err)
 	}
-	for name, q := range map[string]struct {
-		sql  string
-		args []any
-	}{"Search": {search, searchArgs}, "GroupedStats": {grouped, groupedArgs}} {
-		plan := explainPlan(t, ctx, conn, q.sql, q.args...)
-		if !strings.Contains(plan, "idx_ev_bitemporal") {
-			t.Errorf("%s at an instant, document once: must probe idx_ev_bitemporal per entity; plan was:\n%s", name, plan)
-		}
-		if strings.Contains(plan, "Unique") {
-			t.Errorf("%s at an instant, document once: plan has a Unique node; plan was:\n%s", name, plan)
-		}
+	assertProbes(t, pool, "GroupedStats", changed, sql, args)
+}
+
+// assertProbes fails unless the statement probes idx_ev_bitemporal want times
+// and deduplicates nothing.
+func assertProbes(t *testing.T, pool *pgxpool.Pool, name string, want float64, sql string, args []any) {
+	t.Helper()
+	root := pitExplain(t, pool, sql, args...)
+	plan := planText(root)
+	if probes := planIndexLoops(root, "idx_ev_bitemporal"); probes != want {
+		t.Errorf("%s: %.0f probes of idx_ev_bitemporal, want %.0f; plan:\n%s", name, probes, want, plan)
+	}
+	if strings.Contains(plan, "Unique") {
+		t.Errorf("%s: the plan deduplicates versions:\n%s", name, plan)
 	}
 }
 
-// TestEntitiesModelEntityIDIndex_HasNoPartialPredicate is the schema-property
-// counterpart to TestPITBaseQuery_ProbesPerEntity above: that test guards the
-// INNER lateral shape and, by design, passes regardless of whether
-// idx_entities_model_entity_id is partial — a partial-vs-full index doesn't
-// change which entity_versions index the lateral picks. So nothing in this
-// file failed the reason Task 3 exists: a point-in-time read enumerates
-// entities from the OUTER `entities` table, and it must see entities deleted
-// SINCE the requested instant — rows whose CURRENT state carries
-// deleted = true. A `WHERE NOT deleted` predicate on this index would silently
-// exclude exactly those rows from ever being considered by the outer scan,
-// which is a correctness gap, not a cost one.
-//
-// Asserting the planner's chosen access method would be the wrong way to
-// catch that regression — on a small, freshly-ANALYZEd table a sequential
-// scan is the planner's correct choice regardless of which indexes exist,
-// and seeding enough rows to force an index scan every CI run would be
-// disproportionate. The schema property is deterministic and cheap instead:
-// query the index's own definition and assert it carries no WHERE clause at
-// all, independent of table size or planner statistics.
+// TestEntitiesModelEntityIDIndex_HasNoPartialPredicate: a page at an instant
+// walks this index (getPageAtQuery) and must see the entities deleted since the
+// instant, whose rows now carry deleted = true. With a WHERE NOT deleted the
+// index could not serve the walk. The test reads the index's definition, which,
+// unlike a plan, does not depend on the size of the table or its statistics.
 func TestEntitiesModelEntityIDIndex_HasNoPartialPredicate(t *testing.T) {
 	factory := setupEntityTest(t)
 	pool := postgres.PoolForTest(factory)

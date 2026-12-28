@@ -1861,10 +1861,23 @@ Reachable inside a joined transaction via compute-node callbacks: with
 committed view and every returned entity is unconditionally recorded into
 the transaction's read-set (the page, not the model). With `asAt` set,
 the read is committed-only, ignoring any ambient transaction. Postgres
-backs this with the `idx_entities_model_entity_id` index (created by
-migration `000011`; it covers every entity of a model, live or deleted, with
-`COLLATE "C"` for byte-wise order); sqlite adds a
+backs this with the `idx_entities_model_entity_id` index on
+`(tenant_id, model_name, model_version, entity_id COLLATE "C")`, which covers
+every entity of a model, live or deleted, in byte-wise order, so that a page,
+now or at an instant, can walk it and stop at the page's end. sqlite adds a
 `(tenant_id, model_name, model_version, entity_id)` index.
+
+**Model-wide reads at an instant (PostgreSQL).** Count, count by state,
+grouped statistics, search, async search and the selection of a conditional
+delete read two disjoint parts in one statement: the entities unchanged since
+the instant, from `entities`, and those changed since, whose version at the
+instant is found through the period table `entity_periods` or, on a database
+installed without it, by one probe of `entity_versions` per entity. The
+installation mode is `CYODA_POSTGRES_ENTITY_PERIODS`; it is fixed when the
+schema is created or upgraded, and a node whose setting differs from the
+database does not start. Every read gives the same result in both modes. See
+[ADR 0006](adr/0006-postgres-point-in-time-reads.md) and
+`docs/plugins/POSTGRES.md`.
 
 **History reads.** Two purpose-built reads serve history:
 
@@ -2593,6 +2606,7 @@ Advertised via `DescribablePlugin.ConfigVars()`; rendered by `cyoda help config 
 | `CYODA_POSTGRES_MODEL_CONNS` | `8` | Model pool: model reads, schema extensions and model administration (§2.3); extensions hold at most half of it; at least `2`, a smaller or malformed value fails startup |
 | `CYODA_POSTGRES_MAX_CONN_IDLE_TIME` | `5m` | Max idle time before connection is closed |
 | `CYODA_POSTGRES_AUTO_MIGRATE` | `true` | Run embedded SQL migrations at startup |
+| `CYODA_POSTGRES_ENTITY_PERIODS` | `true` | Whether the database is installed with the period table (§4.7), which needs the extension `btree_gist`; fixed at installation, a value that is not a boolean fails startup |
 | `CYODA_POSTGRES_STATEMENT_TIMEOUT` | `5m` | Maximum run time for a single SQL statement; `0` disables |
 | `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT` | `5m` | Maximum time a connection may sit idle inside an open transaction; `0` disables |
 | `CYODA_POSTGRES_ACQUIRE_TIMEOUT` | `10s` | Maximum wait for a free pooled connection before failing with `503 STORAGE_UNAVAILABLE`, for an operation that opens a transaction (a schema extension and a model unlock included) or needs a second connection while its transaction holds one (a model read included); a statement outside a transaction is not bounded by it; `0` disables |
@@ -2752,7 +2766,7 @@ Architecture:
 
 - **nginx:** Round-robin load balancer, with an HTTP upstream and a separate HTTP/2 upstream for gRPC. It forwards every path except `/health`, which nginx answers itself, to the node pool, including `/internal/*` — the dispatch endpoint's own AEAD authentication (§4.2) is what protects it, not the load balancer's path set. Restricting external exposure to `/api/*` is the deployment's responsibility.
 - **Gossip:** Each node runs a memberlist listener (`CYODA_GOSSIP_ADDR`; port 7946 in every container). The first min(N, 3) nodes are the seeds (`CYODA_SEED_NODES`) every node joins through.
-- **Shared PostgreSQL:** All nodes connect to the same PostgreSQL instance. `REPEATABLE READ` plus application-layer SI+FCW validation keep concurrent writes from different nodes consistent (see [docs/CONSISTENCY.md](CONSISTENCY.md)). Tenant isolation is each statement's `tenant_id` predicate. Row-level security is not supported: the migrations create policies on the tenant tables, but cyoda connects as the tables' owner and does not force them, so they take no effect (see [docs/plugins/POSTGRES.md](plugins/POSTGRES.md)).
+- **Shared PostgreSQL:** All nodes connect to the same PostgreSQL instance. `REPEATABLE READ` plus application-layer SI+FCW validation keep concurrent writes from different nodes consistent (see [docs/CONSISTENCY.md](CONSISTENCY.md)). Tenant isolation is each statement's `tenant_id` predicate. Row-level security is not supported: cyoda-go creates policies on the tenant tables, but does not force them, and cyoda connects as the tables' owner or as a role with `BYPASSRLS`, so they take no effect (see [docs/plugins/POSTGRES.md](plugins/POSTGRES.md)).
 - **Shared secrets:** All nodes share the same HMAC secret, which signs transaction tokens, encrypts gossip and keys the dispatch AEAD (HKDF), and the same JWT signing key. That key is the bootstrap signing key: its KID, derived from its public key, is the same on every node, and it seals the issued signing key pairs held in the store.
 
 **Scripts:**
@@ -2821,7 +2835,7 @@ Capabilities this document's design implies but the system does not provide. Eac
 | Idempotency keys | Client-provided keys preventing duplicate operations on retry. No handler reads an `Idempotency-Key` header. |
 | Trace propagation through the search pipeline | A unified search trace waterfall. The search packages emit no spans, and the async-search goroutine starts from a fresh context, severing the parent span. |
 | Outbound trace propagation to external processors | End-to-end workflow tracing. Inbound gRPC trace context is extracted and dispatches are wrapped in spans, but no `traceparent` is injected into the dispatched CloudEvent or the peer-forward request. |
-| Migration-runner retry tolerance for a deadlock-killed advisory lock | Being able to use `CREATE INDEX CONCURRENTLY` for an index added on an already-populated table without deadlocking the concurrent multi-node boot path. The migration runner holds one session-level advisory lock for a migrator's entire run with no retry on a `SQLSTATE 40P01` from a lock cycle against `CONCURRENTLY`'s own multi-phase wait, so `entities`' migration `000008` uses a plain `CREATE INDEX` (writer-blocking for the build's duration) instead — see `docs/plugins/POSTGRES.md`. Migrations `000011`, `000012`, `000013` and `000014` take the same exception for the same reason; every index-on-populated-table migration hits this choice until the gap closes. |
+| Migration-runner retry tolerance for a deadlock-killed advisory lock | Being able to use `CREATE INDEX CONCURRENTLY` for an index added on an already-populated table without deadlocking the concurrent multi-node boot path. The migration runner holds one session-level advisory lock for a migrator's entire run with no retry on a `SQLSTATE 40P01` from a lock cycle against `CONCURRENTLY`'s own multi-phase wait, so `entities`' migration `000008` uses a plain `CREATE INDEX` (writer-blocking for the build's duration) instead — see `docs/plugins/POSTGRES.md`. Every later migration that builds an index on a populated table takes the same exception for the same reason; every index-on-populated-table migration hits this choice until the gap closes. |
 
 ---
 
@@ -2937,7 +2951,7 @@ This section describes where Cyoda-Go is expected to encounter limits. These are
 |-----------|-----------------|-------|
 | **Node count** | No compute capacity of its own: compute capacity is the compute members connected, whichever nodes they connect to. No improvement in write throughput — all writes go through PostgreSQL. | No hard limit is enforced. The upper end of DD-4's range is a judgement, not a derived bound; what does rise with cluster size is the probability that a request lands on a node other than the transaction owner and has to be proxied. |
 | **Write throughput** | Bounded by PostgreSQL `REPEATABLE READ` + application-layer SI+FCW validation (see §3.7). A transaction holds a `pgx.Tx` for its full duration, including external compute phases — except across a `COMMIT_BEFORE_DISPATCH` boundary without `startNewTxOnDispatch`, where no connection is held during the callout. | Single PG instance is the bottleneck. Main pool default is 25 per node (44 connections per node with the scheduler, heartbeat and model pools); with 10 nodes that's 250 concurrent transactions and 440 PG connections. Long-held transactions reduce effective throughput. |
-| **Read throughput** | Scales with node count for non-transactional reads (entity queries, search). Each node can serve reads independently from PG. | Bounded by PG read capacity. Point-in-time queries require version table scans. |
+| **Read throughput** | Scales with node count for non-transactional reads (entity queries, search). Each node can serve reads independently from PG. | Bounded by PG read capacity. A model-wide read at a point in time costs more, the more entities have changed since (§4.7). |
 | **Compute throughput** | Scales with compute member count across the cluster. Each node can host multiple compute members. Cross-node dispatch adds one HTTP hop. | Bounded by compute member availability per tag. If only one node has a member for a given tag, that node is the bottleneck for that tag. |
 
 **Contrast with Cyoda Cloud:** Cyoda Cloud stores its data in Cassandra, a distributed database with no single-node write bottleneck. The open-source cyoda-go binary trades unlimited write scalability for simpler operational requirements (a single primary PostgreSQL — or none at all, with the memory or sqlite plugins).
@@ -2966,7 +2980,7 @@ This section describes where Cyoda-Go is expected to encounter limits. These are
 | Dimension | Limit | Reason |
 |-----------|----------------|--------|
 | **Entity size** | 10 MB per request body | Enforced by the entity handler. Entity data is stored as JSONB in PostgreSQL; large entities degrade query performance and increase replication lag. |
-| **Entities per model** | Bounded by PostgreSQL | Point-in-time queries scan `entity_versions`, which grows with write volume. Indexing reduces but does not eliminate the cost. |
+| **Entities per model** | Bounded by PostgreSQL | `entities` keeps one row per entity ever created, deleted ones included. A model-wide read reads every entity its condition selects; at a point in time it also reads the versions of the entities changed since (§4.7). |
 | **Entity version history** | Unbounded (append-only) | The `entity_versions` table grows monotonically. No built-in compaction or archival. Long-lived entities with frequent updates accumulate large version histories. |
 | **Search result sets** | Bounded by re-fetch cost | Async search stores entity IDs, not data, so the results table stays compact. Entity data is re-fetched on read, so page retrieval cost scales with page size × entity fetch cost. |
 | **In-memory mode** | Process heap | Single-node standalone only (not multi-node compatible). All entities, versions, models and search results are held in process memory. Intended for rapid development and agentic application engineering, not production data volumes. |

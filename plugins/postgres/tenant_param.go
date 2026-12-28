@@ -8,7 +8,9 @@ package postgres
 // unique_claims, scheduled_tasks or models by a key below the tenant (an
 // entity id, a task id, the entities of a claim, a model reference) writes
 // its tenant with tenantParam. A statement whose rows are a whole model of
-// the tenant, or the whole tenant (a listing), writes the bare placeholder.
+// the tenant, or the whole tenant (a listing), writes the bare placeholder,
+// with one exception: a listing whose rows are the model's entities changed
+// since an instant, read from entities (pitChanged), writes tenantParam.
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
 // TestTenantParam_SourceFollowsTheRule checks the rule on the statements the
@@ -38,16 +40,21 @@ package postgres
 // list of keys is the smaller side of a join; with one tenant the estimate is
 // the same as for the bare placeholder. A listing keeps the bare
 // placeholder: its plan depends on how many rows the tenant really has,
-// which the statistics give for a sampled tenant, and the model's index
-// bounds it for an unsampled one.
+// which only the statistics give. Until ANALYZE has sampled the tenant, a
+// listing can read more than it needs: that is left to the operator, who runs
+// ANALYZE (docs/plugins/POSTGRES.md). The entities changed since an instant can
+// be few in a large model, and an index bounds them; with the bare placeholder
+// an unsampled tenant's are planned through an index that reads all its rows.
 //
 // Every other table needs the form only for such a join: each index that
 // leads with tenant_id there has the same column after it, so a statement
 // that binds the tenant and that column has one path
 // (TestTenantParam_OtherTablesHaveOneTenantPath), and the point keys of
 // entity_versions and sm_audit_events lead with entity_id or transaction_id.
-// No statement on those tables joins them from a list of keys under a bare
-// tenant. The statements are still filtered by the tenant either way;
+// One statement joins them from a list of keys under a bare tenant: a read at
+// an instant takes the versions its rows of entity_periods name
+// (pitPeriodVersions), and either index it can use for that finds one version.
+// The statements are still filtered by the tenant either way;
 // row-level security is unchanged.
 func tenantParam(ph string) string {
 	return "(SELECT " + ph + "::text)"

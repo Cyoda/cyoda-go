@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,11 @@ import (
 // stored_doc, decompresses it once with jsonb_concat(stored_doc, '{}'), and
 // every such path read is on that decompressed value. PostgreSQL reads a
 // compressed or out-of-line document again for every expression that names
-// it, so a statement naming it N times reads it N times. Over the current
-// state an expression an index can match reads the stored column instead,
-// e.stored_doc, so that an index on the entities table can serve it.
+// it, so a statement naming it N times reads it N times. Over entities an
+// expression an index can match reads the stored column instead, e.stored_doc,
+// so that an index on the table can serve it. At an instant each of the two
+// parts reads the documents of its own rows, once, and only the unchanged part
+// is over entities.
 var (
 	storedDocColumn  = regexp.MustCompile(`\bdoc AS stored_doc\b`)
 	decompressDoc    = regexp.MustCompile(`jsonb_concat\(\w+\.stored_doc, '\{\}'::jsonb\)`)
@@ -42,13 +45,6 @@ var (
 			`|\(e\.stored_doc(` + jsonPath + `)?->>('\w+'|\d+)\) COLLATE "C" (=|<|>|<=|>=|\^@) \$\d+` +
 			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\) (=|<|>|<=|>=) \$\d+` +
 			`|e\.stored_doc` + jsonPath + ` = '(true|false)'::jsonb`)
-	// indexedStoredSortKey is the key of a data sort over the stored column:
-	// the term the stray tail's rank follows, which the replacement keeps.
-	indexedStoredSortKey = regexp.MustCompile(
-		`(cyoda_number_order\(e\.stored_doc` + jsonPath + `\)` +
-			`|cyoda_string_key\(e\.stored_doc` + jsonPath + `\) COLLATE "C"` +
-			`|cyoda_bool_key\(e\.stored_doc` + jsonPath + `\)` +
-			`|cyoda_date_key\(e\.stored_doc` + jsonPath + `, '\w+'\))( DESC)? NULLS LAST, CASE jsonb_typeof\(`)
 	// admissionRead is a number's admission test, and the document it reads.
 	admissionRead = regexp.MustCompile(`(trunc|trim_scale|cyoda_numeric_digits)\(cyoda_jsonb_numeric\(((\w+)\.)?(\w+)->`)
 
@@ -58,9 +54,10 @@ var (
 
 // assertDocumentReadOnce fails unless sql selects the stored document once,
 // decompresses it once, and reads every path from the decompressed value but
-// for the index-matchable reads of the stored column, which only a
-// current-state statement (current) makes.
-func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
+// for the index-matchable reads of the stored column, which only a statement or
+// part over entities makes. sql is a statement, or one part of one at an
+// instant.
+func assertDocumentReadOnce(t *testing.T, sql string, overEntities bool) {
 	t.Helper()
 	if n := len(storedDocColumn.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is selected %d times, want once (doc AS stored_doc):\n%s", n, sql)
@@ -68,10 +65,10 @@ func assertDocumentReadOnce(t *testing.T, sql string, current bool) {
 	if n := len(decompressDoc.FindAllString(sql, -1)); n != 1 {
 		t.Errorf("the stored document is decompressed %d times, want once (jsonb_concat(stored_doc, '{}')):\n%s", n, sql)
 	}
-	if !current && (indexedStoredRead.MatchString(sql) || indexedStoredSortKey.MatchString(sql)) {
-		t.Errorf("a point-in-time statement reads the stored column:\n%s", sql)
+	if !overEntities && indexedStoredRead.MatchString(sql) {
+		t.Errorf("the changed part reads a path from the stored column:\n%s", sql)
 	}
-	unindexed := indexedStoredSortKey.ReplaceAllString(indexedStoredRead.ReplaceAllString(sql, ""), ", CASE jsonb_typeof(")
+	unindexed := indexedStoredRead.ReplaceAllString(sql, "")
 	if storedDocPath.MatchString(unindexed) {
 		t.Errorf("a path no index serves is read from the stored document instead of the decompressed one:\n%s", sql)
 	}
@@ -108,31 +105,40 @@ var (
 )
 
 // TestDocumentReferencedOnce pins the statement shape of every builder whose
-// statement evaluates the document: Search and Iterate (one builder,
-// current-state and at an instant), grouped statistics, and
+// statement evaluates the document: Search and Iterate (current-state and at
+// an instant), grouped statistics, and
 // GetVersionByTransaction, which only returns the document and so names it
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
 	at := time.Unix(0, 0)
-	// Over the current state every statement is built where an index serves
-	// every index-matchable expression, which then reads the stored column, and
-	// ", no index" where none does.
-	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
-		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", docOnceModel, pit, filter, order)
+	// Every statement is built where an index serves every index-matchable
+	// expression, which then reads the stored column, and ", no index" where
+	// none does. periods is the installation mode, which matters only at an
+	// instant.
+	scan := func(periods bool, filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
+		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", periods, docOnceModel, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
+		}
+		return q
+	}
+	search := func(periods bool, filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
+		q, _, err := postgres.SearchQueryEveryIndexForTest("t", periods, filter, spi.SearchOptions{
+			ModelName: docOnceModel.EntityName, ModelVersion: docOnceModel.ModelVersion, PointInTime: pit, OrderBy: order, Limit: 10})
+		if err != nil {
+			t.Fatalf("search query: %v", err)
 		}
 		return q
 	}
 	unserved := func(filter spi.Filter, order []spi.OrderSpec) string {
-		q, _, err := postgres.EntityScanQueryForTest("t", docOnceModel, nil, filter, order)
+		q, _, err := postgres.EntityScanQueryForTest("t", false, docOnceModel, nil, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
 		return q
 	}
-	grouped := func(pit *time.Time) string {
-		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", docOnceModel, pit,
+	grouped := func(periods bool, pit *time.Time) string {
+		q, _, err := postgres.GroupedAggregateQueryEveryIndexForTest("t", periods, docOnceModel, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}, {Kind: spi.GroupExprState}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}, {Op: spi.AggAvg, Field: "priority", Alias: "p"}},
 			dataLeaf(spi.FilterNotNull, "amount", nil, spi.Double))
@@ -141,19 +147,41 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		}
 		return q
 	}
-	for name, sql := range map[string]string{
-		"Search/two data leaves, data sort/current":           scan(twoDataLeaves, byAmount, nil),
-		"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
-		"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
-		"Search/two data leaves, data sort/asAt":              scan(twoDataLeaves, byAmount, &at),
-		"Search/metadata and data leaf, meta sort/current":    scan(stateAndAmount, byLastUpdate, nil),
-		"Search/metadata and data leaf, meta sort/asAt":       scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/data leaf, default order/current":            scan(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
-		"Iterate/data sort only/asAt":                         scan(spi.Filter{}, byAmount, &at),
-		"GroupedStats/data keys and aggregates/current":       grouped(nil),
-		"GroupedStats/data keys and aggregates/asAt":          grouped(&at),
-	} {
-		t.Run(name, func(t *testing.T) { assertDocumentReadOnce(t, sql, strings.HasSuffix(name, "/current")) })
+	statements := func(periods bool) map[string]string {
+		return map[string]string{
+			"Iterate/two data leaves, data sort/current":           scan(periods, twoDataLeaves, byAmount, nil),
+			"Iterate/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
+			"Iterate/data leaf, default order/current, no index":   unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
+			"Iterate/two data leaves, data sort/asAt":              scan(periods, twoDataLeaves, byAmount, &at),
+			"Iterate/metadata and data leaf, meta sort/current":    scan(periods, stateAndAmount, byLastUpdate, nil),
+			"Iterate/metadata and data leaf, meta sort/asAt":       scan(periods, stateAndAmount, byLastUpdate, &at),
+			"Iterate/data leaf, default order/current":             scan(periods, dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
+			"Iterate/data sort only/asAt":                          scan(periods, spi.Filter{}, byAmount, &at),
+			"Search/two data leaves, data sort/current":            search(periods, twoDataLeaves, byAmount, nil),
+			"Search/two data leaves, data sort/asAt":               search(periods, twoDataLeaves, byAmount, &at),
+			"GroupedStats/data keys and aggregates/current":        grouped(periods, nil),
+			"GroupedStats/data keys and aggregates/asAt":           grouped(periods, &at),
+		}
+	}
+	for name, sql := range statements(false) {
+		t.Run(name, func(t *testing.T) {
+			if !strings.HasSuffix(name, "/asAt") {
+				assertDocumentReadOnce(t, sql, true)
+				return
+			}
+			unchanged, changed := postgres.PITPartsForTest(t, sql)
+			assertDocumentReadOnce(t, unchanged, true)
+			assertDocumentReadOnce(t, changed, false)
+		})
+	}
+	for name, sql := range statements(true) {
+		if !strings.HasSuffix(name, "/asAt") {
+			continue // the mode has no part in it
+		}
+		t.Run(name+", period table", func(t *testing.T) {
+			_, changed := postgres.PITPartsForTest(t, sql)
+			assertDocumentReadOnce(t, changed, false)
+		})
 	}
 
 	// A number's admission test is a read no index serves: over the current
@@ -166,39 +194,41 @@ func TestDocumentReferencedOnce(t *testing.T) {
 			{twoDataLeaves, `(cyoda_jsonb_numeric(doc->'priority')) = trunc(cyoda_jsonb_numeric(doc->'priority'))`},
 			{stateAndAmount, `scale(trim_scale(cyoda_jsonb_numeric(doc->'amount')))`},
 		} {
-			sql := scan(c.filter, nil, nil)
+			sql := scan(false, c.filter, nil, nil)
 			if !strings.Contains(sql, c.want) {
 				t.Errorf("missing %s:\n%s", c.want, sql)
 			}
 		}
 	})
 
-	// At an instant the metadata conjuncts apply inside the version lateral,
-	// before the decompression, and the data conjuncts after it: a row a
-	// metadata conjunct rejects is never decompressed.
+	// In the changed part the metadata conjuncts apply before the
+	// decompression, and the data conjuncts after it: a row a metadata conjunct
+	// rejects is never decompressed.
 	t.Run("asAt/metadata conjuncts before the decompression", func(t *testing.T) {
-		sql := scan(stateAndAmount, byLastUpdate, &at)
-		fence := strings.Index(sql, "OFFSET 0")
-		metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
-		dataAt := strings.Index(sql, "doc->'amount'")
-		if fence < 0 || metaAt == nil || dataAt < 0 {
-			t.Fatalf("statement shape not recognised (fence %d, meta %v, data %d):\n%s", fence, metaAt, dataAt, sql)
-		}
-		if metaAt[0] > fence || dataAt < fence {
-			t.Errorf("want the metadata conjunct before the decompression's OFFSET 0 and the data conjunct after it:\n%s", sql)
+		for _, periods := range []bool{true, false} {
+			_, sql := postgres.PITPartsForTest(t, scan(periods, stateAndAmount, byLastUpdate, &at))
+			fence := strings.Index(sql, "OFFSET 0")
+			metaAt := regexp.MustCompile(`\bstate = \$\d+`).FindStringIndex(sql)
+			dataAt := strings.Index(sql, "doc->'amount'")
+			if fence < 0 || metaAt == nil || dataAt < 0 {
+				t.Fatalf("statement shape not recognised (fence %d, meta %v, data %d):\n%s", fence, metaAt, dataAt, sql)
+			}
+			if metaAt[0] > fence || dataAt < fence {
+				t.Errorf("want the metadata conjunct before the decompression's OFFSET 0 and the data conjunct after it:\n%s", sql)
+			}
 		}
 	})
 
 	// A statement that only returns the document evaluates nothing on it and
-	// decompresses nothing: the output is its one read. (The point-in-time base
-	// names the column twice, in the lateral and in the outer projection, and
-	// passes the stored value through.)
+	// decompresses nothing: the output is its one read.
 	for name, sql := range map[string]string{
-		"GetVersionByTransaction":                  postgres.GetVersionByTransactionQueryForTest,
-		"Search/metadata only/current":             scan(stateAndAmount.Children[0], byLastUpdate, nil),
-		"Search/metadata only/asAt":                scan(stateAndAmount.Children[0], byLastUpdate, &at),
-		"Search/match all, default order/asAt":     scan(spi.Filter{}, nil, &at),
-		"Iterate/match all, default order/current": scan(spi.Filter{}, nil, nil),
+		"GetVersionByTransaction":                             postgres.GetVersionByTransactionQueryForTest,
+		"Iterate/metadata only/current":                       scan(false, stateAndAmount.Children[0], byLastUpdate, nil),
+		"Iterate/metadata only/asAt":                          scan(false, stateAndAmount.Children[0], byLastUpdate, &at),
+		"Iterate/metadata only/asAt, period table":            scan(true, stateAndAmount.Children[0], byLastUpdate, &at),
+		"Iterate/match all, default order/asAt":               scan(false, spi.Filter{}, nil, &at),
+		"Iterate/match all, default order/asAt, period table": scan(true, spi.Filter{}, nil, &at),
+		"Iterate/match all, default order/current":            scan(false, spi.Filter{}, nil, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if docPathReadAnywhere.MatchString(sql) || strings.Contains(sql, "jsonb_typeof") {
@@ -281,7 +311,6 @@ func decompressions(root planNode) int {
 type indexedPlanExpr struct {
 	expr     string
 	compared *regexp.Regexp
-	sortKey  *regexp.Regexp
 	seen     int
 }
 
@@ -293,15 +322,6 @@ func (e *indexedPlanExpr) stripComparisons(cond string) string {
 		e.seen++
 	}
 	return out
-}
-
-// isSortKey reports whether a sort key is the expression.
-func (e *indexedPlanExpr) isSortKey(key string) bool {
-	if e.sortKey.MatchString(key) {
-		e.seen++
-		return true
-	}
-	return false
 }
 
 // deparseIndexed is expr, written over doc, as EXPLAIN prints it over the
@@ -335,36 +355,36 @@ func deparseIndexed(t *testing.T, conn *pgxpool.Conn, expr string) indexedPlanEx
 	return indexedPlanExpr{
 		expr:     expr,
 		compared: regexp.MustCompile(quoted + ` (=|<>|<|>|<=|>=|~>=~|~<~|\^@) `),
-		sortKey:  regexp.MustCompile(`^\(?` + quoted + `\)?( DESC)?( NULLS (FIRST|LAST))?$`),
 	}
 }
 
 var (
 	// decompressedDocOutput is an output column that is the decompressed
-	// document itself: d.doc (current-state) or v.doc (at an instant).
-	decompressedDocOutput = regexp.MustCompile(`^\(?(d|v)\.doc\)?$`)
+	// document itself: d.doc (over entities), or in the changed part of a read
+	// at an instant v.doc, and latest.doc with the period table.
+	decompressedDocOutput = regexp.MustCompile(`^\(?(d|v|latest)\.doc\)?$`)
 	// storedPathRead is a path read on a stored document column: any
-	// <alias>.doc or <alias>.stored_doc other than the decompressed d.doc and
-	// v.doc.
+	// <alias>.doc or <alias>.stored_doc other than the decompressed ones.
 	storedPathRead = regexp.MustCompile(`\b(\w+)\.(stored_doc|doc)\)*\s*->`)
 )
 
 // TestDocumentOnce_Plans checks the plans of the statements that evaluate the
 // document, on seeded data:
-//   - the document is decompressed in exactly one plan node;
-//   - at a point in time no filter, sort key or group key reads a path from the
-//     stored column (over the current state the index-matchable ones do, which
-//     TestDocumentReferencedOnce pins);
+//   - the document is decompressed in exactly one plan node, at an instant in
+//     one per part;
+//   - no filter, sort key or group key reads a path from the stored column but
+//     the index-matchable conditions over entities (TestDocumentReferencedOnce
+//     pins that the changed part has none);
 //   - a sort above the decompression carries the stored document (a pointer
 //     to the out-of-line value) and the computed keys, never the decompressed
 //     document; a grouped statement's sort carries only its keys and
 //     aggregate inputs.
 //
-// At an instant, OFFSET 0 in the version lateral (docOnceScanQuery) is what
-// keeps the planner from memoizing the lateral on the stored document.
+// In the changed part, OFFSET 0 (pitDecompressed) is what keeps the planner
+// from memoizing the lateral on the stored document.
 //
-// TestPITBaseQuery_ProbesPerEntity checks the version probe of the
-// point-in-time form on a larger fixture.
+// TestPITChangedPart_ProbesPerEntity checks the version probe on a larger
+// fixture.
 func TestDocumentOnce_Plans(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-once-plan")
@@ -402,40 +422,73 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		sql      string
 		args     []any
 		document bool // the statement returns the document
+		parts    int  // the parts that read the documents of their rows
 		// indexed are the index-matchable expressions the statement renders
 		// over the stored column, written over doc.
 		indexed []string
 	}
+	parts := func(pit *time.Time) int {
+		if pit == nil {
+			return 1
+		}
+		return 2
+	}
 	// The statements are built where an index serves every index-matchable
 	// expression: the plan check is of the shape, not of index use.
+	// The changed part is planned in both installation modes: the database has
+	// the period table, and the statements of the other mode do not name it.
+	periods := false
 	scan := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
-		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, mref, pit, filter, order)
+		q, args, err := postgres.EntityScanQueryEveryIndexForTest(tenant, periods, mref, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
 		}
-		return stmt{q, args, true, nil}
+		return stmt{q, args, true, parts(pit), nil}
+	}
+	search := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
+		q, args, err := postgres.SearchQueryEveryIndexForTest(tenant, periods, filter, spi.SearchOptions{
+			ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, PointInTime: pit, OrderBy: order, Limit: 10})
+		if err != nil {
+			t.Fatalf("search query: %v", err)
+		}
+		return stmt{q, args, true, parts(pit), nil}
 	}
 	grouped := func(pit *time.Time) stmt {
-		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, mref, pit,
+		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, periods, mref, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
 			[]spi.AggregateExpr{{Op: spi.AggSum, Field: "amount", Alias: "total"}}, spi.Filter{})
 		if err != nil {
 			t.Fatalf("grouped query: %v", err)
 		}
-		return stmt{q, args, false, nil}
+		return stmt{q, args, false, parts(pit), nil}
 	}
 	priorityLeaf := dataLeaf(spi.FilterGte, "priority", json.Number("2"), spi.Integer)
 	indexed := func(s stmt, exprs ...string) stmt { s.indexed = exprs; return s }
-	for name, s := range map[string]stmt{
-		"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
-			`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-		"Search/asAt":           scan(twoDataLeaves, byAmount, &at),
-		"Search/meta+data/asAt": scan(stateAndAmount, byLastUpdate, &at),
-		"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
-		"Iterate/asAt":          scan(spi.Filter{}, byAmount, &at),
-		"GroupedStats/current":  grouped(nil),
-		"GroupedStats/asAt":     grouped(&at),
-	} {
+	statements := func() map[string]stmt {
+		return map[string]stmt{
+			"Iterate/filter and sort/current": indexed(scan(twoDataLeaves, byAmount, nil),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/filter and sort/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
+			"Search/current": indexed(search(twoDataLeaves, byAmount, nil),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Search/asAt": indexed(search(twoDataLeaves, byAmount, &at),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/current":      indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/asAt":         scan(spi.Filter{}, byAmount, &at),
+			"GroupedStats/current": grouped(nil),
+			"GroupedStats/asAt":    grouped(&at),
+		}
+	}
+	all := statements()
+	periods = true
+	for name, s := range statements() {
+		if strings.HasSuffix(name, "/asAt") {
+			all[name+", period table"] = s
+		}
+	}
+	for name, s := range all {
 		t.Run(name, func(t *testing.T) {
 			var raw []byte
 			if err := conn.QueryRow(bg, "EXPLAIN (VERBOSE, FORMAT JSON) "+s.sql, s.args...).Scan(&raw); err != nil {
@@ -449,35 +502,26 @@ func TestDocumentOnce_Plans(t *testing.T) {
 			}
 			root := plans[0].Plan
 
-			if n := decompressions(root); n != 1 {
-				t.Errorf("the plan evaluates jsonb_concat %d times, want once:\n%s", n, raw)
+			if n := decompressions(root); n != s.parts {
+				t.Errorf("the plan evaluates jsonb_concat %d times, want %d:\n%s", n, s.parts, raw)
 			}
-			// Over the current state the index-matchable expressions read the
-			// stored column: compared with an operand in a filter, or as a
-			// sort key. Those reads, and no other, are exempt.
+			// Over entities the index-matchable expressions read the
+			// stored column, compared with an operand in a filter. Those
+			// reads, and no other, are exempt.
 			exempt := make([]indexedPlanExpr, len(s.indexed))
 			for i, e := range s.indexed {
 				exempt[i] = deparseIndexed(t, conn, e)
 			}
 			walkPlan(root, func(n planNode) {
-				conds := append([]string{n.Filter, n.JoinFilter}, n.GroupKey...)
+				conds := slices.Concat([]string{n.Filter, n.JoinFilter}, n.GroupKey, n.SortKey)
 				for i := range conds {
 					for j := range exempt {
 						conds[i] = exempt[j].stripComparisons(conds[i])
 					}
 				}
-			sortKeys:
-				for _, k := range n.SortKey {
-					for j := range exempt {
-						if exempt[j].isSortKey(k) {
-							continue sortKeys
-						}
-					}
-					conds = append(conds, k)
-				}
 				for _, c := range conds {
 					for _, m := range storedPathRead.FindAllStringSubmatch(c, -1) {
-						if !(m[2] == "doc" && (m[1] == "d" || m[1] == "v")) {
+						if !decompressedDocOutput.MatchString(m[1] + "." + m[2]) {
 							t.Errorf("%s reads a path from the stored document (%s.%s): %s", n.NodeType, m[1], m[2], c)
 						}
 					}

@@ -258,8 +258,8 @@ an optimisation.
   of the stored value and the condition's type that is the value's instant to
   the nanosecond for a string the evaluator types as that type, and no key for
   any other value. Two spellings of one instant have one key. The key is an
-  ordinary indexable expression, so an index on it serves the condition and a
-  sort by the field.
+  ordinary indexable expression, so an index on it serves the condition, and
+  on SQLite a sort by the field.
 - On PostgreSQL every pushed leaf is exact, except a string operator on a
   field that also declares a date or time type, which is a superset. Numbers
   compare as decimals under the admission rule of each declared type, for every

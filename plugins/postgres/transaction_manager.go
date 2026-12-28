@@ -82,6 +82,9 @@ type TransactionManager struct {
 	// production. It supplies commit stamps and consistency times
 	// (stampAtArg) and the retention cutoff of submit times.
 	clock spi.Clock
+	// periods is the installation mode (StoreFactory.periods), set by the
+	// factory when the manager is wired into it.
+	periods bool
 }
 
 // TransactionManagerOption configures a TransactionManager at construction.
@@ -450,6 +453,11 @@ func (tm *TransactionManager) commitWrittenClaims(ctx context.Context, tx pgx.Tx
 // (→ spi.ErrConflict) instead of waiting. Audit rows are otherwise
 // append-only, so nothing else ever holds one under a conflicting lock.
 //
+// The period insert (periodsStatement) can only wait for another open transaction
+// that inserted the same key, a version of the same entity. Every write of an
+// entity holds the lock on its entities row, which this transaction has, so
+// there is no such transaction.
+//
 // Five things would break this reasoning: widening any WHERE beyond this
 // transaction's own rows; moving the stamp before the validation while that
 // validation still takes FOR SHARE on rows the stamp updates; adding a
@@ -461,7 +469,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	var instant time.Time
 	// cyoda_stamp takes this transaction's in-flight marker and a stamp above
 	// the floor. Design rule: nothing after this statement waits on a lock —
-	// the statements below touch only rows this transaction wrote (the
+	// the statements below lock only rows this transaction wrote (the
 	// sm_audit_events UPDATE matches this transaction's own label; see its
 	// comment), so a consistency-time call waiting on the marker cannot
 	// deadlock with it. markerKey was resolved at Begin, outside this
@@ -470,6 +478,9 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// created in the functions' schema be chosen and run with this
 	// connection's rights (see cyoda_consistency_time's call). The second is
 	// NULL without a business clock (stampAtArg).
+	//
+	// The statements below take the instant as an argument, so they follow in a
+	// round trip of their own, all in one (runCommitStatements).
 	if err := tx.QueryRow(ctx, "SELECT cyoda_stamp($1::pg_catalog.int4, $2::pg_catalog.int8)",
 		markerKey, stampAtArg(tm.clock)).Scan(&instant); err != nil {
 		return time.Time{}, fmt.Errorf("read commit instant: %w", classifyStampError(err))
@@ -492,22 +503,22 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// history reporting when a revision was written rather than when the
 	// entity was created, and diverging from the memory backend, which
 	// preserves the original.
-	if _, err := tx.Exec(ctx,
+	stmts := []commitStatement{{"stamp entity versions",
 		`UPDATE entity_versions SET valid_time = $1, transaction_time = $1,
 		        creation_date = CASE WHEN version = 1 THEN $1 ELSE creation_date END
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entity versions: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx,
+		[]any{instant, tid, txID},
+	}, {"stamp entities",
 		`UPDATE entities e SET last_modified = $1,
 		        creation_date = CASE WHEN e.version = 1 THEN $1 ELSE e.creation_date END
-		  WHERE e.tenant_id = `+tenantParam("$2")+` AND e.entity_id IN (
+		  WHERE e.tenant_id = ` + tenantParam("$2") + ` AND e.entity_id IN (
 		            SELECT entity_id FROM entity_versions
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entities: %w", err)
+		[]any{instant, tid, txID},
+	}}
+
+	if tm.periods {
+		stmts = append(stmts, periodsStatement(periodSelector{tenant: tid, txID: txID}))
 	}
 
 	// Audit events LABELLED with this transaction share its instant, so the
@@ -535,20 +546,20 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// The index this filters on is idx_sm_events_transaction
 	// (transaction_id, tenant_id); idx_sm_events_tx cannot serve it, because
 	// it leads with entity_id, which is not constrained here.
-	if _, err := tx.Exec(ctx,
+	stmts = append(stmts, commitStatement{"stamp audit events",
 		`UPDATE sm_audit_events SET timestamp = $1
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp audit events: %w", err)
-	}
+		[]any{instant, tid, txID}})
 
 	// The durable record of the same instant: the in-process map answers only
 	// on the node that committed, and only until a restart.
-	if _, err := tx.Exec(ctx,
+	stmts = append(stmts, commitStatement{"record submit time",
 		`INSERT INTO submit_times (tenant_id, tx_id, submit_time) VALUES ($1, $2, $3)
 		 ON CONFLICT (tenant_id, tx_id) DO UPDATE SET submit_time = EXCLUDED.submit_time`,
-		tid, txID, instant); err != nil {
-		return time.Time{}, fmt.Errorf("record submit time: %w", err)
+		[]any{tid, txID, instant}})
+
+	if what, err := runCommitStatements(ctx, tx, stmts); err != nil {
+		return time.Time{}, fmt.Errorf("%s: %w", what, err)
 	}
 
 	return instant, nil

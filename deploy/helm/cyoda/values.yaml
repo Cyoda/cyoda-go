@@ -29,13 +29,20 @@ resources:
     memory: 512Mi
 
 # -- Postgres DSN for the RUNTIME pods (StatefulSet) via operator-managed
-# Secret. REQUIRED. In the two-role model this is the non-owner runtime role;
+# Secret. REQUIRED. In the two-role model this is the non-owner runtime role
+# (with the attribute BYPASSRLS, see README);
 # the migration Job uses migrate.postgres (falling back to this when unset).
 # The Secret must have a key (default "dsn") whose value is the full
 # connection string: postgres://user:pass@host:5432/db?sslmode=require
 postgres:
   existingSecret: ""
   existingSecretKey: dsn
+  # -- Install the database with the period table, which makes counts and
+  # statistics at an old point in time fast. It adds a write to every commit
+  # that changes an entity and needs the PostgreSQL extension btree_gist.
+  # Fixed when the database schema is created, or upgraded from v0.9.x: a
+  # later change fails the migration Job.
+  entityPeriods: true
 
 # -- JWT signing key via operator-managed Secret. REQUIRED.
 # The Secret must have a key (default "signing-key.pem") whose value is

@@ -1,0 +1,1 @@
+DROP INDEX idx_entities_model_modified;

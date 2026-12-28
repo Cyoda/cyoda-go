@@ -37,6 +37,7 @@ type datasetParams struct {
 	SchedRate      float64  `json:"schedRate"`
 	SharedBuffers  string   `json:"sharedBuffers"`
 	EffectiveCache string   `json:"effectiveCacheSize"`
+	EntityPeriods  bool     `json:"entityPeriods"` // the installation mode
 	// The plugin and generator the dataset was made by: the plugin's latest
 	// migration, which the schema was migrated to, and a digest of the bulk
 	// generator's SQL.
@@ -105,7 +106,7 @@ func generatorDigest() string {
 // digestOf hashes the generator's SQL, its revision and claims.
 func digestOf(claims []spi.UniqueClaim) string {
 	h := sha256.New()
-	for _, s := range []string{generatorRevision, harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL,
+	for _, s := range []string{generatorRevision, harnessSchemaSQL, planInsertSQL, insertEntitiesSQL, insertVersionsSQL, insertPeriodsSQL,
 		strings.Join(claimColumns, ",")} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
@@ -127,7 +128,7 @@ func paramsOf(c Config) (datasetParams, error) {
 	p := datasetParams{MigrationVersion: mig, GeneratorSHA256: generatorDigest(), Shape: c.DataShape(), Tier: c.Tier, Entities: c.Entities, VersionsMean: c.VersionsMean,
 		DeleteRate: c.DeleteRate, RecreateRate: c.RecreateRate, ZipfS: c.ZipfS, Seed: c.Seed,
 		TimelineDays: c.TimelineDays, SchedRate: c.SchedRate,
-		SharedBuffers: c.SharedBuffers, EffectiveCache: c.EffectiveCache}
+		SharedBuffers: c.SharedBuffers, EffectiveCache: c.EffectiveCache, EntityPeriods: c.EntityPeriods}
 	if p.Shape != ScenarioSingle {
 		p.SmallTenants = c.SmallTenants
 	}
@@ -310,7 +311,7 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	}
 
 	start := time.Now() // realtime: generation duration
-	if err := migrateDatabase(ctx, dsn); err != nil {
+	if err := migrateDatabase(ctx, dsn, c.EntityPeriods); err != nil {
 		return nil, err
 	}
 	sess, err := openSession(ctx, dsn, 16)
@@ -340,6 +341,9 @@ func prepareDataset(ctx context.Context, pc *pgContainer, c Config, log logf) (*
 	}
 	log("plan materialised for %d tenant(s); loading", len(tenants))
 	if err := loadFromPlan(ctx, conn, ids, log); err != nil {
+		return nil, err
+	}
+	if err := requireHistory(ctx, conn, ids, log); err != nil {
 		return nil, err
 	}
 	for _, t := range ids {
@@ -436,7 +440,7 @@ func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Co
 		return fmt.Errorf("%w\nthe generator no longer matches what the plugin writes; the kept dataset in %s is left as it was: %s",
 			err, pc.Name, regenerate)
 	}
-	if err := migrateDatabase(ctx, dsn); err != nil {
+	if err := migrateDatabase(ctx, dsn, c.EntityPeriods); err != nil {
 		return fmt.Errorf("migrate the kept dataset: %w", err)
 	}
 	unwritten, err := checkColumns(ctx, conn)
@@ -472,7 +476,11 @@ func migrateDataset(ctx context.Context, pc *pgContainer, c Config, conn *pgx.Co
 // profile's distribution figures.
 func describeDataset(ctx context.Context, conn *pgx.Conn, info *datasetInfo) error {
 	info.Tables = nil
-	for _, t := range []string{"entities", "entity_versions", "unique_claims", "scheduled_tasks", "search_jobs", "search_job_results", "models"} {
+	tables := []string{"entities", "entity_versions", "unique_claims", "scheduled_tasks", "search_jobs", "search_job_results", "models"}
+	if info.Params.EntityPeriods {
+		tables = append(tables, "entity_periods")
+	}
+	for _, t := range tables {
 		var ts tableSize
 		ts.Table = t
 		if err := conn.QueryRow(ctx, `SELECT c.reltuples::bigint, pg_relation_size(c.oid),

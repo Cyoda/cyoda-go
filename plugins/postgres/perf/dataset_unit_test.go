@@ -42,6 +42,8 @@ func TestDatasetReuseRequiresTheCurrentPlugin(t *testing.T) {
 	otherGenOlder.MigrationVersion--
 	other := want
 	other.Seed++
+	otherMode := want
+	otherMode.EntityPeriods = !want.EntityPeriods
 	for name, tc := range map[string]struct {
 		stored datasetParams
 		want   []string
@@ -49,6 +51,7 @@ func TestDatasetReuseRequiresTheCurrentPlugin(t *testing.T) {
 		"newer migration":                  {newer, []string{"past the plugin's latest", "CYODA_PERF_ACTION=drop"}},
 		"other generator":                  {otherGen, []string{"generator", "CYODA_PERF_ACTION=drop"}},
 		"other generator, older migration": {otherGenOlder, []string{"generator", "CYODA_PERF_ACTION=drop"}},
+		"other installation mode":          {otherMode, []string{"entityPeriods", "CYODA_PERF_ACTION=drop"}},
 		"other parameters":                 {other, []string{"other parameters", "CYODA_PERF_ACTION=drop"}},
 	} {
 		_, err := checkReuse("c", tc.stored, want)

@@ -79,7 +79,7 @@ func entityDataOut(doc []byte) ([]byte, error) {
 
 // entityMetaColumnList is an entity's metadata columns, in the order
 // entityRow.dest scans them ahead of the document (entityColumnList). The
-// point-in-time base and the version reads project entity_versions under these
+// reads at an instant and the version reads project entity_versions under these
 // same names (versionMetaColumnList), so one scanner and one name→column table
 // (metaFieldColumn) serve both.
 const entityMetaColumnList = `entity_id, tenant_id, model_name, model_version, version, state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id, creation_date, last_modified`
@@ -139,8 +139,8 @@ func scanEntity(row pgx.Row) (*spi.Entity, error) {
 }
 
 // metaFieldColumn maps each meta field name a filter or sort may name to its
-// column. Both bases expose these names: entities directly, the
-// point-in-time base through versionColumnList. It is also the allow-list
+// column. Both tables give these names: entities directly,
+// entity_versions through versionMetaColumnList. It is also the allow-list
 // validateOrderSpecs applies to meta sort paths. A meta name not in it has no
 // column, and planning a filter or sort on it is an error.
 var metaFieldColumn = map[string]string{

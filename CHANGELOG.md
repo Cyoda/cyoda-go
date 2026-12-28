@@ -115,7 +115,33 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   conditions on entity data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
   lists each change.
 
+- **PostgreSQL: the upgrade needs every node stopped, and refuses some history
+  from before v0.9.0.** Migrations `000028` and `000029` prepare the database
+  for the new reads at a `pointInTime`; a node of an earlier version must not
+  run during or after them. With Helm, scale the StatefulSet to zero before
+  `helm upgrade` (`cyoda help helm`). `000028` refuses a database that holds
+  an entity whose versions are not numbered without gaps and dated in
+  increasing order, as v0.8.x could write them. It changes nothing, but leaves
+  the version marked dirty at 28, and the database must be created anew. Back
+  up the database before the upgrade: the earlier version cannot start on an
+  upgraded one.
+
+- **PostgreSQL: the extension `btree_gist` is needed by default.** The
+  migration installs it when its role has `CREATE` on the database. Otherwise
+  have an administrator run `CREATE EXTENSION btree_gist`, or set
+  `CYODA_POSTGRES_ENTITY_PERIODS=false` before the upgrade. The setting is
+  fixed by the upgrade.
+
 ### Added
+
+- **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
+  or without the period table.** The table makes counts and statistics by state
+  at an old `pointInTime` cost about the same as at a recent one; each commit
+  writes one more row per entity version it replaces. The mode is fixed when the
+  schema is created or upgraded, and a node whose setting differs from the
+  database does not start. The Helm value is `postgres.entityPeriods`. See
+  `cyoda help config database` and
+  [ADR 0006](docs/adr/0006-postgres-point-in-time-reads.md).
 
 - **A search covering a whole unique key is served by the key.** Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
 
@@ -137,9 +163,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **Index guidance per field type.** `cyoda help crud` (Index guidance) lists,
   for PostgreSQL and SQLite, the expression to index for a text, numeric,
   boolean or date and time field, which uses each serves (`EQUALS`, ranges,
-  `STARTS_WITH`, sort), the shipped prefix every index takes, the predicate
-  (none on PostgreSQL, `WHERE deleted = 0` on SQLite) and the form a
-  descending sort needs on PostgreSQL. On SQLite a database file with an index
+  `STARTS_WITH`, and on SQLite a sort), the shipped prefix every index takes
+  and the predicate (none on PostgreSQL, `WHERE deleted = 0` on SQLite). On
+  PostgreSQL no index speeds up a search's sort on a data field; narrow the
+  condition instead. On SQLite a database file with an index
   over cyoda-go's functions (`cyoda_number_order`, `cyoda_date_key`) is
   written only through cyoda-go, and `cyoda index` creates such an index.
 
@@ -163,6 +190,16 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   declares `STRING`, such a value is accepted as text. Unlocking a model and
   changing its unique keys are done only on an idle system, and operators
   ensure it.
+
+- **PostgreSQL: reads of a model at a `pointInTime` cost less.** A list,
+  search, count, statistics read, conditional delete and async search at an
+  instant looked up the history of every entity the model had ever held. They
+  now take the entities unchanged since the instant from the current state,
+  where the state index and an operator's data-field indexes serve a condition,
+  and look up only those changed since. A page of a list stops at the page's
+  end. Results are unchanged. An async search still reads and stores every
+  match. Every update of an entity writes to one more index
+  (`idx_entities_model_modified`).
 
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
@@ -195,7 +232,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   statement also returns has its document read once more for the output, on
   PostgreSQL always and on SQLite when no index serves the order. Counts and other
   statements that need only metadata read no document. On PostgreSQL, over
-  the current state, an expression that an index on `entities` serves reads
+  the current state, a condition that an index on `entities` serves reads
   the stored document instead, so that the index can match it. Each node
   reads which indexes exist when it starts and again every 60 seconds; an
   index created or dropped is used, or no longer used, by a direct search,
@@ -208,9 +245,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A date or time condition on entity data is evaluated in the database.**
   PostgreSQL and SQLite compare a stored date or time by its date key
   (`cyoda_date_key`), the instant to the nanosecond, so the condition takes
-  part in the database's plan: a search with one can push its limit, a
-  grouped aggregate can count in the store, and an operator index on the key
-  serves the condition and a sort by the field. The matches are unchanged.
+  part in the database's plan: a search with one can push its limit, a grouped
+  aggregate can count in the store, and an operator index on the key serves the
+  condition, and on SQLite a sort by the field. The matches are unchanged.
   PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
   `cyoda_string_key` and `cyoda_bool_key`.
 
@@ -233,9 +270,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   in a form the planner estimates from the number of tenants. See
   `docs/plugins/POSTGRES.md`, Tenant predicates and indexes. One
   statement is not covered: PostgreSQL's own foreign-key check on the
-  insert of a version, when an operator has added a data-field index to
-  `entities`, can still read every entity of the tenant on a connection's
-  first custom plans of that check.
+  insert of a version can still read every entity of the tenant on a
+  connection's first custom plans of that check, through
+  `idx_entities_model_entity_id` or a data-field index an operator has added
+  to `entities`. Run `ANALYZE` after a new tenant has loaded much data
+  (`cyoda help config database`).
 - **A numeric sort orders numbers by their nearest float64 on every
   backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,
   `-1e400`, 2^1024 − 2^970) and one nearer to 0 than the smallest float64

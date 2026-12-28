@@ -4,6 +4,7 @@ title: "cyoda migrate — run storage migrations"
 stability: stable
 see_also:
   - config
+  - config.database
   - cli.init
 ---
 
@@ -42,6 +43,7 @@ The primary consumer is the Helm chart's pre-install and pre-upgrade Job, which 
 
 - `CYODA_STORAGE_BACKEND` — Selects the backend to migrate (bare default: `memory`; `sqlite` after `cyoda init` has written its user config, or from the system config the deb and rpm packages install).
 - `CYODA_POSTGRES_URL` — PostgreSQL DSN, required when backend is `postgres`. Accepts `CYODA_POSTGRES_URL_FILE` variant.
+- `CYODA_POSTGRES_ENTITY_PERIODS` — whether the schema is installed with the period table (default: `true`). Set it to the same value here and on every node. See `cyoda help config database`.
 
 ## EXIT CODES
 
@@ -66,6 +68,35 @@ CYODA_STORAGE_BACKEND=postgres \
 cyoda migrate
 ```
 
+## UPGRADING A POSTGRESQL DATABASE FROM V0.9.X OR EARLIER
+
+1. Choose the value of `CYODA_POSTGRES_ENTITY_PERIODS` (see `cyoda help config database`). The upgrade fixes it.
+2. Stop every node. A node of the earlier version must not run while the database is migrated, or against the upgraded database.
+3. Back up the database. The earlier version cannot start on an upgraded database, also when a later migration of the same run fails.
+4. Run `cyoda migrate`, or start one node with `CYODA_POSTGRES_AUTO_MIGRATE=true`.
+5. Start the nodes of the new version.
+
+## POSTGRESQL INSTALLATION ERRORS
+
+**`the period table needs the extension btree_gist, which could not be installed`** — the role that migrates may not create the extension, or the server does not have it. Migrations have not started, so nothing has to be repaired. Do one of these, then run again:
+
+- have an administrator run `CREATE EXTENSION btree_gist` in this database, or grant the role `CREATE` on the database;
+- set `CYODA_POSTGRES_ENTITY_PERIODS=false`, here and on every node, to install without the period table.
+
+**`CYODA_POSTGRES_ENTITY_PERIODS=true, but this database was installed without the period table`**, or the reverse — the setting differs from the mode the database was installed in. The error names the value to set, on every node. To get the other mode, install a new database.
+
+**`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database, or restore the backup and keep running the earlier version.
+
+The refusal leaves the database marked dirty at version 28, and later runs report only `database migration state is dirty at version 28`. Other failures leave the same mark: a full disk, a lock timeout, a run that was killed. So look for the refusal in the log of the **first** failed run. If it is not there, recover as described under RECOVERING FROM A DIRTY MIGRATION STATE, with every node stopped: migration 28 leaves nothing to undo, so reset the version to 27 and run again. That run succeeds, or shows what is wrong. If it reports that `idx_entities_model_modified` already exists, PostgreSQL completed migration 28 after the first run was killed: set the version to 28 with `dirty = false`, and run again.
+
+A run that fails or is killed during migration 29, which creates the period table, leaves the database marked dirty at version 29. With every node stopped, reset the version to 28 and run again; do not set it to 29 at once. PostgreSQL applies migration 29 completely or not at all, so there is nothing to undo. The run succeeds, or shows what is wrong. If it reports that the function `cyoda_model_key` already exists, PostgreSQL may have completed migration 29 after the first run was killed. Check that the table is there:
+
+```sql
+SELECT to_regclass('entity_periods');
+```
+
+Only if this returns `entity_periods`, set the version to 29 with `dirty = false`, and run again. If it returns NULL, migration 29 is not complete: do not set the version to 29.
+
 ## ADDING AN INDEX MIGRATION
 
 An index on a table that already holds data must be built with `CREATE INDEX CONCURRENTLY`, alone in its own migration file. A plain `CREATE INDEX` takes a lock that conflicts with every insert, update and delete on that table for the whole build.
@@ -80,7 +111,7 @@ An index created in the same migration as its own table needs no `CONCURRENTLY`:
 
 A migration that dies partway leaves the schema half-applied and the migration state marked dirty. Startup then refuses with `database migration state is dirty at version N`, on both PostgreSQL and SQLite.
 
-Recovery is always the same three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
+A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
 
 **1. Undo the partial work.** On PostgreSQL the usual cause is a `CREATE INDEX CONCURRENTLY` that failed, which leaves an INVALID index behind. Find it and drop it — concurrently, so live traffic is unaffected:
 
@@ -110,4 +141,5 @@ Never edit `schema_migrations` while a node may be migrating. If the flag appear
 ## SEE ALSO
 
 - config
+- config.database
 - cli.init

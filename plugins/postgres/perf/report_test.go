@@ -99,8 +99,8 @@ func markdown(r *runResult) string {
 		if d.Reused {
 			reused = " (reused)"
 		}
-		p("Generated %s%s in %.0f s. %d entities per model over %v; mean versions %.2f; %s on disk (estimate %s).\n\n",
-			d.GeneratedAt.Format(time.RFC3339), reused, d.GenerateSecs, d.Params.Entities, d.Params.Models,
+		p("Generated %s%s in %.0f s. %d entities per model over %v; period table: %t; mean versions %.2f; %s on disk (estimate %s).\n\n",
+			d.GeneratedAt.Format(time.RFC3339), reused, d.GenerateSecs, d.Params.Entities, d.Params.Models, d.Params.EntityPeriods,
 			float64(d.Stats["versionsPer1000Entities"])/1000, gib(d.DatabaseBytes), gib(d.EstimateBytes))
 		p("Shape check: %d version rows and %d current rows matched the API-written sample on %d keys each, %d mismatches.\n\n",
 			d.Shape.VersionPairs, d.Shape.EntityPairs, d.Shape.ProfileKeys, len(d.Shape.Mismatches))
@@ -130,13 +130,19 @@ func markdown(r *runResult) string {
 
 	p("## Methods (warm, wall time of the plugin call)\n\n")
 	p("An entry with a failed call is marked FAILED and has no timings: they would be the error path's.\n\n")
-	p("| layout | tenant | entry | median ms | min | max | error |\n|---|---|---|---|---|---|---|\n")
+	p("Each entry is timed twice, both times on a fresh connection: its first calls, from call %d on (%d unrecorded calls precede them), "+
+		"with custom plans forced, and its settled calls, after %d unrecorded ones, with the plans the server chooses; "+
+		"`plans` says which kind those were. The settled calls are always timed second, on buffers the first ones have warmed.\n\n",
+		firstUnrecorded+1, firstUnrecorded, settlingCalls)
+	p("| layout | tenant | entry | first median ms | min | max | settled median ms | min | max | plans | error |\n" +
+		"|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, e := range r.Results {
 		if e.Failed {
-			p("| %s | %s | %s | FAILED | | | %s |\n", e.Layout, e.TenantRole, e.Entry, mdEscape(trunc(e.MethodError, 120)))
+			p("| %s | %s | %s | FAILED | | | | | | | %s |\n", e.Layout, e.TenantRole, e.Entry, mdEscape(trunc(e.MethodError, 120)))
 			continue
 		}
-		p("| %s | %s | %s | %.2f | %.2f | %.2f | |\n", e.Layout, e.TenantRole, e.Entry, e.MethodMs, e.MethodMinMs, e.MethodMaxMs)
+		p("| %s | %s | %s | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %s | |\n", e.Layout, e.TenantRole, e.Entry,
+			e.First.Ms, e.First.MinMs, e.First.MaxMs, e.MethodMs, e.MethodMinMs, e.MethodMaxMs, e.planKind())
 	}
 	p("\n## Statements\n\n" +
 		"`median ms` is EXPLAIN ANALYZE's execution time with SERIALIZE BINARY (result rows converted as for the wire, so returned " +
@@ -144,12 +150,13 @@ func markdown(r *runResult) string {
 		"`plan ms` is the planning time. `hit/read` are the shared buffers of the plan's nodes, and `ser. hit/read` those of " +
 		"the serialization (the documents' TOAST reads), both from the one timed execution, which also gives `ser. ms` and " +
 		"`out kB` (serialization time, included in the execution time, and output volume). " +
-		"`client` is the pgx-measured time of the statement inside the warm method calls (median, summed per call). " +
+		"`client` is the pgx-measured time of the statement inside the settled method calls (median, summed per call), and `custom/generic` how many of " +
+		"its executions in them ran a custom and a generic plan. " +
 		"A write's statements are replayed after its transaction committed, each after the statements the call ran before it; " +
 		"a create is replayed with a fresh entity id, transaction id and unique-key value. " +
 		"A plan marked `use client ms` did not replay the statement as the call ran it.\n\n")
-	p("| layout | tenant | entry | # | plan | median ms | plan ms | hit/read | ser. ms | ser. hit/read | out kB | rows | client ms | plan summary |\n" +
-		"|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	p("| layout | tenant | entry | # | plan | median ms | plan ms | hit/read | ser. ms | ser. hit/read | out kB | rows | client ms | custom/generic | plan summary |\n" +
+		"|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, e := range r.Results {
 		for _, s := range e.Statements {
 			rowsFor := func(pr planResult, label string) {
@@ -171,8 +178,8 @@ func markdown(r *runResult) string {
 				if pr.ReplayNote != "" {
 					summary = "**" + pr.ReplayNote + "** " + summary
 				}
-				p("| %s | %s | %s | %d | %s | %s | %.3f | %d/%d | %s | %s | %s | %.0f | %.3f | %s |\n", e.Layout, e.TenantRole, e.Entry, s.Index,
-					label, exec, pr.MedianPlan, pr.SharedHit, pr.SharedRead, ser[0], ser[1], ser[2], pr.Rows, s.ClientMedian,
+				p("| %s | %s | %s | %d | %s | %s | %.3f | %d/%d | %s | %s | %s | %.0f | %.3f | %d/%d | %s |\n", e.Layout, e.TenantRole, e.Entry, s.Index,
+					label, exec, pr.MedianPlan, pr.SharedHit, pr.SharedRead, ser[0], ser[1], ser[2], pr.Rows, s.ClientMedian, s.Custom, s.Generic,
 					mdEscape(trunc(summary, 280)))
 			}
 			for _, pr := range s.Plans {

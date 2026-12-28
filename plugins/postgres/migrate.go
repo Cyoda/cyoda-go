@@ -41,11 +41,15 @@ var migrationFS embed.FS
 // 0 is PostgreSQL's own convention for "no limit", and the values are rendered
 // as a bare integer count of milliseconds — never a Go duration string, which
 // PostgreSQL cannot parse. See pgDurationMillis.
-func migrationRuntimeParams(lockTimeout time.Duration) map[string]string {
+//
+// cyoda.entity_periods tells the migration of the period table which
+// installation mode to create (entity_periods.go).
+func migrationRuntimeParams(lockTimeout time.Duration, periods bool) map[string]string {
 	return map[string]string{
 		"lock_timeout":                        pgDurationMillis(lockTimeout),
 		"statement_timeout":                   "0",
 		"idle_in_transaction_session_timeout": "0",
+		"cyoda.entity_periods":                entityPeriodsSetting(periods),
 	}
 }
 
@@ -55,12 +59,12 @@ func migrationRuntimeParams(lockTimeout time.Duration) map[string]string {
 // pool.Config() deep-copies RuntimeParams, so these overrides cannot leak back
 // into the app pool — asserted by TestOpenDB_DoesNotLeakIntoTheAppPool rather
 // than assumed.
-func openDB(pool *pgxpool.Pool, lockTimeout time.Duration) *sql.DB {
+func openDB(pool *pgxpool.Pool, lockTimeout time.Duration, periods bool) *sql.DB {
 	connCfg := *pool.Config().ConnConfig
 	if connCfg.RuntimeParams == nil {
 		connCfg.RuntimeParams = map[string]string{}
 	}
-	for k, v := range migrationRuntimeParams(lockTimeout) {
+	for k, v := range migrationRuntimeParams(lockTimeout, periods) {
 		connCfg.RuntimeParams[k] = v
 	}
 	return stdlib.OpenDB(connCfg)
@@ -68,9 +72,10 @@ func openDB(pool *pgxpool.Pool, lockTimeout time.Duration) *sql.DB {
 
 // ensureSchema is the single startup schema sequence, shared by the plugin
 // factory and the `cyoda migrate` subcommand so the ordering guarantee holds for
-// both by construction.
-func ensureSchema(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool, lockTimeout time.Duration) error {
-	return ensureSchemaWith(ctx, pool, autoMigrate, lockTimeout, nil)
+// both by construction. periods is the installation mode the configuration asks
+// for: the one a new schema gets, and the one an installed schema must have.
+func ensureSchema(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool, lockTimeout time.Duration, periods bool) error {
+	return ensureSchemaWith(ctx, pool, autoMigrate, lockTimeout, periods, nil)
 }
 
 // ensureSchemaWith is ensureSchema with a test seam. afterMigratorBuilt, when
@@ -79,7 +84,7 @@ func ensureSchema(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool, loc
 // lock inside ensureVersionTable) and before that phase's first unlocked
 // observation of the schema. That gap is the entire concurrent-boot race window
 // and it cannot be reached from outside these functions. Production passes nil.
-func ensureSchemaWith(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool, lockTimeout time.Duration, afterMigratorBuilt func()) error {
+func ensureSchemaWith(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool, lockTimeout time.Duration, periods bool, afterMigratorBuilt func()) error {
 	// Migrations FIRST when this binary is the one migrating.
 	//
 	// m.Up() takes golang-migrate's advisory lock before reading the dirty flag,
@@ -97,10 +102,11 @@ func ensureSchemaWith(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool,
 	// one after m.Up() returns. That is closed separately, by the compat check
 	// reading the version under the same lock — see versionUnderMigrationLock.
 	//
-	// With autoMigrate=false nothing here migrates, so the compat check is the
-	// only phase and that locked read is the whole guarantee.
+	// With autoMigrate=false nothing here migrates: the compat check is the
+	// first phase, and that locked read is the whole guarantee that the schema
+	// is settled when the mode check after it looks for the period table.
 	if autoMigrate {
-		if err := runMigrationsWith(ctx, pool, lockTimeout, afterMigratorBuilt); err != nil {
+		if err := runMigrationsWith(ctx, pool, lockTimeout, periods, afterMigratorBuilt); err != nil {
 			return fmt.Errorf("postgres migrate: %w", migrationLockWaitError(err, lockTimeout))
 		}
 	}
@@ -112,9 +118,12 @@ func ensureSchemaWith(ctx context.Context, pool *pgxpool.Pool, autoMigrate bool,
 	// golang-migrate refuses to plan from a version its own source has no
 	// migration for, which runMigrationsWith restates as the same refusal this
 	// check produces.
-	db := openDB(pool, lockTimeout)
+	db := openDB(pool, lockTimeout, periods)
 	defer db.Close()
-	return migrationLockWaitError(checkSchemaCompatWith(ctx, db, autoMigrate, afterMigratorBuilt), lockTimeout)
+	if err := checkSchemaCompatWith(ctx, db, autoMigrate, afterMigratorBuilt); err != nil {
+		return migrationLockWaitError(err, lockTimeout)
+	}
+	return checkEntityPeriodsMode(ctx, pool, periods)
 }
 
 // migrationLockWaitError restates a lock wait that lock_timeout aborted, and
@@ -190,14 +199,14 @@ func newerThanBinaryError(m *migrate.Migrate, src source.Driver) error {
 // runMigrations applies pending migrations. Uses m.GracefulStop to honor
 // context cancellation at migration-step boundaries (golang-migrate's
 // m.Up() itself takes no context).
-func runMigrations(ctx context.Context, pool *pgxpool.Pool, lockTimeout time.Duration) error {
-	return runMigrationsWith(ctx, pool, lockTimeout, nil)
+func runMigrations(ctx context.Context, pool *pgxpool.Pool, lockTimeout time.Duration, periods bool) error {
+	return runMigrationsWith(ctx, pool, lockTimeout, periods, nil)
 }
 
 // runMigrationsWith is runMigrations carrying ensureSchemaWith's test seam. See
 // ensureSchemaWith for what afterMigratorBuilt is for; production passes nil.
-func runMigrationsWith(ctx context.Context, pool *pgxpool.Pool, lockTimeout time.Duration, afterMigratorBuilt func()) error {
-	db := openDB(pool, lockTimeout)
+func runMigrationsWith(ctx context.Context, pool *pgxpool.Pool, lockTimeout time.Duration, periods bool, afterMigratorBuilt func()) error {
+	db := openDB(pool, lockTimeout, periods)
 	defer db.Close()
 
 	driver, err := pgxmigrate.WithInstance(db, &pgxmigrate.Config{})
@@ -216,6 +225,11 @@ func runMigrationsWith(ctx context.Context, pool *pgxpool.Pool, lockTimeout time
 	}
 	if afterMigratorBuilt != nil {
 		afterMigratorBuilt()
+	}
+	if periods {
+		if err := prepareEntityPeriods(ctx, db, driver, m); err != nil {
+			return err
+		}
 	}
 
 	done := make(chan error, 1)
@@ -260,12 +274,13 @@ func runMigrationsWith(ctx context.Context, pool *pgxpool.Pool, lockTimeout time
 	}
 }
 
-// Migrate preserves the existing exported API for test fixtures. It applies the
-// shipped lock-timeout default: a fixture migrates a database nothing else is
+// Migrate preserves the existing exported API for test fixtures. It installs the
+// default mode, with the period table, and applies the shipped lock-timeout
+// default: a fixture migrates a database nothing else is
 // touching, so its lock waits are uncontended and there is no second source of
 // truth to keep in step.
 func Migrate(pool *pgxpool.Pool) error {
-	return runMigrations(context.Background(), pool, defaultMigrateLockTimeout)
+	return runMigrations(context.Background(), pool, defaultMigrateLockTimeout, defaultEntityPeriods)
 }
 
 // migratePoolConfig builds the pool config the `cyoda migrate` subcommand runs
@@ -281,7 +296,7 @@ func Migrate(pool *pgxpool.Pool) error {
 //
 // A separate function so a test can assert the settings on a live connection
 // without driving the whole subcommand.
-func migratePoolConfig(dsn string, lockTimeout time.Duration) (*pgxpool.Config, error) {
+func migratePoolConfig(dsn string, lockTimeout time.Duration, periods bool) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres DSN: %w", err)
@@ -294,7 +309,7 @@ func migratePoolConfig(dsn string, lockTimeout time.Duration) (*pgxpool.Config, 
 	if poolCfg.ConnConfig.RuntimeParams == nil {
 		poolCfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
-	for k, v := range migrationRuntimeParams(lockTimeout) {
+	for k, v := range migrationRuntimeParams(lockTimeout, periods) {
 		poolCfg.ConnConfig.RuntimeParams[k] = v
 	}
 	return poolCfg, nil
@@ -312,19 +327,25 @@ func migratePoolConfig(dsn string, lockTimeout time.Duration) (*pgxpool.Config, 
 //   - the migration state is dirty (manual intervention required)
 //   - the wait for the migration lock exceeds CYODA_POSTGRES_MIGRATE_LOCK_TIMEOUT
 //   - any migration step fails
+//   - the database is installed in the mode CYODA_POSTGRES_ENTITY_PERIODS does
+//     not name
 func RunMigrateWithDSN(ctx context.Context, dsn string) error {
 	if dsn == "" {
 		return fmt.Errorf("CYODA_POSTGRES_URL required for postgres migrations")
 	}
 
 	// Read the same way the plugin does, so the `cyoda migrate` subcommand and
-	// the server cannot disagree about the bound.
+	// the server cannot disagree about the bound or the mode.
 	lockTimeout, _, err := envCeiling(os.Getenv, "CYODA_POSTGRES_MIGRATE_LOCK_TIMEOUT", defaultMigrateLockTimeout)
 	if err != nil {
 		return fmt.Errorf("postgres migrate: %w", err)
 	}
+	periods, err := envEntityPeriods(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("postgres migrate: %w", err)
+	}
 
-	poolCfg, err := migratePoolConfig(dsn, lockTimeout)
+	poolCfg, err := migratePoolConfig(dsn, lockTimeout, periods)
 	if err != nil {
 		return err
 	}
@@ -342,7 +363,7 @@ func RunMigrateWithDSN(ctx context.Context, dsn string) error {
 	// The same sequence the plugin factory runs, so the `cyoda migrate`
 	// subcommand and a booting server cannot disagree about it.
 	// autoMigrate=true here: we are the migration process.
-	return ensureSchema(ctx, pool, true, lockTimeout)
+	return ensureSchema(ctx, pool, true, lockTimeout, periods)
 }
 
 // checkSchemaCompat enforces the schema-compatibility contract on startup:
@@ -352,10 +373,11 @@ func RunMigrateWithDSN(ctx context.Context, dsn string) error {
 //   - schema matches → proceed
 //   - dirty state → fatal, manual intervention required
 //
-// With autoMigrate=false this is the only phase ensureSchema runs, and every
-// branch above is a normal route. With autoMigrate=true it runs after the
-// migrations, so the older-than-code and dirty branches are then a backstop
-// against a migration that silently did nothing.
+// With autoMigrate=false this is the first phase ensureSchema runs (the check
+// of the installation mode follows), and every branch above is a normal route.
+// With autoMigrate=true it runs after the migrations, so the older-than-code
+// and dirty branches are then a backstop against a migration that silently did
+// nothing.
 //
 // The version is read under golang-migrate's advisory lock either way — see
 // versionUnderMigrationLock for why that matters even after migrating.
@@ -466,7 +488,8 @@ func maxMigrationVersion(src source.Driver) (uint, error) {
 // migrateDown rolls back all applied migrations. Intentionally unexported —
 // exposed to test code only through MigrateDownForTest in export_test.go.
 func migrateDown(pool *pgxpool.Pool, lockTimeout time.Duration) error {
-	db := openDB(pool, lockTimeout)
+	// No down file reads the installation mode, so either value serves.
+	db := openDB(pool, lockTimeout, defaultEntityPeriods)
 	defer db.Close()
 
 	driver, err := pgxmigrate.WithInstance(db, &pgxmigrate.Config{})

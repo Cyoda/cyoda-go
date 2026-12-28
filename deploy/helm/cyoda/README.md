@@ -16,6 +16,11 @@ binary release by `bump-chart-appversion.yml`.
 - Kubernetes 1.31+ (Gateway API CRDs required if using `gateway.enabled=true`).
 - An existing Postgres instance reachable from the cluster, with a
   dedicated database and role for cyoda.
+- The PostgreSQL extension `btree_gist`, unless you set
+  `postgres.entityPeriods=false`. The migration Job installs it when its role
+  has `CREATE` on the database; otherwise have an administrator run
+  `CREATE EXTENSION btree_gist` in the database first. See
+  [Period table](#period-table).
 - A JWT RSA signing key. Generate with:
   ```bash
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
@@ -83,8 +88,48 @@ helm upgrade cyoda cyoda/cyoda -n cyoda \
 (combine the `--set migrate.postgres.existingSecret=…` flag with the flags
 from your original `helm install` above.)
 
+The runtime role must have the attribute `BYPASSRLS`: the tables carry
+row-level security policies that only their owner bypasses otherwise, and reads
+under them find nothing. Grant it `USAGE` on the schema and its sequences,
+`SELECT, UPDATE` on the sequence `cyoda_stamp_floor`, `SELECT` on
+`schema_migrations`, `SELECT, INSERT` on `entity_periods` (if the period table
+is installed), and `SELECT, INSERT, UPDATE, DELETE` on the other tables.
+
+The pods start right after the migration Job, which can create tables and
+sequences. So before an install or upgrade, let the owner role grant these
+privileges on its future objects too, with `ALTER DEFAULT PRIVILEGES IN SCHEMA
+… GRANT … ON TABLES` and `… ON SEQUENCES` to the runtime role.
+
 When `migrate.postgres.existingSecret` is unset, the migration Job falls back
 to `postgres.existingSecret`, so existing single-DSN installs are unchanged.
+
+### Period table
+
+`postgres.entityPeriods` (default `true`) installs the database with a table
+that makes counts and statistics at an old point in time fast. Each commit
+writes one more row for every entity version it replaces. The value is fixed
+when the database schema is created, or upgraded from v0.9.x. If you change it
+later, the migration Job fails, and a pod that restarts does not start either,
+until you set it back and run `helm upgrade` again. See
+`cyoda help config database`.
+
+### Upgrade from v0.9.x
+
+Stop every pod, then back up the database, before `helm upgrade`. See
+`cyoda help helm` (INSTALL / UPGRADE / UNINSTALL) for the Helm 4 and
+autoscaling cases.
+
+```bash
+kubectl scale statefulset cyoda -n cyoda --replicas=0
+kubectl wait statefulset/cyoda -n cyoda --for=jsonpath='{.status.replicas}'=0 --timeout=400s
+# back up the database here
+helm repo update
+# add --set postgres.entityPeriods=false to install without the period table
+helm upgrade cyoda cyoda/cyoda -n cyoda --reset-then-reuse-values
+```
+
+Repeat every `--set` when you retry a failed upgrade: Helm does not reuse its
+values.
 
 ### NetworkPolicy (default ON)
 
@@ -275,8 +320,9 @@ default path, or installing into a not-yet-created namespace. See
 
 Check logs: `kubectl logs -n cyoda job/cyoda-migrate-<release-revision>`.
 If the migration is slow, increase `migrate.activeDeadlineSeconds`.
-If the Job fails permanently, Helm rolls back values and old pods keep
-serving — investigate before retrying.
+If the Job fails permanently, the upgrade stops before it changes the
+StatefulSet — investigate before retrying. `cyoda help cli migrate` lists the
+errors of a migration and what to do about each.
 
 ### `CYODA_*_FILE` in `extraEnv` causes install to fail with duplicate env
 

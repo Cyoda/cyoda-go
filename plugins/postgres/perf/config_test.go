@@ -63,6 +63,9 @@ type Config struct {
 	// unless CYODA_PERF_ENTITIES overrides it).
 	Entities int
 	Models   []modelSpec
+	// EntityPeriods is the installation mode of the dataset's schema: with the
+	// period table, or without it.
+	EntityPeriods bool
 
 	VersionsMean float64 // mean versions per entity
 	DeleteRate   float64 // share of entities with a delete
@@ -177,6 +180,7 @@ func LoadConfig() (Config, error) {
 	} else {
 		c.Models = allModels[:models]
 	}
+	c.EntityPeriods = getb("CYODA_PERF_ENTITY_PERIODS", true)
 	c.VersionsMean = getf("CYODA_PERF_VERSIONS_MEAN", 6)
 	c.DeleteRate = getf("CYODA_PERF_DELETE_RATE", 0.02)
 	c.RecreateRate = getf("CYODA_PERF_RECREATE_RATE", 0.5)

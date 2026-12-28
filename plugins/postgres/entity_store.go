@@ -38,28 +38,29 @@ type entityStore struct {
 	// (the hold-and-wait unjoinedQuerier documents). It bounds getting the
 	// connection only, never using it.
 	//
-	// Every other statement goes through q. acquireTimeout is zero on the
+	// Every other statement goes through q, except those a non-transactional
+	// write runs after its commit stamp: they go to the server in one batch,
+	// on ownTx (stampOwnCommitInstant). acquireTimeout is zero on the
 	// test-only construction in export_test.go, which opens no transaction of
 	// its own and issues no point-in-time read.
 	pool           *pgxpool.Pool
 	acquireTimeout time.Duration
 
-	// ownTx is true on a store this plugin already repointed at a
-	// transaction it opened for itself (CompareAndSave's txStore, or save's
-	// / Delete's own non-tx branch below) — never on the store a caller
-	// obtained from the factory. It exists because spi.GetTransaction(ctx)
-	// cannot see that transaction: that function reports only a transaction
-	// the CALLER opened through TransactionManager, so a raw pgx.Tx this
-	// plugin holds for its own purposes still reads as "no ambient
-	// transaction" to it. Without ownTx, save/Delete's non-tx branch would
-	// treat a store already inside such a transaction as needing one of its
-	// own and BeginTx a SECOND transaction on the same pool — exactly the
-	// self-deadlock CompareAndSave hit against its own row lock. Checking
-	// ownTx makes the guard structural: a nested call on an ownTx store
-	// falls through to the body instead of opening another transaction, no
-	// matter which call site reaches it, not just the ones a comment warns
-	// about today.
-	ownTx bool
+	// ownTx is the transaction this plugin opened for itself and repointed
+	// the store at (CompareAndSave's txStore, or save's / Delete's own non-tx
+	// branch below); nil on the store a caller obtained from the factory. It
+	// exists because spi.GetTransaction(ctx) cannot see that transaction:
+	// that function reports only a transaction the CALLER opened
+	// through TransactionManager, so a raw pgx.Tx this plugin holds for its
+	// own purposes still reads as "no ambient transaction" to it.
+	// Without ownTx, save/Delete's non-tx branch would treat a store already
+	// inside such a transaction as needing one of its own and BeginTx a
+	// SECOND transaction on the same pool — exactly the self-deadlock
+	// CompareAndSave hit against its own row lock. Checking ownTx makes the
+	// guard structural: a nested call on an ownTx store falls through to the
+	// body instead of opening another transaction, no matter which call site
+	// reaches it, not just the ones a comment warns about today.
+	ownTx pgx.Tx
 
 	// keys is the factory's tenant marker-key cache (tenantKeys). markerKey
 	// is this tenant's key, resolved from it before a non-transactional write
@@ -79,6 +80,9 @@ type entityStore struct {
 	// production. It supplies the placeholder dates (placeholderAtArg) and the
 	// stamp of a write with no SPI transaction (stampAtArg).
 	clock spi.Clock
+
+	// periods is the installation mode (StoreFactory.periods).
+	periods bool
 }
 
 // inOwnTx returns the copy of s that runs inside tx, a transaction this plugin
@@ -90,7 +94,7 @@ type entityStore struct {
 func (s *entityStore) inOwnTx(tx pgx.Tx, markerKey int32) *entityStore {
 	c := *s
 	c.q = classifiedQuerier{inner: tx}
-	c.ownTx = true
+	c.ownTx = tx
 	c.markerKey = markerKey
 	return &c
 }
@@ -118,11 +122,11 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 	// since it gained its row lock; this brings the plain path level with
 	// it.
 	//
-	// !s.ownTx, not just "no ambient spi transaction", guards this — see
-	// ownTx's doc comment on the struct for why spi.GetTransaction(ctx)
+	// s.ownTx == nil, not just "no ambient spi transaction", guards this —
+	// see ownTx's doc comment on the struct for why spi.GetTransaction(ctx)
 	// alone cannot tell a store already inside a transaction THIS PLUGIN
 	// opened from one that needs to open its own.
-	if spi.GetTransaction(ctx) == nil && !s.ownTx {
+	if spi.GetTransaction(ctx) == nil && s.ownTx == nil {
 		markerKey, err := s.keys.get(ctx, s.pool, s.acquireTimeout, s.tenantID)
 		if err != nil {
 			return 0, fmt.Errorf("non-transactional save: %w", err)
@@ -146,7 +150,7 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 		// and s.ownTx on THIS receiver, not a parameter — see saveOn's doc
 		// comment. Setting ownTx here is what makes it safe for any future
 		// code path to call back into save/Save on this copy: the guard above
-		// will see s.ownTx == true and fall through to saveOn instead of
+		// will see s.ownTx set and fall through to saveOn instead of
 		// trying to open a second transaction.
 		txStore := s.inOwnTx(tx, markerKey)
 		version, err := txStore.saveOn(ctx, entity)
@@ -164,8 +168,8 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 	return s.saveOn(ctx, entity)
 }
 
-// saveOn is save's body. It always runs through s.q on its own receiver —
-// never a parameter — because by the time saveOn is called, s.q already IS
+// saveOn is save's body. It reaches the database through its own receiver,
+// s.q — never a parameter — because by the time saveOn is called, s.q already IS
 // the right connection: the original store when a caller's transaction is
 // already ambient, or (via save's non-tx branch) a copy already repointed at
 // the transaction save opened for itself. A separate q parameter here would
@@ -342,9 +346,8 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 			// a different model. An entity's model is fixed at creation.
 			return 0, fmt.Errorf("entity %s: %w", eid, spi.ErrEntityModelMismatch)
 		}
-		// Already classified: every statement this store issues goes through
-		// ctxQuerier, which is where classification lives. Re-classifying here
-		// would nest the wrapper a second time.
+		// Already classified by s.q. Re-classifying here would nest the
+		// wrapper a second time.
 		return 0, fmt.Errorf("failed to upsert entity: %w", err)
 	}
 
@@ -621,27 +624,33 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 	// cyoda_stamp takes this write's in-flight marker and a stamp above the
 	// floor (see stampCommitInstant). Nothing after this statement waits on a
 	// lock: the two UPDATEs below address by primary key rows this transaction
-	// already wrote and locks. s.markerKey was resolved before this
-	// transaction began (see the keys field). The arguments are typed for the
-	// reason given at stampCommitInstant's call; the second is NULL without a
-	// business clock (stampAtArg).
+	// already wrote and locks, and the period insert cannot meet another
+	// transaction's key (see stampCommitInstant). s.markerKey was resolved
+	// before this transaction began (see the keys field). The arguments are
+	// typed for the reason given at stampCommitInstant's call; the second is
+	// NULL without a business clock (stampAtArg).
 	if err := s.q.QueryRow(ctx, `SELECT cyoda_stamp($1::pg_catalog.int4, $2::pg_catalog.int8)`,
 		s.markerKey, stampAtArg(s.clock)).Scan(&instant); err != nil {
 		return fmt.Errorf("failed to read commit instant: %w", classifyStampError(err))
 	}
-	if _, err := s.q.Exec(ctx,
+	stmts := []commitStatement{{"failed to stamp version row",
 		`UPDATE entity_versions SET valid_time = $1, transaction_time = $1,
 		        creation_date = CASE WHEN $5 THEN $1 ELSE creation_date END
 		  WHERE tenant_id = $2 AND entity_id = $3 AND version = $4`,
-		instant, tid, entityID, version, isNew); err != nil {
-		return fmt.Errorf("failed to stamp version row: %w", err)
-	}
-	if _, err := s.q.Exec(ctx,
+		[]any{instant, tid, entityID, version, isNew},
+	}, {"failed to stamp entity row",
 		`UPDATE entities SET last_modified = $1,
 		        creation_date = CASE WHEN $4 THEN $1 ELSE creation_date END
-		  WHERE tenant_id = `+tenantParam("$2")+` AND entity_id = $3`,
-		instant, tid, entityID, isNew); err != nil {
-		return fmt.Errorf("failed to stamp entity row: %w", err)
+		  WHERE tenant_id = ` + tenantParam("$2") + ` AND entity_id = $3`,
+		[]any{instant, tid, entityID, isNew},
+	}}
+	if s.periods {
+		stmts = append(stmts, periodsStatement(periodSelector{tenant: tid, entityID: entityID, version: version}))
+	}
+	// One round trip, on ownTx itself rather than through the classifying s.q,
+	// so the error is classified here.
+	if what, err := runCommitStatements(ctx, s.ownTx, stmts); err != nil {
+		return fmt.Errorf("%s: %w", what, classifyError(err))
 	}
 	return nil
 }
@@ -731,7 +740,7 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 	// transaction, so the errors callers see are unchanged. ownTx marks the
 	// copy as already inside a transaction this plugin opened for itself —
 	// see ownTx's doc comment on the struct — so the call to save below is
-	// safe: its guard sees ownTx == true and falls straight through to
+	// safe: its guard sees ownTx set and falls straight through to
 	// saveOn instead of trying to BeginTx a second transaction on the same
 	// pool while this one still holds the row lock from compareTxID's FOR
 	// UPDATE, which is exactly the self-deadlock this store used to hit here.
@@ -827,9 +836,9 @@ func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, er
 // The reported LastModifiedDate is transaction_time, not valid_time: per this
 // project's definitions lastUpdateTime is the submit instant (transaction_time)
 // — valid_time merely equals it for a normal change and is reserved for a
-// backdated write, not yet implemented. GetAsAt and the point-in-time base
-// (search_base.go) both project a version through versionColumnList, which
-// makes that choice once.
+// backdated write, not yet implemented. GetAsAt and the reads of a model at
+// an instant (pit_read.go) project a version through versionMetaColumnList,
+// which makes that choice once.
 func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Time) (*spi.Entity, error) {
 	entity, err := scanEntity(s.committedQuerier().QueryRow(ctx, getAsAtQuery, string(s.tenantID), entityID, asAt))
 	if err != nil {
@@ -843,7 +852,7 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 
 // getAsAtQuery is GetAsAt's SQL: the entity's version as of $3, or no row when
 // there is none or that version is a deletion. The deletion test is applied
-// after the version is chosen, as in the point-in-time base: filtering it
+// after the version is chosen, as in pitVersionAt: filtering it
 // inside would return the version before the delete.
 //
 // $1 tenant, $2 entity id, $3 instant.
@@ -864,7 +873,7 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	// history for a delete the entities table never actually applied. Run
 	// them in one transaction of its own, mirroring CompareAndSave's
 	// sequence exactly, the same way save does.
-	if spi.GetTransaction(ctx) == nil && !s.ownTx {
+	if spi.GetTransaction(ctx) == nil && s.ownTx == nil {
 		markerKey, err := s.keys.get(ctx, s.pool, s.acquireTimeout, s.tenantID)
 		if err != nil {
 			return fmt.Errorf("non-transactional delete: %w", err)
@@ -896,7 +905,7 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	return s.deleteOn(ctx, entityID)
 }
 
-// deleteOn is Delete's body. It always runs through s.q on its own
+// deleteOn is Delete's body. It reaches the database through its own
 // receiver, never a parameter — see saveOn's doc comment for why.
 func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 	tid := string(s.tenantID)
@@ -1128,7 +1137,7 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 		// Committed-only, like every instant read: off the ambient transaction.
 		var count int64
 		args := []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, *asAt}
-		err := s.committedQuerier().QueryRow(ctx, countPITQuery, args...).Scan(&count)
+		err := s.committedQuerier().QueryRow(ctx, countPITQuery(s.periods), args...).Scan(&count)
 		if err != nil {
 			return 0, fmt.Errorf("failed to count entities as at: %w", err)
 		}
@@ -1146,19 +1155,21 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 // countCurrentQuery and countPITQuery are Count's SQL, current and at an
 // instant. Both are metadata-only: they name no document column
 // (metadata_only_sql_test.go). $1 tenant, $2 model name, $3 model version,
-// and for the instant form $4 the instant.
+// and for the instant form $4 the instant. periods is the installation mode.
 const countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 
-var countPITQuery = `SELECT count(*) FROM (` + pitMetaBaseQuery() + `) pit`
+func countPITQuery(periods bool) string {
+	return `SELECT count(*) FROM (` + pitMetaRows(periods, pitStateOnly, "") + `) pit`
+}
 
-// countByStatePITQuery is CountByState's instant SQL, over the point-in-time
-// base, with or without a state filter ($5, text[]). Metadata-only.
-func countByStatePITQuery(filtered bool) string {
-	q := `SELECT state, COUNT(*) FROM (` + pitMetaBaseQuery() + `) pit`
+// countByStatePITQuery is CountByState's instant SQL, with or without a state
+// filter ($5, text[]). Metadata-only.
+func countByStatePITQuery(periods, filtered bool) string {
+	where := ""
 	if filtered {
-		q += ` WHERE state = ANY($5)`
+		where = "state = ANY($5)"
 	}
-	return q + ` GROUP BY state`
+	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(periods, pitStateOnly, where) + `) pit GROUP BY state`
 }
 
 // countByStateCurrentQuery and countByStateCurrentFilteredQuery are
@@ -1203,7 +1214,7 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		if states != nil {
 			args = append(args, states)
 		}
-		q = countByStatePITQuery(states != nil)
+		q = countByStatePITQuery(s.periods, states != nil)
 		qr = s.committedQuerier()
 	} else {
 		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion}
@@ -1326,9 +1337,8 @@ func (s *entityStore) getPageCurrent(ctx context.Context, modelRef spi.ModelRef,
 	return page, nil
 }
 
-// getPageAsAt is GetPage's asAt!=nil path: a committed-only snapshot built
-// on pitModelQuery (the same base Search/Iterate use at an instant),
-// paged via ORDER BY entity_id COLLATE "C" LIMIT/OFFSET.
+// getPageAsAt is GetPage's asAt!=nil path: a committed-only snapshot, read by
+// getPageAtQuery.
 //
 // Deliberately bypasses s.q (which would resolve an ambient transaction)
 // and issues the query through the pool-pinned committedQuerier instead —
@@ -1338,11 +1348,8 @@ func (s *entityStore) getPageCurrent(ctx context.Context, modelRef spi.ModelRef,
 // connection (the same read-your-own-writes behavior getPageCurrent relies
 // on, here the wrong thing).
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
-	query, args := s.pitModelQuery(modelRef.EntityName, modelRef.ModelVersion, asAt)
-	query += fmt.Sprintf(` ORDER BY entity_id COLLATE "C" LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
-	args = append(args, limit, offset)
-
-	rows, err := s.committedQuerier().Query(ctx, query, args...)
+	rows, err := s.committedQuerier().Query(ctx, getPageAtQuery,
+		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, asAt, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: asAt query: %w", err)
 	}
@@ -1386,8 +1393,8 @@ const getVersionByTransactionQuery = `SELECT ev.valid_time, ` + versionColumnLis
 // Timestamp is valid_time — the instant this version became effective. The
 // embedded Entity's LastModifiedDate is transaction_time, the instant the
 // transaction that wrote it committed (spi.EntityMeta.LastModifiedDate), as
-// GetAsAt and the point-in-time base report it. The two are equal for every
-// write today; valid_time is reserved for a backdated write.
+// GetAsAt and the reads of a model at an instant report it. The two are equal
+// for every write today; valid_time is reserved for a backdated write.
 func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txID string) (*spi.EntityVersion, error) {
 	if txID == "" {
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)

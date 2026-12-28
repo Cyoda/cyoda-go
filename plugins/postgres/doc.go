@@ -14,6 +14,7 @@
 //	CYODA_POSTGRES_MIN_CONNS          default 5
 //	CYODA_POSTGRES_MAX_CONN_IDLE_TIME default 5m
 //	CYODA_POSTGRES_AUTO_MIGRATE       default true  (runs embedded SQL migrations at startup)
+//	CYODA_POSTGRES_ENTITY_PERIODS     default true  (installs the period table; fixed at installation)
 //	CYODA_POSTGRES_SCHEDULER_CONNS    default 10    (scheduler's own pool; at least 2)
 //	CYODA_POSTGRES_MODEL_CONNS        default 8     (model store's own pool; extensions use at most half; at least 2)
 //

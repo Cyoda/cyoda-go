@@ -71,7 +71,8 @@ func planTenant(ctx context.Context, conn *pgx.Conn, tenant string, seed int64, 
 }
 
 // loadFromPlan inserts the entities and entity_versions rows of tenants from
-// perf_harness.plan_rows, each table in commit-stamp order, in time slices.
+// perf_harness.plan_rows, each table in commit-stamp order, in time slices,
+// and then their entity_periods rows, where the schema has that table.
 func loadFromPlan(ctx context.Context, conn *pgx.Conn, tenants []string, log logf) error {
 	var lo, hi, rows int64
 	if err := conn.QueryRow(ctx, `SELECT coalesce(min(stamp_us),0), coalesce(max(stamp_us),0), count(*)
@@ -101,6 +102,17 @@ func loadFromPlan(ctx context.Context, conn *pgx.Conn, tenants []string, log log
 		if log != nil {
 			log("  %s loaded in %s", step.name, time.Since(start).Round(time.Second)) // realtime: progress report
 		}
+	}
+	periods, err := hasPeriodTable(ctx, conn)
+	if err != nil || !periods {
+		return err
+	}
+	start := time.Now() // realtime: progress report
+	if _, err := conn.Exec(ctx, insertPeriodsSQL, tenants); err != nil {
+		return fmt.Errorf("fill entity_periods: %w", err)
+	}
+	if log != nil {
+		log("  entity_periods filled in %s", time.Since(start).Round(time.Second)) // realtime: progress report
 	}
 	return nil
 }

@@ -17,7 +17,7 @@ import (
 func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 	requireExplicitCount(t)
 	ctx := context.Background()
-	_, _, sdb := sampleDB(t, envStr("CYODA_PERF_CONTAINER", "cyoda-perf-shapecheck"), 60)
+	c, _, sdb := sampleDB(t, envStr("CYODA_PERF_CONTAINER", "cyoda-perf-shapecheck"), 60)
 
 	res, err := compareShape(ctx, sdb.conn, apiSampleTenant, genSampleTenant)
 	if err != nil {
@@ -93,6 +93,14 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 			  WHERE tenant_id = 'gen-sample' AND (entity_id, version) = (
 			    SELECT entity_id, version FROM entity_versions WHERE tenant_id = 'gen-sample' AND doc IS NOT NULL
 			     ORDER BY octet_length(doc::text) DESC, entity_id LIMIT 1)`, "doc_compressed", false},
+		{"period row missing",
+			`DELETE FROM entity_periods WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 1`, "periods:", false},
+		{"period ends a microsecond late",
+			`UPDATE entity_periods SET period = tstzrange(lower(period), upper(period) + interval '1 microsecond', '[)')
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 1`, "periods:", false},
+		{"period row with another state",
+			`UPDATE entity_periods SET state = state || 'x'
+			  WHERE tenant_id = 'gen-sample' AND entity_id = ` + one + ` AND version = 1`, "periods:", false},
 		// A column the plugin fills that the bulk rows leave to its default
 		// or NULL: no profile key names it.
 		{"entities column the bulk rows do not write",
@@ -106,6 +114,9 @@ func TestShapeCheckDetectsWrongBulkRows(t *testing.T) {
 			`INSERT INTO kv_store (tenant_id, namespace, key, value) VALUES ('api-sample', 'perf', 'probe', '\x00')`, "kv_store", false},
 	}
 	for _, tc := range cases {
+		if strings.HasPrefix(tc.want, "periods:") && !c.EntityPeriods {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			tx, err := sdb.conn.Begin(ctx)
 			if err != nil {

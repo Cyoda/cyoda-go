@@ -320,7 +320,7 @@ func migrateSharedSchema(t *testing.T) {
 		t.Fatalf("open migration pool: %v", err)
 	}
 	defer pool.Close()
-	if err := runMigrations(ctx, pool, defaultMigrateLockTimeout); err != nil {
+	if err := runMigrations(ctx, pool, defaultMigrateLockTimeout, true); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 }

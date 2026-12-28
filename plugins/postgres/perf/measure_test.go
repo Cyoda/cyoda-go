@@ -50,7 +50,9 @@ type stmtResult struct {
 	SQL          string       `json:"sql"`
 	ArgTypes     []string     `json:"argTypes,omitempty"`
 	Calls        int          `json:"callsPerRun"`
-	ClientMedian float64      `json:"clientMedianMs"` // pgx-measured, warm, over the method repetitions
+	ClientMedian float64      `json:"clientMedianMs"` // pgx-measured, over the settled repetitions
+	Custom       int64        `json:"customPlans"`    // executions of the settled repetitions planned for their arguments
+	Generic      int64        `json:"genericPlans"`   // and those that ran the generic plan
 	Plans        []planResult `json:"plans"`
 	Cold         *planResult  `json:"cold,omitempty"`
 }
@@ -64,10 +66,11 @@ type entryResult struct {
 	Entry       string       `json:"entry"`
 	Group       string       `json:"group"`
 	Write       bool         `json:"write"`
-	MethodRuns  int          `json:"methodRuns"`
-	MethodMs    float64      `json:"methodMedianMs"` // wall time of the whole method call, warm
+	MethodRuns  int          `json:"methodRuns"`     // repetitions of each of the two timings
+	MethodMs    float64      `json:"methodMedianMs"` // wall time of the whole method call on a settled connection
 	MethodMinMs float64      `json:"methodMinMs"`
 	MethodMaxMs float64      `json:"methodMaxMs"`
+	First       timing       `json:"firstCalls"` // the same with custom plans, as a connection's first calls run
 	MethodError string       `json:"methodError,omitempty"`
 	Failed      bool         `json:"failed,omitempty"`
 	Statements  []stmtResult `json:"statements"`
@@ -75,6 +78,35 @@ type entryResult struct {
 	captured []capturedStmt   // the first warm call's statements, for the cold phase
 	prefixes [][]capturedStmt // a write's: the statements run before each captured one
 	entry    entry
+}
+
+// timing is the wall time of a method call over the repetitions.
+type timing struct {
+	Ms    float64 `json:"medianMs"`
+	MinMs float64 `json:"minMs"`
+	MaxMs float64 `json:"maxMs"`
+}
+
+func timingOf(wall []float64) timing {
+	return timing{Ms: median(wall), MinMs: slices.Min(wall), MaxMs: slices.Max(wall)}
+}
+
+// planKind names the plans the settled repetitions ran with: custom, generic,
+// or how many of the entry's executions were generic.
+func (r entryResult) planKind() string {
+	var custom, generic int64
+	for _, s := range r.Statements {
+		custom, generic = custom+s.Custom, generic+s.Generic
+	}
+	switch {
+	case custom+generic == 0:
+		return ""
+	case generic == 0:
+		return "custom"
+	case custom == 0:
+		return "generic"
+	}
+	return fmt.Sprintf("generic %d%%", 100*generic/(custom+generic))
 }
 
 func median(xs []float64) float64 {
@@ -91,21 +123,44 @@ func median(xs []float64) float64 {
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
-// measureWarm runs the entry: one priming call (it fills the factory's
-// one-time caches, such as the tenant's marker key, and is not recorded), one
-// recorded warm-up call (whose statements become the entry's statement list),
-// then reps timed calls, then every statement explained in custom and generic
-// plan mode. An entry with a failed call is marked failed and not measured:
-// its timings would be the error path's.
-func measureWarm(ctx context.Context, explainConn *pgx.Conn, e entry, reps int, rep *int) entryResult {
+// settlingCalls are the unrecorded calls before the settled repetitions.
+// PostgreSQL plans a prepared statement for its arguments the first five times
+// a connection runs it; from then on it runs the generic plan, unless it
+// estimates that one to cost more.
+const settlingCalls = 5
+
+// firstUnrecorded are the unrecorded calls before the first timing, both made
+// by measureWarm itself: the priming call and the warm-up call.
+const firstUnrecorded = 2
+
+// callsPerEntry is how many calls measureWarm makes of an entry.
+func callsPerEntry(reps int) int { return firstUnrecorded + reps + settlingCalls + reps }
+
+// measureWarm times the entry twice, reps calls each, both times on a fresh
+// connection, so that no plan an earlier entry left there is used:
+//
+//   - its first calls, after one priming call (it fills the factory's one-time
+//     caches, such as the tenant's marker key) and one recorded warm-up call
+//     (whose statements become the entry's statement list). Custom plans are
+//     forced, so more than five calls can be timed;
+//   - its settled calls, after settlingCalls, with the plans the server chooses.
+//     They always come second, so they meet buffers the first ones have warmed.
+//
+// Then every statement is explained in custom and generic plan mode. An entry
+// with a failed call is marked failed and not measured: its timings would be
+// the error path's.
+func measureWarm(ctx context.Context, ws warmSessions, explainConn *pgx.Conn, e entry, reps int, rep *int) entryResult {
 	res := entryResult{Entry: e.Name, Group: e.Group, Write: e.Write, entry: e}
-	_ = e.Run(ctx, *rep)
-	*rep++
 	warm := &recorder{}
 	fail := func(err error) entryResult {
 		res.Failed, res.MethodError = true, err.Error()
 		return res
 	}
+	if err := ws.fresh(ctx, "force_custom_plan"); err != nil {
+		return fail(err)
+	}
+	_ = e.Run(ctx, *rep)
+	*rep++
 	err := e.Run(withRecorder(ctx, warm), *rep)
 	*rep++
 	if err != nil {
@@ -132,37 +187,63 @@ func measureWarm(ctx context.Context, explainConn *pgx.Conn, e entry, reps int, 
 		res.prefixes = prefixes(ran, res.captured)
 	}
 
-	var wall []float64
 	perStmt := map[string][]float64{}
-	for i := 0; i < reps; i++ {
-		r := &recorder{}
-		start := time.Now() // realtime: method duration measurement
-		err := e.Run(withRecorder(ctx, r), *rep)
-		d := time.Since(start) // realtime: method duration measurement
-		*rep++
-		if err != nil {
-			res.captured, res.prefixes = nil, nil
-			return fail(err)
+	timed := func() (timing, error) {
+		clear(perStmt)
+		var wall []float64
+		for i := 0; i < reps; i++ {
+			r := &recorder{}
+			start := time.Now() // realtime: method duration measurement
+			err := e.Run(withRecorder(ctx, r), *rep)
+			d := time.Since(start) // realtime: method duration measurement
+			*rep++
+			if err != nil {
+				return timing{}, err
+			}
+			wall = append(wall, ms(d))
+			sums := map[string]time.Duration{}
+			for _, s := range r.list() {
+				sums[s.SQL] += s.Dur
+			}
+			for sql, d := range sums {
+				perStmt[sql] = append(perStmt[sql], ms(d))
+			}
 		}
-		wall = append(wall, ms(d))
-		sums := map[string]time.Duration{}
-		for _, s := range r.list() {
-			sums[s.SQL] += s.Dur
-		}
-		for sql, d := range sums {
-			perStmt[sql] = append(perStmt[sql], ms(d))
-		}
+		return timingOf(wall), nil
 	}
-	res.MethodRuns = reps
-	res.MethodMs = median(wall)
-	res.MethodMinMs, res.MethodMaxMs = slices.Min(wall), slices.Max(wall)
+	var first, settled timing
+	var before, after map[string]planCount
+	if first, err = timed(); err == nil {
+		err = ws.fresh(ctx, "auto")
+	}
+	for i := 0; i < settlingCalls && err == nil; i++ {
+		err = e.Run(ctx, *rep)
+		*rep++
+	}
+	if err == nil {
+		before, err = ws.plans(ctx)
+	}
+	if err == nil {
+		settled, err = timed()
+	}
+	if err == nil {
+		after, err = ws.plans(ctx)
+	}
+	if err != nil {
+		res.captured, res.prefixes = nil, nil
+		return fail(err)
+	}
+	res.MethodRuns, res.First = reps, first
+	res.MethodMs, res.MethodMinMs, res.MethodMaxMs = settled.Ms, settled.MinMs, settled.MaxMs
 
 	calls := map[string]int{}
 	for _, s := range warm.list() {
 		calls[s.SQL]++
 	}
 	for i, s := range res.captured {
-		sr := stmtResult{Index: i + 1, SQL: s.SQL, Calls: calls[s.SQL], ClientMedian: median(perStmt[s.SQL])}
+		sr := stmtResult{Index: i + 1, SQL: s.SQL, Calls: calls[s.SQL], ClientMedian: median(perStmt[s.SQL]),
+			Custom:  after[s.SQL].custom - before[s.SQL].custom,
+			Generic: after[s.SQL].generic - before[s.SQL].generic}
 		for _, mode := range []string{"custom", "generic"} {
 			pr, types := explainStatement(ctx, explainConn, s, res.prefix(i), mode, reps)
 			flagReplay(&pr, e, s.SQL)

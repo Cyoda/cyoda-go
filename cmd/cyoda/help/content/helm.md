@@ -5,6 +5,7 @@ stability: stable
 see_also:
   - run
   - cli.token
+  - cli.migrate
   - config
   - config.database
   - config.auth
@@ -89,6 +90,9 @@ Name of the Kubernetes Secret containing the Postgres DSN. The Secret must exist
 
 **`postgres.existingSecretKey`** — string — default `dsn`
 Key within `postgres.existingSecret` whose value is the Postgres DSN.
+
+**`postgres.entityPeriods`** — boolean — default `true`
+Install the database with the period table, which makes counts and statistics at an old point in time fast and needs the PostgreSQL extension `btree_gist`. Written to the ConfigMap as `CYODA_POSTGRES_ENTITY_PERIODS`, which the migration Job and the pods both read. Fixed when the database schema is created, or upgraded from v0.9.x; if you change it later, the migration Job fails, and a pod that restarts does not start either, until you set it back and run `helm upgrade` again. See `config.database` for how to choose.
 
 **`jwt.existingSecret`** — string — default `""` — **REQUIRED**
 Name of the Kubernetes Secret containing the PEM-encoded RSA private key for JWT signing.
@@ -198,7 +202,7 @@ HPA memory utilization target. Uncomment in `values.yaml` to enable memory-based
 HPA `behavior` block for stabilization windows and scale-up/scale-down policies (`autoscaling/v2` schema).
 
 **`migrate.postgres.existingSecret`** — string — default `""`
-Name of a Kubernetes Secret with a separate Postgres DSN for the migration Job: in a two-role database, the role that owns the schema and may run DDL, while `postgres.existingSecret` holds the runtime role. When empty, the migration Job uses `postgres.existingSecret` and `postgres.existingSecretKey`.
+Name of a Kubernetes Secret with a separate Postgres DSN for the migration Job: in a two-role database, the role that owns the schema and may run DDL, while `postgres.existingSecret` holds the runtime role, which needs the attribute `BYPASSRLS` because it does not own the tables. When empty, the migration Job uses `postgres.existingSecret` and `postgres.existingSecretKey`.
 
 **`migrate.postgres.existingSecretKey`** — string — default `dsn`
 Key within `migrate.postgres.existingSecret` whose value is the migration DSN. Used only when `migrate.postgres.existingSecret` is set.
@@ -269,7 +273,7 @@ The chart renders the following Kubernetes objects. Conditional objects note the
 - `StatefulSet` (`apps/v1`) — the cyoda workload. `podManagementPolicy: Parallel`. `updateStrategy: RollingUpdate`. `terminationGracePeriodSeconds` from values (default `390`). No `volumeClaimTemplates` (cyoda is stateless vs. PostgreSQL). Mounts a projected Secret volume at `/etc/cyoda/secrets` (mode `0400`) and an `emptyDir` at `/tmp`. Runs as UID/GID 65532, non-root, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`.
 - `Service` (`v1`) — ClusterIP Service exposing ports `8080` (http), `9090` (grpc), `9091` (metrics).
 - `Service` (headless, `v1`) — `clusterIP: None`, `publishNotReadyAddresses: true`. Exposes port `7946` TCP and UDP for gossip (memberlist). Used as the `serviceName` for the StatefulSet.
-- `ConfigMap` (`v1`) — non-sensitive env vars loaded via `envFrom`. Contains: `CYODA_HTTP_PORT`, `CYODA_GRPC_PORT`, `CYODA_ADMIN_PORT`, `CYODA_HTTP_BIND_ADDRESS`, `CYODA_GRPC_BIND_ADDRESS`, `CYODA_ADMIN_BIND_ADDRESS`, `CYODA_METRICS_REQUIRE_AUTH`, `CYODA_IAM_MODE`, `CYODA_REQUIRE_JWT`, `CYODA_STORAGE_BACKEND`, `CYODA_POSTGRES_AUTO_MIGRATE`, `CYODA_CLUSTER_ENABLED`, `CYODA_SEED_NODES`, `CYODA_LOG_LEVEL`, `CYODA_JWT_ISSUER`, and `CYODA_JWT_EXPIRY_SECONDS`. Is a Helm pre-install/pre-upgrade hook with weight `-10`.
+- `ConfigMap` (`v1`) — non-sensitive env vars loaded via `envFrom`. Contains: `CYODA_HTTP_PORT`, `CYODA_GRPC_PORT`, `CYODA_ADMIN_PORT`, `CYODA_HTTP_BIND_ADDRESS`, `CYODA_GRPC_BIND_ADDRESS`, `CYODA_ADMIN_BIND_ADDRESS`, `CYODA_METRICS_REQUIRE_AUTH`, `CYODA_IAM_MODE`, `CYODA_REQUIRE_JWT`, `CYODA_STORAGE_BACKEND`, `CYODA_POSTGRES_AUTO_MIGRATE`, `CYODA_POSTGRES_ENTITY_PERIODS`, `CYODA_CLUSTER_ENABLED`, `CYODA_SEED_NODES`, `CYODA_LOG_LEVEL`, `CYODA_JWT_ISSUER`, and `CYODA_JWT_EXPIRY_SECONDS`. Is a Helm pre-install/pre-upgrade hook with weight `-10`.
 - `Job` (`batch/v1`) — migration Job running `cyoda migrate`. Helm pre-install/pre-upgrade hook (weight `0`, delete policy `before-hook-creation,hook-succeeded`). Mounts only the Postgres DSN Secret (principle of least privilege). Uses `restartPolicy: Never`.
 - `NetworkPolicy` (`networking.k8s.io/v1`) — rendered when `networkPolicy.enabled=true`. (Conditional.)
 - `Secret` (HMAC) — rendered when `cluster.hmacSecret.existingSecret=""`. Manages the hex-encoded HMAC secret. Auto-generates on first install; reuses on re-render via `lookup`. GitOps safety guard: fails if rendered without live cluster access. (Conditional.)
@@ -362,6 +366,26 @@ helm upgrade cyoda cyoda/cyoda \
 ```
 
 Without `--version`, Helm upgrades to the newest chart; add `--version <chart version>` to pin one. `--reset-then-reuse-values` keeps the values you set and takes the new chart's defaults for the rest. `--reuse-values` does not: it reuses the old release's whole value set, so a value that a newer chart adds would be missing. Add `--set` for any value you change.
+
+**Upgrade from v0.9.x or earlier:** every pod must be stopped before `helm upgrade`, because the migration Job changes the database for all of them and a pod of the earlier version must not write to it afterwards. Decide `postgres.entityPeriods` before you upgrade. Scale to zero, wait until the pods are gone, back up the database, and upgrade. The backup is the only way back: the earlier version cannot start on an upgraded database.
+
+```
+kubectl scale statefulset cyoda -n cyoda --replicas=0
+kubectl wait statefulset/cyoda -n cyoda --for=jsonpath='{.status.replicas}'=0 --timeout=400s
+# back up the database here
+helm repo update
+# add --set postgres.entityPeriods=false to install without the period table
+helm upgrade cyoda cyoda/cyoda \
+  --namespace cyoda \
+  --reset-then-reuse-values
+```
+
+`helm upgrade` starts the number of pods in `replicas` again. Two cases need one more step:
+
+- With `autoscaling.enabled=true` the chart sets no replica count and the autoscaler does not act on zero replicas. Scale up after the upgrade: `kubectl scale statefulset cyoda -n cyoda --replicas=<minReplicas>`.
+- A release installed with Helm 4 uses server-side apply, where `kubectl scale` takes over the replica count. If `helm upgrade` reports a conflict on `.spec.replicas`, run it again with `--force-conflicts`.
+
+If the migration Job fails, the StatefulSet stays at zero. Read the log of the Job's first pod before you run `helm upgrade` again, which deletes the Job; `cyoda help cli migrate` explains each error. Repeat every `--set` on the retry: Helm does not reuse the values of a failed upgrade. If you restore the backup instead, scale the StatefulSet up again: it still runs the earlier version.
 
 **Uninstall:**
 
@@ -493,6 +517,7 @@ helm install cyoda cyoda/cyoda \
 ## SEE ALSO
 
 - run
+- cli.migrate
 - config
 - config.database
 - config.auth

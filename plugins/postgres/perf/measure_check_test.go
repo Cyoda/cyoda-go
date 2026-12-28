@@ -70,17 +70,19 @@ func TestWriteReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
-	args, err := resolveArgs(ctx, sdb.conn, genSampleTenant, c.Models[0], time.Now(), 4) // realtime: every sample entity was created before now
+	args, err := resolveArgs(ctx, sdb.conn, genSampleTenant, c.Models[0], time.Now(), callsPerEntry(2)) // realtime: every sample entity was created before now
 	if err != nil {
 		t.Fatal(err)
 	}
+	ws := &dsnSessions{dsn: dsn}
+	t.Cleanup(ws.close)
 	byName := map[string]entry{}
-	for _, e := range buildCatalog(func() *session { return sdb.sess }, args) {
+	for _, e := range buildCatalog(func() *session { return ws.cur }, args) {
 		byName[e.Name] = e
 	}
 	rep := 0
 
-	create := measureWarm(ctx, conn, byName["tx_create"], 2, &rep)
+	create := measureWarm(ctx, ws, conn, byName["tx_create"], 2, &rep)
 	if create.Failed {
 		t.Fatalf("tx_create failed: %s", create.MethodError)
 	}
@@ -102,7 +104,7 @@ func TestWriteReplays(t *testing.T) {
 
 	// A delete's replay meets the entity its call deleted: every plan of it
 	// points to the client time.
-	del := measureWarm(ctx, conn, byName["tx_delete"], 2, &rep)
+	del := measureWarm(ctx, ws, conn, byName["tx_delete"], 2, &rep)
 	if del.Failed {
 		t.Fatalf("tx_delete failed: %s", del.MethodError)
 	}
@@ -114,7 +116,7 @@ func TestWriteReplays(t *testing.T) {
 		}
 	}
 
-	update := measureWarm(ctx, conn, byName["tx_update"], 2, &rep)
+	update := measureWarm(ctx, ws, conn, byName["tx_update"], 2, &rep)
 	if update.Failed {
 		t.Fatalf("tx_update failed: %s", update.MethodError)
 	}
@@ -139,6 +141,11 @@ func TestWriteReplays(t *testing.T) {
 			if pr.ConflictingTuples != 1 || pr.ReplayNote == "" {
 				t.Errorf("tx_update submit time: conflicts=%v note=%q, want 1 and a note", pr.ConflictingTuples, pr.ReplayNote)
 			}
+		case strings.HasPrefix(sql, "INSERT INTO entity_periods"):
+			// Committed by the call too: its replay meets the key.
+			if pr.ReplayNote == "" {
+				t.Errorf("tx_update period insert replay not flagged: %+v", pr)
+			}
 		case strings.HasPrefix(sql, "UPDATE entity_versions SET valid_time"):
 			// The commit stamp runs after the failed version insert, which
 			// is skipped; it still meets the committed version row.
@@ -146,6 +153,86 @@ func TestWriteReplays(t *testing.T) {
 				t.Errorf("tx_update stamp: analyzed=%v skipped=%d plan %s", pr.Analyzed, pr.PrefixSkipped, pr.Summary)
 			}
 		}
+	}
+}
+
+// noSessions are the sessions of an entry that uses none.
+type noSessions struct{}
+
+func (noSessions) fresh(context.Context, string) error                 { return nil }
+func (noSessions) plans(context.Context) (map[string]planCount, error) { return nil, nil }
+
+// previousPlans are dsnSessions that keep the plan counts of the session they
+// replaced last.
+type previousPlans struct {
+	dsnSessions
+	previous map[string]planCount
+}
+
+func (p *previousPlans) fresh(ctx context.Context, planCacheMode string) error {
+	if p.cur != nil {
+		var err error
+		if p.previous, err = p.plans(ctx); err != nil {
+			return err
+		}
+	}
+	return p.dsnSessions.fresh(ctx, planCacheMode)
+}
+
+// TestEntriesStartOnTheirOwnConnection: two entries that send the same
+// statement are each timed with a connection's first calls and then settled
+// ones, whatever ran before them; the first calls run custom plans only, and the
+// settled calls' plans are counted.
+func TestEntriesStartOnTheirOwnConnection(t *testing.T) {
+	ctx := context.Background()
+	c, pc, sdb := sampleDB(t, "cyoda-perf-fresh-connection-test", 60)
+	dsn, err := pc.dsn(ctx, ownerRole, shapeDBName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := openExplainConn(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	args, err := resolveArgs(ctx, sdb.conn, genSampleTenant, c.Models[0], time.Now(), 2) // realtime: every sample entity was created before now
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reps = 5 // enough calls for a generic plan, were custom plans not forced
+	ws := &previousPlans{dsnSessions: dsnSessions{dsn: dsn}}
+	defer ws.close()
+	rep := 0
+	var sql []string
+	for _, e := range buildCatalog(func() *session { return ws.cur }, args) {
+		if e.Name != "pit_count" && e.Name != "pit_old_count" {
+			continue
+		}
+		res := measureWarm(ctx, ws, conn, e, reps, &rep)
+		if res.Failed {
+			t.Fatalf("%s failed: %s", e.Name, res.MethodError)
+		}
+		s := res.Statements[0]
+		sql = append(sql, s.SQL)
+		if s.Custom+s.Generic != reps {
+			t.Errorf("%s: %d custom and %d generic plans counted, want %d in all", e.Name, s.Custom, s.Generic, reps)
+		}
+		if n := ws.previous[s.SQL]; n.custom != firstUnrecorded+reps || n.generic != 0 {
+			t.Errorf("%s: the first calls ran %d custom and %d generic plans, want %d and 0", e.Name, n.custom, n.generic, firstUnrecorded+reps)
+		}
+		plans, err := ws.plans(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := plans[s.SQL]; n.custom+n.generic != settlingCalls+reps {
+			t.Errorf("%s: its connection ran the statement %d times, want %d", e.Name, n.custom+n.generic, settlingCalls+reps)
+		}
+		if res.First.Ms <= 0 || res.MethodMs <= 0 {
+			t.Errorf("%s: first calls %v ms, settled %v ms", e.Name, res.First.Ms, res.MethodMs)
+		}
+	}
+	if len(sql) != 2 || sql[0] != sql[1] {
+		t.Fatalf("the two entries do not send one statement: %q", sql)
 	}
 }
 
@@ -162,7 +249,7 @@ func TestFailedEntryIsNotMeasured(t *testing.T) {
 		return nil
 	}}
 	rep := 0
-	res := measureWarm(context.Background(), nil, e, 3, &rep)
+	res := measureWarm(context.Background(), noSessions{}, nil, e, 3, &rep)
 	if !res.Failed {
 		t.Fatal("entry with a failed call not marked failed")
 	}
