@@ -256,10 +256,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A workflow export keeps a processor's `attachEntity: false`.** The export
   left it out, and an import reads an absent `attachEntity` as `true`, so
   importing an export again made the processor receive the entity payload it
-  was configured not to get. The export now always carries the value, for a
-  processor as for a function criterion and a schedule function. An export
-  made by an earlier version is still missing it: export the workflow again,
-  or add `"attachEntity": false` to the file, before importing it.
+  was configured not to get. The export now always carries a processor's value.
+  An export made by an earlier version is still missing the `false`: export
+  the workflow again, or add `"attachEntity": false` to the file, before
+  importing it. Where such an export was already imported, the processor is
+  now set to `true`: import the workflow with `"attachEntity": false`.
 
 - **PostgreSQL: a point read or write of a tenant that `ANALYZE` has not
   sampled no longer reads the whole tenant.** PostgreSQL estimated such a
