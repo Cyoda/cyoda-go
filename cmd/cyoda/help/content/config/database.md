@@ -104,7 +104,9 @@ After a new tenant has loaded much data into a database it shares with other ten
 where it exists. Until PostgreSQL has statistics for the tenant, its lists, counts and
 searches can read more than they need; results are never affected. Autovacuum analyzes a
 table only after about a tenth of its rows have changed, so in a large shared database lower
-`autovacuum_analyze_scale_factor` for these tables, or schedule `ANALYZE`.
+`autovacuum_analyze_scale_factor` for these tables, or schedule `ANALYZE`. The tables'
+owner, the database's owner, a superuser or a role with the `MAINTAIN` privilege on the
+tables can run it; for any other role PostgreSQL gives a warning and skips the table.
 
 #### Ceilings
 

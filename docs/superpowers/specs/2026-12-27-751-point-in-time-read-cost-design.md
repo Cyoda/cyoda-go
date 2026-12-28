@@ -108,8 +108,8 @@ CREATE INDEX idx_entities_model_modified
 
 Every read binds the first three columns, so their order is free for the reads. The tenant does not
 lead: PostgreSQL's own foreign-key check from `entity_versions` looks an entity up by tenant and id,
-its SQL cannot be changed, and for a tenant the planner has not sampled it would choose an index that
-leads with the tenant and read all of that tenant's entities.
+its SQL cannot be changed, and for a tenant the planner has not sampled it could choose an index that
+leads with the tenant and read all of that tenant's entities. This index adds no further such path.
 
 `idx_entities_model_entity_id` stays as it is: the page walk (§6.3) needs deleted rows.
 
@@ -294,8 +294,10 @@ and counts by state, median ms, warm. "With" reads no version row, except where 
   took 1.1 s for 103,047 rows.
 
 **Plan tests.** `tenant_index_plan_test.go` gains the new statements in both modes, for a tenant the
-planner has not sampled, the page walk included, and the period insert. Where a plan reads the whole
-tenant, `tenantParam` is the first remedy; the rule text in `tenant_param.go` gains that exception. Its seed gains many deleted entities beside few live
+planner has not sampled, the page walk included, and the period insert. Only the changed part
+"without" (§6.1) names its tenant with `tenantParam`, and the rule text in `tenant_param.go` gains
+that exception. Other listings of such a tenant can read more than they need until the operator runs
+`ANALYZE`, as the documentation advises. The seed gains many deleted entities beside few live
 ones, and its `last_modified` values are corrected to match the versions it writes (§2, fact 2). A
 separate test fixes the live set, multiplies the entities that ever existed, and fails if the buffers of a count at a recent T grow (both modes), or at an old T ("with").
 

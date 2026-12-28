@@ -686,12 +686,17 @@ so can the foreign-key check above. Results are never affected. Autovacuum
 analyzes a table only after about a tenth of its rows have changed
 (`autovacuum_analyze_scale_factor`, default `0.1`), so in a large shared
 database one tenant's load may not trigger it. Lower the setting for these
-tables, or schedule `ANALYZE`:
+tables, or schedule `ANALYZE`. The tables' owner, the database's owner, a
+superuser or a role with the `MAINTAIN` privilege on the tables can run it; for
+any other role PostgreSQL gives a warning and skips the table.
 
 ```sql
 ANALYZE entities, entity_versions;
-ANALYZE entity_periods; -- on a database installed with the period table
 ALTER TABLE entities SET (autovacuum_analyze_scale_factor = 0.01);
+ALTER TABLE entity_versions SET (autovacuum_analyze_scale_factor = 0.01);
+-- on a database installed with the period table:
+ANALYZE entity_periods;
+ALTER TABLE entity_periods SET (autovacuum_analyze_scale_factor = 0.01);
 ```
 
 **An entity's model reference is immutable.** `model_name` /

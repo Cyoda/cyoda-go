@@ -114,6 +114,7 @@ insert and the startup check.
   commit. The commit fails instead.
 - **An index on `last_modified` that leads with the tenant.** PostgreSQL's own
   foreign-key check from `entity_versions` looks an entity up by tenant and id.
-  For a tenant the planner has not sampled it would choose such an index and read
-  all of that tenant's entities. The index leads with the model.
+  For a tenant the planner has not sampled it could choose such an index and read
+  all of that tenant's entities, as it can through `idx_entities_model_entity_id`.
+  The index leads with the model, so it adds no further such path.
 - **Repairing history from before v0.9.0.** No production database holds any.

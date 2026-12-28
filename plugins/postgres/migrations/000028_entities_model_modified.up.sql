@@ -7,9 +7,11 @@
 -- unchanged.
 --
 -- The index does not lead with tenant_id. PostgreSQL's check of the foreign key
--- from entity_versions, whose SQL cannot be changed, would otherwise be planned
+-- from entity_versions, whose SQL cannot be changed, could otherwise be planned
 -- through this index for a tenant ANALYZE has not sampled, and read all of that
--- tenant's entities (see 000024_entity_versions_point_keys.up.sql).
+-- tenant's entities (see 000024_entity_versions_point_keys.up.sql). It can be
+-- planned through idx_entities_model_entity_id that way; this index adds no
+-- further such path.
 --
 -- Lock profile: the check reads entities and entity_versions under ACCESS SHARE,
 -- which blocks no writer. The index build takes SHARE on entities: writers of

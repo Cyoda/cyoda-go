@@ -269,9 +269,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   in a form the planner estimates from the number of tenants. See
   `docs/plugins/POSTGRES.md`, Tenant predicates and indexes. One
   statement is not covered: PostgreSQL's own foreign-key check on the
-  insert of a version, when an operator has added a data-field index to
-  `entities`, can still read every entity of the tenant on a connection's
-  first custom plans of that check.
+  insert of a version can still read every entity of the tenant on a
+  connection's first custom plans of that check, through
+  `idx_entities_model_entity_id` or a data-field index an operator has added
+  to `entities`. Run `ANALYZE` after a new tenant has loaded much data
+  (`cyoda help config database`).
 - **A numeric sort orders numbers by their nearest float64 on every
   backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,
   `-1e400`, 2^1024 − 2^970) and one nearer to 0 than the smallest float64
