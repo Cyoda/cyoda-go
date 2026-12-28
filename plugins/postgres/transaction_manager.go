@@ -453,7 +453,7 @@ func (tm *TransactionManager) commitWrittenClaims(ctx context.Context, tx pgx.Tx
 // (→ spi.ErrConflict) instead of waiting. Audit rows are otherwise
 // append-only, so nothing else ever holds one under a conflicting lock.
 //
-// The period insert (insertPeriods) can only wait for another open transaction
+// The period insert (periodsStatement) can only wait for another open transaction
 // that inserted the same key, a version of the same entity. Every write of an
 // entity holds the lock on its entities row, which this transaction has, so
 // there is no such transaction.
@@ -518,7 +518,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	}}
 
 	if tm.periods {
-		stmts = append(stmts, insertPeriods(periodSelector{tenant: tid, txID: txID}))
+		stmts = append(stmts, periodsStatement(periodSelector{tenant: tid, txID: txID}))
 	}
 
 	// Audit events LABELLED with this transaction share its instant, so the

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/jackc/pgerrcode"
@@ -30,7 +31,11 @@ type periodsFixture struct {
 
 func newPeriodsFixture(t *testing.T, migrate func(*pgxpool.Pool) error) periodsFixture {
 	t.Helper()
-	pool := newCTPool(t, freshCTDatabase(t), 10, nil)
+	return newPeriodsFixtureOn(t, newCTPool(t, freshCTDatabase(t), 10, nil), migrate)
+}
+
+func newPeriodsFixtureOn(t *testing.T, pool *pgxpool.Pool, migrate func(*pgxpool.Pool) error) periodsFixture {
+	t.Helper()
 	if err := migrate(pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -85,6 +90,16 @@ func (p periodsFixture) mustWrite(inTx bool, fn func(ctx context.Context) error)
 	}
 }
 
+// backend returns the server process of the pool's connection. It names the
+// connection when the pool holds one.
+func (p periodsFixture) backend() (pid int) {
+	p.t.Helper()
+	if err := p.pool.QueryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		p.t.Fatalf("read the backend: %v", err)
+	}
+	return pid
+}
+
 // wantPeriods checks which versions have a period row.
 func (p periodsFixture) wantPeriods(want ...string) {
 	p.t.Helper()
@@ -129,9 +144,9 @@ func TestPeriods_SavepointRollback(t *testing.T) {
 
 // A version whose predecessor is missing, or is dated after it, has no valid
 // period row to write: the commit fails as the period insert's error, not as a
-// conflict to retry, and its connection returns to the pool.
+// conflict to retry, and its connection returns to the pool, which holds one.
 func TestPeriods_CommitRefused(t *testing.T) {
-	p := newPeriodsFixture(t, postgres.Migrate)
+	p := newPeriodsFixtureOn(t, newCTPool(t, freshCTDatabase(t), 1, nil), postgres.Migrate)
 	for damage, sql := range map[string]string{
 		"predecessor missing":       `DELETE FROM entity_versions WHERE entity_id = $1 AND version = 1`,
 		"predecessor in the future": `UPDATE entity_versions SET valid_time = '2100-01-01Z' WHERE entity_id = $1 AND version = 1`,
@@ -146,13 +161,13 @@ func TestPeriods_CommitRefused(t *testing.T) {
 				if tag, err := p.pool.Exec(context.Background(), sql, id); err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("damage the history: %v, %v", tag, err)
 				}
-				conns := p.pool.Stat().TotalConns()
+				backend := p.backend()
 				err := p.write(inTx, save)
 				if !errors.Is(err, spi.ErrStoreRejected) || !strings.Contains(err.Error(), "insert entity periods: ") {
 					t.Errorf("error = %v, want the period insert's, an spi.ErrStoreRejected", err)
 				}
-				if got := p.pool.Stat().TotalConns(); got < conns {
-					t.Errorf("the pool has %d connections after the refusal, want the %d it had", got, conns)
+				if p.backend() != backend {
+					t.Error("the refused commit's connection was not returned to the pool")
 				}
 				if errors.Is(err, spi.ErrConflict) {
 					t.Errorf("error %v is a conflict", err)
@@ -203,6 +218,98 @@ func TestCommit_LaterStatementFails(t *testing.T) {
 				t.Errorf("Get after the refused commit: %v, want spi.ErrNotFound", err)
 			}
 		})
+	}
+}
+
+// A commit cancelled while the server runs one of the statements after the
+// stamp stores nothing, also when the server then finishes those statements,
+// and the pool replaces the connection, the only one it holds.
+func TestCommit_CancelledAmongItsStatements(t *testing.T) {
+	for name, inTx := range map[string]bool{"in a transaction": true, "outside a transaction": false} {
+		t.Run(name, func(t *testing.T) {
+			bg := context.Background()
+			dsn := freshCTDatabase(t)
+			p := newPeriodsFixtureOn(t, newCTPool(t, dsn, 1, nil), postgres.Migrate)
+			save := func(ctx context.Context) error { return p.save(ctx, "e") }
+			p.mustWrite(inTx, save)
+
+			// The period insert waits for the gate to open.
+			admin := newCTPool(t, dsn, 2, nil)
+			if _, err := admin.Exec(bg, `
+				CREATE SEQUENCE gate MINVALUE 0 START 0;
+				CREATE FUNCTION gate_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+				  WHILE (SELECT last_value FROM gate) = 0 LOOP PERFORM pg_sleep(0.01); END LOOP;
+				  RETURN NULL;
+				END $$;
+				CREATE TRIGGER gate_wait AFTER INSERT ON entity_periods EXECUTE FUNCTION gate_wait()`); err != nil {
+				t.Fatalf("install the gate: %v", err)
+			}
+			open := func() {
+				if _, err := admin.Exec(bg, `SELECT setval('gate', 1)`); err != nil {
+					t.Errorf("open the gate: %v", err)
+				}
+			}
+			t.Cleanup(open)
+
+			writer := p
+			var cancel context.CancelFunc
+			writer.ctx, cancel = context.WithCancel(p.ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- writer.write(inTx, save) }()
+			const waiting = `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event = 'PgSleep' AND query LIKE 'INSERT INTO entity_periods%')`
+			awaitTrue(t, admin, waiting)
+			cancel()
+			err := <-done
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("error = %v, want a context.Canceled", err)
+			}
+			if errors.Is(err, spi.ErrConflict) || errors.Is(err, spi.ErrStoreRejected) {
+				t.Errorf("error %v is a conflict or a rejection", err)
+			}
+
+			// The server runs the rest once the gate opens, then finds the
+			// client gone.
+			open()
+			awaitTrue(t, admin, `SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()
+				  AND backend_type = 'client backend')`)
+			var versions int
+			if err := admin.QueryRow(bg, `SELECT count(*) FROM entity_versions`).Scan(&versions); err != nil {
+				t.Fatalf("count versions: %v", err)
+			}
+			e, err := p.store().Get(p.ctx, "e")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if versions != 1 || e.Meta.Version != 1 {
+				t.Errorf("%d versions, the entity at version %d, want 1 and 1", versions, e.Meta.Version)
+			}
+			p.wantPeriods()
+			p.mustWrite(inTx, save)
+			p.wantPeriods("e v1")
+		})
+	}
+}
+
+// awaitTrue polls query, which returns one boolean, until it is true.
+func awaitTrue(t *testing.T, pool *pgxpool.Pool, query string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var ok bool
+		if err := pool.QueryRow(context.Background(), query).Scan(&ok); err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still false after 30 s: %s", query)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

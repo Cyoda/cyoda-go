@@ -38,7 +38,9 @@ type entityStore struct {
 	// (the hold-and-wait unjoinedQuerier documents). It bounds getting the
 	// connection only, never using it.
 	//
-	// Every other statement goes through q. acquireTimeout is zero on the
+	// Every other statement goes through q, except those a non-transactional
+	// write runs after its commit stamp: they go to the server in one batch,
+	// on ownTx (stampOwnCommitInstant). acquireTimeout is zero on the
 	// test-only construction in export_test.go, which opens no transaction of
 	// its own and issues no point-in-time read.
 	pool           *pgxpool.Pool
@@ -166,8 +168,8 @@ func (s *entityStore) save(ctx context.Context, entity *spi.Entity) (int64, erro
 	return s.saveOn(ctx, entity)
 }
 
-// saveOn is save's body. It always runs through s.q on its own receiver —
-// never a parameter — because by the time saveOn is called, s.q already IS
+// saveOn is save's body. It reaches the database through its own receiver,
+// s.q — never a parameter — because by the time saveOn is called, s.q already IS
 // the right connection: the original store when a caller's transaction is
 // already ambient, or (via save's non-tx branch) a copy already repointed at
 // the transaction save opened for itself. A separate q parameter here would
@@ -344,9 +346,8 @@ func (s *entityStore) saveOn(ctx context.Context, entity *spi.Entity) (int64, er
 			// a different model. An entity's model is fixed at creation.
 			return 0, fmt.Errorf("entity %s: %w", eid, spi.ErrEntityModelMismatch)
 		}
-		// Already classified: every statement this store issues goes through
-		// ctxQuerier, which is where classification lives. Re-classifying here
-		// would nest the wrapper a second time.
+		// Already classified by s.q. Re-classifying here would nest the
+		// wrapper a second time.
 		return 0, fmt.Errorf("failed to upsert entity: %w", err)
 	}
 
@@ -644,7 +645,7 @@ func (s *entityStore) stampOwnCommitInstant(ctx context.Context, tid, entityID s
 		[]any{instant, tid, entityID, isNew},
 	}}
 	if s.periods {
-		stmts = append(stmts, insertPeriods(periodSelector{tenant: tid, entityID: entityID, version: version}))
+		stmts = append(stmts, periodsStatement(periodSelector{tenant: tid, entityID: entityID, version: version}))
 	}
 	// One round trip, on ownTx itself rather than through the classifying s.q,
 	// so the error is classified here.
@@ -904,7 +905,7 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	return s.deleteOn(ctx, entityID)
 }
 
-// deleteOn is Delete's body. It always runs through s.q on its own
+// deleteOn is Delete's body. It reaches the database through its own
 // receiver, never a parameter — see saveOn's doc comment for why.
 func (s *entityStore) deleteOn(ctx context.Context, entityID string) error {
 	tid := string(s.tenantID)

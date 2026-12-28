@@ -142,10 +142,10 @@ const insertPeriodsSQL = `INSERT INTO entity_periods (entity_id, tenant_id, vers
 	    ON p.entity_id = n.entity_id AND p.tenant_id = n.tenant_id AND p.version = n.version - 1
 	 WHERE n.version > 1 AND p.change_type IS DISTINCT FROM 'DELETED' AND n.tenant_id = $1 AND `
 
-// insertPeriods is the statement that writes the period rows of the versions a
-// commit replaces. It runs after the commit instant is stamped on the new
+// periodsStatement is the statement that writes the period rows of the versions
+// a commit replaces. It runs after the commit instant is stamped on the new
 // versions, which is where the periods end. An error must fail the commit.
-func insertPeriods(sel periodSelector) commitStatement {
+func periodsStatement(sel periodSelector) commitStatement {
 	const what = "insert entity periods"
 	if sel.txID != "" {
 		return commitStatement{what, insertPeriodsSQL + `n.transaction_id = $2`, []any{sel.tenant, sel.txID}}

@@ -18,7 +18,10 @@ type commitStatement struct {
 // connection that has not prepared all of them yet. The server runs them in
 // order, each seeing the rows the ones before it wrote, and stops at the first
 // that fails. That error is returned unclassified, with the statement's name,
-// and must fail the commit.
+// and must fail the commit. When the client gives up instead (a cancelled
+// context, a lost connection), the name is that of the first statement whose
+// result had not arrived, not of the one the server was running: results can
+// arrive as late as the end of the batch.
 func runCommitStatements(ctx context.Context, tx pgx.Tx, stmts []commitStatement) (what string, err error) {
 	batch := &pgx.Batch{}
 	for _, s := range stmts {
