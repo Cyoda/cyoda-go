@@ -162,9 +162,27 @@ type noSessions struct{}
 func (noSessions) fresh(context.Context, string) error                 { return nil }
 func (noSessions) plans(context.Context) (map[string]planCount, error) { return nil, nil }
 
+// previousPlans are dsnSessions that keep the plan counts of the session they
+// replaced last.
+type previousPlans struct {
+	dsnSessions
+	previous map[string]planCount
+}
+
+func (p *previousPlans) fresh(ctx context.Context, planCacheMode string) error {
+	if p.cur != nil {
+		var err error
+		if p.previous, err = p.plans(ctx); err != nil {
+			return err
+		}
+	}
+	return p.dsnSessions.fresh(ctx, planCacheMode)
+}
+
 // TestEntriesStartOnTheirOwnConnection: two entries that send the same
 // statement are each timed with a connection's first calls and then settled
-// ones, whatever ran before them, and the settled calls' plans are counted.
+// ones, whatever ran before them; the first calls run custom plans only, and the
+// settled calls' plans are counted.
 func TestEntriesStartOnTheirOwnConnection(t *testing.T) {
 	ctx := context.Background()
 	c, pc, sdb := sampleDB(t, "cyoda-perf-fresh-connection-test", 60)
@@ -181,8 +199,8 @@ func TestEntriesStartOnTheirOwnConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const reps = 2
-	ws := &dsnSessions{dsn: dsn}
+	const reps = 5 // enough calls for a generic plan, were custom plans not forced
+	ws := &previousPlans{dsnSessions: dsnSessions{dsn: dsn}}
 	defer ws.close()
 	rep := 0
 	var sql []string
@@ -198,6 +216,9 @@ func TestEntriesStartOnTheirOwnConnection(t *testing.T) {
 		sql = append(sql, s.SQL)
 		if s.Custom+s.Generic != reps {
 			t.Errorf("%s: %d custom and %d generic plans counted, want %d in all", e.Name, s.Custom, s.Generic, reps)
+		}
+		if n := ws.previous[s.SQL]; n.custom != firstUnrecorded+reps || n.generic != 0 {
+			t.Errorf("%s: the first calls ran %d custom and %d generic plans, want %d and 0", e.Name, n.custom, n.generic, firstUnrecorded+reps)
 		}
 		plans, err := ws.plans(ctx)
 		if err != nil {

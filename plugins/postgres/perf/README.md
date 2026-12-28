@@ -238,15 +238,22 @@ SQL. For each entry:
   measured twice. PostgreSQL plans a prepared statement for its arguments (a
   custom plan) the first five times a connection runs it; from then on it runs
   one generic plan, unless it estimates that to cost more. The two can differ
-  much, so an entry is timed for its **first calls**, with custom plans forced
-  and after two unrecorded calls, and for its **settled calls**, after five
+  much, so an entry is timed for its **first calls**, from the third on (two
+  unrecorded calls precede them) and with custom plans forced, and for its **settled calls**, after five
   unrecorded calls, with the plans the server chooses. Each timing starts on a
   fresh connection, so an entry's plans do not depend on the entries before
-  it. The report says which kind of plan the settled calls ran, counted in
+  it. The settled calls are always timed second, on buffers the first ones
+  have warmed, so a small gain over the first calls is not a gain of the plan.
+  The report says which kind of plan the settled calls ran, counted in
   `pg_prepared_statements`; it is blank for `sched_claim_due`, which runs on
   the scheduler's own connections. An entry with a failed call is marked
   FAILED in the report and has no timings (they would be the error path's),
   and the run fails after writing the report.
+- **Arguments.** The entity and the customer the entries ask for are picked by
+  rank among the entities live when the run starts. The write entries change
+  that set, so a later run on a kept dataset, like a run on another dataset,
+  can ask for another customer, and its customer searches return another number
+  of rows.
 - **Per statement**: `PREPARE`, then `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE
   BINARY) EXECUTE` with the captured arguments under `plan_cache_mode` forced
   to custom and to generic. `SERIALIZE BINARY` converts every result row as

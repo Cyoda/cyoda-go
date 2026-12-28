@@ -137,6 +137,8 @@ func TestSummaryShowsMetadataAndTimings(t *testing.T) {
 		"generated in 120 s",
 		"shape check: 0 mismatches (3322 version rows, 600 current rows, 16 keys each)",
 		"documented-indexes: documented-indexes.sql applied in 2.5 s, reverted by documented-indexes.down.sql",
+		"from call 3 on (2 unrecorded calls precede them), custom plans forced",
+		"always timed second, on buffers the first calls have warmed",
 		"search failed: boom",
 	} {
 		// A long value wraps onto the next line.

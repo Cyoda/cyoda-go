@@ -129,8 +129,12 @@ func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 // estimates that one to cost more.
 const settlingCalls = 5
 
+// firstUnrecorded are the unrecorded calls before the first timing, both made
+// by measureWarm itself: the priming call and the warm-up call.
+const firstUnrecorded = 2
+
 // callsPerEntry is how many calls measureWarm makes of an entry.
-func callsPerEntry(reps int) int { return 2 + reps + settlingCalls + reps }
+func callsPerEntry(reps int) int { return firstUnrecorded + reps + settlingCalls + reps }
 
 // measureWarm times the entry twice, reps calls each, both times on a fresh
 // connection, so that no plan an earlier entry left there is used:
@@ -140,6 +144,7 @@ func callsPerEntry(reps int) int { return 2 + reps + settlingCalls + reps }
 //     (whose statements become the entry's statement list). Custom plans are
 //     forced, so more than five calls can be timed;
 //   - its settled calls, after settlingCalls, with the plans the server chooses.
+//     They always come second, so they meet buffers the first ones have warmed.
 //
 // Then every statement is explained in custom and generic plan mode. An entry
 // with a failed call is marked failed and not measured: its timings would be

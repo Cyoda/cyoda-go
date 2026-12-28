@@ -130,9 +130,10 @@ func markdown(r *runResult) string {
 
 	p("## Methods (warm, wall time of the plugin call)\n\n")
 	p("An entry with a failed call is marked FAILED and has no timings: they would be the error path's.\n\n")
-	p("Each entry is timed twice, both times on a fresh connection: its first calls, which PostgreSQL plans for their arguments "+
-		"(custom plans are forced), and its settled calls, after %d unrecorded ones, with the plans the server chooses. "+
-		"`plans` says which kind those were.\n\n", settlingCalls)
+	p("Each entry is timed twice, both times on a fresh connection: its first calls, from call %d on (%d unrecorded calls precede them), "+
+		"with custom plans forced, and its settled calls, after %d unrecorded ones, with the plans the server chooses; "+
+		"`plans` says which kind those were. The settled calls are always timed second, on buffers the first ones have warmed.\n\n",
+		firstUnrecorded+1, firstUnrecorded, settlingCalls)
 	p("| layout | tenant | entry | first median ms | min | max | settled median ms | min | max | plans | error |\n" +
 		"|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, e := range r.Results {

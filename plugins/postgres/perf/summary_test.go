@@ -92,8 +92,11 @@ func summaryText(r *runResult, dir string) string {
 		field(name, "%s: %s applied in %.1f s, %s", l.Name, filepath.Base(l.Overlay), l.ApplySec, after)
 	}
 
-	p("\nWall time of the plugin call in ms, warm: median (min-max). First calls: a connection's first\n" +
-		"calls, custom plans. Settled: from the sixth call on, with the plans the server chose.\n")
+	p("\nWall time of the plugin call in ms, warm: median (min-max). First calls: a connection's\n"+
+		"calls from call %d on (%d unrecorded calls precede them), custom plans forced. Settled: another\n"+
+		"connection's calls from call %d on (%d unrecorded), with the plans the server chose; always timed\n"+
+		"second, on buffers the first calls have warmed.\n",
+		firstUnrecorded+1, firstUnrecorded, settlingCalls+1, settlingCalls)
 	if len(r.Layouts) > 1 {
 		p("Ratio: the layout's median over %s's.\n", r.Layouts[0].Name)
 	}
