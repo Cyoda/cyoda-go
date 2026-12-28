@@ -263,9 +263,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 - **PostgreSQL: a write whose commit lost its connection is no longer
   reported as retryable** when it creates a message, an async search job, a
-  signing key or an M2M client, or writes a model or a trusted key. It may
-  have been applied, and a retry could create a second one. The answer is now
-  a `500` with a ticket.
+  signing key or an M2M client. It may have been applied, and a retry could
+  create a second one. The answer is now a `500` with a ticket.
 
 - **PostgreSQL: a connection lost while resolving `transactionId` on
   `GET /entity/{entityId}/transitions` answers `503 STORAGE_UNAVAILABLE`.**

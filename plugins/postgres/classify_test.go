@@ -59,6 +59,11 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
 		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
 		{"socket already closed", net.ErrClosed},
+		{"server host gone", &net.OpError{Op: "read", Err: syscall.ETIMEDOUT}},
+		{"host unreachable", &net.OpError{Op: "read", Err: syscall.EHOSTUNREACH}},
+		{"network unreachable", &net.OpError{Op: "write", Err: syscall.ENETUNREACH}},
+		{"network down", &net.OpError{Op: "write", Err: syscall.ENETDOWN}},
+		{"connection aborted", &net.OpError{Op: "read", Err: syscall.ECONNABORTED}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

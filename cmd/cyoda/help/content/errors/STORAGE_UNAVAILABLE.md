@@ -35,7 +35,7 @@ A statement cancelled by `CYODA_POSTGRES_STATEMENT_TIMEOUT` is **not** reported 
 
 A database that is out of disk space or memory is **not** reported here either: it stays so until an operator acts. The answer is a `500` with a ticket, and the server log names the cause.
 
-When the connection ends while a write is being committed, the answer is a `500` with a ticket too, not this code: the write may have been applied, and sending it again may apply it twice. Read the entity, list the clients or keys, and so on, before sending the write again. A message or an async search job cannot be looked up without its id, so sending one again may create a second one.
+When the connection ends while a write is being committed, the write may have been applied. If sending it again could apply it twice, the answer is a `500` with a ticket, not this code: check whether the write was applied before you send it again. A message or an async search job cannot be looked up without its id, so sending one again may create a second one. If the write cannot be applied twice, the answer is this code. A repeat can then be refused because the first one did its work: a `409` for a model that is already unlocked, a `404` for one that is already deleted.
 
 See `cyoda help config database` for the pool and ceiling settings.
 

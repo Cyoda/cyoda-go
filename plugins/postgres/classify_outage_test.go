@@ -60,6 +60,7 @@ func TestClassifyError_ConnectFailure(t *testing.T) {
 		{"name not resolved", &net.DNSError{Err: "no such host"}, true},
 		{"connect timeout", context.DeadlineExceeded, true},
 		{"closed during startup", io.ErrUnexpectedEOF, true},
+		{"host gone during startup", &net.OpError{Op: "read", Err: syscall.ETIMEDOUT}, true},
 		{"password rejected", &pgconn.PgError{Code: pgerrcode.InvalidPassword}, false},
 		{"pg_hba rejection", &pgconn.PgError{Code: pgerrcode.InvalidAuthorizationSpecification}, false},
 		{"database does not exist", &pgconn.PgError{Code: pgerrcode.InvalidCatalogName}, false},

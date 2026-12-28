@@ -1205,9 +1205,10 @@ func isInFailedTx(err error) bool {
 // write through unjoinedQuerier). The same rule holds there: a torn socket on COMMIT leaves the outcome
 // in doubt, so only what the server said is classified.
 //
-// The plugin's other commits (schema extension, model unlock, scheduled task,
-// search results, tenant marker key) use classifyError: repeating one that did commit applies nothing
-// twice, so an outcome in doubt is safe to retry.
+// The plugin's other commits use classifyError, autocommit statements among
+// them: schema extension, model unlock and delete, workflow save, scheduled
+// task, search results, tenant marker key. Repeating one that did commit
+// applies nothing twice, so an outcome in doubt is safe to retry.
 func classifyCommitOutcome(err error) error {
 	if err == nil {
 		return nil
