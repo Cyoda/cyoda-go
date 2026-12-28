@@ -14,15 +14,9 @@ package e2e_test
 // table or touches the shared TestMain stack, so a neighbouring test cannot see
 // any of it.
 //
-// Why these assert "not 404 and no leak" rather than a specific 503: on
-// PostgreSQL these six lookups have no reachable retryable shape. They issue
-// their statements on the pool rather than inside a transaction, so they never
-// pass the acquire deadline that mints the STORAGE_UNAVAILABLE marker, and a
-// terminated session arrives as the server's FATAL 57P01 ErrorResponse, which
-// the plugin deliberately leaves unmarked. The marked shape — a torn socket —
-// needs an abrupt transport failure a shared container cannot be asked for. So
-// the reachable, assertable contract on this backend is: never a substituted
-// not-found, always a 5xx with a ticket and nothing of the driver's in it.
+// A session the server terminates (57P01) is a storage outage that clears by
+// itself, so each of these answers the retryable 503 STORAGE_UNAVAILABLE, with
+// nothing of the driver's in it.
 
 import (
 	"context"
@@ -117,36 +111,21 @@ func probeAfterKill(t *testing.T, k *sessionKiller, warm, probe func() (int, str
 		}
 		status, body := probe()
 		statuses = append(statuses, status)
-		assertNotSubstitutedNotFound(t, status, body)
+		assertStorageOutageAnswer(t, status, body)
 		t.Logf("cycle %d: status=%d body=%s", i, status, body)
 	}
 	return statuses
 }
 
-// assertNotSubstitutedNotFound is the whole point of the change: whatever the
-// answer is, it is not "it does not exist", and it carries nothing of the
-// driver's.
-func assertNotSubstitutedNotFound(t *testing.T, status int, body string) {
+// assertStorageOutageAnswer: whatever a failed probe answers is the retryable
+// 503, never "it does not exist", and it carries nothing of the driver's.
+func assertStorageOutageAnswer(t *testing.T, status int, body string) {
 	t.Helper()
-	if status == http.StatusNotFound {
-		t.Errorf("a storage failure was reported as 404 — the caller is told the resource is gone and stops retrying; body: %s", body)
-		return
-	}
 	if status < 400 {
 		return // the pool reconnected before the probe landed; nothing to assert
 	}
-	var pd struct {
-		Detail string         `json:"detail"`
-		Ticket string         `json:"ticket"`
-		Props  map[string]any `json:"properties"`
-	}
-	if err := json.Unmarshal([]byte(body), &pd); err != nil {
-		t.Fatalf("problem detail is not JSON: %v; body: %s", err, body)
-	}
-	if status >= 500 && pd.Ticket == "" {
-		t.Errorf("5xx carries no ticket to correlate the server-side log with: %s", body)
-	}
-	for _, leak := range []string{"postgres://", "password", "dbname=", "sqlstate", "57p01", "pg_terminate"} {
+	assertRetryable503(t, status, body)
+	for _, leak := range []string{"sqlstate", "57p01", "terminating connection"} {
 		if strings.Contains(strings.ToLower(body), leak) {
 			t.Errorf("response leaked storage internals (%q): %s", leak, body)
 		}
@@ -324,7 +303,7 @@ func TestE2E_TrustedKeyMutations_StorageFailureIsNotNotFound(t *testing.T) {
 	resp := h.DoAuth(t, http.MethodDelete, "/api/oauth/keys/trusted/"+deleteKid, "", "")
 	body := h.readBody(t, resp)
 	t.Logf("delete after kill: status=%d body=%s", resp.StatusCode, body)
-	assertNotSubstitutedNotFound(t, resp.StatusCode, body)
+	assertStorageOutageAnswer(t, resp.StatusCode, body)
 
 	// The other direction, on the same running backend: a keyId that was never
 	// registered is still 404 TRUSTED_KEY_NOT_FOUND.

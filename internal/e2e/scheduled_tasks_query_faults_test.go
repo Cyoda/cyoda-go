@@ -1,43 +1,22 @@
 package e2e_test
 
 // The 500 and 503 cells of GET /scheduled-tasks, injected for real on
-// PostgreSQL. Harnesses and their isolation: lookup_storage_failure_e2e_test.go
-// (terminated session → unmarked 57P01 → 500 with a ticket) and
-// torn_connection_e2e_test.go (torn socket → marked → retryable 503).
+// PostgreSQL. The 500 is a failure no retry clears: the table is missing, in a
+// database of the test's own. The 503 is torn_connection_e2e_test.go's harness.
 
 import (
+	"context"
 	"net/http"
 	"testing"
 )
 
 func TestScheduledTasks_StorageFailure_500(t *testing.T) {
-	h := newLookupFailureHarness(t)
-	k := newSessionKiller(t)
-	list := func() (int, string) {
-		resp := h.DoAuth(t, http.MethodGet, "/api/scheduled-tasks", "", "")
-		return resp.StatusCode, h.readBody(t, resp)
+	h, s := newSchedulerHarness(t, nil)
+	if _, err := s.pool.Exec(context.Background(), `ALTER TABLE scheduled_tasks RENAME TO scheduled_tasks_gone`); err != nil {
+		t.Fatalf("rename the table: %v", err)
 	}
-	saw500 := false
-	for i := 0; i < lookupFailureCycles && !saw500; i++ {
-		if status, body := list(); status != http.StatusOK {
-			t.Fatalf("cycle %d: warm-up: %d %s", i, status, body)
-		}
-		if k.kill(t) == 0 {
-			t.Fatalf("cycle %d: no harness session to terminate", i)
-		}
-		status, body := list()
-		t.Logf("cycle %d: status=%d body=%s", i, status, body)
-		assertNotSubstitutedNotFound(t, status, body) // ticket on a 5xx, no driver detail
-		if status == http.StatusInternalServerError {
-			if code := problemErrorCode(body); code != "SERVER_ERROR" {
-				t.Errorf("errorCode = %q, want SERVER_ERROR; body: %s", code, body)
-			}
-			saw500 = true
-		}
-	}
-	if !saw500 {
-		t.Fatalf("no probe answered 500 in %d cycles; the fault was never injected", lookupFailureCycles)
-	}
+	resp := h.DoAuth(t, http.MethodGet, "/api/scheduled-tasks", "", "")
+	assertTicketed500(t, resp.StatusCode, h.readBody(t, resp), "scheduled_tasks", "42p01")
 }
 
 func TestScheduledTasks_TornConnection_503(t *testing.T) {

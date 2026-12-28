@@ -33,9 +33,8 @@ import (
 
 // pgProxy forwards TCP to PostgreSQL and can cut every live connection on
 // demand. Cutting closes both halves without a graceful shutdown, so the client
-// sees a reset rather than a FATAL ErrorResponse — which is the whole point:
-// pg_terminate_backend produces the server's 57P01, a shape the plugin
-// deliberately leaves unmarked.
+// sees a reset rather than a FATAL ErrorResponse, which is what
+// pg_terminate_backend produces (lookup_storage_failure_e2e_test.go).
 type pgProxy struct {
 	ln       net.Listener
 	upstream string
@@ -51,14 +50,33 @@ func newPGProxy(t *testing.T, upstream string) *pgProxy {
 		t.Fatalf("listen: %v", err)
 	}
 	p := &pgProxy{ln: ln, upstream: upstream}
-	t.Cleanup(func() { _ = ln.Close(); p.cut() })
-	go p.serve()
+	t.Cleanup(func() { _ = p.ln.Close(); p.cut() })
+	go p.serve(ln)
 	return p
 }
 
-func (p *pgProxy) serve() {
+// refuse stops listening and cuts every live connection, so a new connection
+// is refused, as while the server restarts. The returned function listens on
+// the same address again.
+func (p *pgProxy) refuse(t *testing.T) (restore func()) {
+	t.Helper()
+	addr := p.addr()
+	_ = p.ln.Close()
+	p.cut()
+	return func() {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Errorf("listen again on the proxy address: %v", err)
+			return
+		}
+		p.ln = ln
+		go p.serve(ln)
+	}
+}
+
+func (p *pgProxy) serve(ln net.Listener) {
 	for {
-		client, err := p.ln.Accept()
+		client, err := ln.Accept()
 		if err != nil {
 			return // listener closed
 		}

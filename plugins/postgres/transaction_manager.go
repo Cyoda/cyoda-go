@@ -1043,6 +1043,12 @@ func verifyTenant(ctx context.Context, txTenantID spi.TenantID, op string, txID 
 //     500-with-a-ticket path. Re-running a statement that just exceeded the
 //     ceiling will exceed it again; calling that retryable would be a lie.
 //
+// A server that is down is split the same way (isUnavailable, isShutdownCode):
+//   - 57P01, 57P02, 57P03, 53300, and a server that cannot be reached → the
+//     storage-unavailable marker.
+//   - the rest of class 53, such as 53100 disk_full → unmarked. It lasts until
+//     an operator acts, so the log names the cause.
+//
 // SQLSTATE classes 22, 23 and 42 carry spi.ErrStoreRejected: a deterministic
 // rejection, which a retry cannot clear.
 func classifyError(err error) error {
@@ -1052,9 +1058,17 @@ func classifyError(err error) error {
 	if classified, ok := classifySQLState(err); ok {
 		return classified
 	}
-	// No server response to read: the session was already gone by the time pgx
-	// looked. Same event as 25P03, second face — see isConnectionTorn.
-	if isConnectionTorn(err) {
+	if isUnavailable(err) {
+		return &unavailableError{cause: err}
+	}
+	// The session is gone. Either the server said it was shutting it down, or
+	// there is no response to read because it was already gone by the time pgx
+	// looked: same event as 25P03, second face — see isConnectionTorn.
+	//
+	// The shutdown is read here and not in classifySQLState because the server
+	// can commit and then act on it before answering: on a COMMIT it leaves the
+	// outcome in doubt, as a torn socket does.
+	if isIdleInTxAbort(err) {
 		return &idleInTxAbortError{cause: err}
 	}
 	return err
@@ -1092,6 +1106,19 @@ func classifySQLState(err error) (error, bool) {
 		// turning an unexplained failure into a named cause.
 		slog.Warn("statement cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "statement_timeout", "err", err)
+		return err, true
+	case pgerrcode.IsInsufficientResources(pgErr.Code) && pgErr.Code != pgerrcode.TooManyConnections:
+		// NOT retryable: it lasts until an operator acts. As above, the log
+		// line is what explains the 500.
+		cause := "insufficient resources"
+		switch pgErr.Code {
+		case pgerrcode.DiskFull:
+			cause = "disk full"
+		case pgerrcode.OutOfMemory:
+			cause = "out of memory"
+		}
+		slog.Error("PostgreSQL refused a statement for lack of a resource",
+			"pkg", "postgres", "cause", cause, "sqlstate", pgErr.Code, "err", err)
 		return err, true
 	case len(pgErr.Code) == 5 && (pgErr.Code[:2] == "22" || pgErr.Code[:2] == "23" || pgErr.Code[:2] == "42"):
 		// Data exception, integrity-constraint violation, syntax or access
@@ -1192,7 +1219,8 @@ func classifyCommitOutcome(err error) error {
 // arrived, the transaction COMMITTED. The outcome is in doubt, and a caller told
 // to retry would apply the work twice — entity ids are minted per attempt, so
 // the retry creates a duplicate rather than colliding. Only the server saying
-// 25P03 proves the transaction was reclaimed and nothing was applied.
+// 25P03 proves the transaction was reclaimed and nothing was applied. 57P01
+// does not: the server can commit and then act on the shutdown.
 //
 // So this classifies on the server's response alone: every shape the server did
 // not answer keeps the non-retryable 500 it has always had.

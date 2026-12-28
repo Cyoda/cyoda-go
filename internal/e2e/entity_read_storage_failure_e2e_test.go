@@ -8,12 +8,8 @@ package e2e_test
 // and the transitions listing. Each collapsed any store error into
 // ENTITY_NOT_FOUND, so an outage told the caller its entity was gone.
 //
-// Same harness, fault and contract as lookup_storage_failure_e2e_test.go — read
-// its header for why these assert "not 404, 5xx with a ticket, nothing of the
-// driver's" rather than a specific 503. The reason applies here too: a
-// terminated session arrives as the server's FATAL 57P01, which the plugin
-// deliberately leaves unmarked, and the marked shape needs a transport failure a
-// shared container cannot be asked for.
+// Same harness, fault and contract as lookup_storage_failure_e2e_test.go: a
+// terminated session answers the retryable 503 STORAGE_UNAVAILABLE.
 //
 // Every test also asserts the other direction on the same running backend: an
 // entity id that genuinely is not there still answers 404 ENTITY_NOT_FOUND.
@@ -180,7 +176,7 @@ func TestE2E_DeleteSingleEntity_StorageFailureIsNotNotFound(t *testing.T) {
 	resp := h.DoAuth(t, http.MethodDelete, "/api/entity/"+victimID, "", "")
 	got := h.readBody(t, resp)
 	t.Logf("delete after kill: status=%d body=%s", resp.StatusCode, got)
-	assertNotSubstitutedNotFound(t, resp.StatusCode, got)
+	assertStorageOutageAnswer(t, resp.StatusCode, got)
 
 	assertGenuineMissStill404(t, h, http.MethodDelete, "/api/entity/"+unknownEntityID, "")
 }

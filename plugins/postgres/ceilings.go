@@ -207,8 +207,56 @@ func (e *idleInTxAbortError) Is(target error) bool {
 	return target == spi.ErrStorageUnavailable || target == spi.ErrTxNotFound
 }
 
-// isIdleInTxAbort reports whether err is PostgreSQL reclaiming a transaction
-// that sat idle past the ceiling.
+// unavailableError marks a connection PostgreSQL could not supply: it is down,
+// starting up, shutting down, in recovery, or out of connection slots. No
+// session was lost, so unlike idleInTxAbortError it says nothing about a
+// transaction.
+type unavailableError struct{ cause error }
+
+func (e *unavailableError) Error() string        { return "the database is unavailable: " + e.cause.Error() }
+func (e *unavailableError) Unwrap() error        { return e.cause }
+func (e *unavailableError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
+
+// isUnavailable reports whether err is PostgreSQL unable to supply a
+// connection for a reason that clears by itself.
+//
+// When the server answered, its SQLSTATE decides: 57P03 (starting up, shutting
+// down, in recovery) and 53300 (no connection slot left), and 57P01 or 57P02
+// met while connecting. Any other answer, such as a rejected password or a
+// pg_hba rule, lasts until an operator changes something. When it did not
+// answer, the network's failure to reach it decides: a dial, name lookup or
+// connect timeout failure, or a socket closed during startup. A TLS or
+// authentication failure on our side is none of these. The pool connects on a
+// context of its own, so a deadline here is the connect timeout, never the
+// caller's; a cancellation is the pool closing.
+func isUnavailable(err error) bool {
+	var connErr *pgconn.ConnectError
+	connecting := errors.As(err, &connErr)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == pgerrcode.CannotConnectNow || pgErr.Code == pgerrcode.TooManyConnections ||
+			connecting && isShutdownCode(pgErr.Code)
+	}
+	if !connecting || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	return errors.As(err, &opErr) && opErr.Op == "dial" ||
+		errors.As(err, &dnsErr) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		isSocketFault(err)
+}
+
+// isShutdownCode reports the two SQLSTATEs with which PostgreSQL ends a
+// session because the server, or the session, is being shut down.
+func isShutdownCode(code string) bool {
+	return code == pgerrcode.AdminShutdown || code == pgerrcode.CrashShutdown
+}
+
+// isIdleInTxAbort reports whether err is a session that ended and took its
+// transaction with it: PostgreSQL reclaiming a transaction that sat idle past
+// the ceiling, or a shutdown (57P01, 57P02) met on a live session.
 //
 // Two shapes, because 25P03 terminates the SESSION rather than merely aborting
 // the transaction: pgx may read the buffered ErrorResponse and surface a
@@ -224,8 +272,14 @@ func isIdleInTxAbort(err error) bool {
 		return true
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
-		return true
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
+			return true
+		}
+		var connErr *pgconn.ConnectError
+		if isShutdownCode(pgErr.Code) && !errors.As(err, &connErr) {
+			return true
+		}
 	}
 	return isConnectionTorn(err)
 }
@@ -294,7 +348,7 @@ func searchScanCeiling(ctx context.Context) (time.Duration, bool) {
 //     not that a live session went away. Its causes include ones no retry clears
 //     (a rejected password, a pg_hba rule), and treating it as a torn session
 //     would have discardTx roll back and de-register a transaction that is
-//     perfectly alive. A failed acquire is acquireTimeoutError's territory.
+//     perfectly alive. A failed connect is isUnavailable's territory.
 func isConnectionTorn(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -303,6 +357,11 @@ func isConnectionTorn(err error) bool {
 	if errors.As(err, &connErr) {
 		return false
 	}
+	return isSocketFault(err)
+}
+
+// isSocketFault reports the transport faults of a connection that is gone.
+func isSocketFault(err error) bool {
 	return errors.Is(err, pgconn.ErrConnClosed) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
