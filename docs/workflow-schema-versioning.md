@@ -169,9 +169,9 @@ A processor's exported `config` carries `attachEntity` also when it is
 `attachEntity` as `true`, so an export imported again turned the entity
 payload on for a processor configured not to receive it.
 
-This is the §"When NOT to bump" "the serialiser was the bug" case: the schema
-has the field with a documented default of `true`, and the accepted-input set
-is unchanged. No `CurrentSchemaVersion` or `SupportedSchemaRanges` change.
+The old export was a valid document that stated the wrong value. The accepted
+input and the documented shape do not change, so there is no bump: no
+`CurrentSchemaVersion` or `SupportedSchemaRanges` change.
 
 ### `idempotent` also governs scheduled runs (v0.9.0)
 
