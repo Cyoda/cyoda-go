@@ -236,10 +236,10 @@ func TestIsConnectionTorn_ExcludesAFailedConnect(t *testing.T) {
 	}
 }
 
-// TestIsIdleInTxAbort_RecognisesItsOwnType — the predicate and the marker it
+// TestIsSessionEnded_RecognisesItsOwnType — the predicate and the marker it
 // mints must be each other's inverse, or a caller that classifies twice gets a
 // different answer the second time.
-func TestIsIdleInTxAbort_RecognisesItsOwnType(t *testing.T) {
+func TestIsSessionEnded_RecognisesItsOwnType(t *testing.T) {
 	minted := classifyError(&pgconn.PgError{Code: pgerrcode.IdleInTransactionSessionTimeout})
 	if !isSessionEnded(minted) {
 		t.Fatalf("classifyError minted a marker its own predicate does not recognise: %#v", minted)

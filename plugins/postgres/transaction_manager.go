@@ -1201,12 +1201,12 @@ func isInFailedTx(err error) bool {
 
 // classifyCommitOutcome is classifyCommitError without the manager's
 // bookkeeping, for the COMMIT of a transaction the manager does not track: a
-// non-transactional write's own (save, Delete, CompareAndSave, a message
-// save). The same rule holds there: a torn socket on COMMIT leaves the outcome
+// non-transactional write's own (save, Delete, CompareAndSave, and every
+// write through unjoinedQuerier). The same rule holds there: a torn socket on COMMIT leaves the outcome
 // in doubt, so only what the server said is classified.
 //
-// The plugin's other commits (model, scheduled task, search results, tenant
-// marker key) use classifyError: repeating one that did commit applies nothing
+// The plugin's other commits (schema extension, model unlock, scheduled task,
+// search results, tenant marker key) use classifyError: repeating one that did commit applies nothing
 // twice, so an outcome in doubt is safe to retry.
 func classifyCommitOutcome(err error) error {
 	if err == nil {

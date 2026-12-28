@@ -257,13 +257,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   retryable, not an opaque `500`.** This covers a server that is starting up,
   shutting down or in crash recovery, one with no connection slot left, one
   the network cannot reach, and a session the server ends for a shutdown.
-  The commit of an entity write interrupted by a shutdown stays a `500` with a
-  ticket, because the write may have been applied. A full disk or lack of memory stays a `500`
+  A commit interrupted by a shutdown stays a `500` with a ticket, because the
+  write may have been applied. A full disk or lack of memory stays a `500`
   with a ticket too, and the server log now names the cause.
 
-- **PostgreSQL: a message whose commit lost its connection is no longer
-  reported as retryable.** The message may have been stored, and a retry
-  stored it a second time. The answer is now a `500` with a ticket.
+- **PostgreSQL: a write whose commit lost its connection is no longer
+  reported as retryable** when it creates a message, an async search job, a
+  signing key or an M2M client, or writes a model or a trusted key. It may
+  have been applied, and a retry could create a second one. The answer is now
+  a `500` with a ticket.
 
 - **PostgreSQL: a connection lost while resolving `transactionId` on
   `GET /entity/{entityId}/transitions` answers `503 STORAGE_UNAVAILABLE`.**

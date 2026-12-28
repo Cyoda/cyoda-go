@@ -81,8 +81,8 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		write func(ctx context.Context, es spi.EntityStore, id, txID string) error
-		// message, when set, runs instead of write, on the message store.
-		message func(ctx context.Context, ms spi.MessageStore) error
+		// other, when set, runs instead of write, on another store.
+		other func(ctx context.Context, f *postgres.StoreFactory) error
 	}{
 		{name: "save", write: func(ctx context.Context, es spi.EntityStore, id, _ string) error {
 			_, err := es.Save(ctx, &spi.Entity{
@@ -99,8 +99,28 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 			}, txID)
 			return err
 		}},
-		{name: "message save", message: func(ctx context.Context, ms spi.MessageStore) error {
+		{name: "message save", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			ms, err := f.MessageStore(ctx)
+			if err != nil {
+				return err
+			}
 			return ms.Save(ctx, uuid.NewString(), spi.MessageHeader{}, spi.MessageMetaData{}, strings.NewReader(`{}`))
+		}},
+		{name: "search job create", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			js, err := f.AsyncSearchStore(ctx)
+			if err != nil {
+				return err
+			}
+			return js.CreateJob(ctx, &spi.SearchJob{ID: uuid.NewString(), Status: "RUNNING", ModelRef: ctModel,
+				Condition: []byte(`{}`), SearchOpts: []byte(`{}`), PointInTime: time.Now(), CreateTime: time.Now()})
+		}},
+		{name: "key-value create", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			kv, err := f.KeyValueStore(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = kv.PutIfAbsent(ctx, "ct", uuid.NewString(), []byte("v"))
+			return err
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,6 +158,10 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT OR UPDATE ON entities
 				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
 				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON messages
+				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
+				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON search_jobs
+				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
+				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON kv_store
 				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();`); err != nil {
 				t.Fatalf("install the slow-commit trigger: %v", err)
 			}
@@ -164,13 +188,9 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EntityStore: %v", err)
 			}
-			ms, err := f.MessageStore(ctx)
-			if err != nil {
-				t.Fatalf("MessageStore: %v", err)
-			}
 			write := func() error { return tc.write(ctx, es, id, txID) }
-			if tc.message != nil {
-				write = func() error { return tc.message(ctx, ms) }
+			if tc.other != nil {
+				write = func() error { return tc.other(ctx, f) }
 			}
 
 			done := make(chan error, 1)
