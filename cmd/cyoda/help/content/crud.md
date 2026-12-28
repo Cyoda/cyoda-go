@@ -738,8 +738,8 @@ Per backend, a point-in-time read resolves the requested instant like this:
   the more of the entities that existed at the instant have changed since; a
   page of a list looks up only those up to its end. On a database installed
   with the period table, counts, counts by state and, outside a transaction,
-  count-only grouped statistics by state cost about the same at any instant
-  (see `cyoda help config database`). A single-entity read is one lookup at any
+  count-only grouped statistics by state with no condition or a condition on
+  state cost about the same at any instant (see `cyoda help config database`). A single-entity read is one lookup at any
   instant.
 
 All three implement the same inclusive `<=` rule stated above; the

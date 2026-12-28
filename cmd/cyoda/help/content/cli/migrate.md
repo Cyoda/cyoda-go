@@ -89,6 +89,14 @@ cyoda migrate
 
 The refusal leaves the database marked dirty at version 28, and later runs report only `database migration state is dirty at version 28`. Other failures leave the same mark: a full disk, a lock timeout, a run that was killed. So look for the refusal in the log of the **first** failed run. If it is not there, recover as described under RECOVERING FROM A DIRTY MIGRATION STATE, with every node stopped: migration 28 leaves nothing to undo, so reset the version to 27 and run again. That run succeeds, or shows what is wrong. If it reports that `idx_entities_model_modified` already exists, PostgreSQL completed migration 28 after the first run was killed: set the version to 28 with `dirty = false`, and run again.
 
+A run that fails or is killed during migration 29, which creates the period table, leaves the database marked dirty at version 29. With every node stopped, reset the version to 28 and run again; do not set it to 29 at once. PostgreSQL applies migration 29 completely or not at all, so there is nothing to undo. The run succeeds, or shows what is wrong. If it reports that the function `cyoda_model_key` already exists, PostgreSQL may have completed migration 29 after the first run was killed. Check that the table is there:
+
+```sql
+SELECT to_regclass('entity_periods');
+```
+
+Only if this returns `entity_periods`, set the version to 29 with `dirty = false`, and run again. If it returns NULL, migration 29 is not complete: do not set the version to 29.
+
 ## ADDING AN INDEX MIGRATION
 
 An index on a table that already holds data must be built with `CREATE INDEX CONCURRENTLY`, alone in its own migration file. A plain `CREATE INDEX` takes a lock that conflicts with every insert, update and delete on that table for the whole build.
@@ -103,7 +111,7 @@ An index created in the same migration as its own table needs no `CONCURRENTLY`:
 
 A migration that dies partway leaves the schema half-applied and the migration state marked dirty. Startup then refuses with `database migration state is dirty at version N`, on both PostgreSQL and SQLite.
 
-A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL version 28, see POSTGRESQL INSTALLATION ERRORS). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
+A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
 
 **1. Undo the partial work.** On PostgreSQL the usual cause is a `CREATE INDEX CONCURRENTLY` that failed, which leaves an INVALID index behind. Find it and drop it — concurrently, so live traffic is unaffected:
 

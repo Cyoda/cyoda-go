@@ -785,18 +785,26 @@ pooling mode** (Supabase port 6543, Neon pooled endpoint) strip
 prepared-statement caching mid-session. `pgx`'s default extended-query
 protocol uses prepared statements.
 
+**Migrating and starting need a direct connection**, not one through a
+transaction pooler that drops or rejects startup parameters. The connection
+that migrates, and that checks the schema at every start, sends its settings
+as startup parameters: `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout` and `cyoda.entity_periods`, which tells
+migration `000029` the installation mode. Without the last one that migration
+fails. A node starts and serves with the same `CYODA_POSTGRES_URL`.
+
 Options:
 
 - Use the platform's **direct-connection endpoint** (Supabase 5432,
   Neon direct) — recommended for cyoda.
 - Set `default_query_exec_mode=exec` on the `pgx` pool to force
   simple-query mode — accepts a small per-query overhead in exchange
-  for pooler compatibility.
+  for pooler compatibility. This helps only with a pooler that passes the
+  startup parameters on to PostgreSQL.
 
 cyoda uses transaction-scoped `set_config(..., true)` for the RLS tenant
-setting (which takes no effect; see "Row-level security") and for the commit-phase limits in `cyoda_stamp` — no
-session-level state fights PgBouncer transaction mode beyond the
-prepared-statement cache. The one session-level lock is the floor mutex
+setting (which takes no effect; see "Row-level security") and for the commit-phase limits in `cyoda_stamp`.
+While it serves requests, the one session-level lock it takes is the floor mutex
 `(0, 0)` taken inside `cyoda_stamp` and `cyoda_consistency_time`, for
 microseconds. It cannot leak: it is taken in a guarded block that releases it
 on every exit, including a cancel, and a connection on which either function
