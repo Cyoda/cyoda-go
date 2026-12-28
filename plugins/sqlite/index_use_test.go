@@ -198,10 +198,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		if _, err := plain.Exec(`SELECT count(*) FROM entities`); err != nil {
 			t.Errorf("read without the function: %v", err)
 		}
-		// The driver panics when the error's offset, which here points into
-		// the index definition, lies beyond the statement's text, so the
-		// statement is longer than that offset.
-		_, err = plain.Exec(`UPDATE entities SET data = jsonb_set(data, '$.n', 7) WHERE tenant_id = 'index-use' AND entity_id = 'iu-1' AND deleted = 0`)
+		_, err = plain.Exec(`UPDATE entities SET data = NULL`)
 		if err == nil || !strings.Contains(err.Error(), "unknown function: cyoda_number_order") {
 			t.Fatalf("write without the function: %v; want unknown function cyoda_number_order", err)
 		}
