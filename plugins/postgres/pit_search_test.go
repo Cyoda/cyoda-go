@@ -55,8 +55,8 @@ func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 }
 
 // TestSort_ReadsNoIndex: Search and Iterate, now or at an instant, sorted by a
-// data field with an index do not read the index for the order. An index still serves a condition, on the
-// field the search is sorted by too.
+// data field with an index do not read the index for the order. An index still
+// serves a condition, on the field the search is sorted by too.
 func TestSort_ReadsNoIndex(t *testing.T) {
 	factory := setupEntityTest(t)
 	const tenant spi.TenantID = "sort-index"

@@ -14,10 +14,10 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// The soundness suite of conditions again, on a database whose entities table has an index
-// for every expression an index can serve, at the paths the suite reads. Each
-// such expression then reads the stored column, and the answers still have to
-// be the kernel's.
+// The soundness suite of conditions again, on a database whose entities table
+// has an index for every expression an index can serve, at the paths the suite
+// reads. Each such expression then reads the stored column, and the answers
+// still have to be the kernel's.
 
 // indexedPath is a path of a corpus, as jsonb and as text.
 type indexedPath struct{ jsonb, text string }

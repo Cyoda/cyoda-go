@@ -104,12 +104,12 @@ type scanPart struct {
 // order of a text key is part of its expression (COLLATE "C"), and a column of
 // a subquery keeps the collation of its expression.
 //
-// The part itself is not ordered, with a limit or without. Ordered, the planner
-// could walk an index that gives the order of the id or of a metadata field:
-// idx_entities_model_entity_id or idx_entities_model_modified, which hold every
-// entity the model ever had. A search that is answered has fewer matches than
-// its limit, so the walk would not stop early. The result is the same: with
-// limit matches or more the part's rows need not be the first in
+// The part itself is not ordered, with a limit or without. Ordered, the
+// planner could walk an index that gives the order of the id or of a metadata
+// field: idx_entities_model_entity_id or idx_entities_model_modified, which
+// hold every entity the model ever had. A search that is answered has fewer
+// matches than its limit, so the walk would not stop early. The result is the
+// same: with limit matches or more the part's rows need not be the first in
 // the order, but then only their number counts, since limit is one more than
 // Search may return, and Search refuses the result.
 func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, []orderTerm, error) {

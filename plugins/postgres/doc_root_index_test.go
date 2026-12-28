@@ -15,10 +15,10 @@ import (
 
 // TestDocRoot_StoredOnlyWithIndex: over the current state an index-matchable
 // expression reads the stored column only when a valid, ready btree index on
-// entities has it as a key column, with its collation, and no predicate but NOT
-// deleted. Without one it reads the document decompressed once per row, as
-// every other expression does. At an instant that holds for the unchanged part, and the changed part
-// reads no stored column.
+// entities has it as a key column, with its collation, and no predicate but
+// NOT deleted. Without one it reads the document decompressed once per row, as
+// every other expression does. At an instant that holds for the unchanged
+// part, and the changed part reads no stored column.
 func TestDocRoot_StoredOnlyWithIndex(t *testing.T) {
 	factory := setupEntityTest(t)
 	tenant := spi.TenantID("doc-root-index")

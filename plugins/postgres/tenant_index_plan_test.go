@@ -496,9 +496,10 @@ func newPlanFixture(t *testing.T, periods bool) *planFixture {
 		}
 	}
 	// An operator's index on a sort key of a text field, which no search reads
-	// in order. It holds deleted entities too. It is another index that leads with tenant_id, which no point statement of
-	// the plugin may be planned through (see fkCheckThroughOperatorIndex for
-	// the one statement the plugin does not write).
+	// in order. It holds deleted entities too. It is another index that leads
+	// with tenant_id, which no point statement of the plugin may be planned
+	// through (see fkCheckThroughOperatorIndex for the one statement the
+	// plugin does not write).
 	if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
 		ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
 		t.Fatalf("create the operator index: %v", err)

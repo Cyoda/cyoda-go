@@ -215,9 +215,8 @@ the startup check. Today's walk over every entity (`pitLatest` and what is built
 - **Limits.** Where `Search` has a `LIMIT`, each part stops at it and the outer statement orders the
   merged rows. A part is not ordered on its own: the planner could then walk an index that holds
   every entity the model ever had. A search of the current state has the same form, with one part.
-  The `LIMIT` is one more than the search may return, so a part that is
-  cut means a refused search, and which rows it gave does not matter. A search with a residual has
-  no `LIMIT`, as today.
+  The `LIMIT` is one more than the search may return, so a part that is cut means a refused search,
+  and which rows it gave does not matter. A search with a residual has no `LIMIT`, as today.
 - **Statistics** put only the filter into each part. Grouping, aggregates and the bucket limit run
   once, above the `UNION ALL`: a group can have members in both parts.
 - A filter is planned once per part, because the two parts name the document differently. Both
@@ -317,7 +316,8 @@ numbers go to Paul before merging:
 
 An async search records every match; `IterateOptions` has no limit. So a "latest 10 orders" at T
 still reads and stores every order. An operator's index can serve its condition, not its sort: the
-matches are sorted above the two parts. A limit on async search is an API addition and is not part of this design.
+matches are sorted above the two parts. A limit on async search is an API addition and is not part
+of this design.
 
 ## 10. Documentation
 

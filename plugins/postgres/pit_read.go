@@ -12,7 +12,7 @@ import (
 //
 //   - unchanged: an entity whose last change is not after T. Its row in
 //     entities is its version at T; a deleted row is no entity at T. An index
-//     an operator created on entities serves its filter and sort.
+//     an operator created on entities serves its filter.
 //   - changed: an entity created at or before T and changed since. Its version
 //     at T is in entity_versions. Where the database has the period table
 //     (entityStore.periods), the row of entity_periods whose period holds T

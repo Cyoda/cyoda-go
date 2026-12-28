@@ -32,10 +32,10 @@ API, the SPI and the other backends do not change.
 1. **A read at T has two parts.** One statement joins with `UNION ALL` the
    entities unchanged since T, taken from `entities`, and those changed since,
    whose version at T comes from the history. The filter is applied inside each
-   part, so the state index and an operator's data-field indexes serve it in the
-   unchanged part. The parts are not ordered: a search is sorted above both, and
-   no operator's index serves its sort. A page of a model at T walks the entity-id index instead and
-   stops at the page's end.
+   part, so the state index and an operator's data-field indexes serve it in
+   the unchanged part. The parts are not ordered: a search is sorted above
+   both, and no operator's index serves its sort. A page of a model at T walks
+   the entity-id index instead and stops at the page's end.
 
 2. **The period table finds the changed part.** `entity_periods` holds one row
    per replaced version that is not a deletion, with the period in which it was

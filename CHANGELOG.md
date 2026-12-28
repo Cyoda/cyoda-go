@@ -245,9 +245,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A date or time condition on entity data is evaluated in the database.**
   PostgreSQL and SQLite compare a stored date or time by its date key
   (`cyoda_date_key`), the instant to the nanosecond, so the condition takes
-  part in the database's plan: a search with one can push its limit, a
-  grouped aggregate can count in the store, and an operator index on the key
-  serves the condition, and on SQLite a sort by the field. The matches are unchanged.
+  part in the database's plan: a search with one can push its limit, a grouped
+  aggregate can count in the store, and an operator index on the key serves the
+  condition, and on SQLite a sort by the field. The matches are unchanged.
   PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
   `cyoda_string_key` and `cyoda_bool_key`.
 
