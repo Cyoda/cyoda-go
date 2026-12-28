@@ -43,8 +43,8 @@ A server that is down is wrapped as `spi.ErrStorageUnavailable`, a retryable
 `503`: `57P03` (starting up, shutting down, in recovery), `53300` (no
 connection slot left), a server the network cannot reach, and a session ended
 by a shutdown (`57P01`, `57P02`). On a `COMMIT` a shutdown or a lost
-connection stays unmarked where a repeat could apply the write twice, because
-the commit may have been applied (`classifyCommitOutcome`). The rest of
+connection stays unmarked, because the commit may have been applied; the few
+commits that are safe to repeat are listed at `classifyCommitOutcome`. The rest of
 class `53`, such as `53100` (disk full), stays unmarked too, and the log
 names the cause.
 
