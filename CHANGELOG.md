@@ -258,8 +258,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   shutting down or in crash recovery, one with no connection slot left, one
   the network cannot reach, and a session the server ends for a shutdown.
   An entity write whose commit a shutdown interrupts stays a `500` with a
-  ticket, because the write may have been applied. A full disk or lack of memory stays a `500`
-  with a ticket too, and the server log now names the cause.
+  ticket, because the write may have been applied. A full disk or lack of
+  memory stays a `500` with a ticket too, and the server log now names the
+  cause. A request, token request, compute node connection, async search,
+  scheduled run or chunk of a batched message delete that a storage outage
+  fails is logged at ERROR with its cause, whatever the client is answered. So
+  is the scheduler cancelling its runs because its heartbeats failed.
 
 - **PostgreSQL: a write whose commit lost its connection is no longer
   reported as retryable** when it creates a message, an async search job, a

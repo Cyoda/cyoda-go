@@ -28,7 +28,8 @@ func internalErrorText(ticket uuid.UUID) string {
 // recordedError maps a run's failure to lastError, which tenant users can read.
 // err must be non-nil. The first matching row applies. Only the last row
 // mints a ticket; the caller logs the full error at ERROR under it. The other
-// rows are client-safe text and are logged at WARN.
+// rows are client-safe text and are logged at WARN; the caller also logs a
+// storage outage among them at ERROR, unless the run was cancelled.
 func recordedError(err error) (text string, ticket uuid.UUID, warnOnly bool) {
 	if errors.Is(err, context.Canceled) {
 		return cancelledText, uuid.Nil, true

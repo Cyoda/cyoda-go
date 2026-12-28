@@ -514,7 +514,7 @@ func writeTokenStoreError(w http.ResponseWriter, op string, cause error) {
 		writeTokenServerError(w, op, cause)
 		return
 	}
-	slog.Warn("token request refused: store unavailable",
+	slog.Error("token request refused: store unavailable",
 		"pkg", "auth",
 		"op", op,
 		"cause", cause,

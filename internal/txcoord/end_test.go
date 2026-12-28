@@ -165,6 +165,7 @@ func TestEnd_Row3_BrokenCauseIsNotTheRequestsAnswer(t *testing.T) {
 
 			ans := a.End(&common.Outcome{Status: tc.answer.Status, Code: tc.answer.Code, Retryable: tc.answer.Retryable, Err: tc.answer})
 			mustAnswer(t, ans, http.StatusNotFound, common.ErrCodeTransactionNotFound, false)
+			mustLogOutage(t, ans)
 
 			endC1()
 			err := e.seal()

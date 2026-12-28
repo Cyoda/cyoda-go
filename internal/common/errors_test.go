@@ -204,6 +204,29 @@ func TestWriteError_OperationalLogsCause(t *testing.T) {
 	}
 }
 
+// A storage outage is the server failing, so its one line is an ERROR, whether
+// the site built the 503 itself or Internal found the outage in the chain.
+func TestStorageUnavailable_IsLoggedAtError(t *testing.T) {
+	down := fmt.Errorf("failed to read: %w: connection refused", spi.ErrStorageUnavailable)
+	for name, appErr := range map[string]*common.AppError{
+		"StorageUnavailable": common.StorageUnavailable(down),
+		"Internal":           common.Internal("failed to read", down),
+	} {
+		t.Run(name, func(t *testing.T) {
+			buf := captureSlog(t)
+			w := httptest.NewRecorder()
+			common.WriteError(w, httptest.NewRequest("GET", "/test", nil), appErr)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", w.Code)
+			}
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 || !strings.Contains(lines[0], `"level":"ERROR"`) || !strings.Contains(lines[0], "connection refused") {
+				t.Errorf("log = %q, want one ERROR line carrying the cause", lines)
+			}
+		})
+	}
+}
+
 // TestWriteError_OperationalCarriesItsLogLevel — a site that sets the level
 // of an operational error's line (WithLogLevel) gets that one line at that
 // level, and no INFO line besides.

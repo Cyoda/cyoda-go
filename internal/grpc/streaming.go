@@ -218,7 +218,7 @@ func (s *CloudEventsServiceImpl) recheckClient(ctx context.Context, ct contract.
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Warn("client re-check could not read the client store", "pkg", "grpc", "tenantId", string(tenant), "clientId", ct.ClientID, "error", err)
+			slog.Error("client re-check could not read the client store", "pkg", "grpc", "tenantId", string(tenant), "clientId", ct.ClientID, "error", err)
 		}
 		return status.Error(codes.Unavailable, "the client could not be re-checked")
 	}

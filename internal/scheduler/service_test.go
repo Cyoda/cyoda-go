@@ -372,6 +372,7 @@ func TestService_RefusedOutcomeMeansSuperseded(t *testing.T) {
 }
 
 func TestService_FailingHeartbeatsSelfCancelAtTheWindow(t *testing.T) {
+	logs := captureLogs(t)
 	h := newHarness(t, testConfig(), firerFunc(func(ctx context.Context, _ spi.ScheduledTask, _ int, _ time.Duration) workflow.RunReport {
 		return failedOnCancel(ctx)
 	}))
@@ -399,6 +400,17 @@ func TestService_FailingHeartbeatsSelfCancelAtTheWindow(t *testing.T) {
 	}
 	h.fs.with(func() { h.fs.hbErr = nil })
 	eventually(t, "claims resume after a heartbeat succeeds", func() bool { return h.fs.claims() > idle })
+	recs := logRecords(t, logs.String(), "scheduler heartbeats failed for the whole watchdog window; cancelled every run in progress")
+	func() {
+		h.svc.mu.Lock()
+		defer h.svc.mu.Unlock()
+		if h.svc.hbErr != nil {
+			t.Errorf("hbErr = %v after a heartbeat succeeded, want nil", h.svc.hbErr)
+		}
+	}()
+	if len(recs) != 1 || recs[0]["level"] != "ERROR" || recs[0]["err"] != "heartbeat: connection refused" {
+		t.Errorf("self-cancel lines = %v, want one ERROR with the heartbeat's error", recs)
+	}
 }
 
 func TestService_OneFailedHeartbeatDoesNotSelfCancel(t *testing.T) {

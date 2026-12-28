@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -291,10 +292,15 @@ func lostRaceAnswer() *common.AppError {
 }
 
 // transactionNotFound refuses a joined request of a transaction that is no
-// longer usable.
+// longer usable. A session that a storage outage ended is the server failing:
+// it is logged at ERROR.
 func transactionNotFound(cause error) *common.AppError {
-	return common.Operational(http.StatusNotFound, common.ErrCodeTransactionNotFound,
+	appErr := common.Operational(http.StatusNotFound, common.ErrCodeTransactionNotFound,
 		"transaction not found or no longer active").WithCause(cause)
+	if errors.Is(cause, spi.ErrStorageUnavailable) {
+		appErr.WithLogLevel(slog.LevelError)
+	}
+	return appErr
 }
 
 // Enter implements Coordination.

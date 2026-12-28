@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -388,10 +389,36 @@ func assertKeptAtShutdown(t *testing.T, h *harness, token uuid.UUID) {
 	})
 }
 
+// A drain stops the heartbeat on purpose, but heartbeats that were failing
+// before it are still a failure: the watchdog reports it at ERROR.
+func TestDrain_TheWatchdogReportsHeartbeatsThatFailedBefore(t *testing.T) {
+	logs := captureLogs(t)
+	h := newHarness(t, drainConfig(), firerFunc(func(ctx context.Context, _ spi.ScheduledTask, _ int, _ time.Duration) workflow.RunReport {
+		g := workflow.RunGuardFrom(ctx)
+		g.Unsafe.Begin()
+		defer g.Unsafe.End()
+		return failedOnCancel(ctx)
+	}))
+	h.svc.deps.CalloutDeadlineMax = 50 * time.Millisecond
+	h.svc.window = 400 * time.Millisecond
+	h.fs.with(func() { h.fs.due = []spi.ScheduledTask{dueTask("t1", "task-1")} })
+	h.start(t)
+	eventually(t, "the run started", func() bool { return liveRuns(h.svc) == 1 })
+	h.fs.with(func() { h.fs.hbErr = errors.New("heartbeat: connection refused") })
+	eventually(t, "a failed heartbeat", func() bool { return !h.svc.isHealthy() })
+	h.svc.Drain(context.Background())
+	const line = "scheduler heartbeats failed for the whole watchdog window; cancelled every run in progress"
+	eventually(t, "the watchdog's line", func() bool { return strings.Contains(logs.String(), line) })
+	if recs := logRecords(t, logs.String(), line); recs[0]["level"] != "ERROR" || recs[0]["err"] != "heartbeat: connection refused" {
+		t.Errorf("watchdog lines = %v, want ERROR with the heartbeat's error", recs)
+	}
+}
+
 // The heartbeat stops at step 5 even with a run still live, so the watchdog
 // must go on: it cancels the run before another pnode could consider this
 // owner stale. It exits once no run is left.
 func TestDrain_TheWatchdogOutlivesTheDrainWhileARunIsLive(t *testing.T) {
+	logs := captureLogs(t)
 	cancelled := make(chan struct{})
 	h := newHarness(t, drainConfig(), firerFunc(func(ctx context.Context, _ spi.ScheduledTask, _ int, _ time.Duration) workflow.RunReport {
 		g := workflow.RunGuardFrom(ctx)
@@ -422,6 +449,10 @@ func TestDrain_TheWatchdogOutlivesTheDrainWhileARunIsLive(t *testing.T) {
 	case <-h.svc.wdDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the watchdog did not exit once no run was left")
+	}
+	// The heartbeat was stopped on purpose: nothing failed.
+	if strings.Contains(logs.String(), "heartbeats failed") {
+		t.Errorf("a stopped heartbeat was reported as failed:\n%s", logs.String())
 	}
 }
 

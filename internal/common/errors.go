@@ -34,12 +34,13 @@ const (
 // confirmed, for a set-back whose caller's context ended during its
 // consistency-time read, which restores the previous setting, or for a
 // confirmation round whose caller's context ended while the cluster's nodes
-// were confirming a clock change; and internal/clusterstatus, for a cluster
+// were confirming a clock change; internal/clusterstatus, for a cluster
 // status read whose caller's context ended during a round or while it waited
-// for nodes. A door's error funnel files a departed client on this marker and
-// on nothing else, because a cancellation somewhere on an error's chain says
-// only that something was called off, not that this is what went wrong — see
-// isClientGoneCancellation.
+// for nodes; and internal/domain/messaging, for a message delete whose
+// client's context ended during it. A door's error funnel files a departed
+// client on this marker and on nothing else, because a cancellation somewhere
+// on an error's chain says only that something was called off, not that this
+// is what went wrong — see isClientGoneCancellation.
 //
 // An error marked with it is logged at DEBUG and carries no ticket: there is
 // nobody left to quote one to.
@@ -54,9 +55,10 @@ var ErrClientGone = errors.New("the request's client went away")
 // for a clock move whose caller's context ended between steps or during a
 // store call, or a clock set-back whose caller's context ended during its
 // consistency-time read, or a clock change whose caller's context ended while
-// the cluster's nodes were confirming it; and internal/clusterstatus, for a
+// the cluster's nodes were confirming it; internal/clusterstatus, for a
 // cluster status read whose caller's context ended during a round or while it
-// waited for nodes. Everything under the marker is left intact, so errors.Is
+// waited for nodes; and internal/domain/messaging, for a message delete whose
+// client left. Everything under the marker is left intact, so errors.Is
 // still finds the context error and status.FromContextError still reads the
 // right gRPC code off it.
 func ClientGone(err error) error {
@@ -86,6 +88,10 @@ type AppError struct {
 	// protocol) sets it with WithLogLevel, attaches its detail with
 	// WithCause, and logs nothing itself: the funnel writes the one line.
 	LogLevel *slog.Level
+	// handlerCause is the cause of the handler's failure this error's answer
+	// replaced (FoldHeldLine). It is logged and never answered, in the verbose
+	// error-response mode either.
+	handlerCause error
 }
 
 func (e *AppError) Error() string { return e.Message }
@@ -205,13 +211,16 @@ func ModelAdminInJoinedTransaction() *AppError {
 // domain 4xx, this detail is infrastructure — a pgx connection error carries
 // host, user and database (pgx redacts the password), which is operator
 // information, not caller information.
+//
+// It is logged at ERROR: the client may retry, but the server is failing, and
+// an operator must see it.
 func StorageUnavailable(err error) *AppError {
 	if err != nil && errors.Is(err, spi.ErrStorageUnavailable) {
 		return Operational(
 			http.StatusServiceUnavailable,
 			ErrCodeStorageUnavailable,
 			"storage is temporarily unavailable — retry",
-		).AsRetryable().WithCause(err)
+		).AsRetryable().WithCause(err).WithLogLevel(slog.LevelError)
 	}
 	return nil
 }
@@ -483,6 +492,9 @@ func lineLevel(appErr *AppError) slog.Level {
 
 // logLine writes appErr's one line under ticket (mintTicket's).
 func logLine(ctx context.Context, appErr *AppError, ticket string, attrs ...any) {
+	if appErr.handlerCause != nil {
+		attrs = append(attrs[:len(attrs):len(attrs)], "handlerCause", appErr.handlerCause.Error())
+	}
 	switch appErr.Level {
 	case LevelOperational:
 		// Most operational errors put full domain detail in Message, which the

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -250,6 +251,19 @@ func async(f func()) <-chan struct{} {
 		f()
 	}()
 	return done
+}
+
+// mustLogOutage asserts that err's one log line is an ERROR and carries the
+// outage itself, not the client text of another answer.
+func mustLogOutage(t *testing.T, err error) {
+	t.Helper()
+	var appErr *common.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("error = %v (%T); want *common.AppError", err, err)
+	}
+	if appErr.OperationalLogLevel() != slog.LevelError || appErr.Err == nil || !strings.Contains(appErr.Err.Error(), deadSession{}.Error()) {
+		t.Errorf("logged at %s with cause %v; want ERROR with the outage", appErr.OperationalLogLevel(), appErr.Err)
+	}
 }
 
 // deadSession is a dead PostgreSQL session's error: it matches

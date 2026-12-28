@@ -471,9 +471,11 @@ func TestEnter_SavepointRefused(t *testing.T) {
 
 		_, _, err := e.enter(Write, pair("c1", 1))
 		mustCode(t, err, http.StatusNotFound, common.ErrCodeTransactionNotFound, false)
+		mustLogOutage(t, err)
 		e.tm.failSavepoint.Store(nil)
 		_, _, err = e.enter(Read, pair("c1", 1))
 		mustCode(t, err, http.StatusNotFound, common.ErrCodeTransactionNotFound, false)
+		mustLogOutage(t, err)
 		endC1()
 		if err := e.seal(); !errors.Is(err, spi.ErrTxNotFound) {
 			t.Fatalf("Seal = %v; want the broken cause", err)
