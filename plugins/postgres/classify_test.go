@@ -59,6 +59,11 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
 		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
 		{"socket already closed", net.ErrClosed},
+		{"server host gone", &net.OpError{Op: "read", Err: syscall.ETIMEDOUT}},
+		{"host unreachable", &net.OpError{Op: "read", Err: syscall.EHOSTUNREACH}},
+		{"network unreachable", &net.OpError{Op: "write", Err: syscall.ENETUNREACH}},
+		{"network down", &net.OpError{Op: "write", Err: syscall.ENETDOWN}},
+		{"connection aborted", &net.OpError{Op: "read", Err: syscall.ECONNABORTED}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,7 +71,7 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 			// classifier runs.
 			wrapped := fmt.Errorf("failed to get DB timestamps: %w", tc.err)
 
-			if !isIdleInTxAbort(wrapped) {
+			if !isSessionEnded(wrapped) {
 				t.Fatalf("not classified as an idle-in-transaction abort: %v", tc.err)
 			}
 			if !hasStorageUnavailableMarker(classifyError(wrapped)) {
@@ -90,7 +95,7 @@ func TestClassifyError_CallerGoingAwayIsNotAnIdleAbort(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := fmt.Errorf("query failed: %w", tc.err)
-			if isIdleInTxAbort(err) {
+			if isSessionEnded(err) {
 				t.Fatalf("a caller going away was classified as an idle-in-transaction abort: %v", err)
 			}
 			if hasStorageUnavailableMarker(classifyError(err)) {
@@ -231,20 +236,20 @@ func TestIsConnectionTorn_ExcludesAFailedConnect(t *testing.T) {
 	if isConnectionTorn(err) {
 		t.Fatal("a failed connect was classified as a torn session")
 	}
-	if isIdleInTxAbort(err) {
+	if isSessionEnded(err) {
 		t.Fatal("a failed connect was classified as an idle-in-transaction abort")
 	}
 }
 
-// TestIsIdleInTxAbort_RecognisesItsOwnType — the predicate and the marker it
+// TestIsSessionEnded_RecognisesItsOwnType — the predicate and the marker it
 // mints must be each other's inverse, or a caller that classifies twice gets a
 // different answer the second time.
-func TestIsIdleInTxAbort_RecognisesItsOwnType(t *testing.T) {
+func TestIsSessionEnded_RecognisesItsOwnType(t *testing.T) {
 	minted := classifyError(&pgconn.PgError{Code: pgerrcode.IdleInTransactionSessionTimeout})
-	if !isIdleInTxAbort(minted) {
+	if !isSessionEnded(minted) {
 		t.Fatalf("classifyError minted a marker its own predicate does not recognise: %#v", minted)
 	}
-	if !isIdleInTxAbort(fmt.Errorf("wrapped: %w", minted)) {
+	if !isSessionEnded(fmt.Errorf("wrapped: %w", minted)) {
 		t.Fatal("the marker stops being recognised once wrapped")
 	}
 }
@@ -262,7 +267,7 @@ func TestDeadTxError_DoesNotClaimTheCeilingReclaimedIt(t *testing.T) {
 	if strings.Contains(err.Error(), "reclaimed") {
 		t.Fatalf("the message asserts a cause it cannot know: %v", err)
 	}
-	var idle *idleInTxAbortError
+	var idle *sessionEndedError
 	if errors.As(err, &idle) {
 		t.Fatal("a registry miss reuses the idle-ceiling type, so the log blames a ceiling that may not have fired")
 	}
@@ -379,7 +384,7 @@ func TestLive_IdleInTxCeiling_ErrorShape(t *testing.T) {
 		t.Fatal("the transaction survived an idle gap past the ceiling; there is nothing to classify")
 	}
 	t.Logf("first operation after the ceiling fired: %[1]T %#[1]v\n  Error() = %[1]v", first)
-	if !isIdleInTxAbort(first) {
+	if !isSessionEnded(first) {
 		t.Fatalf("first shape not classified: %v", first)
 	}
 
@@ -388,7 +393,7 @@ func TestLive_IdleInTxCeiling_ErrorShape(t *testing.T) {
 		t.Fatal("a second operation succeeded on a terminated session")
 	}
 	t.Logf("second operation on the dead session: %[1]T %#[1]v\n  Error() = %[1]v", second)
-	if !isIdleInTxAbort(second) {
+	if !isSessionEnded(second) {
 		t.Fatalf("second shape not classified: %v", second)
 	}
 }

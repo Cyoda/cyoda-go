@@ -115,9 +115,10 @@ func wrapRows(rows pgx.Rows, classify func(error) error) pgx.Rows {
 // tx-route interceptor covers the snapshot RPCs. Resolving that
 // transaction would bind the job record to it: invisible to the goroutine
 // that must update it, and gone if the caller rolls back. classifiedQuerier
-// is the OUTSIDE-a-transaction half of that path; the in-transaction half
-// takes its connection explicitly, under an acquire deadline, but
-// classifies the statement identically.
+// is the OUTSIDE-a-transaction half of that path for a read; the
+// in-transaction half takes its connection explicitly, under an acquire
+// deadline, but classifies the statement identically. A write there runs in
+// a transaction of its own (unjoinedQuerier.Exec).
 type classifiedQuerier struct{ inner Querier }
 
 func (c classifiedQuerier) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -139,7 +140,7 @@ func (c classifiedQuerier) QueryRow(ctx context.Context, sql string, args ...any
 //
 // It reports spi.ErrStorageUnavailable too — the transaction is gone
 // either way, so the work cannot complete and a retry on a fresh one may well
-// succeed — but it is a distinct type from idleInTxAbortError because the
+// succeed — but it is a distinct type from sessionEndedError because the
 // operator-facing message never names the cause: a registry miss follows a
 // reclaimed session, a failed commit, or a transaction that simply finished,
 // and the log line must not guess which. What the SPI sentinel classifies as

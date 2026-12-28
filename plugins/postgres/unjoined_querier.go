@@ -68,7 +68,8 @@ import (
 // lost holds no connection, but bounding that case too costs nothing and keeps
 // the rule statable in one line.
 //
-// Classification is the plain funnel (classifyError) rather than ctxQuerier's
+// Classification is the plain funnel (classifyError, and classifyCommitOutcome
+// for a write's own COMMIT) rather than ctxQuerier's
 // transaction-scoped one, for the same reason the statement does not join: it
 // does not belong to the caller's transaction, so an error it raises must not
 // reclaim that transaction's bookkeeping.
@@ -100,17 +101,39 @@ func (c unjoinedQuerier) acquire(ctx context.Context, verb string) (*pgxpool.Con
 	return conn, nil
 }
 
+// Exec runs one write in a transaction of its own. An autocommit statement
+// cannot tell a write that failed from a commit whose answer was lost, and a
+// retry of the second applies it twice when each request mints a new id (a
+// message, a search job, a signing key). Here the COMMIT is a step of its own,
+// and classifyCommitOutcome leaves a lost answer to it non-retryable.
 func (c unjoinedQuerier) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	var conn *pgxpool.Conn
+	var err error
 	if spi.GetTransaction(ctx) == nil {
-		return c.pooled().Exec(ctx, sql, args...)
+		conn, err = c.pool.Acquire(ctx)
+		err = classifyError(err)
+	} else {
+		conn, err = c.acquire(ctx, "exec")
 	}
-	conn, err := c.acquire(ctx, "exec")
 	if err != nil {
 		return pgconn.CommandTag{}, err
 	}
 	defer conn.Release()
-	tag, err := conn.Exec(ctx, sql, args...)
-	return tag, classifyError(err)
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return pgconn.CommandTag{}, classifyError(err)
+	}
+	// A no-op after Commit; on an uncancelled context, so the connection goes
+	// back to the pool idle even when ctx has ended.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return pgconn.CommandTag{}, classifyError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return pgconn.CommandTag{}, classifyCommitOutcome(err)
+	}
+	return tag, nil
 }
 
 func (c unjoinedQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {

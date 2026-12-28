@@ -412,10 +412,8 @@ func (s *modelStore) inModelTx(ctx context.Context, op string, body func(q Queri
 }
 
 // setTenant sets the RLS tenant for the rest of the transaction on q, as
-// every transaction this plugin opens does (TransactionManager.Begin, the
-// async-search scan). The owner role bypasses the policies (row-level
-// security is not supported), and keeping the setting on every transaction
-// keeps the plugin's transactions alike.
+// TransactionManager.Begin and the async-search scan do. The owner role
+// bypasses the policies (row-level security is not supported).
 func setTenant(ctx context.Context, q Querier, tenantID spi.TenantID) error {
 	_, err := q.Exec(ctx, "SELECT set_config('app.current_tenant', $1, true)", string(tenantID))
 	return err

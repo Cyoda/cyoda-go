@@ -455,23 +455,7 @@ func TestSchedRun_LastErrorText(t *testing.T) {
 		id := createOpen(t, h, model, workflowSampleModel)
 
 		awaitWork(t, gotWork)
-		// The run's transaction is the only one open in this database while
-		// its processor is held. state_change < 200ms excludes a session that
-		// only just went idle in transaction (e.g. one still settling its own
-		// bookkeeping), so the poll below waits for a stable set before the
-		// kill picks its victim, and never terminates the wrong session.
-		const victims = `SELECT pid FROM pg_stat_activity
-			 WHERE datname = current_database() AND state = 'idle in transaction'
-			   AND pid <> pg_backend_pid() AND state_change < now() - interval '200 milliseconds'`
-		awaitDBCondition(t, scheduledFireTimeout, "exactly one settled idle-in-transaction backend", func() bool {
-			return s.count(t, `SELECT count(*) FROM (`+victims+`) v`) == 1
-		})
-		var n int
-		if err := s.pool.QueryRow(context.Background(),
-			`SELECT count(pg_terminate_backend(pid)) FROM (`+victims+`) v`,
-		).Scan(&n); err != nil || n != 1 {
-			t.Fatalf("terminated %d backends (err %v); want exactly the run's", n, err)
-		}
+		refuseEntityWrites(t, s.pool)
 		rel()
 		r := firstAttempt(t, s, id, "Fire")
 		if !ticketOnly.MatchString(r.LastError) {

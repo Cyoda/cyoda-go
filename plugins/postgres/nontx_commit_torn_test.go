@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,20 +81,45 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		write func(ctx context.Context, es spi.EntityStore, id, txID string) error
+		// other, when set, runs instead of write, on another store.
+		other func(ctx context.Context, f *postgres.StoreFactory) error
 	}{
-		{"save", func(ctx context.Context, es spi.EntityStore, id, _ string) error {
+		{name: "save", write: func(ctx context.Context, es spi.EntityStore, id, _ string) error {
 			_, err := es.Save(ctx, &spi.Entity{
 				Meta: spi.EntityMeta{ID: id, ModelRef: ctModel}, Data: []byte(`{"n":2}`),
 			})
 			return err
 		}},
-		{"delete", func(ctx context.Context, es spi.EntityStore, id, _ string) error {
+		{name: "delete", write: func(ctx context.Context, es spi.EntityStore, id, _ string) error {
 			return es.Delete(ctx, id)
 		}},
-		{"compare-and-save", func(ctx context.Context, es spi.EntityStore, id, txID string) error {
+		{name: "compare-and-save", write: func(ctx context.Context, es spi.EntityStore, id, txID string) error {
 			_, err := es.CompareAndSave(ctx, &spi.Entity{
 				Meta: spi.EntityMeta{ID: id, ModelRef: ctModel}, Data: []byte(`{"n":2}`),
 			}, txID)
+			return err
+		}},
+		{name: "message save", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			ms, err := f.MessageStore(ctx)
+			if err != nil {
+				return err
+			}
+			return ms.Save(ctx, uuid.NewString(), spi.MessageHeader{}, spi.MessageMetaData{}, strings.NewReader(`{}`))
+		}},
+		{name: "search job create", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			js, err := f.AsyncSearchStore(ctx)
+			if err != nil {
+				return err
+			}
+			return js.CreateJob(ctx, &spi.SearchJob{ID: uuid.NewString(), Status: "RUNNING", ModelRef: ctModel,
+				Condition: []byte(`{}`), SearchOpts: []byte(`{}`), PointInTime: time.Now(), CreateTime: time.Now()})
+		}},
+		{name: "key-value create", other: func(ctx context.Context, f *postgres.StoreFactory) error {
+			kv, err := f.KeyValueStore(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = kv.PutIfAbsent(ctx, "ct", uuid.NewString(), []byte("v"))
 			return err
 		}},
 	} {
@@ -130,6 +156,12 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 				CREATE FUNCTION ct_slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$;
 				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT OR UPDATE ON entities
+				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
+				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON messages
+				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
+				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON search_jobs
+				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();
+				CREATE CONSTRAINT TRIGGER ct_slow_commit AFTER INSERT ON kv_store
 				  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_slow_commit();`); err != nil {
 				t.Fatalf("install the slow-commit trigger: %v", err)
 			}
@@ -151,21 +183,25 @@ func TestNonTxCommit_TornSocketIsNotRetryable(t *testing.T) {
 			proxy := newTearProxy(t, u.Host)
 			u.Host = proxy.ln.Addr().String()
 			proxied := newCTPool(t, u.String(), 2, nil)
-			es, err := postgres.NewStoreFactoryForTest(t, proxied).EntityStore(ctx)
+			f := postgres.NewStoreFactoryForTest(t, proxied)
+			es, err := f.EntityStore(ctx)
 			if err != nil {
 				t.Fatalf("EntityStore: %v", err)
 			}
+			write := func() error { return tc.write(ctx, es, id, txID) }
+			if tc.other != nil {
+				write = func() error { return tc.other(ctx, f) }
+			}
 
 			done := make(chan error, 1)
-			go func() { done <- tc.write(ctx, es, id, txID) }()
+			go func() { done <- write() }()
 
 			deadline := time.Now().Add(10 * time.Second)
 			for {
 				var n int
 				if err := direct.QueryRow(context.Background(),
 					`SELECT count(*) FROM pg_stat_activity
-					  WHERE datname = current_database() AND wait_event = 'PgSleep'
-					    AND query ILIKE 'commit%'`).Scan(&n); err != nil {
+					  WHERE datname = current_database() AND wait_event = 'PgSleep'`).Scan(&n); err != nil {
 					t.Fatalf("poll pg_stat_activity: %v", err)
 				}
 				if n > 0 {

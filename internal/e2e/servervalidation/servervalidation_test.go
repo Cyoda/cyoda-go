@@ -25,6 +25,7 @@ var allowlist = map[site]string{
 	{"platform_clock_test.go", "newClockSeed", "httptest.NewServer"}:                                    "a stand-in cluster peer: serves only the internal peer clock route, which is not in the API spec",
 	{"pool_metrics_test.go", "TestMetrics_PostgresPoolSeriesAreExported", "httptest.NewServer"}:         "the Prometheus metrics handler, which is not in the API spec",
 	{"torn_connection_e2e_test.go", "newPGProxy", "net.Listen"}:                                         "a TCP proxy in front of PostgreSQL; it carries no HTTP",
+	{"torn_connection_e2e_test.go", "refuse", "net.Listen"}:                                             "the same TCP proxy, listening again after an outage",
 	{"tx_lifecycle_e2e_test.go", "TestE2E_PanicInOwnedWrite_ReturnsConnection", "httptest.NewRecorder"}: "drives the admin handler's /readyz and /livez, operational paths outside the API spec",
 }
 

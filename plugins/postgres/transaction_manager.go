@@ -352,7 +352,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// For non-25P02 errors: roll back with a fresh context so we don't leak
 		// the connection, then classify before returning. classifyError only
 		// reclassifies specific SQLSTATEs (40001/40P01 to spi.ErrConflict,
-		// transport-loss shapes to the idle-in-tx marker) and passes everything
+		// a lost session to the storage-unavailable marker) and passes everything
 		// else through unchanged, so a genuine transient infrastructure error
 		// (context cancellation, network failure) still isn't misreported as
 		// retryable. Every statement in stampCommitInstant is currently scoped
@@ -362,7 +362,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// assuming today's statements are the only ones this function will
 		// ever run.
 		_ = pgxTx.Rollback(context.Background())
-		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", classifyError(tsErr))
+		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", withTxGone(classifyError(tsErr)))
 	}
 
 	if err := pgxTx.Commit(ctx); err != nil {
@@ -1043,6 +1043,12 @@ func verifyTenant(ctx context.Context, txTenantID spi.TenantID, op string, txID 
 //     500-with-a-ticket path. Re-running a statement that just exceeded the
 //     ceiling will exceed it again; calling that retryable would be a lie.
 //
+// A server that is down is split the same way (isUnavailable, isShutdownCode):
+//   - 57P01, 57P02, 57P03, 53300, and a server that cannot be reached → the
+//     storage-unavailable marker.
+//   - the rest of class 53, such as 53100 disk_full → unmarked. It lasts until
+//     an operator acts, so the log names the cause.
+//
 // SQLSTATE classes 22, 23 and 42 carry spi.ErrStoreRejected: a deterministic
 // rejection, which a retry cannot clear.
 func classifyError(err error) error {
@@ -1052,10 +1058,18 @@ func classifyError(err error) error {
 	if classified, ok := classifySQLState(err); ok {
 		return classified
 	}
-	// No server response to read: the session was already gone by the time pgx
-	// looked. Same event as 25P03, second face — see isConnectionTorn.
-	if isConnectionTorn(err) {
-		return &idleInTxAbortError{cause: err}
+	if isUnavailable(err) {
+		return &unavailableError{cause: err}
+	}
+	// The session is gone. Either the server said it was shutting it down, or
+	// there is no response to read because it was already gone by the time pgx
+	// looked: same event as 25P03, second face — see isConnectionTorn.
+	//
+	// The shutdown is read here and not in classifySQLState because the server
+	// can commit and then act on it before answering: on a COMMIT it leaves the
+	// outcome in doubt, as a torn socket does.
+	if isSessionEnded(err) {
+		return &sessionEndedError{cause: err}
 	}
 	return err
 }
@@ -1085,13 +1099,26 @@ func classifySQLState(err error) (error, bool) {
 		// torn-socket shape cannot.
 		slog.Warn("transaction reclaimed after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "idle_in_transaction_session_timeout", "err", err)
-		return &idleInTxAbortError{cause: err}, true
+		return &sessionEndedError{cause: err}, true
 	case pgErr.Code == pgerrcode.QueryCanceled:
 		// NOT retryable, and deliberately not marked so. The 500 this becomes
 		// carries a ticket; this log line is the whole user-visible benefit,
 		// turning an unexplained failure into a named cause.
 		slog.Warn("statement cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "statement_timeout", "err", err)
+		return err, true
+	case pgerrcode.IsInsufficientResources(pgErr.Code) && pgErr.Code != pgerrcode.TooManyConnections:
+		// NOT retryable: it lasts until an operator acts. As above, the log
+		// line is what explains the 500.
+		cause := "insufficient resources"
+		switch pgErr.Code {
+		case pgerrcode.DiskFull:
+			cause = "disk full"
+		case pgerrcode.OutOfMemory:
+			cause = "out of memory"
+		}
+		slog.Error("PostgreSQL refused a statement for lack of a resource",
+			"pkg", "postgres", "cause", cause, "sqlstate", pgErr.Code, "err", err)
 		return err, true
 	case len(pgErr.Code) == 5 && (pgErr.Code[:2] == "22" || pgErr.Code[:2] == "23" || pgErr.Code[:2] == "42"):
 		// Data exception, integrity-constraint violation, syntax or access
@@ -1119,9 +1146,9 @@ func classifySQLState(err error) (error, bool) {
 // statement itself), not as an unclassified fault.
 func (tm *TransactionManager) classifyTxError(txID string, err error) error {
 	classified := classifyError(err)
-	if isIdleInTxAbort(classified) {
+	if isSessionEnded(classified) {
 		tm.discardTx(txID)
-		return classified
+		return withTxGone(classified)
 	}
 	state, ok := tm.lookupTxState(txID)
 	if !ok {
@@ -1174,9 +1201,15 @@ func isInFailedTx(err error) bool {
 
 // classifyCommitOutcome is classifyCommitError without the manager's
 // bookkeeping, for the COMMIT of a transaction the manager does not track: a
-// non-transactional write's own (save, Delete, CompareAndSave). The same rule
-// holds there: a torn socket on COMMIT leaves the outcome in doubt, so only
-// what the server said is classified.
+// non-transactional write's own (save, Delete, CompareAndSave, and every
+// write through unjoinedQuerier.Exec). The same rule holds there: a torn
+// socket on COMMIT leaves the outcome in doubt, so only what the server said
+// is classified.
+//
+// The plugin's other commits use classifyError, autocommit statements among
+// them: schema extension, model unlock and delete, workflow save, scheduled
+// task, search results, tenant marker key. Repeating one that did commit
+// applies nothing twice, so an outcome in doubt is safe to retry.
 func classifyCommitOutcome(err error) error {
 	if err == nil {
 		return nil
@@ -1192,7 +1225,8 @@ func classifyCommitOutcome(err error) error {
 // arrived, the transaction COMMITTED. The outcome is in doubt, and a caller told
 // to retry would apply the work twice — entity ids are minted per attempt, so
 // the retry creates a duplicate rather than colliding. Only the server saying
-// 25P03 proves the transaction was reclaimed and nothing was applied.
+// 25P03 proves the transaction was reclaimed and nothing was applied. 57P01
+// does not: the server can commit and then act on the shutdown.
 //
 // So this classifies on the server's response alone: every shape the server did
 // not answer keeps the non-retryable 500 it has always had.
@@ -1205,7 +1239,7 @@ func (tm *TransactionManager) classifyCommitError(txID string, err error) error 
 	if errors.As(classified, &pgErr) && pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
 		tm.discardTx(txID)
 	}
-	return classified
+	return withTxGone(classified)
 }
 
 // discardTx releases a transaction whose session the server has already

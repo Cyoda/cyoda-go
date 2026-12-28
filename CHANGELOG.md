@@ -253,6 +253,27 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Fixed
 
+- **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
+  retryable, not an opaque `500`.** This covers a server that is starting up,
+  shutting down or in crash recovery, one with no connection slot left, one
+  the network cannot reach, and a session the server ends for a shutdown.
+  An entity write whose commit a shutdown interrupts stays a `500` with a
+  ticket, because the write may have been applied. A full disk or lack of memory stays a `500`
+  with a ticket too, and the server log now names the cause.
+
+- **PostgreSQL: a write whose commit lost its connection is no longer
+  reported as retryable** when it creates a message, an async search job, a
+  signing key or an M2M client. It may have been applied, and a retry could
+  create a second one. The same holds for a model save or lock, a trusted-key
+  change, a message delete and a search cancel. The answer is now a `500` with
+  a ticket.
+
+- **PostgreSQL: a connection lost while resolving `transactionId` on
+  `GET /entity/{entityId}/transitions` answers `503 STORAGE_UNAVAILABLE`.**
+  It answered `400 no such transaction` for a transaction that did commit. In
+  the same way, a compute node's callback whose separate read connection is
+  lost no longer ends the transaction it joined.
+
 - **A workflow export keeps a processor's `attachEntity: false`.** The export
   left it out, and an import reads an absent `attachEntity` as `true`, so
   importing an export again made the processor receive the entity payload it
