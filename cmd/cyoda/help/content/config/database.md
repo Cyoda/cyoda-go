@@ -78,7 +78,7 @@ returns the same result in both; they differ in cost.
   group by state only, with no aggregation and with no condition or a condition on state,
   cost about the same at an old `pointInTime` as at a recent one. Other reads at an old `pointInTime` gain
   less. In return, each commit writes one more row for every entity version it replaces,
-  about 300 bytes with its indexes, and the database needs the extension `btree_gist`.
+  about 400 bytes with its indexes, and the database needs the extension `btree_gist`.
 - **`false`** — commits write no such row and no extension is needed. Reads at a recent
   `pointInTime` cost about the same as with `true`. Each entity that existed at the
   instant and has changed since costs an extra lookup. A read of the whole model looks up

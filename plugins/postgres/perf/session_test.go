@@ -146,6 +146,12 @@ func (v1Generator) NewTimeUUID() [16]byte {
 // the shipped statement and idle-in-transaction ceilings (5 min), like a
 // deployment's.
 func openSession(ctx context.Context, dsn string, maxConns int32) (*session, error) {
+	return openPlanSession(ctx, dsn, maxConns, "auto")
+}
+
+// openPlanSession is openSession with the given plan_cache_mode; auto is the
+// server's default.
+func openPlanSession(ctx context.Context, dsn string, maxConns int32, planCacheMode string) (*session, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse perf DSN: %s", scrubDSN(err.Error(), dsn))
@@ -157,6 +163,7 @@ func openSession(ctx context.Context, dsn string, maxConns int32) (*session, err
 	}
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "300000"
 	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "300000"
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = planCacheMode
 	cfg.ConnConfig.Tracer = captureTracer{}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -179,6 +186,62 @@ func (s *session) close() {
 	if s != nil && s.factory != nil {
 		_ = s.factory.Close()
 	}
+}
+
+// planCount is how often a prepared statement ran with a plan made for its
+// arguments, and how often with its generic plan.
+type planCount struct{ custom, generic int64 }
+
+// warmSessions are the sessions the entries are timed on, one after another.
+type warmSessions interface {
+	// fresh replaces the current session by one with new connections and the
+	// given plan_cache_mode.
+	fresh(ctx context.Context, planCacheMode string) error
+	// plans returns the counts of every statement prepared on the current
+	// session's connections, by its text.
+	plans(ctx context.Context) (map[string]planCount, error)
+}
+
+// dsnSessions are warmSessions on the database at dsn.
+type dsnSessions struct {
+	dsn string
+	cur *session
+}
+
+func (d *dsnSessions) close() { d.cur.close() }
+
+func (d *dsnSessions) fresh(ctx context.Context, planCacheMode string) error {
+	d.cur.close()
+	var err error
+	d.cur, err = openPlanSession(ctx, d.dsn, 16, planCacheMode)
+	return err
+}
+
+func (d *dsnSessions) plans(ctx context.Context) (map[string]planCount, error) {
+	out := map[string]planCount{}
+	conns := d.cur.pool.AcquireAllIdle(ctx)
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	for _, c := range conns {
+		rows, err := c.Query(ctx, `SELECT statement, custom_plans, generic_plans FROM pg_prepared_statements`,
+			pgx.QueryExecModeSimpleProtocol) // it leaves no prepared statement of its own
+		if err != nil {
+			return nil, fmt.Errorf("count plans: %w", err)
+		}
+		var sql string
+		var n planCount
+		if _, err := pgx.ForEachRow(rows, []any{&sql, &n.custom, &n.generic}, func() error {
+			sum := out[sql]
+			out[sql] = planCount{custom: sum.custom + n.custom, generic: sum.generic + n.generic}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("count plans: %w", err)
+		}
+	}
+	return out, nil
 }
 
 // tenantCtx returns ctx carrying the principal of a harness call in tenant:

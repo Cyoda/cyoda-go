@@ -572,8 +572,8 @@ inserted once, by the commit that replaces the version, and never updated.
 (`cyoda_model_key`), so that the index compares an integer; every statement
 also compares the three values, so two models with one key never mix. The
 index needs the extension `btree_gist`, which is a trusted extension: a role
-with `CREATE` on the database can install it. The table takes about 300 bytes
-per replaced version with its indexes.
+with `CREATE` on the database can install it. The table takes about 400 bytes
+per replaced version with its indexes, about 300 when they are freshly built.
 
 **Row-level security (RLS) is not supported.** The migrations enable RLS
 on the tenant tables with a policy that compares `tenant_id` against the

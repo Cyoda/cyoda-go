@@ -222,8 +222,10 @@ entity when no index serves them; the date range's matches sorted by the
 date in both directions), grouped statistics (plain and with a condition, the latter
 taking the engine's `Iterate` and tally when the store declines it) and the
 `Iterate` path on its own, the point-in-time variants at 60% of the history
-(`pit_*`) and at an old instant (`pit_old_*`: the 5th percentile of the model's
-`last_modified`, so that most entities that existed then have changed since),
+(`pit_*`), at an old instant (`pit_old_*`: the 5th percentile of
+`last_modified` over all the model's entities; about 89% of those that existed
+then have changed since) and, for the counts, at a recent one (`pit_recent_*`:
+the 99th percentile, so 1% of the model's entities have changed since),
 `GetAsAt`, version metadata, version by transaction,
 update/create/delete transactions with their commit stamp and unique claims,
 the scheduler's `ClaimDue` and `Query` pages, and search-job result pages.
@@ -233,7 +235,16 @@ sends, so every statement is the plugin's own, including dynamically built
 SQL. For each entry:
 
 - **Method time**: wall time of the call, warm, median of the repetitions,
-  after an unrecorded priming call. An entry with a failed call is marked
+  measured twice. PostgreSQL plans a prepared statement for its arguments (a
+  custom plan) the first five times a connection runs it; from then on it runs
+  one generic plan, unless it estimates that to cost more. The two can differ
+  much, so an entry is timed for its **first calls**, with custom plans forced
+  and after two unrecorded calls, and for its **settled calls**, after five
+  unrecorded calls, with the plans the server chooses. Each timing starts on a
+  fresh connection, so an entry's plans do not depend on the entries before
+  it. The report says which kind of plan the settled calls ran, counted in
+  `pg_prepared_statements`; it is blank for `sched_claim_due`, which runs on
+  the scheduler's own connections. An entry with a failed call is marked
   FAILED in the report and has no timings (they would be the error path's),
   and the run fails after writing the report.
 - **Per statement**: `PREPARE`, then `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE
@@ -302,9 +313,9 @@ with it; a quiet machine has none). `report.md` is the readable summary
 `summary.md` is the short form `scripts/perf.sh` prints: the run's metadata
 (build, scenario,
 tier, repetitions, cold mode, other containers, server version, dataset,
-shape check, layouts) and each entry's warm method time per layout, median
-and min-max, with each overlay's ratio to the first layout and FAILED for a
-failed entry; it ends with the paths of `report.md` and `results.json`. All
+shape check, layouts) and each entry's method time per layout, first calls and
+settled calls, median and min-max, with the settled calls' plan kind, each
+overlay's ratio to the first layout and FAILED for a failed entry; it ends with the paths of `report.md` and `results.json`. All
 three are written to a new, private run directory under `CYODA_PERF_OUT`,
 created when the run starts, so a second run with the same id (same
 scenario and tier, started in the same second) fails before any work. The

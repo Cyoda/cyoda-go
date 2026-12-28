@@ -84,7 +84,7 @@ func TestDefaultOutputIsTheUsersOwn(t *testing.T) {
 
 // summaryFixture is a run with two layouts and one failed entry.
 func summaryFixture() *runResult {
-	stmt := []stmtResult{{Index: 1, SQL: "SELECT plan_text_marker FROM entities",
+	stmt := []stmtResult{{Index: 1, Generic: 5, SQL: "SELECT plan_text_marker FROM entities",
 		Plans: []planResult{{Mode: "custom", Analyzed: true, Summary: "Seq Scan on entities plan_summary_marker"}}}}
 	return &runResult{
 		RunID: "20261226T100000Z-single-s", Scenario: "single", Tier: "S", Reps: 5,
@@ -106,9 +106,9 @@ func summaryFixture() *runResult {
 			DatabaseBytes: 3 << 29, // 1.50 GiB
 		},
 		Results: []entryResult{
-			{Layout: "current", TenantRole: "single", Entry: "get", MethodMs: 2, MethodMinMs: 1.5, MethodMaxMs: 3, Statements: stmt},
-			{Layout: "current", TenantRole: "single", Entry: "search_due_range", MethodMs: 100, MethodMinMs: 90, MethodMaxMs: 110, Statements: stmt},
-			{Layout: "documented-indexes", TenantRole: "single", Entry: "get", MethodMs: 1, MethodMinMs: 0.8, MethodMaxMs: 1.2, Statements: stmt},
+			{Layout: "current", TenantRole: "single", Entry: "get", MethodMs: 2, MethodMinMs: 1.5, MethodMaxMs: 3, First: timing{4, 3, 5}, Statements: stmt},
+			{Layout: "current", TenantRole: "single", Entry: "search_due_range", MethodMs: 100, MethodMinMs: 90, MethodMaxMs: 110, First: timing{4, 3, 5}, Statements: stmt},
+			{Layout: "documented-indexes", TenantRole: "single", Entry: "get", MethodMs: 1, MethodMinMs: 0.8, MethodMaxMs: 1.2, First: timing{4, 3, 5}, Statements: stmt},
 			{Layout: "documented-indexes", TenantRole: "single", Entry: "search_due_range", Failed: true,
 				MethodError: "search failed: boom"},
 		},
@@ -116,8 +116,8 @@ func summaryFixture() *runResult {
 }
 
 // TestSummaryShowsMetadataAndTimings: the summary names the run, its build,
-// setup and dataset, and gives each entry's warm median and range per layout
-// with the ratio to the first layout; a failed entry reads FAILED; the plans
+// setup and dataset, and gives each entry's median and range per layout, of
+// its first and its settled calls, with the ratio to the first layout; a failed entry reads FAILED; the plans
 // and SQL stay in report.md; the last lines are the paths of the other two
 // files.
 func TestSummaryShowsMetadataAndTimings(t *testing.T) {
@@ -145,9 +145,10 @@ func TestSummaryShowsMetadataAndTimings(t *testing.T) {
 		}
 	}
 	rows := map[string]*regexp.Regexp{
-		"ratio header": regexp.MustCompile(`(?m)^entry\s+current\s+documented-indexes\s+ratio$`),
-		"get":          regexp.MustCompile(`(?m)^get\s+2\.00 \(1\.50-3\.00\)\s+1\.00 \(0\.80-1\.20\)\s+0\.50$`),
-		"failed":       regexp.MustCompile(`(?m)^search_due_range\s+100\.00 \(90\.00-110\.00\)\s+FAILED\s*$`),
+		"first calls":  regexp.MustCompile(`(?m)^get\s+4\.00 \(3\.00-5\.00\)\s+4\.00 \(3\.00-5\.00\)\s+1\.00$`),
+		"ratio header": regexp.MustCompile(`(?m)^settled\s+current\s+documented-indexes\s+ratio$`),
+		"get":          regexp.MustCompile(`(?m)^get\s+2\.00 \(1\.50-3\.00\) generic\s+1\.00 \(0\.80-1\.20\) generic\s+0\.50$`),
+		"failed":       regexp.MustCompile(`(?m)^search_due_range\s+100\.00 \(90\.00-110\.00\) generic\s+FAILED\s*$`),
 	}
 	for name, re := range rows {
 		if !re.MatchString(s) {

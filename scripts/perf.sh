@@ -13,7 +13,9 @@ Usage: scripts/perf.sh [-t S|M|L] [-s scenario] [-o overlay.sql[,overlay.sql...]
 
 Runs the PostgreSQL perf harness (go test -tags perf -run '^TestPerf$' in
 plugins/postgres/perf), showing its progress, then prints the run's summary:
-the test metadata and each catalog entry's warm time per layout.
+the test metadata and each catalog entry's time per layout, for a connection's
+first calls (custom plans) and for its settled ones (the plans the server
+chooses).
 
   -t tier      S, M or L                          CYODA_PERF_TIER
   -s scenario  single, many-small, one-large or new-tenant

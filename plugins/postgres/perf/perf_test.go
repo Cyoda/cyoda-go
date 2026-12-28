@@ -207,36 +207,35 @@ func TestPerf(t *testing.T) {
 // owner is reopened after restarts.
 func measureTenant(ctx context.Context, pc *pgContainer, owner **pgx.Conn, c Config, mt measuredTenant,
 	asAt time.Time, schedNowMs int64, layout string, rep *int, log logf) ([]entryResult, error) {
-	writes := c.Reps + 1
-	args, err := resolveArgs(ctx, *owner, mt.ID, c.Models[0], asAt, writes*4)
+	args, err := resolveArgs(ctx, *owner, mt.ID, c.Models[0], asAt, callsPerEntry(c.Reps))
 	if err != nil {
 		return nil, err
 	}
 	args.SchedNowMs = schedNowMs
-	log("%s/%s point-in-time instants: %s, old %s", layout, mt.Role, asAt.Format(time.RFC3339), args.OldAt.UTC().Format(time.RFC3339))
+	log("%s/%s point-in-time instants: %s, old %s, recent %s", layout, mt.Role, asAt.Format(time.RFC3339),
+		args.OldAt.UTC().Format(time.RFC3339), args.RecentAt.UTC().Format(time.RFC3339))
 	dsn, err := pc.dsn(ctx, ownerRole, dbName)
 	if err != nil {
 		return nil, err
 	}
-	sess, err := openSession(ctx, dsn, 16)
-	if err != nil {
-		return nil, err
-	}
+	ws := &dsnSessions{dsn: dsn}
+	defer ws.close()
 	explainConn, err := openExplainConn(ctx, dsn)
 	if err != nil {
-		sess.close()
 		return nil, err
 	}
-	entries := buildCatalog(func() *session { return sess }, args)
+	entries := buildCatalog(func() *session { return ws.cur }, args)
 	var results []entryResult
 	for _, e := range entries {
-		res := measureWarm(ctx, explainConn, e, c.Reps, rep)
+		res := measureWarm(ctx, ws, explainConn, e, c.Reps, rep)
 		res.Layout, res.Scenario, res.TenantRole, res.Tenant = layout, c.Scenario, mt.Role, mt.ID
-		log("%s/%s %-34s %9.2f ms  (%d statements)%s", layout, mt.Role, e.Name, res.MethodMs, len(res.Statements),
+		log("%s/%s %-34s first %9.2f ms, settled %9.2f ms %s (%d statements)%s", layout, mt.Role, e.Name,
+			res.First.Ms, res.MethodMs, res.planKind(), len(res.Statements),
 			errSuffix(res.MethodError))
 		results = append(results, res)
 	}
-	sess.close()
+	ws.close()
+	ws.cur = nil
 	_ = explainConn.Close(context.Background())
 	if !c.Cold {
 		return results, nil

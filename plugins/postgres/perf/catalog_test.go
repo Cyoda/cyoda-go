@@ -85,9 +85,13 @@ type catalogArgs struct {
 	TopStates  []string  // the two most frequent states
 	RareState  string    // a state of low frequency
 	AsAt       time.Time // a point inside the history
-	// OldAt is an old instant: the 5th percentile of last_modified over the
-	// model's entities, so 95% of those that existed then have changed since.
-	OldAt         time.Time
+	// OldAt is an old instant: the 5th percentile of last_modified over all the
+	// model's entities, those created later included. Most of the entities that
+	// existed then have changed since: about 89% in the generated history.
+	OldAt time.Time
+	// RecentAt is a recent instant: the 99th percentile, so 1% of the model's
+	// entities have changed since.
+	RecentAt      time.Time
 	OldCustomerID string // the customer of an entity at OldAt
 	JobID         string // the search job with the most results
 	JobResults    int
@@ -137,9 +141,10 @@ func resolveArgs(ctx context.Context, conn *pgx.Conn, tenant string, m modelSpec
 	if err != nil {
 		return nil, fmt.Errorf("pick a live entity of %s: %w", tenant, err)
 	}
-	if err := conn.QueryRow(ctx, `SELECT percentile_disc(0.05) WITHIN GROUP (ORDER BY last_modified) FROM entities
-		WHERE tenant_id = $1 AND model_name = $2`, tenant, model).Scan(&a.OldAt); err != nil {
-		return nil, fmt.Errorf("old instant of %s: %w", tenant, err)
+	if err := conn.QueryRow(ctx, `SELECT percentile_disc(0.05) WITHIN GROUP (ORDER BY last_modified),
+		       percentile_disc(0.99) WITHIN GROUP (ORDER BY last_modified) FROM entities
+		WHERE tenant_id = $1 AND model_name = $2`, tenant, model).Scan(&a.OldAt, &a.RecentAt); err != nil {
+		return nil, fmt.Errorf("old and recent instants of %s: %w", tenant, err)
 	}
 	if err := conn.QueryRow(ctx, `SELECT at.doc->'customer'->>'id'
 		    FROM entities e
@@ -222,7 +227,7 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 			return f(ctx, es)
 		}}
 	}
-	asAt, oldAt := a.AsAt, a.OldAt
+	asAt, oldAt, recentAt := a.AsAt, a.OldAt, a.RecentAt
 	customerEq, errCustomer := condition(fmt.Sprintf(
 		`{"type":"simple","jsonPath":"$.customer.id","operatorType":"EQUALS","value":%q}`, a.CustomerID))
 	oldCustomerEq, errOldCustomer := condition(fmt.Sprintf(
@@ -355,6 +360,14 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 		}),
 		read("pit_search_customer", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
 			_, err := es.Search(ctx, customerEq, searchOptions(a, 100, byAmount, &asAt))
+			return err
+		}),
+		read("pit_recent_count", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.Count(ctx, a.Model, &recentAt)
+			return err
+		}),
+		read("pit_recent_count_by_state", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {
+			_, err := es.CountByState(ctx, a.Model, nil, &recentAt)
 			return err
 		}),
 		read("pit_old_count", "point-in-time", func(ctx context.Context, es spi.EntityStore) error {

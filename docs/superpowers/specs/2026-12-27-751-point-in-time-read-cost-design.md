@@ -290,8 +290,9 @@ and counts by state, median ms, warm. "With" reads no version row, except where 
 - A first page by the walk: about 0.45 ms at any T with 25,000 entities per model.
 - The new index on `entities` added about 0.05–0.2 ms to a write transaction, and ends HOT updates of
   `entities`: each update adds an entry to every index of the table, an operator's included.
-- `entity_periods` takes about 300 bytes per replaced version with its indexes. Filling it took
-  1.1 s for 103,047 rows.
+- `entity_periods` takes about 400 bytes per replaced version with its indexes in a running
+  installation, and about 300 when they are freshly built, as the migration leaves them. Filling it
+  took 1.1 s for 103,047 rows.
 
 **Plan tests.** `tenant_index_plan_test.go` gains the new statements in both modes, for a tenant the
 planner has not sampled, the page walk included, and the period insert. Where a plan reads the whole

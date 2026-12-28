@@ -78,7 +78,7 @@ table, counts and statistics by state are fast at old instants too.
 **Negative / cost.**
 
 - With the period table every commit inserts one row per version it replaces,
-  about 300 bytes with its indexes, and the database needs the extension
+  about 400 bytes with its indexes, and the database needs the extension
   `btree_gist`.
 - A read that returns documents joins the version in both modes, so its gain at
   an old instant is the smaller one of the "joining versions" rows.
