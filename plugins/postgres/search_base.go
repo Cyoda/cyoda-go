@@ -93,7 +93,6 @@ type scanPart struct {
 	cols       string // the projection: docOnceScanQuery's cols
 	plan       sqlPlan
 	decompress bool   // whether cols or plan reads the decompressed document
-	order      string // the part's own ORDER BY, or ""
 	limit      string // the LIMIT clause at which the part stops, or ""
 }
 
@@ -105,14 +104,14 @@ type scanPart struct {
 // order of a text key is part of its expression (COLLATE "C"), and a column of
 // a subquery keeps the collation of its expression.
 //
-// With a limit, the part is ordered on its own only where the first sort key
-// is a data field, which an operator's index can serve (sortsByData). In the
-// order of the id or of a metadata field the planner could walk
-// idx_entities_model_entity_id or idx_entities_model_modified, which hold every
-// entity the model ever had. An unordered part gives the same result: with
-// limit matches or more its rows need not be the first in the order, but then
-// only their number counts, since limit is one more than Search may return, and
-// Search refuses the result.
+// The part itself is not ordered, with a limit or without. Ordered, the planner
+// could walk an index that gives the order: one an operator created on the data
+// field, or idx_entities_model_entity_id or idx_entities_model_modified, all of
+// which can hold every entity the model ever had. A search that is answered has
+// fewer matches than its limit, so the walk would not stop early. The result is
+// the same: with limit matches or more the part's rows need not be the first in
+// the order, but then only their number counts, since limit is one more than
+// Search may return, and Search refuses the result.
 func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, []orderTerm, error) {
 	d := &docReader{root: plan.root}
 	terms, err := orderTerms(order, d)
@@ -121,9 +120,6 @@ func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, [
 	}
 	p := scanPart{cols: entityMetaColumnList + ", stored_doc", plan: plan,
 		decompress: plan.reads.or(d.reads).decompressed, limit: limit}
-	if limit != "" && sortsByData(order) {
-		p.order = orderByClause(terms)
-	}
 	keys := make([]orderTerm, len(terms))
 	for i, t := range terms {
 		key := fmt.Sprintf("sk_%d", i)
@@ -133,23 +129,18 @@ func newScanPart(plan sqlPlan, order []spi.OrderSpec, limit string) (scanPart, [
 	return p, keys, nil
 }
 
-// sortsByData reports whether the first sort key of order is a data field.
-func sortsByData(order []spi.OrderSpec) bool {
-	return len(order) > 0 && order[0].Source == spi.SourceData
-}
-
-// cut is the part's query sql, ordered and stopped at its limit.
+// cut is the part's query sql, stopped at its limit.
 //
-// Without an order, the query is a materialized CTE, which runs only as far as
-// its rows are fetched and which the planner plans for all of them. With the
-// LIMIT in the query itself the planner expects to stop early, and can read a
-// whole table to find the first matches; a search that is answered has fewer
-// matches than the limit, and reads it to the end. A search that is refused
-// stops early only where the plan of the query streams its rows: a sort or a
-// hash in it reads its whole input first.
+// With a limit the query is a materialized CTE, which runs only as far as its
+// rows are fetched and which the planner plans for all of them. With the LIMIT
+// in the query itself the planner expects to stop early, and can read a whole
+// table to find the first matches; a search that is answered has fewer matches
+// than the limit, and reads it to the end. A search that is refused stops early
+// only where the plan of the query streams its rows: a sort or a hash in it
+// reads its whole input first.
 func (p scanPart) cut(sql string) string {
-	if p.limit == "" || p.order != "" {
-		return sql + p.order + p.limit
+	if p.limit == "" {
+		return sql
 	}
 	return `WITH part AS MATERIALIZED (` + sql + `) SELECT * FROM part` + p.limit
 }
@@ -167,10 +158,6 @@ func (s *entityStore) limitedScanQuery(entityName, modelVersion string, plan sql
 	args := append([]any{string(s.tenantID), entityName, modelVersion}, plan.args...)
 	args = append(args, limit)
 	limitClause := fmt.Sprintf(" LIMIT $%d", len(args))
-	if sortsByData(order) {
-		query, _, err := s.entityScanQuery(entityName, modelVersion, plan, order)
-		return query + limitClause, args, err
-	}
 	part, keys, err := newScanPart(plan, order, limitClause)
 	if err != nil {
 		return "", nil, err
@@ -187,11 +174,11 @@ func (s *entityStore) limitedScanQuery(entityName, modelVersion string, plan sql
 // index on the table serves reads, so that the index can match it.
 //
 // served reports whether an index on entities serves an index-matchable
-// expression (indexColumns.serves); nil where none does, and over the history,
-// where the stored column is not in scope and stored is "". An
-// expression no index serves reads the decompressed document like every
-// other: read from the stored column, it would detoast the document again for
-// every row tested.
+// expression (indexColumns.serves); nil where none does, for the sort keys of a
+// search (unserved), and over the history, where the stored column is not in
+// scope and stored is "". An expression no index serves reads the decompressed
+// document like every other: read from the stored column, it would detoast the
+// document again for every row tested.
 //
 // decompressed is the document decompressed once per row (decompressedDoc).
 // The two are one jsonb value, so an expression gives the same result over
@@ -222,6 +209,13 @@ func (s *entityStore) currentRoot() docRoot {
 	root := statementRoot(false)
 	root.served = s.indexes.columns().serves
 	return root
+}
+
+// unserved is r where no index serves an expression: every one reads the
+// decompressed document.
+func (r docRoot) unserved() docRoot {
+	r.served = nil
+	return r
 }
 
 // docReads is which of a root's two documents a fragment reads.

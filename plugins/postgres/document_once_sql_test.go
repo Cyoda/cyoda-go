@@ -112,8 +112,8 @@ var (
 )
 
 // TestDocumentReferencedOnce pins the statement shape of every builder whose
-// statement evaluates the document: Search and Iterate (one builder,
-// current-state and at an instant), grouped statistics, and
+// statement evaluates the document: Search and Iterate (current-state and at
+// an instant), grouped statistics, and
 // GetVersionByTransaction, which only returns the document and so names it
 // once.
 func TestDocumentReferencedOnce(t *testing.T) {
@@ -126,6 +126,14 @@ func TestDocumentReferencedOnce(t *testing.T) {
 		q, _, err := postgres.EntityScanQueryEveryIndexForTest("t", periods, docOnceModel, pit, filter, order)
 		if err != nil {
 			t.Fatalf("entity scan query: %v", err)
+		}
+		return q
+	}
+	search := func(periods bool, filter spi.Filter, order []spi.OrderSpec, pit *time.Time) string {
+		q, _, err := postgres.SearchQueryEveryIndexForTest("t", periods, filter, spi.SearchOptions{
+			ModelName: docOnceModel.EntityName, ModelVersion: docOnceModel.ModelVersion, PointInTime: pit, OrderBy: order, Limit: 10})
+		if err != nil {
+			t.Fatalf("search query: %v", err)
 		}
 		return q
 	}
@@ -148,16 +156,18 @@ func TestDocumentReferencedOnce(t *testing.T) {
 	}
 	statements := func(periods bool) map[string]string {
 		return map[string]string{
-			"Search/two data leaves, data sort/current":           scan(periods, twoDataLeaves, byAmount, nil),
-			"Search/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
-			"Iterate/data leaf, default order/current, no index":  unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
-			"Search/two data leaves, data sort/asAt":              scan(periods, twoDataLeaves, byAmount, &at),
-			"Search/metadata and data leaf, meta sort/current":    scan(periods, stateAndAmount, byLastUpdate, nil),
-			"Search/metadata and data leaf, meta sort/asAt":       scan(periods, stateAndAmount, byLastUpdate, &at),
-			"Iterate/data leaf, default order/current":            scan(periods, dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
-			"Iterate/data sort only/asAt":                         scan(periods, spi.Filter{}, byAmount, &at),
-			"GroupedStats/data keys and aggregates/current":       grouped(periods, nil),
-			"GroupedStats/data keys and aggregates/asAt":          grouped(periods, &at),
+			"Iterate/two data leaves, data sort/current":           scan(periods, twoDataLeaves, byAmount, nil),
+			"Iterate/two data leaves, data sort/current, no index": unserved(twoDataLeaves, byAmount),
+			"Iterate/data leaf, default order/current, no index":   unserved(dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil),
+			"Iterate/two data leaves, data sort/asAt":              scan(periods, twoDataLeaves, byAmount, &at),
+			"Iterate/metadata and data leaf, meta sort/current":    scan(periods, stateAndAmount, byLastUpdate, nil),
+			"Iterate/metadata and data leaf, meta sort/asAt":       scan(periods, stateAndAmount, byLastUpdate, &at),
+			"Iterate/data leaf, default order/current":             scan(periods, dataLeaf(spi.FilterGte, "priority", json.Number("4"), spi.Integer), nil, nil),
+			"Iterate/data sort only/asAt":                          scan(periods, spi.Filter{}, byAmount, &at),
+			"Search/two data leaves, data sort/current":            search(periods, twoDataLeaves, byAmount, nil),
+			"Search/two data leaves, data sort/asAt":               search(periods, twoDataLeaves, byAmount, &at),
+			"GroupedStats/data keys and aggregates/current":        grouped(periods, nil),
+			"GroupedStats/data keys and aggregates/asAt":           grouped(periods, &at),
 		}
 	}
 	for name, sql := range statements(false) {
@@ -219,13 +229,13 @@ func TestDocumentReferencedOnce(t *testing.T) {
 	// A statement that only returns the document evaluates nothing on it and
 	// decompresses nothing: the output is its one read.
 	for name, sql := range map[string]string{
-		"GetVersionByTransaction":                            postgres.GetVersionByTransactionQueryForTest,
-		"Search/metadata only/current":                       scan(false, stateAndAmount.Children[0], byLastUpdate, nil),
-		"Search/metadata only/asAt":                          scan(false, stateAndAmount.Children[0], byLastUpdate, &at),
-		"Search/metadata only/asAt, period table":            scan(true, stateAndAmount.Children[0], byLastUpdate, &at),
-		"Search/match all, default order/asAt":               scan(false, spi.Filter{}, nil, &at),
-		"Search/match all, default order/asAt, period table": scan(true, spi.Filter{}, nil, &at),
-		"Iterate/match all, default order/current":           scan(false, spi.Filter{}, nil, nil),
+		"GetVersionByTransaction":                             postgres.GetVersionByTransactionQueryForTest,
+		"Iterate/metadata only/current":                       scan(false, stateAndAmount.Children[0], byLastUpdate, nil),
+		"Iterate/metadata only/asAt":                          scan(false, stateAndAmount.Children[0], byLastUpdate, &at),
+		"Iterate/metadata only/asAt, period table":            scan(true, stateAndAmount.Children[0], byLastUpdate, &at),
+		"Iterate/match all, default order/asAt":               scan(false, spi.Filter{}, nil, &at),
+		"Iterate/match all, default order/asAt, period table": scan(true, spi.Filter{}, nil, &at),
+		"Iterate/match all, default order/current":            scan(false, spi.Filter{}, nil, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if docPathReadAnywhere.MatchString(sql) || strings.Contains(sql, "jsonb_typeof") {
@@ -453,6 +463,14 @@ func TestDocumentOnce_Plans(t *testing.T) {
 		}
 		return stmt{q, args, true, parts(pit), nil}
 	}
+	search := func(filter spi.Filter, order []spi.OrderSpec, pit *time.Time) stmt {
+		q, args, err := postgres.SearchQueryEveryIndexForTest(tenant, periods, filter, spi.SearchOptions{
+			ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, PointInTime: pit, OrderBy: order, Limit: 10})
+		if err != nil {
+			t.Fatalf("search query: %v", err)
+		}
+		return stmt{q, args, true, parts(pit), nil}
+	}
 	grouped := func(pit *time.Time) stmt {
 		q, args, err := postgres.GroupedAggregateQueryEveryIndexForTest(tenant, periods, mref, pit,
 			[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "region"}},
@@ -466,17 +484,22 @@ func TestDocumentOnce_Plans(t *testing.T) {
 	indexed := func(s stmt, exprs ...string) stmt { s.indexed = exprs; return s }
 	statements := func() map[string]stmt {
 		return map[string]stmt{
-			"Search/current": indexed(scan(twoDataLeaves, byAmount, nil),
+			"Iterate/filter and sort/current": indexed(scan(twoDataLeaves, byAmount, nil),
 				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
 			// At an instant the sort is above the parts, on the keys they compute,
 			// and EXPLAIN prints such a key as the unchanged part's expression.
-			"Search/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
+			"Iterate/filter and sort/asAt": indexed(scan(twoDataLeaves, byAmount, &at),
 				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`, `cyoda_number_order(doc->'amount')`),
-			"Search/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
-			"Iterate/current":       indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
-			"Iterate/asAt":          indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
-			"GroupedStats/current":  grouped(nil),
-			"GroupedStats/asAt":     grouped(&at),
+			"Iterate/meta+data/asAt": indexed(scan(stateAndAmount, byLastUpdate, &at), `cyoda_jsonb_numeric(doc->'amount')`),
+			// A search reads its sort keys from the decompressed document.
+			"Search/current": indexed(search(twoDataLeaves, byAmount, nil),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Search/asAt": indexed(search(twoDataLeaves, byAmount, &at),
+				`(doc->>'region') COLLATE "C"`, `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/current":      indexed(scan(priorityLeaf, nil, nil), `cyoda_jsonb_numeric(doc->'priority')`),
+			"Iterate/asAt":         indexed(scan(spi.Filter{}, byAmount, &at), `cyoda_number_order(doc->'amount')`),
+			"GroupedStats/current": grouped(nil),
+			"GroupedStats/asAt":    grouped(&at),
 		}
 	}
 	all := statements()

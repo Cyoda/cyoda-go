@@ -262,6 +262,11 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 // claims hold the current committed state. With no residual the statement asks
 // for limit+1 rows: the extra row is the proof that the matched set does not
 // fit, which bounded-or-fail must report instead of truncating to limit.
+//
+// The conditions read the stored column where an index serves them, the sort
+// keys never (docRoot.unserved): a search returns every match or is refused, so
+// a walk of an index in the order of the sort could not stop early. No index on
+// a data field matches a key over the decompressed document.
 func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
 	// Zero-value Filter means "match all".
 	if opts.PointInTime != nil {
@@ -269,6 +274,7 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 		if err != nil {
 			return "", nil, nil, err
 		}
+		plans.unchanged.root = plans.unchanged.root.unserved()
 		residual, limit := plans.unchanged.residual, 0
 		if residual == nil {
 			limit = opts.Limit + 1
@@ -280,6 +286,7 @@ func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.Sear
 	if err != nil {
 		return "", nil, nil, err
 	}
+	plan.root = plan.root.unserved()
 	if plan.residual == nil {
 		query, args, err := s.limitedScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy, opts.Limit+1)
 		return query, args, nil, err

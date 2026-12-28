@@ -137,14 +137,41 @@ func TestPushdownSoundness_EveryIndex(t *testing.T) {
 	}
 }
 
-// The sort keys over the stored column order as the kernel does, as over the
-// decompressed document.
+// iterateSearchFactory is a factory whose stores answer Search with what
+// Iterate gives in the same order: only Iterate sorts by a key over the stored
+// column.
+type iterateSearchFactory struct{ *postgres.StoreFactory }
+
+func (f iterateSearchFactory) EntityStore(ctx context.Context) (spi.EntityStore, error) {
+	store, err := f.StoreFactory.EntityStore(ctx)
+	return iterateSearchStore{store}, err
+}
+
+type iterateSearchStore struct{ spi.EntityStore }
+
+func (s iterateSearchStore) Search(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
+	it, err := s.Iterate(ctx, spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}, filter,
+		spi.IterateOptions{PointInTime: opts.PointInTime, OrderBy: opts.OrderBy})
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []*spi.Entity
+	for it.Next() {
+		out = append(out, it.Entity())
+	}
+	return out, it.Err()
+}
+
+// The sort keys over the stored column, which Iterate reads, order as the
+// kernel does, as over the decompressed document. An ordered Iterate runs
+// outside a transaction only.
 func TestPostgres_SortSoundness_EveryIndex(t *testing.T) {
 	// The paths the sort corpus stores its values at.
 	columns := slices.Concat(sortColumns(indexedPath{jsonb: `doc->'v'`}), sortColumns(indexedPath{jsonb: `doc->'in'->'v'`}))
 	factory := openIndexedFactory(t, columns)
 	const tenant spi.TenantID = "sort-tenant"
-	spitest.SortSoundness(t, spitest.SortHarness{Factory: factory, Ctx: ctxWithTenant(tenant), InTx: true})
+	spitest.SortSoundness(t, spitest.SortHarness{Factory: iterateSearchFactory{factory}, Ctx: ctxWithTenant(tenant)})
 
 	// Every order of the suite read its key from the stored column.
 	model := spi.ModelRef{EntityName: "sort-any", ModelVersion: "1"}

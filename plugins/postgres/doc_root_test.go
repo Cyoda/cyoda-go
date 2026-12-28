@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,8 +17,8 @@ import (
 // Over entities an expression an index on the table serves
 // reads the stored column, e.stored_doc: a String EQUALS, range or
 // STARTS_WITH, a numeric comparison, a boolean EQUALS, a date key, and the key
-// of a sort. Every other read of the document, and every one of those no index
-// serves, reads the value decompressed once per row, doc. That holds for the
+// of a sort Iterate runs. The keys of a sort Search runs, every other read of the document, and every one of those no index
+// serves, read the value decompressed once per row, doc. That holds for the
 // current state and for the unchanged part of a read at an instant. In the
 // changed part every read is of the decompressed value at the level of the
 // derived table latest, where no entities index serves.
@@ -38,30 +39,47 @@ var (
 	flagOnly = dataFilter(spi.FilterEq, "flag", true, spi.Boolean)
 )
 
-// rootFragments are the reads of rootFilter and rootOrder an index can match,
-// over a root, and the reads no index serves, which are always over the
-// decompressed value doc.
-func rootFragments(root string) []*regexp.Regexp {
+// filterFragments are the reads of rootFilter an index can match, over a root.
+func filterFragments(root string) []*regexp.Regexp {
 	q := regexp.QuoteMeta
 	return []*regexp.Regexp{
 		regexp.MustCompile(q(`(`+root+`->>'region') COLLATE "C" = `) + `\$\d+`),
 		regexp.MustCompile(q(`cyoda_jsonb_numeric(`+root+`->'priority') >= `) + `\$\d+` + q(`::numeric AND cyoda_jsonb_numeric(`+root+`->'priority') <= `)),
 		regexp.MustCompile(q(`cyoda_date_key(`+root+`->'when', 'LOCAL_DATE') > `) + `\$\d+` + q(` AND cyoda_date_key(`+root+`->'when', 'LOCAL_DATE') < `)),
-		regexp.MustCompile(q(` ORDER BY cyoda_number_order(` + root + `->'amount') DESC NULLS LAST, CASE jsonb_typeof(doc->'amount')`)),
-		regexp.MustCompile(q(`, cyoda_date_key(` + root + `->'when', 'LOCAL_DATE') NULLS LAST, CASE jsonb_typeof(doc->'when')`)),
 	}
 }
 
-// wholeFragments are the reads of rootFilter and rootOrder no index serves:
-// the test of the kind, the admission of the number, CONTAINS and the stray
-// tail of a sort.
-var wholeFragments = []string{
+// rootFragments are the reads of rootFilter and of rootOrder, as an ORDER BY
+// over the document, an index can match, over a root.
+func rootFragments(root string) []*regexp.Regexp {
+	q := regexp.QuoteMeta
+	return append(filterFragments(root),
+		regexp.MustCompile(q(` ORDER BY cyoda_number_order(`+root+`->'amount') DESC NULLS LAST, CASE jsonb_typeof(doc->'amount')`)),
+		regexp.MustCompile(q(`, cyoda_date_key(`+root+`->'when', 'LOCAL_DATE') NULLS LAST, CASE jsonb_typeof(doc->'when')`)),
+	)
+}
+
+// wholeFilterFragments are the reads of rootFilter no index serves: the test of
+// the kind, the admission of the number and CONTAINS.
+var wholeFilterFragments = []string{
 	`jsonb_typeof(doc->'region') = 'string'`,
 	`(cyoda_jsonb_numeric(doc->'priority')) = trunc(cyoda_jsonb_numeric(doc->'priority'))`,
 	`jsonb_typeof(doc->'name') = 'string' AND strpos((doc->>'name') COLLATE "C", `,
+}
+
+// wholeFragments are the reads of rootFilter and rootOrder no index serves:
+// those of the filter and the stray tail of a sort.
+var wholeFragments = append(slices.Clone(wholeFilterFragments),
 	`CASE WHEN cyoda_date_key(doc->'when', 'LOCAL_DATE') IS NULL THEN 2 END`,
 	`cyoda_string_key(doc->'amount') COLLATE "C" DESC NULLS LAST, cyoda_bool_key(doc->'amount') DESC NULLS LAST`,
 	`cyoda_number_order(doc->'when') NULLS LAST, CASE WHEN cyoda_date_key(doc->'when', 'LOCAL_DATE') IS NULL THEN cyoda_string_key(doc->'when') END COLLATE "C" NULLS LAST, cyoda_bool_key(doc->'when') NULLS LAST`,
+)
+
+// projectedKeys are the keys of rootOrder as a part of Search's statement
+// projects them.
+var projectedKeys = []string{
+	`, cyoda_number_order(doc->'amount') AS sk_0, CASE jsonb_typeof(doc->'amount')`,
+	`, cyoda_date_key(doc->'when', 'LOCAL_DATE') AS sk_4, CASE jsonb_typeof(doc->'when')`,
 }
 
 func assertFragments(t *testing.T, sql string, res []*regexp.Regexp, whole []string) {
@@ -134,9 +152,10 @@ func TestDocRoot_CurrentStateIndexable(t *testing.T) {
 	})
 }
 
-// TestDocRoot_PointInTimeParts: at an instant the unchanged part reads the
-// stored column where an index serves the expression, as a statement over the
-// current state does, and the changed part never does.
+// TestDocRoot_PointInTimeParts: at an instant the unchanged part of a search
+// reads the stored column where an index serves a condition, as a statement
+// over the current state does, and the changed part never does. The keys of the
+// sort read the decompressed document in both.
 func TestDocRoot_PointInTimeParts(t *testing.T) {
 	at := time.Unix(0, 0)
 	s := &entityStore{tenantID: "t"}
@@ -148,15 +167,15 @@ func TestDocRoot_PointInTimeParts(t *testing.T) {
 		"served":   {everyIndex(), "e.stored_doc"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// With a limit each part has an ORDER BY of its own.
 			sql, _, residual, err := s.searchQuery(c.root, rootFilter, spi.SearchOptions{
 				ModelName: rootModel.EntityName, ModelVersion: rootModel.ModelVersion, PointInTime: &at, OrderBy: rootOrder, Limit: 10}, nil)
 			if err != nil || residual != nil {
 				t.Fatalf("search query: residual %t, %v", residual != nil, err)
 			}
 			unchanged, changed := PITPartsForTest(t, sql)
-			assertFragments(t, unchanged, rootFragments(c.stored), wholeFragments)
-			assertFragments(t, changed, rootFragments("doc"), wholeFragments)
+			whole := append(slices.Clone(wholeFilterFragments), projectedKeys...)
+			assertFragments(t, unchanged, filterFragments(c.stored), whole)
+			assertFragments(t, changed, filterFragments("doc"), whole)
 			assertHistoryReads(t, changed)
 		})
 	}

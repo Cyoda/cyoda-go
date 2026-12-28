@@ -89,10 +89,10 @@ func pitBuffersDB(t *testing.T, live, deleted int) *pgxpool.Pool {
 }
 
 // pitExplain runs a statement and returns the root of its plan.
-func pitExplain(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) map[string]any {
+func pitExplain(t *testing.T, q postgres.Querier, sql string, args ...any) map[string]any {
 	t.Helper()
 	var raw []byte
-	if err := pool.QueryRow(context.Background(), "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sql, args...).Scan(&raw); err != nil {
+	if err := q.QueryRow(context.Background(), "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sql, args...).Scan(&raw); err != nil {
 		t.Fatalf("explain: %v\n%s", err, sql)
 	}
 	var out []struct{ Plan map[string]any }

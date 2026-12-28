@@ -509,6 +509,15 @@ func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchO
 	return q, args, err
 }
 
+// SearchQueryEveryIndexForTest is SearchQueryForTest's statement outside a
+// transaction, in the installation mode periods, where an index on entities
+// serves every index-matchable expression.
+func SearchQueryEveryIndexForTest(tenant spi.TenantID, periods bool, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
+	q, args, _, err := s.searchQuery(everyIndex(), filter, opts, func() ([]string, bool) { return nil, true })
+	return q, args, err
+}
+
 // SearchQueryOnFactoryForTest is the statement and arguments Search runs
 // outside a transaction for filter and opts in tenant, with f's answer of the
 // indexes on entities, as Search reads it.

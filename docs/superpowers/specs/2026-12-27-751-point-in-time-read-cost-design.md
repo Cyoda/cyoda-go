@@ -207,12 +207,14 @@ the startup check. Today's walk over every entity (`pitLatest` and what is built
 | `GetPage` at T | the page walk (§6.3) |
 
 - **Documents** are read at most once per row, as today (`docOnceScanQuery`), in each part.
-- **Operator indexes** serve the unchanged part. It reads `entities`, so its filter and sort are
-  rendered over `currentRoot`, as a current-state read is. The changed part never uses them.
+- **Operator indexes** serve the filter of the unchanged part. It reads `entities`, so its filter is
+  rendered over `currentRoot`, as a current-state read is. The changed part never uses them. No
+  operator's index gives the order of a direct search, now or at T: the search returns every match
+  or is refused, so it cannot stop early. Its sort keys read the decompressed document.
 - **Limits.** Where `Search` has a `LIMIT`, each part stops at it and the outer statement orders the
-  merged rows. A part is also ordered on its own when the first sort key is a data field, which an
-  operator's index can serve. In any other order the planner could walk an index that holds every
-  entity the model ever had. The `LIMIT` is one more than the search may return, so a part that is
+  merged rows. A part is not ordered on its own: the planner could then walk an index that holds
+  every entity the model ever had. A search of the current state has the same form, with one part.
+  The `LIMIT` is one more than the search may return, so a part that is
   cut means a refused search, and which rows it gave does not matter. A search with a residual has
   no `LIMIT`, as today.
 - **Statistics** put only the filter into each part. Grouping, aggregates and the bucket limit run
@@ -313,8 +315,8 @@ numbers go to Paul before merging:
 ## 9. What this does not give
 
 An async search records every match; `IterateOptions` has no limit. So a "latest 10 orders" at T
-still reads and stores every order. The operator index helps its condition and can save the sort,
-not the reading. A limit on async search is an API addition and is not part of this design.
+still reads and stores every order. An operator's index can serve its condition, not its sort: the
+matches are sorted above the two parts. A limit on async search is an API addition and is not part of this design.
 
 ## 10. Documentation
 

@@ -163,9 +163,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **Index guidance per field type.** `cyoda help crud` (Index guidance) lists,
   for PostgreSQL and SQLite, the expression to index for a text, numeric,
   boolean or date and time field, which uses each serves (`EQUALS`, ranges,
-  `STARTS_WITH`, sort), the shipped prefix every index takes, the predicate
-  (none on PostgreSQL, `WHERE deleted = 0` on SQLite) and the form a
-  descending sort needs on PostgreSQL. On SQLite a database file with an index
+  `STARTS_WITH`, and on SQLite a sort), the shipped prefix every index takes
+  and the predicate (none on PostgreSQL, `WHERE deleted = 0` on SQLite). On
+  PostgreSQL no index speeds up a search's sort on a data field; narrow the
+  condition instead. On SQLite a database file with an index
   over cyoda-go's functions (`cyoda_number_order`, `cyoda_date_key`) is
   written only through cyoda-go, and `cyoda index` creates such an index.
 
@@ -231,7 +232,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   statement also returns has its document read once more for the output, on
   PostgreSQL always and on SQLite when no index serves the order. Counts and other
   statements that need only metadata read no document. On PostgreSQL, over
-  the current state, an expression that an index on `entities` serves reads
+  the current state, a condition that an index on `entities` serves reads
   the stored document instead, so that the index can match it. Each node
   reads which indexes exist when it starts and again every 60 seconds; an
   index created or dropped is used, or no longer used, by a direct search,
@@ -246,7 +247,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   (`cyoda_date_key`), the instant to the nanosecond, so the condition takes
   part in the database's plan: a search with one can push its limit, a
   grouped aggregate can count in the store, and an operator index on the key
-  serves the condition and a sort by the field. The matches are unchanged.
+  serves the condition, and on SQLite a sort by the field. The matches are unchanged.
   PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
   `cyoda_string_key` and `cyoda_bool_key`.
 

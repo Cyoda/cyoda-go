@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -17,34 +18,8 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// sortsAll reports whether a node of the plan sorts rows of the index that no
-// Limit below the sort has cut.
-func sortsAll(n map[string]any, index string) bool {
-	_, found := sortOver(n, index)
-	return found
-}
-
-// sortOver reports whether the subtree reads the index with no Limit above it
-// (open), and whether a Sort stands over such a read (sorted).
-func sortOver(n map[string]any, index string) (open, sorted bool) {
-	open = n["Index Name"] == index
-	kids, _ := n["Plans"].([]any)
-	for _, k := range kids {
-		o, s := sortOver(k.(map[string]any), index)
-		open, sorted = open || o, sorted || s
-	}
-	switch n["Node Type"] {
-	case "Sort":
-		sorted = sorted || open
-	case "Limit":
-		open = false
-	}
-	return open, sorted
-}
-
 // TestPITSearch_UsesOperatorIndex: a search at an instant finds the entities
-// unchanged since through the index an operator created, for a condition and
-// for a sort, which it serves without sorting every row.
+// unchanged since through the index an operator created for its condition.
 func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 	factory := setupEntityTest(t)
 	const tenant spi.TenantID = "pit-index"
@@ -60,7 +35,6 @@ func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 	copyEntityRows(t, pool, tenant, "c-0", 4999, `'c-' || i`, `jsonb_build_object('code', 'c-' || lpad(i::text, 5, '0'))`)
 	for _, stmt := range []string{
 		`CREATE INDEX pit_code ON entities (tenant_id, model_name, model_version, ((doc->>'code') COLLATE "C"))`,
-		`CREATE INDEX pit_code_key ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`,
 		`ANALYZE entities, entity_versions`,
 	} {
 		if _, err := pool.Exec(context.Background(), stmt); err != nil {
@@ -70,25 +44,118 @@ func TestPITSearch_UsesOperatorIndex(t *testing.T) {
 	indexed := postgres.NewStoreFactoryForTest(t, pool) // reads which indexes exist
 
 	at := time.Now().Add(time.Hour)
-	for _, c := range []struct {
-		name, index string
-		filter      spi.Filter
-		order       []spi.OrderSpec
-	}{
-		{"condition", "pit_code", dataLeaf(spi.FilterEq, "code", "c-01234", spi.String), nil},
-		{"sort", "pit_code_key", spi.Filter{}, []spi.OrderSpec{{Path: "code", Source: spi.SourceData, Kind: spi.OrderText}}},
+	sql, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, dataLeaf(spi.FilterEq, "code", "c-01234", spi.String),
+		spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: &at, Limit: 10})
+	if err != nil {
+		t.Fatalf("statement: %v", err)
+	}
+	if root := pitExplain(t, pool, sql, args...); planIndexLoops(root, "pit_code") == 0 {
+		t.Errorf("the plan does not read pit_code:\n%s", planText(root))
+	}
+}
+
+// TestSearch_DoesNotOrderThroughIndex: a search, now or at an instant, sorted
+// by a data field with an index does not read the index for the order, since it
+// returns every match or is refused. An index still serves a condition, on the
+// field the search is sorted by too.
+func TestSearch_DoesNotOrderThroughIndex(t *testing.T) {
+	factory := setupEntityTest(t)
+	const tenant spi.TenantID = "sort-index"
+	model := spi.ModelRef{EntityName: "sort-index", ModelVersion: "1"}
+	ctx := ctxWithTenant(tenant)
+	lockModels(t, factory, ctx, model)
+	store, err := factory.EntityStore(ctx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+	// Entity i has the code i in descending order, the day i after 2000-01-01
+	// and the group i mod 1000.
+	pitSave(t, ctx, store, spi.EntityMeta{ID: "s-00000", ModelRef: model}, `{"code":"c-09999","g":0,"d":"2000-01-01"}`)
+	pool := postgres.PoolForTest(factory)
+	copyEntityRows(t, pool, tenant, "s-00000", 4999, `'s-' || lpad(i::text, 5, '0')`, `jsonb_build_object(
+		'code', 'c-' || lpad((9999 - i)::text, 5, '0'), 'g', i % 1000, 'd', to_char(date '2000-01-01' + i, 'YYYY-MM-DD'))`)
+	for _, stmt := range []string{
+		`CREATE INDEX by_code ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`,
+		`CREATE INDEX by_day ON entities (tenant_id, model_name, model_version, cyoda_date_key(doc->'d', 'LOCAL_DATE'))`,
+		`ANALYZE entities, entity_versions`,
 	} {
-		sql, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, c.filter, spi.SearchOptions{
-			ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: &at, OrderBy: c.order, Limit: 10})
-		if err != nil {
-			t.Fatalf("%s: statement: %v", c.name, err)
+		if _, err := pool.Exec(context.Background(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
 		}
-		root := pitExplain(t, pool, sql, args...)
-		if planIndexLoops(root, c.index) == 0 {
-			t.Errorf("%s: the plan does not read %s:\n%s", c.name, c.index, planText(root))
-		}
-		if c.order != nil && sortsAll(root, c.index) {
-			t.Errorf("%s: the plan sorts every row of the index:\n%s", c.name, planText(root))
+	}
+	indexed := postgres.NewStoreFactoryForTest(t, pool) // reads which indexes exist
+	indexedStore, err := indexed.EntityStore(ctx)
+	if err != nil {
+		t.Fatalf("EntityStore: %v", err)
+	}
+
+	group := dataLeaf(spi.FilterEq, "g", json.Number("7"), spi.Integer)
+	days := spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "d",
+		Values: []any{"2000-01-02", "2000-01-04"}, Declared: []spi.DataType{spi.LocalDate}}
+	byCode := []spi.OrderSpec{{Path: "code", Source: spi.SourceData, Kind: spi.OrderText}}
+	byDay := []spi.OrderSpec{{Path: "d", Source: spi.SourceData, Kind: spi.OrderTemporal, Type: spi.LocalDate}}
+	at := time.Now().Add(time.Hour)
+	for _, c := range []struct {
+		name   string
+		filter spi.Filter
+		order  []spi.OrderSpec
+		index  string // the index the plan reads, "" for none of the two
+		ids    []string
+	}{
+		{"a condition no index serves", group, byCode, "", []string{"s-04007", "s-03007", "s-02007", "s-01007", "s-00007"}},
+		{"a condition decided in Go", spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{group,
+			dataLeaf(spi.FilterMatchesRegex, "code", "c-0[78].*", spi.String)}}, byCode, "", []string{"s-02007", "s-01007"}},
+		{"a condition on the field of the sort", days, byDay, "by_day", []string{"s-00001", "s-00002", "s-00003"}},
+	} {
+		for when, pit := range map[string]*time.Time{"now": nil, "at an instant": &at} {
+			t.Run(c.name+"/"+when, func(t *testing.T) {
+				opts := spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion, PointInTime: pit, OrderBy: c.order, Limit: 10}
+				sql, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, c.filter, opts)
+				if err != nil {
+					t.Fatalf("statement: %v", err)
+				}
+				// Without a sort, PostgreSQL walks an index in order where one
+				// can give it.
+				conn, err := pool.Acquire(context.Background())
+				if err != nil {
+					t.Fatalf("acquire: %v", err)
+				}
+				defer conn.Release()
+				if _, err := conn.Exec(context.Background(), "SET enable_sort = off"); err != nil {
+					t.Fatalf("SET: %v", err)
+				}
+				defer func() { _, _ = conn.Exec(context.Background(), "RESET enable_sort") }()
+				root := pitExplain(t, conn, sql, args...)
+				plan := planText(root)
+				for _, index := range []string{"by_code", "by_day"} {
+					if read := strings.Contains(plan, index); read != (index == c.index) {
+						t.Errorf("the plan reads %s: %t:\n%s", index, read, plan)
+					}
+				}
+				if !strings.Contains(plan, "Sort") || strings.Contains(plan, "Incremental Sort") {
+					t.Errorf("the plan does not sort the matches:\n%s", plan)
+				}
+				// Of the two keys only the condition's reads the stored column:
+				// the sort's would decompress the document again.
+				stored := 0
+				if c.index != "" {
+					stored = 2 // the bounds of the range
+				}
+				if n := strings.Count(sql, "_key(e.stored_doc->"); n != stored {
+					t.Errorf("%d keys are read from the stored column, want %d:\n%s", n, stored, sql)
+				}
+				found, err := indexedStore.Search(ctx, c.filter, opts)
+				if err != nil {
+					t.Fatalf("Search: %v", err)
+				}
+				var ids []string
+				for _, e := range found {
+					ids = append(ids, e.Meta.ID)
+				}
+				if !slices.Equal(ids, c.ids) {
+					t.Errorf("found %v, want %v", ids, c.ids)
+				}
+			})
 		}
 	}
 }

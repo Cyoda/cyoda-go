@@ -296,12 +296,14 @@ than milliseconds. An overlay `x.sql` with an `x.down.sql` next to it is
 reverted after its layout; one without stays applied.
 
 `overlays/documented-indexes.sql` creates operator indexes over the fields the
-catalog's conditions and sorts read, each on `entities` with the shipped
+catalog's conditions read, each on `entities` with the shipped
 prefix `(tenant_id, model_name, model_version, ...)`, no predicate, and the
 expression the plugin's SQL reads: `((doc->'customer'->>'id') COLLATE "C")`,
 `cyoda_jsonb_numeric(doc->'priority')`, and
 `cyoda_date_key(doc->'dueDate', 'LOCAL_DATE')` both ascending and
-`DESC NULLS LAST`. Its `.down.sql` drops them:
+`DESC NULLS LAST`. No search reads an index in the order of its sort: the
+sorted entries show an index that serves the condition, with the matches sorted
+above it. Its `.down.sql` drops them:
 
 ```sh
 CYODA_PERF_OVERLAYS=overlays/documented-indexes.sql go test -tags perf -run '^TestPerf$' -count=1 -timeout 0 -v .

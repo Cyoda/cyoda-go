@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -108,8 +107,7 @@ func explainCached(t *testing.T, conn *pgx.Conn, query string, args []any, runs 
 // TestIndexUse_DocumentedExpressions: an index an operator creates on a
 // documented expression, after the shipped prefix, is recognised by the
 // plugin and chosen by the planner for every use it serves: EQUALS, a range
-// with one bound or two, STARTS_WITH, and a sort in either direction, which
-// it serves without sorting every row. The statement runs through pgx's
+// with one bound or two, and STARTS_WITH. The statement runs through pgx's
 // statement cache more often than PostgreSQL plans it afresh before it may
 // switch to the generic plan, and the plan of the next execution reads the
 // index. The generic plan, forced, reads it too for every use but a range
@@ -149,16 +147,9 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	// Every documented index, after the shipped prefix.
 	indexes := []struct{ name, column string }{
 		{"iu_text", `((doc->>'s') COLLATE "C")`},
-		{"iu_text_key", `(cyoda_string_key(doc->'s') COLLATE "C")`},
-		{"iu_text_desc", `(cyoda_string_key(doc->'s') COLLATE "C") DESC NULLS LAST`},
 		{"iu_number", `cyoda_jsonb_numeric(doc->'n')`},
-		{"iu_number_key", `cyoda_number_order(doc->'n')`},
-		{"iu_number_desc", `cyoda_number_order(doc->'n') DESC NULLS LAST`},
 		{"iu_bool", `(doc->'b')`},
-		{"iu_bool_key", `cyoda_bool_key(doc->'b')`},
-		{"iu_bool_desc", `cyoda_bool_key(doc->'b') DESC NULLS LAST`},
 		{"iu_date", `cyoda_date_key(doc->'d', 'LOCAL_DATE')`},
-		{"iu_date_desc", `cyoda_date_key(doc->'d', 'LOCAL_DATE') DESC NULLS LAST`},
 	}
 	bg := context.Background()
 	for _, ix := range indexes {
@@ -177,54 +168,41 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 	date := func(op spi.FilterOp, values ...any) spi.Filter {
 		return spi.Filter{Op: op, Source: spi.SourceData, Path: "d", Values: values, Declared: []spi.DataType{spi.LocalDate}}
 	}
-	by := func(path string, kind spi.OrderKind, typ spi.DataType, desc bool) []spi.OrderSpec {
-		return []spi.OrderSpec{{Path: path, Source: spi.SourceData, Kind: kind, Type: typ, Desc: desc}}
-	}
 	str := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "s", v, spi.String) }
 	num := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "n", json.Number(v), spi.Integer) }
 	day := func(op spi.FilterOp, v string) spi.Filter { return dataLeaf(op, "d", v, spi.LocalDate) }
-	textIx, numberIx, dateIx := []string{"iu_text"}, []string{"iu_number"}, []string{"iu_date", "iu_date_desc"}
+	const textIx, numberIx, dateIx = "iu_text", "iu_number", "iu_date"
 	cases := []struct {
 		name   string
 		filter spi.Filter
-		order  []spi.OrderSpec
-		// index is the index the plan reads; a condition may be served by
-		// either direction of the date key.
-		index []string
+		// index is the index the plan reads.
+		index string
 		// openBound is a range with one bound, which the generic plan does
 		// not serve.
 		openBound bool
 	}{
-		{"String greater than", str(spi.FilterGt, "s-19990"), nil, textIx, true},
-		{"String at least", str(spi.FilterGte, "s-19990"), nil, textIx, true},
-		{"String less than", str(spi.FilterLt, "s-00010"), nil, textIx, true},
-		{"String at most", str(spi.FilterLte, "s-00010"), nil, textIx, true},
-		{"numeric greater than", num(spi.FilterGt, "19990"), nil, numberIx, true},
-		{"numeric at least", num(spi.FilterGte, "19990"), nil, numberIx, true},
-		{"numeric less than", num(spi.FilterLt, "10"), nil, numberIx, true},
-		{"numeric at most", num(spi.FilterLte, "10"), nil, numberIx, true},
-		{"date after", day(spi.FilterGt, "2054-09-01"), nil, dateIx, true},
-		{"date at or after", day(spi.FilterGte, "2054-09-01"), nil, dateIx, true},
-		{"date before", day(spi.FilterLt, "2000-01-10"), nil, dateIx, true},
-		{"date at or before", day(spi.FilterLte, "2000-01-10"), nil, dateIx, true},
-		{"String EQUALS", dataLeaf(spi.FilterEq, "s", "s-01234", spi.String), nil, textIx, false},
-		{"numeric EQUALS", num(spi.FilterEq, "1234"), nil, numberIx, false},
-		{"date EQUALS", day(spi.FilterEq, "2010-01-05"), nil, dateIx, false},
+		{"String greater than", str(spi.FilterGt, "s-19990"), textIx, true},
+		{"String at least", str(spi.FilterGte, "s-19990"), textIx, true},
+		{"String less than", str(spi.FilterLt, "s-00010"), textIx, true},
+		{"String at most", str(spi.FilterLte, "s-00010"), textIx, true},
+		{"numeric greater than", num(spi.FilterGt, "19990"), numberIx, true},
+		{"numeric at least", num(spi.FilterGte, "19990"), numberIx, true},
+		{"numeric less than", num(spi.FilterLt, "10"), numberIx, true},
+		{"numeric at most", num(spi.FilterLte, "10"), numberIx, true},
+		{"date after", day(spi.FilterGt, "2054-09-01"), dateIx, true},
+		{"date at or after", day(spi.FilterGte, "2054-09-01"), dateIx, true},
+		{"date before", day(spi.FilterLt, "2000-01-10"), dateIx, true},
+		{"date at or before", day(spi.FilterLte, "2000-01-10"), dateIx, true},
+		{"String EQUALS", dataLeaf(spi.FilterEq, "s", "s-01234", spi.String), textIx, false},
+		{"numeric EQUALS", num(spi.FilterEq, "1234"), numberIx, false},
+		{"date EQUALS", day(spi.FilterEq, "2010-01-05"), dateIx, false},
 		{"String range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "s",
-			Values: []any{"s-01000", "s-01010"}, Declared: []spi.DataType{spi.String}}, nil, textIx, false},
-		{"String STARTS_WITH", dataLeaf(spi.FilterStartsWith, "s", "s-0123", spi.String), nil, textIx, false},
+			Values: []any{"s-01000", "s-01010"}, Declared: []spi.DataType{spi.String}}, textIx, false},
+		{"String STARTS_WITH", dataLeaf(spi.FilterStartsWith, "s", "s-0123", spi.String), textIx, false},
 		{"numeric range", spi.Filter{Op: spi.FilterBetweenInclusive, Source: spi.SourceData, Path: "n",
-			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, nil, numberIx, false},
-		{"Boolean EQUALS", dataLeaf(spi.FilterEq, "b", true, spi.Boolean), nil, []string{"iu_bool"}, false},
-		{"date range", date(spi.FilterBetweenInclusive, "2010-01-01", "2010-01-10"), nil, dateIx, false},
-		{"numeric sort ascending", spi.Filter{}, by("n", spi.OrderNumeric, 0, false), []string{"iu_number_key"}, false},
-		{"numeric sort descending", spi.Filter{}, by("n", spi.OrderNumeric, 0, true), []string{"iu_number_desc"}, false},
-		{"text sort ascending", spi.Filter{}, by("s", spi.OrderText, 0, false), []string{"iu_text_key"}, false},
-		{"text sort descending", spi.Filter{}, by("s", spi.OrderText, 0, true), []string{"iu_text_desc"}, false},
-		{"Boolean sort ascending", spi.Filter{}, by("b", spi.OrderBool, 0, false), []string{"iu_bool_key"}, false},
-		{"Boolean sort descending", spi.Filter{}, by("b", spi.OrderBool, 0, true), []string{"iu_bool_desc"}, false},
-		{"date sort ascending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, false), []string{"iu_date"}, false},
-		{"date sort descending", spi.Filter{}, by("d", spi.OrderTemporal, spi.LocalDate, true), []string{"iu_date_desc"}, false},
+			Values: []any{json.Number("100"), json.Number("120")}, Declared: []spi.DataType{spi.Integer}}, numberIx, false},
+		{"Boolean EQUALS", dataLeaf(spi.FilterEq, "b", true, spi.Boolean), "iu_bool", false},
+		{"date range", date(spi.FilterBetweenInclusive, "2010-01-01", "2010-01-10"), dateIx, false},
 	}
 
 	conn, err := pool.Acquire(bg)
@@ -246,7 +224,7 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 				continue
 			}
 			t.Run(mode+"/"+c.name, func(t *testing.T) {
-				opts := spi.SearchOptions{ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, OrderBy: c.order, Limit: 10}
+				opts := spi.SearchOptions{ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, Limit: 10}
 				query, args, err := postgres.SearchQueryOnFactoryForTest(indexed, tenant, c.filter, opts)
 				if err != nil {
 					t.Fatalf("statement: %v", err)
@@ -255,16 +233,8 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 					t.Errorf("the plugin does not recognise %s: no expression reads the stored column:\n%s", c.index, query)
 				}
 				plan := explainCached(t, conn.Conn(), query, args, 6)
-				if !slices.ContainsFunc(c.index, func(name string) bool {
-					return strings.Contains(plan, fmt.Sprintf(`"Index Name": "%s"`, name))
-				}) {
+				if !strings.Contains(plan, fmt.Sprintf(`"Index Name": "%s"`, c.index)) {
 					t.Errorf("the planner does not use %s:\n%s\n%s", c.index, query, plan)
-				}
-				// A sort reads the key's index in order: no Sort node sorts
-				// every row. An Incremental Sort orders only the rows equal on
-				// the key, by the tail and the id, so it is the served shape.
-				if c.order != nil && strings.Contains(plan, `"Node Type": "Sort"`) {
-					t.Errorf("the plan sorts every row:\n%s\n%s", query, plan)
 				}
 			})
 		}

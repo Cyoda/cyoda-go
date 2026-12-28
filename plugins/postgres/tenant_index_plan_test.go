@@ -495,9 +495,8 @@ func newPlanFixture(t *testing.T, periods bool) *planFixture {
 			t.Fatalf("disable autovacuum on %s: %v", tbl, err)
 		}
 	}
-	// The index the documentation gives an operator for a sort by a text field.
-	// It serves the searches sorted by code, and holds deleted entities too. It
-	// is another index that leads with tenant_id, which no point statement of
+	// An operator's index on a sort key of a text field, which no search reads
+	// in order. It holds deleted entities too. It is another index that leads with tenant_id, which no point statement of
 	// the plugin may be planned through (see fkCheckThroughOperatorIndex for
 	// the one statement the plugin does not write).
 	if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
@@ -1090,7 +1089,7 @@ func (p *planFixture) runModelListings(t *testing.T, es func(context.Context) sp
 }
 
 // operatorIndex is the data-field index the fixture creates on entities, of
-// the shape the documentation gives an operator: it leads with tenant_id.
+// the shape of a documented one: it leads with tenant_id.
 const operatorIndex = "entities_code_idx"
 
 // fkCheckThroughOperatorIndex reports the one statement the test does not

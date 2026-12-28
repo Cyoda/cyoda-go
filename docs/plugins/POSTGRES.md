@@ -462,12 +462,16 @@ expressions no index serves, however many there are; a row it also returns
 has its document read once more for the output. Over `entities`, which serves
 the current state and the unchanged part of a read at an instant, an
 expression that an index on `entities` serves — a text, number, boolean or
-date condition's comparison, or a sort's key — reads the stored `doc` column
-instead, so that the index can match it. Such an index is a valid, ready
-btree index on `entities` that has the expression as a key column, with its
-collation and default operator class, no predicate other than `NOT deleted`,
-and for a sort key an order a scan of it gives. Every store factory reads the
-catalog when it is created, and again every 60 seconds until it is closed,
+date condition's comparison — reads the stored `doc` column instead, so that
+the index can match it. The keys of a direct search's sort always read the
+decompressed document, so no operator's index gives the order: such a search
+returns every match or is refused, and a walk of the index in that order could
+not stop early. The key of an ordered `Iterate` reads the stored column where an
+index has it in that order; the engine orders an `Iterate` only at an instant,
+where the sort is above the two parts and no index serves it. An index serves an
+expression when it is a valid, ready btree index on `entities` that has the
+expression as a key column, with its collation and default operator class, and
+no predicate other than `NOT deleted`. Every store factory reads the catalog when it is created, and again every 60 seconds until it is closed,
 outside any transaction; statements use its latest answer and never read the
 catalog themselves. So an index created or dropped is used, or no longer used, by
 a search, grouped statistics and the selection of a delete by condition
@@ -479,8 +483,7 @@ documents (Index guidance — postgres) have the prefix `(tenant_id,
 model_name, model_version)` and no predicate: PostgreSQL keeps statistics on
 an index expression only for an index without one, and without them a range
 with one bound is estimated at a third of the rows and not served from the
-index. A descending sort is served by the expression declared
-`DESC NULLS LAST`. Every function such an expression names is `IMMUTABLE`
+index. Every function such an expression names is `IMMUTABLE`
 and calls nothing outside `pg_catalog` or resolves its names when it is
 created (`BEGIN ATOMIC`), so the index builds, rebuilds and is analysed under
 the search path PostgreSQL uses for maintenance. In the changed part of a read
@@ -512,8 +515,7 @@ joined by `UNION ALL` in one statement and so on one snapshot:
 
 - **Unchanged:** the rows of `entities` with `NOT deleted AND last_modified
   <= T`. The current row is the version at T. The state index and an
-  operator's data-field index serve the filter here, and an operator's index
-  a sort.
+  operator's data-field index serve the filter here; no index serves a sort.
 - **Changed:** the entities created at or before T and changed since. Their
   version at T is found in one of two ways, by the installation mode:
   - with the period table, by the row of `entity_periods` whose period holds
@@ -533,9 +535,10 @@ stops at the end of the page.
 The filter is applied inside each part; ordering, grouping and aggregation
 run once above both. A search that the database can evaluate in full has a
 `LIMIT` of one more than the search may return, and each part stops at it.
-Where the first sort key is a data field, each part is also ordered on its
-own, which an operator's index can serve in the unchanged part. `Iterate`,
-which async search uses, has no limit and reads every match.
+The parts themselves are not ordered: an answered search has fewer matches than
+the limit, so reading a part in the order of the sort could not stop early.
+`Iterate`, which async search uses, has no limit and reads every match, and at
+an instant it too is ordered only above the parts.
 
 The split rests on these properties: `entities` keeps a row for every entity
 that has ever existed (delete is a soft delete, and the foreign key above

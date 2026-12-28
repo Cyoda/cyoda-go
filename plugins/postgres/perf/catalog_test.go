@@ -309,7 +309,8 @@ func buildCatalog(s func() *session, a *catalogArgs) []entry {
 		}),
 		// A search fails when more entities match than its limit, so a sort
 		// is measured over the matches of a condition: the date range, sorted
-		// by the date in each direction.
+		// by the date in each direction. An index can serve the range, not the
+		// sort.
 		read("search_due_range_order_asc", "current", func(ctx context.Context, es spi.EntityStore) error {
 			_, err := es.Search(ctx, dueRange, searchOptions(a, 1000, byDue(false), nil))
 			return err
