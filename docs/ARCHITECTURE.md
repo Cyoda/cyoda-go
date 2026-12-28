@@ -1862,9 +1862,9 @@ committed view and every returned entity is unconditionally recorded into
 the transaction's read-set (the page, not the model). With `asAt` set,
 the read is committed-only, ignoring any ambient transaction. Postgres
 backs this with the `idx_entities_model_entity_id` index on
-`(model_name, model_version, tenant_id, entity_id COLLATE "C")`, which covers
-every entity of a model, live or deleted, in byte-wise order; a page walks it
-and stops at the page's end, now and at an instant. sqlite adds a
+`(tenant_id, model_name, model_version, entity_id COLLATE "C")`, which covers
+every entity of a model, live or deleted, in byte-wise order, so that a page,
+now or at an instant, can walk it and stop at the page's end. sqlite adds a
 `(tenant_id, model_name, model_version, entity_id)` index.
 
 **Model-wide reads at an instant (PostgreSQL).** Count, count by state,

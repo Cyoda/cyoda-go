@@ -406,7 +406,7 @@ func (s *asyncSearchStore) SaveResults(ctx context.Context, jobID string, epoch 
 // yet) — that row carries the count with a NULL entity_id. A plain
 // `count(*) OVER ()` would lose the total exactly when the page is empty.
 //
-// It is a named constant, as getPageCurrentQuery is a named variable, so
+// It is a named constant, like getPageCurrentQuery, so
 // search_job_results_index_test.go can EXPLAIN the query that ACTUALLY runs:
 // both arms must probe search_job_results_pkey on (tenant_id, job_id), which is
 // migration 000009's whole justification for widening the PK and dropping

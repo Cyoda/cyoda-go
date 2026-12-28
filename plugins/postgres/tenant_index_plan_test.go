@@ -474,14 +474,10 @@ type planFixture struct {
 	// listings are the operations that read a model of the tenant, not a
 	// row of it.
 	listings map[string]bool
-	// wholeModel are the listings that may read every entity listModel ever
-	// had, deleted ones too.
-	wholeModel map[string]bool
 }
 
-// newPlanFixture is the fixture in the installation mode periods, with the
-// operator's index or with the shipped indexes only.
-func newPlanFixture(t *testing.T, periods, withOperatorIndex bool) *planFixture {
+// newPlanFixture is the fixture in the installation mode periods.
+func newPlanFixture(t *testing.T, periods bool) *planFixture {
 	t.Helper()
 	dsn := freshCTDatabase(t)
 	plain := newCTPool(t, dsn, 4, nil)
@@ -501,14 +497,12 @@ func newPlanFixture(t *testing.T, periods, withOperatorIndex bool) *planFixture 
 	}
 	// The index the documentation gives an operator for a sort by a text field.
 	// It serves the searches sorted by code, and holds deleted entities too. It
-	// leads with tenant_id, and no point statement of the plugin may be planned
-	// through it (see fkCheckThroughOperatorIndex for the one statement the
-	// plugin does not write).
-	if withOperatorIndex {
-		if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
-			ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
-			t.Fatalf("create the operator index: %v", err)
-		}
+	// is another index that leads with tenant_id, which no point statement of
+	// the plugin may be planned through (see fkCheckThroughOperatorIndex for
+	// the one statement the plugin does not write).
+	if _, err := plain.Exec(bg, `CREATE INDEX `+operatorIndex+`
+		ON entities (tenant_id, model_name, model_version, (cyoda_string_key(doc->'code') COLLATE "C"))`); err != nil {
+		t.Fatalf("create the operator index: %v", err)
 	}
 	for i := 1; i <= sampledTenants; i++ {
 		seedTenant(t, plain, fmt.Sprintf("sampled-%d", i), sampledRows, periods)
@@ -538,7 +532,7 @@ func newPlanFixture(t *testing.T, periods, withOperatorIndex bool) *planFixture 
 	ctx := ctxWithTenant(newTenant)
 	spitest.EnsureLockedModel(t, f, ctx, planModel, planKey)
 	spitest.EnsureLockedModel(t, f, ctx, listModel)
-	return &planFixture{log: log, factory: f, ctx: ctx, listings: map[string]bool{}, wholeModel: map[string]bool{}}
+	return &planFixture{log: log, factory: f, ctx: ctx, listings: map[string]bool{}}
 }
 
 // run runs op under name, failing the test if it fails.
@@ -591,22 +585,18 @@ func planEntity(id, code, state string) *spi.Entity {
 
 // TestUnsampledTenant_PointStatementsReadOnlyTheirRows runs, for a tenant
 // written after the last ANALYZE, the operations that address one entity, one
-// transaction, one task, one job, one model or one key, a page of a large
-// model, and the listings of a small model, now and at two instants, and fails
-// every statement they execute
+// transaction, one task, one job, one model or one key, and the listings of a
+// small model, now and at two instants, and fails every statement they execute
 // that reads more than readFactor rows per row it returns or changes (for a
 // listing, listBound), plus readSlack, or has a scan over scanBlocksOver's
-// bound. It does so in both installation modes with an operator's index, and
-// once with the shipped indexes only: there PostgreSQL's foreign-key check has
-// no index of the operator's to be planned through, and no statement is exempt.
+// bound. It does so in both installation modes.
 func TestUnsampledTenant_PointStatementsReadOnlyTheirRows(t *testing.T) {
-	t.Run("with", func(t *testing.T) { testUnsampledTenant(t, true, true) })
-	t.Run("without", func(t *testing.T) { testUnsampledTenant(t, false, true) })
-	t.Run("shipped indexes only", func(t *testing.T) { testUnsampledTenant(t, true, false) })
+	t.Run("with", func(t *testing.T) { testUnsampledTenant(t, true) })
+	t.Run("without", func(t *testing.T) { testUnsampledTenant(t, false) })
 }
 
-func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
-	p := newPlanFixture(t, periods, withOperatorIndex)
+func testUnsampledTenant(t *testing.T, periods bool) {
+	p := newPlanFixture(t, periods)
 	f := p.factory
 	es := func(ctx context.Context) spi.EntityStore {
 		s, err := f.EntityStore(ctx)
@@ -743,22 +733,6 @@ func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
 		})
 		return err
 	})
-
-	// A page of the tenant's large model, held to the bound of its own rows:
-	// it walks the model in id order and stops.
-	page := func(ctx context.Context, at *time.Time) error {
-		got, err := es(ctx).GetPage(ctx, planModel, 10, 0, at)
-		if err == nil && len(got) != 10 {
-			err = fmt.Errorf("%d entities on the page, want 10", len(got))
-		}
-		return err
-	}
-	p.run(t, "GetPage of a large model", func(ctx context.Context) error { return page(ctx, nil) })
-	p.run(t, "GetPage of a large model in a transaction", func(ctx context.Context) error {
-		_, err := p.inTx(ctx, func(ctx context.Context) error { return page(ctx, nil) })
-		return err
-	})
-	p.run(t, "GetPage of a large model at an instant", func(ctx context.Context) error { return page(ctx, &planRecent) })
 
 	// The transaction manager's lookups by transaction id.
 	p.run(t, "GetSubmitTime", func(ctx context.Context) error {
@@ -976,7 +950,6 @@ func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
 	// A listing may need three rows per live entity: its row in entities, its
 	// period and its version.
 	listBound := float64(3 * listRows(newTenantRows))
-	modelEntities := float64(listRows(newTenantRows) * (1 + deletedPerLive))
 	reported := map[string]bool{}
 	for _, s := range stmts {
 		read, out := rowsRead(s.plan), rowsOut(s.plan)
@@ -985,11 +958,7 @@ func testUnsampledTenant(t *testing.T, periods, withOperatorIndex bool) {
 			allowed, minRows = max(out, listBound), listBound
 		}
 		blocks := scanBlocksOver(s.plan, minRows)
-		most := readFactor*allowed + readSlack
-		if p.wholeModel[s.op] {
-			most = max(most, modelEntities+readSlack)
-		}
-		if (read <= most && len(blocks) == 0) || fkCheckThroughOperatorIndex(s) {
+		if (read <= readFactor*allowed+readSlack && len(blocks) == 0) || fkCheckThroughOperatorIndex(s) {
 			continue
 		}
 		key := s.op + "\x00" + s.query
@@ -1023,14 +992,6 @@ func (p *planFixture) runModelListings(t *testing.T, es func(context.Context) sp
 		t.Helper()
 		p.runListing(t, name+", "+when, op)
 	}
-	// A list of states at an old instant: the planner finds the entities
-	// unchanged since by their change date, and reads those deleted before the
-	// instant. It does so for a tenant in the statistics too.
-	listStates := func(name string, op func(ctx context.Context) error) {
-		t.Helper()
-		p.wholeModel[name+", "+when] = at == &planOld
-		list(name, op)
-	}
 	list("GetPage", func(ctx context.Context) error {
 		got, err := es(ctx).GetPage(ctx, listModel, 10, 0, at)
 		if err != nil {
@@ -1052,72 +1013,6 @@ func (p *planFixture) runModelListings(t *testing.T, es func(context.Context) sp
 		}
 		return want("entities in state OPEN", int(states["OPEN"]), live/3)
 	})
-	listStates("CountByState of two states", func(ctx context.Context) error {
-		states, err := es(ctx).CountByState(ctx, listModel, []string{"NEW", "OPEN"}, at)
-		if err != nil {
-			return err
-		}
-		return want("entities in the states", int(states["NEW"]+states["OPEN"]), 2*live/3)
-	})
-	// Conditions on metadata, which an index can bind or not: with each, the
-	// indexes tie differently for the tenant.
-	since := planFrom
-	for _, c := range []struct {
-		name   string
-		filter spi.Filter
-		n      int
-	}{
-		{"the state", spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "OPEN"}, live / 3},
-		{"two states", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{
-			{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "OPEN"},
-			{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "NEW"},
-		}}, 2 * live / 3},
-		{"the state and a field", spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
-			{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "OPEN"},
-			{Op: spi.FilterGte, Source: spi.SourceData, Path: "i", Value: 1, Declared: []spi.DataType{spi.Integer}},
-		}}, live / 3},
-		{"the change date", spi.Filter{Op: spi.FilterGte, Source: spi.SourceMeta, Path: "lastUpdateTime", Value: since.Format(time.RFC3339)}, live},
-		{"the creation date", spi.Filter{Op: spi.FilterGte, Source: spi.SourceMeta, Path: "creationDate", Value: since.Format(time.RFC3339)}, live},
-	} {
-		list := list
-		if c.name == "two states" {
-			list = listStates
-		}
-		list("Search on "+c.name, func(ctx context.Context) error {
-			got, err := es(ctx).Search(ctx, c.filter, opts)
-			if err != nil {
-				return err
-			}
-			return want("entities found", len(got), c.n)
-		})
-		list("Iterate over "+c.name, func(ctx context.Context) error {
-			it, err := es(ctx).Iterate(ctx, listModel, c.filter, spi.IterateOptions{PointInTime: at})
-			if err != nil {
-				return err
-			}
-			n := 0
-			for it.Next() {
-				n++
-			}
-			if err := errors.Join(it.Err(), it.Close()); err != nil {
-				return err
-			}
-			return want("entities iterated", n, c.n)
-		})
-		list("grouped statistics of "+c.name, func(ctx context.Context) error {
-			buckets, err := es(ctx).(spi.GroupedAggregator).GroupedAggregate(ctx, listModel,
-				[]spi.GroupExpr{{Kind: spi.GroupExprState}}, c.filter,
-				spi.GroupedAggregationsOptions{MaxBuckets: 100, PointInTime: at})
-			if err != nil {
-				return err
-			}
-			n := 0
-			for _, b := range buckets {
-				n += int(b.Count)
-			}
-			return want("entities in the groups", n, c.n)
-		})
-	}
 	list("Search on a field", func(ctx context.Context) error {
 		got, err := es(ctx).Search(ctx, byI, opts)
 		if err != nil {
@@ -1202,10 +1097,8 @@ const operatorIndex = "entities_code_idx"
 // hold to the bound: PostgreSQL's own check of entity_versions_entity_fk,
 // planned through the operator's data-field index. The check is
 // SELECT 1 FROM ONLY entities WHERE tenant_id = $1 AND entity_id = $2, and the
-// plugin cannot change its text. Of the shipped indexes on entities that lead
-// with tenant_id, the primary key is the only one it can use: the others hold
-// live entities only. For a tenant ANALYZE has not sampled, the primary key and
-// an operator's index bound by the tenant alone are both estimated at
+// plugin cannot change its text. For a tenant ANALYZE has not sampled, the
+// primary key and an index bound by the tenant alone are both estimated at
 // one row, and PostgreSQL may take the second, which reads every entity of
 // the tenant. That happens only on a custom plan. PostgreSQL keeps a plan per
 // statement per connection, not per tenant: after five custom plans it uses

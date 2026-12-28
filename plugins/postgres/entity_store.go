@@ -1159,7 +1159,7 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 const countCurrentQuery = `SELECT count(*) FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted`
 
 func countPITQuery(periods bool) string {
-	return `SELECT count(*) FROM (` + pitMetaRows(periods, pitStateOnly, false, "") + `) pit`
+	return `SELECT count(*) FROM (` + pitMetaRows(periods, pitStateOnly, "") + `) pit`
 }
 
 // countByStatePITQuery is CountByState's instant SQL, with or without a state
@@ -1169,24 +1169,25 @@ func countByStatePITQuery(periods, filtered bool) string {
 	if filtered {
 		where = "state = ANY($5)"
 	}
-	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(periods, pitStateOnly, filtered, where) + `) pit GROUP BY state`
+	return `SELECT state, COUNT(*) FROM (` + pitMetaRows(periods, pitStateOnly, where) + `) pit GROUP BY state`
 }
 
 // countByStateCurrentQuery and countByStateCurrentFilteredQuery are
 // CountByState's current-state SQL, without and with a state filter. They are
-// named so the plan test (grouped_stats_test.go) EXPLAINs the statement
+// constants so the plan test (grouped_stats_test.go) EXPLAINs the statement
 // that runs: the filtered form must be served by entities_state_idx.
 //
 // $1 tenant, $2 model name, $3 model version, $4 the states (text[]; pgx
 // encodes a []string as one).
-const countByStateCurrentQuery = `SELECT state, COUNT(*) FROM entities
+const (
+	countByStateCurrentQuery = `SELECT state, COUNT(*) FROM entities
 	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
 	 GROUP BY state`
-
-var countByStateCurrentFilteredQuery = `SELECT state, COUNT(*) FROM entities
-	 WHERE tenant_id = ` + tenantParam("$1") + ` AND model_name = $2 AND model_version = $3 AND NOT deleted
+	countByStateCurrentFilteredQuery = `SELECT state, COUNT(*) FROM entities
+	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
 	   AND state = ANY($4)
 	 GROUP BY state`
+)
 
 // CountByState returns counts of non-deleted entities grouped by state for the
 // given model. See SPI godoc on EntityStore.CountByState for filter semantics.
@@ -1291,36 +1292,23 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 	return s.getPageCurrent(ctx, modelRef, limit, offset)
 }
 
-// getPageCurrentQuery is the SQL getPageCurrent runs. It is a named variable
+// getPageCurrentQuery is the SQL getPageCurrent runs. It is a named constant
 // rather than an inline literal for one reason: entity_page_plan_test.go's
 // EXPLAIN assertion must plan the query that ACTUALLY runs. A test that
 // re-types the SQL keeps passing after the production query changes underneath
 // it — a dropped COLLATE "C", a reordered ORDER BY — and the plan guarantee it
-// exists to protect silently stops being checked. Sharing the variable makes
+// exists to protect silently stops being checked. Sharing the constant makes
 // that impossible: any edit here moves the test with it.
 //
-// The page is meant to walk idx_entities_model_entity_id in id order and stop.
-// The tenant is written with tenantParam, so that the page of a tenant missing
-// from the statistics does. LIMIT and OFFSET are subqueries, whose values the
-// planner does not know: it takes the tenant for an average one, and where that
-// tenant's model fits on the page it would read all live entities and sort
-// them, however large the model really is. With the values unknown it plans for
-// a tenth of the rows, and the walk is cheaper.
-//
-// The index holds deleted entities too, and the walk passes over them until the
-// page is full: a page of a model with few live and many deleted entities can
-// read most of the model. The planner turns to entities_state_idx, which holds
-// the live ones, only where the statistics show it.
-//
 // $1 tenant, $2 model name, $3 model version, $4 limit, $5 offset.
-var getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
-	 WHERE tenant_id = ` + tenantParam("$1") + ` AND model_name = $2 AND model_version = $3 AND NOT deleted
+const getPageCurrentQuery = `SELECT ` + entityColumnList + ` FROM entities
+	 WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
 	 ORDER BY entity_id COLLATE "C"
-	 LIMIT (SELECT $4::bigint) OFFSET (SELECT $5::bigint)`
+	 LIMIT $4 OFFSET $5`
 
 // getPageCurrent is GetPage's asAt==nil path (see GetPage's doc comment for
 // why tx and non-tx share this one query): idx_entities_model_entity_id
-// (migrations/000028_entities_model_modified.up.sql) serves both the
+// (migrations/000008_entities_model_entity_id_index.up.sql) serves both the
 // WHERE equality filter and the ORDER BY entity_id COLLATE "C" from one
 // index, so the plan needs no separate sort step — asserted by
 // entity_page_plan_test.go via EXPLAIN over getPageCurrentQuery itself.

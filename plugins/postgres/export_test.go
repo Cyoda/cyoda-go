@@ -215,7 +215,7 @@ func PoolForTest(f *StoreFactory) *pgxpool.Pool {
 // that actually runs. See getPageCurrentQuery's doc comment for why a copy is
 // not good enough — those tests carry a sanctioned coverage waiver, and a
 // waiver resting on a test that can silently rot is worse than no waiver.
-var (
+const (
 	GetPageCurrentQueryForTest          = getPageCurrentQuery
 	GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 )
@@ -223,7 +223,7 @@ var (
 // CountByStateCurrentFilteredQueryForTest is CountByState's filtered
 // current-state statement, exported for the same reason: the index-use test
 // (grouped_stats_test.go) plans the query that runs.
-var CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
+const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
 
 // GetResultIDsQueryForTest is the exact SQL GetResultIDs executes, exported
 // for the same reason as the two above: search_job_results_index_test.go's
@@ -379,7 +379,7 @@ const (
 
 func CountPITQueryForTest(periods bool) string { return countPITQuery(periods) }
 
-func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, false, "") }
+func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, "") }
 
 func CountByStatePITQueryForTest(periods, filtered bool) string {
 	return countByStatePITQuery(periods, filtered)

@@ -97,6 +97,15 @@ itself when its role has the `CREATE` privilege on the database. Otherwise an ad
 runs `CREATE EXTENSION btree_gist` in the database before the first start. See
 `cyoda help cli migrate`.
 
+#### Statistics of new tenants
+
+After a new tenant has loaded much data into a database it shares with other tenants, run
+`ANALYZE`, at least on the tables `entities` and `entity_versions`, and on `entity_periods`
+where it exists. Until PostgreSQL has statistics for the tenant, its lists, counts and
+searches can read more than they need; results are never affected. Autovacuum analyzes a
+table only after about a tenth of its rows have changed, so in a large shared database lower
+`autovacuum_analyze_scale_factor` for these tables, or schedule `ANALYZE`.
+
 #### Ceilings
 
 Five limits bound how long the storage layer waits or runs. Each accepts a Go duration

@@ -78,11 +78,11 @@ func whereFilter(where string) string {
 }
 
 // pitUnchangedMeta is the unchanged part. where names bare columns, those of
-// the entities row. averageTenant is the form of the tenant (currentTenantTerm).
-func pitUnchangedMeta(cols pitCols, averageTenant bool, where string) string {
+// the entities row.
+func pitUnchangedMeta(cols pitCols, where string) string {
 	names, _ := cols.lists()
 	return `SELECT ` + names + ` FROM entities
-             WHERE ` + currentTenantTerm(averageTenant) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted
+             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
                AND ` + pitUnchanged + andFilter(where)
 }
 
@@ -181,10 +181,9 @@ func pitChangedMeta(periods bool, cols pitCols, where string) string {
 // pitMetaRows is the model's entities at the instant without their documents:
 // both parts, each filtered by where, whose placeholders are numbered after
 // the base's. With pitStateOnly, where may name only state. periods is the
-// installation mode, and averageTenant the form of the tenant in the unchanged
-// part (currentTenantTerm).
-func pitMetaRows(periods bool, cols pitCols, averageTenant bool, where string) string {
-	return pitUnchangedMeta(cols, averageTenant, where) + `
+// installation mode.
+func pitMetaRows(periods bool, cols pitCols, where string) string {
+	return pitUnchangedMeta(cols, where) + `
              UNION ALL
              ` + pitChangedMeta(periods, cols, where)
 }
@@ -275,12 +274,11 @@ func stateOnlyFilter(f spi.Filter) bool {
 
 // getPageAtQuery is a page of the model's entities at the instant, with their
 // documents: $5 limit, $6 offset. It walks idx_entities_model_entity_id, which
-// holds deleted entities too, in id order and stops at the page's end; the
-// tenant is written with tenantParam to keep it on that index. The two parts
-// are the arms of the lateral, each under a condition on the entity alone, so
-// that an unchanged entity's row costs no probe of the history. It is the same
-// statement in both installation modes: it finds its entities by id, and the
-// period table's index finds them by period.
+// holds deleted entities too, in id order and stops at the page's end. The two
+// parts are the arms of the lateral, each under a condition on the entity
+// alone, so that an unchanged entity's row costs no probe of the history. It is
+// the same statement in both installation modes: it finds its entities by id,
+// and the period table's index finds them by period.
 //
 // In both arms a bare column is the one at the instant: the first has no FROM
 // clause, so its names are those of e. r.* is entityColumnList, in its order.
@@ -293,7 +291,7 @@ var getPageAtQuery = `SELECT r.* FROM entities e
                 ) v
                 ` + pitLivenessFilter + ` AND e.last_modified > $4
              ) r
-             WHERE e.tenant_id = ` + tenantParam("$1") + ` AND e.model_name = $2 AND e.model_version = $3
+             WHERE e.tenant_id = $1 AND e.model_name = $2 AND e.model_version = $3
                AND e.creation_date <= $4 AND NOT (e.deleted AND e.last_modified <= $4)
              ORDER BY e.entity_id COLLATE "C"
              LIMIT $5 OFFSET $6`

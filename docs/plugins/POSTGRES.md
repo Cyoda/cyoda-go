@@ -651,20 +651,10 @@ key:
   joins `models` from a list of model references starts from the list. With
   one tenant the estimate is the same as for `tenant_id = $1`. A listing (a
   statement over a whole model of the tenant) writes `tenant_id = $1`: the
-  planner uses the tenant's statistics for it, and for a tenant without them
-  it takes `entities_state_idx`, which binds the model and holds live
-  entities only. Three listings write the subquery form, because with the bare
-  placeholder a tenant `ANALYZE` has not sampled gets a plan that reads more:
-  the entities changed since an instant; a page of a model, now or at an
-  instant; and a listing whose condition names several states, which would
-  otherwise read all of the tenant's entities. A page walks
-  `idx_entities_model_entity_id` in id order and passes over deleted entities
-  until it is full, so a page of a model with few live and many deleted
-  entities can read most of the model. The page of the current state writes its
-  `LIMIT` and `OFFSET` as subqueries too, so that its plan does not depend on
-  how large the planner takes the tenant to be. The rule, and the statements it
-  covers, are stated on `tenantParam`
-  (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
+  planner needs the tenant's statistics for it. One listing writes the
+  subquery form: the entities changed since an instant, which can be few in a
+  large model. The rule, and the statements it covers, are stated on
+  `tenantParam` (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
   statements against it. Every other table has, after `tenant_id`, the same
   column in each index that leads with `tenant_id`, so it has one path for a
   tenant's point statement; a test checks that too. The estimate can also
@@ -675,20 +665,34 @@ key:
 PostgreSQL's own check of the `entity_versions → entities` foreign key,
 which runs on every insert of a version, is a statement the plugin cannot
 write: `SELECT 1 FROM entities WHERE tenant_id = $1 AND entity_id = $2`.
-The shipped indexes of `entities` that serve a model's rows by id or by last
-change, `idx_entities_model_entity_id` and `idx_entities_model_modified`,
-lead with the model, so the check does not use them. With a data-field index
-on `entities`, the check for a tenant `ANALYZE` has
-not sampled can be planned through that index and read every entity of the
-tenant, but only on a custom plan. PostgreSQL keeps the check's plan per
-statement per connection, not per tenant. After five custom plans on a
-connection it uses the generic plan when that is estimated no more
-expensive. In our measurement it was: from the sixth check the connection
-used the generic plan, which reads the primary key. The pool opens new
-connections under load and closes connections idle for
-`CYODA_POSTGRES_MAX_CONN_IDLE_TIME`, so the first checks of a new
-connection can meet a tenant `ANALYZE` has not sampled that is already
-large, and those checks can read every entity of that tenant.
+The check for a tenant `ANALYZE` has not sampled can be planned through
+`idx_entities_model_entity_id`, or through a data-field index on `entities`,
+and read every entity of the tenant, but only on a custom plan.
+`idx_entities_model_modified` leads with the model, so the check does not use
+it. PostgreSQL keeps the check's plan per statement per connection, not per
+tenant. After five custom plans on a connection it uses the generic plan when
+that is estimated no more expensive. In our measurement it was: from the sixth
+check the connection used the generic plan, which reads the primary key. The
+pool opens new connections under load and closes connections idle for
+`CYODA_POSTGRES_MAX_CONN_IDLE_TIME`, so the first checks of a new connection
+can meet a tenant `ANALYZE` has not sampled that is already large, and those
+checks can read every entity of that tenant.
+
+**Run `ANALYZE` after a new tenant has loaded much data** into a database it
+shares with other tenants: at least on `entities` and `entity_versions`, and
+on `entity_periods` where it exists. Until PostgreSQL has statistics for the
+tenant, its lists, counts and searches can read more rows than they need, and
+so can the foreign-key check above. Results are never affected. Autovacuum
+analyzes a table only after about a tenth of its rows have changed
+(`autovacuum_analyze_scale_factor`, default `0.1`), so in a large shared
+database one tenant's load may not trigger it. Lower the setting for these
+tables, or schedule `ANALYZE`:
+
+```sql
+ANALYZE entities, entity_versions;
+ANALYZE entity_periods; -- on a database installed with the period table
+ALTER TABLE entities SET (autovacuum_analyze_scale_factor = 0.01);
+```
 
 **An entity's model reference is immutable.** `model_name` /
 `model_version` are fixed when the entity row is created; the `entities`
@@ -724,8 +728,8 @@ enforced with `COLLATE "C"` on every `entity_id ORDER BY` — the database's
 configured default collation may not be `"C"` and can otherwise reorder
 entity IDs differently from Go's byte-wise string comparison, so `COLLATE
 "C"` is pinned explicitly rather than relied on as a server default. The
-supporting index is `idx_entities_model_entity_id` on `(model_name,
-model_version, tenant_id, entity_id COLLATE "C")`. It covers every entity of
+supporting index is `idx_entities_model_entity_id` on `(tenant_id,
+model_name, model_version, entity_id COLLATE "C")`. It covers every entity of
 a model, deleted ones included: a page at an instant must see an entity
 deleted *since* the instant, whose current row carries `deleted = true`. A
 page of the current state filters on `NOT deleted` after the index lookup. This order is stable and
@@ -897,13 +901,8 @@ returned an error is closed instead of going back to the pool.
   current version's. History that v0.8.x wrote can break this. The migration
   then fails, names the number of such entities and changes nothing, and the
   version is left marked dirty at 28; the database must be created anew. It
-  then builds `idx_entities_model_modified` and rebuilds
-  `idx_entities_model_entity_id` with the model as its leading columns.
-  Writers of `entities` wait for both builds. Dropping the old index and
-  renaming the new one takes `ACCESS EXCLUSIVE` at the end: that waits for
-  every open transaction that has read `entities`, holds up new readers
-  meanwhile, and can deadlock with a transaction that has read `entities` and
-  then writes it. `000029` creates `entity_periods`,
+  then builds `idx_entities_model_modified`. Writers of `entities` wait for
+  the build, readers do not. `000029` creates `entity_periods`,
   fills it from `entity_versions` and builds its index, or creates nothing in
   the other mode. It blocks nobody. `btree_gist` is installed before the first
   migration starts, so a refusal leaves the schema version clean. The down

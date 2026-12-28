@@ -34,7 +34,7 @@ func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.Searc
 	b := &binder{counter: &counter}
 	ref := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
 	plan.and(keyLookupSQL(s.tenantID, ref, l, ids, b), b.args)
-	plan.averageTenant = true
+	plan.byKey = true
 	return plan, nil
 }
 

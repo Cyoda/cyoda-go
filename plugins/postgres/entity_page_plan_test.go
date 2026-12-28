@@ -2,7 +2,6 @@ package postgres_test
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,11 +67,11 @@ func idForPlanTest(i int) string { return "plan-entity-" + strconv.Itoa(i) }
 
 // TestGetPage_NonTx_UsesModelEntityIDIndex is query-shape evidence for
 // GetPage's asAt==nil path (entity_store.go's getPageCurrent): idx_entities_
-// model_entity_id (migrations/000028_entities_model_modified.up.sql)
+// model_entity_id (migrations/000008_entities_model_entity_id_index.up.sql)
 // must serve BOTH the tenant/model/model-version equality filter AND the
 // ORDER BY entity_id COLLATE "C", without a separate sort step.
 //
-// It EXPLAINs postgres.GetPageCurrentQueryForTest — the production statement
+// It EXPLAINs postgres.GetPageCurrentQueryForTest — the production constant
 // itself, not a copy of it — so the plan asserted here is necessarily the plan
 // of the query that runs. A re-typed copy kept passing after the production
 // ORDER BY was changed underneath it, which is exactly the rot this guards.
@@ -154,50 +153,5 @@ func TestGetVersionByTransaction_UsesTransactionIndex(t *testing.T) {
 	}
 	if strings.Contains(plan, "Seq Scan on entity_versions") {
 		t.Errorf("GetVersionByTransaction query must not full-scan entity_versions, got plan:\n%s", plan)
-	}
-}
-
-// TestGetPage_LargeTenantStopsAtThePage: the page of a large tenant beside many
-// small ones reads about its own size and not the model. The planner takes the
-// tenant for an average one, whose whole model would fit on the page. Every
-// second entity is deleted, so a walk in id order reads two for
-// one it returns and entities_state_idx, which has the live ones, looks cheaper.
-func TestGetPage_LargeTenantStopsAtThePage(t *testing.T) {
-	const entities, limit = 10000, 100
-	pool := pitBuffersDB(t, entities, 0)
-	ctx := context.Background()
-	// Documents of 1 KB, so that a row of the heap costs the planner more than
-	// an index entry.
-	if _, err := pool.Exec(ctx, `UPDATE entities SET doc = jsonb_build_object('i', 1, 'text', repeat('x', 1000)),
-		deleted = substr(entity_id, length('live-') + 1)::int % 2 = 0`); err != nil {
-		t.Fatalf("delete every second entity: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc,
-		        creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
-		        change_executor_id, change_executor_kind, transaction_id)
-		SELECT 'small-' || g, entity_id, model_name, model_version, version, deleted, doc,
-		       creation_date, last_modified, state, transition, change_type, change_user, change_user_kind,
-		       change_executor_id, change_executor_kind, transaction_id
-		  FROM generate_series(1, 500) g, (SELECT * FROM entities LIMIT 50) e`); err != nil {
-		t.Fatalf("seed the small tenants: %v", err)
-	}
-	if _, err := pool.Exec(ctx, "VACUUM ANALYZE entities"); err != nil {
-		t.Fatalf("analyze: %v", err)
-	}
-	model := []any{string(ctTenant), ctModel.EntityName, ctModel.ModelVersion}
-	for _, page := range []struct {
-		name, sql string
-		args      []any
-		rows      float64 // what the page may read
-	}{
-		{"the first page", postgres.GetPageCurrentQueryForTest, append(slices.Clone(model), limit, 0), 3 * limit},
-		{"the eleventh page", postgres.GetPageCurrentQueryForTest, append(slices.Clone(model), limit, 10*limit), 25 * limit},
-		{"the first page at an instant", postgres.GetPageAtQueryForTest, append(slices.Clone(model), pitBuffersRecent, limit, 0), 3 * limit},
-	} {
-		root := pitExplain(t, pool, page.sql, page.args...)
-		if read := rowsRead(root); read < limit || read > page.rows {
-			t.Errorf("%s read %.0f rows, want %d to %.0f; plan:\n%s", page.name, read, limit, page.rows, planText(root))
-		}
 	}
 }

@@ -9,14 +9,8 @@ package postgres
 // entity id, a task id, the entities of a claim, a model reference) writes
 // its tenant with tenantParam. A statement whose rows are a whole model of
 // the tenant, or the whole tenant (a listing), writes the bare placeholder,
-// with three exceptions, which write tenantParam:
-//   - the model's entities changed since an instant, read from entities
-//     (pitChanged);
-//   - a page of the model, now or at an instant (getPageCurrentQuery,
-//     getPageAtQuery);
-//   - a listing whose filter lists states (countByStateCurrentFilteredQuery,
-//     listsStates).
-//
+// with one exception: a listing whose rows are the model's entities changed
+// since an instant, read from entities (pitChanged), writes tenantParam.
 // scheduledTaskStore.Query is under the rule: it binds an entity when the
 // query names one, and the same statement serves the query that does not.
 // TestTenantParam_SourceFollowsTheRule checks the rule on the statements the
@@ -44,28 +38,13 @@ package postgres
 // number of distinct tenants, so an index bound by the tenant alone is
 // estimated at a tenant's share of the table and the point index wins, and a
 // list of keys is the smaller side of a join; with one tenant the estimate is
-// the same as for the bare placeholder.
-//
-// Listings. For a tenant estimated at one row, a listing of its live entities
-// is planned through entities_state_idx: it binds the tenant and the model and
-// holds live entities only, so it is the cheapest of the indexes that tie. The
-// tenant's other models and the model's deleted entities are not read. With
-// tenantParam the planner can prefer an index that holds deleted entities, as
-// it does for a sampled tenant, and for a large tenant beside many small ones
-// it reads the heap row by row where the tenant's statistics give a bitmap
-// scan. So a listing keeps the bare placeholder. The exceptions:
-//   - A list of states is one search of entities_state_idx per state. That
-//     makes it dearer than the others by one search, and with the bare
-//     placeholder the listing reads the whole tenant through the primary key,
-//     or the whole model through an operator's index.
-//   - The entities changed since an instant can be few in a large model, and
-//     idx_entities_model_modified bounds them.
-//   - A page stops after its rows only when it walks
-//     idx_entities_model_entity_id in id order. The walk passes over deleted
-//     entities until the page is full, so for a tenant missing from the
-//     statistics a page of a model with few live and many deleted entities
-//     reads most of the model, where entities_state_idx would have given the
-//     live ones.
+// the same as for the bare placeholder. A listing keeps the bare
+// placeholder: its plan depends on how many rows the tenant really has,
+// which only the statistics give. Until ANALYZE has sampled the tenant, a
+// listing can read more than it needs: that is left to the operator, who runs
+// ANALYZE (docs/plugins/POSTGRES.md). The entities changed since an instant can
+// be few in a large model, and an index bounds them; with the bare placeholder
+// an unsampled tenant's are planned through an index that reads all its rows.
 //
 // Every other table needs the form only for such a join: each index that
 // leads with tenant_id there has the same column after it, so a statement

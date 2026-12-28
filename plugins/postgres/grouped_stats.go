@@ -583,7 +583,7 @@ func groupedAggregateQuery(tenant string, periods bool, root docRoot, model spi.
 		if stateOnlyFilter(filter) {
 			cols = pitStateOnly
 		}
-		q = groupedMetaQuery(g.keys, pit, periods, cols, plan.averageTenant, plan.where, len(args))
+		q = groupedMetaQuery(g.keys, pit, periods, cols, plan.where, len(args))
 		args = append(args, plan.args...)
 	case pit:
 		changed, err := groupingOver(plans.changed.root, groupBy, opts.Aggregations)
@@ -664,12 +664,11 @@ func (g grouping) scalars() string {
 //
 // At an instant the filter is applied inside each part of pitMetaRows, where
 // every column it may name is in scope, and the grouping runs once above them:
-// a group can have members in both. cols is what the parts project, periods the
-// installation mode, and averageTenant the form of the tenant
-// (currentTenantTerm).
+// a group can have members in both. cols is what the parts project, and periods
+// the installation mode.
 //
 // baseArgs is the number of placeholders the base consumes; the filter's own placeholders are shifted past them.
-func groupedMetaQuery(groupExprs []string, pit, periods bool, cols pitCols, averageTenant bool, where string, baseArgs int) string {
+func groupedMetaQuery(groupExprs []string, pit, periods bool, cols pitCols, where string, baseArgs int) string {
 	if where != "" {
 		where = shiftPlaceholders(where, baseArgs)
 	}
@@ -679,9 +678,9 @@ func groupedMetaQuery(groupExprs []string, pit, periods bool, cols pitCols, aver
 	}
 	q := "SELECT " + strings.Join(append(selectParts, "COUNT(*) AS gs_count"), ", ")
 	if pit {
-		q += " FROM (" + pitMetaRows(periods, cols, averageTenant, where) + ") pit"
+		q += " FROM (" + pitMetaRows(periods, cols, where) + ") pit"
 	} else {
-		q += " FROM entities WHERE " + currentTenantTerm(averageTenant) + " AND model_name = $2 AND model_version = $3 AND NOT deleted" + andFilter(where)
+		q += " FROM entities WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted" + andFilter(where)
 	}
 	if len(groupExprs) > 0 {
 		// GROUP BY uses full expressions (not aliases) for portability.
