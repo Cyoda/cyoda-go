@@ -256,24 +256,13 @@ func RunWorkflowProcAttachEntityDefaultRoundTrip(t *testing.T, fixture BackendFi
 		t.Fatalf("expected 3 processors, got %d", len(procs))
 	}
 
-	// attach reads config.attachEntity, treating an absent key (omitempty on
-	// an explicit/defaulted false) as false.
-	attach := func(i int) bool {
+	// The export must state the value: an importer reads an absent
+	// attachEntity as true.
+	for i, want := range []bool{true, false, true} {
 		p := procs[i].(map[string]any)
 		cfg, _ := p["config"].(map[string]any)
-		if cfg == nil {
-			return false
+		if got, present := cfg["attachEntity"]; got != want {
+			t.Errorf("%v: exported attachEntity = %v (present: %t), want %t", p["name"], got, present, want)
 		}
-		b, _ := cfg["attachEntity"].(bool)
-		return b
-	}
-	if !attach(0) {
-		t.Errorf("p_omitted: attachEntity = false, want true (defaulted)")
-	}
-	if attach(1) {
-		t.Errorf("p_false: attachEntity = true, want false (preserved)")
-	}
-	if !attach(2) {
-		t.Errorf("p_true: attachEntity = false, want true (preserved)")
 	}
 }

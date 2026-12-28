@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 307 scenarios in this package: the entries of its literal
+// allTests holds 308 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -51,6 +51,7 @@ var allTests = []NamedTest{
 	{"WorkflowImportCalloutRetryPolicyValidated", RunWorkflowImportCalloutRetryPolicyValidated},
 	{"WorkflowImportResponseTimeoutBounded", RunWorkflowImportResponseTimeoutBounded},
 	{"WorkflowCalloutFieldsRoundTrip", RunWorkflowCalloutFieldsRoundTrip},
+	{"WorkflowAttachEntityFalseSurvivesReimport", RunWorkflowAttachEntityFalseSurvivesReimport},
 	{"WorkflowAnnotationsRoundTrip", RunWorkflowAnnotationsRoundTrip},
 	{"WorkflowProcCriterionAnnotationsRoundTrip", RunWorkflowProcCriterionAnnotationsRoundTrip},
 	{"WorkflowProcAttachEntityDefaultRoundTrip", RunWorkflowProcAttachEntityDefaultRoundTrip},
