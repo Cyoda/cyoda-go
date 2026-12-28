@@ -223,7 +223,7 @@ var (
 // CountByStateCurrentFilteredQueryForTest is CountByState's filtered
 // current-state statement, exported for the same reason: the index-use test
 // (grouped_stats_test.go) plans the query that runs.
-const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
+var CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
 
 // GetResultIDsQueryForTest is the exact SQL GetResultIDs executes, exported
 // for the same reason as the two above: search_job_results_index_test.go's
@@ -379,7 +379,7 @@ const (
 
 func CountPITQueryForTest(periods bool) string { return countPITQuery(periods) }
 
-func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, "") }
+func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, false, "") }
 
 func CountByStatePITQueryForTest(periods, filtered bool) string {
 	return countByStatePITQuery(periods, filtered)

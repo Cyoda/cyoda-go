@@ -651,11 +651,19 @@ key:
   joins `models` from a list of model references starts from the list. With
   one tenant the estimate is the same as for `tenant_id = $1`. A listing (a
   statement over a whole model of the tenant) writes `tenant_id = $1`: the
-  planner needs the tenant's statistics for it, and the model's index bounds
-  it. Two listings write the subquery form: the entities changed since an
-  instant, and a page of a model, now or at an instant. With the bare
-  placeholder, a tenant `ANALYZE` has not sampled gets a plan that reads all
-  its rows. The rule, and the statements it covers, are stated on `tenantParam`
+  planner uses the tenant's statistics for it, and for a tenant without them
+  it takes `entities_state_idx`, which binds the model and holds live
+  entities only. Three listings write the subquery form, because with the bare
+  placeholder a tenant `ANALYZE` has not sampled gets a plan that reads more:
+  the entities changed since an instant; a page of a model, now or at an
+  instant; and a listing whose condition names several states, which would
+  otherwise read all of the tenant's entities. A page walks
+  `idx_entities_model_entity_id` in id order and passes over deleted entities
+  until it is full, so a page of a model with few live and many deleted
+  entities can read most of the model. The page of the current state writes its
+  `LIMIT` and `OFFSET` as subqueries too, so that its plan does not depend on
+  how large the planner takes the tenant to be. The rule, and the statements it
+  covers, are stated on `tenantParam`
   (`plugins/postgres/tenant_param.go`), and a test checks the plugin's
   statements against it. Every other table has, after `tenant_id`, the same
   column in each index that leads with `tenant_id`, so it has one path for a

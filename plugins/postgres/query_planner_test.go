@@ -510,3 +510,37 @@ func TestJsonbExtractText(t *testing.T) {
 		t.Error("jsonbExtractJSONB reads the array itself for a wildcard path")
 	}
 }
+
+// TestPlanFor_ListOfStates: a filter that compares the state with more than one
+// value in an OR, wherever the OR stands, makes the statement write its tenant
+// with tenantParam. No other condition does.
+func TestPlanFor_ListOfStates(t *testing.T) {
+	state := func(s string) spi.Filter { return metaFilter(spi.FilterEq, "state", s) }
+	field := spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "code", Value: "A", Declared: []spi.DataType{spi.String}}
+	group := func(op spi.FilterOp, children ...spi.Filter) spi.Filter {
+		return spi.Filter{Op: op, Children: children}
+	}
+	or := func(children ...spi.Filter) spi.Filter { return group(spi.FilterOr, children...) }
+	for name, c := range map[string]struct {
+		filter spi.Filter
+		want   bool
+	}{
+		"no filter":                 {spi.Filter{}, false},
+		"one state":                 {state("A"), false},
+		"two states":                {or(state("A"), state("B")), true},
+		"a list and a field":        {group(spi.FilterAnd, or(state("A"), state("B")), field), true},
+		"a list in nested ORs":      {or(state("A"), or(field, state("B"))), true},
+		"one state or a field":      {or(state("A"), field), false},
+		"a state other than one":    {metaFilter(spi.FilterNe, "state", "A"), false},
+		"the state and two changes": {group(spi.FilterAnd, state("A"), or(metaFilter(spi.FilterEq, "transitionForLatestSave", "x"), metaFilter(spi.FilterEq, "transitionForLatestSave", "y"))), false},
+	} {
+		plan, err := planFor(c.filter, statementRoot(true))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if plan.averageTenant != c.want {
+			t.Errorf("%s: averageTenant = %t, want %t", name, plan.averageTenant, c.want)
+		}
+	}
+}

@@ -78,11 +78,11 @@ func whereFilter(where string) string {
 }
 
 // pitUnchangedMeta is the unchanged part. where names bare columns, those of
-// the entities row.
-func pitUnchangedMeta(cols pitCols, where string) string {
+// the entities row. averageTenant is the form of the tenant (currentTenantTerm).
+func pitUnchangedMeta(cols pitCols, averageTenant bool, where string) string {
 	names, _ := cols.lists()
 	return `SELECT ` + names + ` FROM entities
-             WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND NOT deleted
+             WHERE ` + currentTenantTerm(averageTenant) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted
                AND ` + pitUnchanged + andFilter(where)
 }
 
@@ -181,9 +181,10 @@ func pitChangedMeta(periods bool, cols pitCols, where string) string {
 // pitMetaRows is the model's entities at the instant without their documents:
 // both parts, each filtered by where, whose placeholders are numbered after
 // the base's. With pitStateOnly, where may name only state. periods is the
-// installation mode.
-func pitMetaRows(periods bool, cols pitCols, where string) string {
-	return pitUnchangedMeta(cols, where) + `
+// installation mode, and averageTenant the form of the tenant in the unchanged
+// part (currentTenantTerm).
+func pitMetaRows(periods bool, cols pitCols, averageTenant bool, where string) string {
+	return pitUnchangedMeta(cols, averageTenant, where) + `
              UNION ALL
              ` + pitChangedMeta(periods, cols, where)
 }

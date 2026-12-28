@@ -37,10 +37,10 @@ type sqlPlan struct {
 	// where is rendered over; reads is which of root's documents where reads.
 	root  docRoot
 	reads docReads
-	// byKey marks a plan that finds its rows by a unique key
-	// (keyLookupSQL): its statement writes the tenant with tenantParam
-	// (currentTenantTerm).
-	byKey bool
+	// averageTenant is whether the plan's statement over entities writes its
+	// tenant with tenantParam (currentTenantTerm): the plan finds its rows by a
+	// unique key (keyLookupSQL), or its filter lists states (listsStates).
+	averageTenant bool
 }
 
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
@@ -65,8 +65,34 @@ func planOver(push spi.Pushdown, root docRoot) (sqlPlan, error) {
 		if err := plan.setWhere(*push.Pushed); err != nil {
 			return sqlPlan{}, err
 		}
+		plan.averageTenant = listsStates(*push.Pushed)
 	}
 	return plan, nil
+}
+
+// listsStates reports whether the pushed tree n has an OR that compares the
+// state with more than one value. PostgreSQL reads such an OR as
+// state = ANY(...), one search of entities_state_idx per value.
+func listsStates(n spi.PushNode) bool {
+	if n.Op == spi.FilterOr && orStates(n) > 1 {
+		return true
+	}
+	return slices.ContainsFunc(n.Children, listsStates)
+}
+
+// orStates is the number of comparisons with one state among the alternatives
+// of the OR n, those of an OR nested in it included.
+func orStates(n spi.PushNode) int {
+	states := 0
+	for _, c := range n.Children {
+		switch {
+		case c.Op == spi.FilterOr:
+			states += orStates(c)
+		case c.Leaf != nil && c.Op == spi.FilterEq && c.Leaf.Source == spi.SourceMeta && c.Leaf.Path == "state":
+			states++
+		}
+	}
+	return states
 }
 
 // classifyLeaf says how well SQL answers a leaf.

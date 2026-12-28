@@ -43,20 +43,18 @@ func pitVersionAt(cols string) string {
 //
 // A statement that evaluates the document is built by docOnceScanQuery
 // instead, which keeps this base's rows and placeholders.
-func (s *entityStore) currentModelQuery(entityName, modelVersion string, byKey bool) (string, []any) {
+func (s *entityStore) currentModelQuery(entityName, modelVersion string, averageTenant bool) (string, []any) {
 	baseQuery := `SELECT ` + entityColumnList + `
 		             FROM entities
-		             WHERE ` + currentTenantTerm(byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
+		             WHERE ` + currentTenantTerm(averageTenant) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted`
 	return baseQuery, []any{string(s.tenantID), entityName, modelVersion}
 }
 
 // currentTenantTerm is the tenant predicate of a statement over the model's
-// current entities. A listing of the model writes the bare placeholder; a
-// statement that finds its rows by a unique key (byKey) addresses them by a
-// key below the tenant, so it writes tenantParam, whose documentation gives
-// the rule.
-func currentTenantTerm(byKey bool) string {
-	if byKey {
+// current entities: with tenantParam, whose documentation says which statements
+// write it, or with the bare placeholder.
+func currentTenantTerm(averageTenant bool) string {
+	if averageTenant {
 		return "tenant_id = " + tenantParam("$1")
 	}
 	return "tenant_id = $1"
@@ -74,7 +72,7 @@ func (s *entityStore) entityScanQuery(entityName, modelVersion string, plan sqlP
 	if err != nil {
 		return "", nil, err
 	}
-	query, args := s.currentModelQuery(entityName, modelVersion, plan.byKey)
+	query, args := s.currentModelQuery(entityName, modelVersion, plan.averageTenant)
 	if reads := plan.reads.or(d.reads); reads.any() {
 		// The stored document is the output column; the statement evaluates
 		// the decompressed one. A sort therefore carries the stored value
@@ -299,7 +297,7 @@ func docOnceScanQuery(cols, cond string, plan sqlPlan, decompress bool, baseArgs
 		             CROSS JOIN LATERAL ` + decompressedDoc("e.stored_doc") + ` AS d(doc)`
 	}
 	return q + `
-		             WHERE ` + currentTenantTerm(plan.byKey) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted` +
+		             WHERE ` + currentTenantTerm(plan.averageTenant) + ` AND model_name = $2 AND model_version = $3 AND NOT deleted` +
 		andFilter(cond) + andFilter(shiftPlaceholders(plan.where, baseArgs))
 }
 
