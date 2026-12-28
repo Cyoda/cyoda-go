@@ -352,7 +352,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// For non-25P02 errors: roll back with a fresh context so we don't leak
 		// the connection, then classify before returning. classifyError only
 		// reclassifies specific SQLSTATEs (40001/40P01 to spi.ErrConflict,
-		// transport-loss shapes to the idle-in-tx marker) and passes everything
+		// a lost session to the storage-unavailable marker) and passes everything
 		// else through unchanged, so a genuine transient infrastructure error
 		// (context cancellation, network failure) still isn't misreported as
 		// retryable. Every statement in stampCommitInstant is currently scoped
@@ -362,7 +362,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// assuming today's statements are the only ones this function will
 		// ever run.
 		_ = pgxTx.Rollback(context.Background())
-		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", classifyError(tsErr))
+		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", withTxGone(classifyError(tsErr)))
 	}
 
 	if err := pgxTx.Commit(ctx); err != nil {
@@ -1068,8 +1068,8 @@ func classifyError(err error) error {
 	// The shutdown is read here and not in classifySQLState because the server
 	// can commit and then act on it before answering: on a COMMIT it leaves the
 	// outcome in doubt, as a torn socket does.
-	if isIdleInTxAbort(err) {
-		return &idleInTxAbortError{cause: err}
+	if isSessionEnded(err) {
+		return &sessionEndedError{cause: err}
 	}
 	return err
 }
@@ -1099,7 +1099,7 @@ func classifySQLState(err error) (error, bool) {
 		// torn-socket shape cannot.
 		slog.Warn("transaction reclaimed after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "idle_in_transaction_session_timeout", "err", err)
-		return &idleInTxAbortError{cause: err}, true
+		return &sessionEndedError{cause: err}, true
 	case pgErr.Code == pgerrcode.QueryCanceled:
 		// NOT retryable, and deliberately not marked so. The 500 this becomes
 		// carries a ticket; this log line is the whole user-visible benefit,
@@ -1146,9 +1146,9 @@ func classifySQLState(err error) (error, bool) {
 // statement itself), not as an unclassified fault.
 func (tm *TransactionManager) classifyTxError(txID string, err error) error {
 	classified := classifyError(err)
-	if isIdleInTxAbort(classified) {
+	if isSessionEnded(classified) {
 		tm.discardTx(txID)
-		return classified
+		return withTxGone(classified)
 	}
 	state, ok := tm.lookupTxState(txID)
 	if !ok {
@@ -1201,9 +1201,13 @@ func isInFailedTx(err error) bool {
 
 // classifyCommitOutcome is classifyCommitError without the manager's
 // bookkeeping, for the COMMIT of a transaction the manager does not track: a
-// non-transactional write's own (save, Delete, CompareAndSave). The same rule
-// holds there: a torn socket on COMMIT leaves the outcome in doubt, so only
-// what the server said is classified.
+// non-transactional write's own (save, Delete, CompareAndSave, a message
+// save). The same rule holds there: a torn socket on COMMIT leaves the outcome
+// in doubt, so only what the server said is classified.
+//
+// The plugin's other commits (model, scheduled task, search results, tenant
+// marker key) use classifyError: repeating one that did commit applies nothing
+// twice, so an outcome in doubt is safe to retry.
 func classifyCommitOutcome(err error) error {
 	if err == nil {
 		return nil
@@ -1233,7 +1237,7 @@ func (tm *TransactionManager) classifyCommitError(txID string, err error) error 
 	if errors.As(classified, &pgErr) && pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
 		tm.discardTx(txID)
 	}
-	return classified
+	return withTxGone(classified)
 }
 
 // discardTx releases a transaction whose session the server has already

@@ -113,6 +113,36 @@ func (c unjoinedQuerier) Exec(ctx context.Context, sql string, args ...any) (pgc
 	return tag, classifyError(err)
 }
 
+// execInOwnTx runs one write in a transaction of its own, for a write that a
+// retry would apply twice. Exec's autocommit cannot tell a statement that
+// failed from a commit whose answer was lost; here the COMMIT is a step of its
+// own, and classifyCommitOutcome leaves a lost answer to it non-retryable.
+func (c unjoinedQuerier) execInOwnTx(ctx context.Context, sql string, args ...any) error {
+	var conn *pgxpool.Conn
+	var err error
+	if spi.GetTransaction(ctx) == nil {
+		conn, err = c.pool.Acquire(ctx)
+		err = classifyError(err)
+	} else {
+		conn, err = c.acquire(ctx, "exec")
+	}
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return classifyError(err)
+	}
+	// A no-op after Commit; on an uncancelled context, so the connection goes
+	// back to the pool idle even when ctx has ended.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, sql, args...); err != nil {
+		return classifyError(err)
+	}
+	return classifyCommitOutcome(tx.Commit(ctx))
+}
+
 func (c unjoinedQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if spi.GetTransaction(ctx) == nil {
 		return c.pooled().Query(ctx, sql, args...)

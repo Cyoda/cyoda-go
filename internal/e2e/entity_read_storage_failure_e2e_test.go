@@ -153,30 +153,28 @@ func TestE2E_UpdateEntityCollection_StorageFailureIsNotNotFound(t *testing.T) {
 }
 
 // TestE2E_DeleteSingleEntity_StorageFailureIsNotNotFound covers deleteSingleEntity.
-// Unlike the other three this one is not repeatable — a delete that succeeds
-// makes every later attempt a genuine 404 — so it runs a single cycle on its own
-// entity, the same shape the trusted-key delete uses.
+// A delete that succeeds makes every later one a genuine 404, so each cycle
+// creates an entity of its own.
 //
 // Endpoint-level only: Begin fails before the read (see the file header). The
 // discriminating cell is TestDeleteEntity_StorageOutage_Returns503.
 func TestE2E_DeleteSingleEntity_StorageFailureIsNotNotFound(t *testing.T) {
-	h, model, warmID := entityReadFailureFixture(t)
-	victimID, status, body := h.CreateEntity(t, model, 1, lookupFailureSample)
-	if status != http.StatusOK {
-		t.Fatalf("create victim entity: %d %s", status, body)
-	}
+	h, model, _ := entityReadFailureFixture(t)
 	k := newSessionKiller(t)
-
-	if s, b := warmRead(t, h, warmID)(); s >= 500 {
-		t.Fatalf("warm-up read failed: %d %s", s, b)
+	var victimID string
+	create := func() (int, string) {
+		id, status, body := h.CreateEntity(t, model, 1, lookupFailureSample)
+		if status != http.StatusOK {
+			t.Fatalf("create victim entity: %d %s", status, body)
+		}
+		victimID = id
+		return status, body
 	}
-	if killed := k.kill(t); killed == 0 {
-		t.Fatal("no harness session to terminate; the warm-up left none on the wire")
+	del := func() (int, string) {
+		resp := h.DoAuth(t, http.MethodDelete, "/api/entity/"+victimID, "", "")
+		return resp.StatusCode, h.readBody(t, resp)
 	}
-	resp := h.DoAuth(t, http.MethodDelete, "/api/entity/"+victimID, "", "")
-	got := h.readBody(t, resp)
-	t.Logf("delete after kill: status=%d body=%s", resp.StatusCode, got)
-	assertStorageOutageAnswer(t, resp.StatusCode, got)
+	countFailures(t, probeAfterKill(t, k, create, del))
 
 	assertGenuineMissStill404(t, h, http.MethodDelete, "/api/entity/"+unknownEntityID, "")
 }

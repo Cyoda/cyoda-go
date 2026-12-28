@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -71,25 +72,68 @@ func TestClassifyError_ConnectFailure(t *testing.T) {
 				t.Fatalf("storage-unavailable = %v, want %v: %v", got, tc.unavailable, err)
 			}
 			// No session existed, so no transaction ended with it.
-			if isIdleInTxAbort(err) || errors.Is(err, spi.ErrTxNotFound) {
+			if isSessionEnded(err) || errors.Is(err, spi.ErrTxNotFound) {
 				t.Fatalf("a failed connect was reported as a transaction that is gone: %v", err)
 			}
 		})
 	}
 }
 
-// TestClassifyError_SessionEndedByShutdown — 57P01 and 57P02 end the session,
-// and the transaction with it, as 25P03 does.
-func TestClassifyError_SessionEndedByShutdown(t *testing.T) {
-	for _, code := range []string{pgerrcode.AdminShutdown, pgerrcode.CrashShutdown} {
-		t.Run(code, func(t *testing.T) {
-			raw := fmt.Errorf("query: %w", &pgconn.PgError{Code: code, Severity: "FATAL"})
-			if !isIdleInTxAbort(raw) {
-				t.Fatal("not recognised as a transaction that is gone")
+// TestClassifyError_ConnectionClosedDuringTLSStartup — pgx reports a close
+// before or during the TLS handshake as a bare io.EOF.
+func TestClassifyError_ConnectionClosedDuringTLSStartup(t *testing.T) {
+	for _, afterSSLReply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after the SSL reply %v", afterSSLReply), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
 			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					_, _ = io.ReadFull(c, make([]byte, 8)) // SSLRequest
+					if afterSSLReply {
+						_, _ = c.Write([]byte("S"))
+						_, _ = c.Read(make([]byte, 4096)) // ClientHello
+					}
+					_ = c.Close()
+				}
+			}()
+			_, err = pgconn.Connect(context.Background(), "postgres://u@"+ln.Addr().String()+"/d?sslmode=require")
+			if err == nil {
+				t.Fatal("precondition: the connect succeeded")
+			}
+			if !hasStorageUnavailableMarker(classifyError(err)) {
+				t.Fatalf("not reported storage-unavailable: %v", err)
+			}
+		})
+	}
+}
+
+// TestSessionEnded_OnlyATransactionsOwnStatementLosesIt — the session of a
+// statement outside the transaction can end while the transaction lives, so
+// only the transaction-scoped classifier says the transaction is gone.
+func TestSessionEnded_OnlyATransactionsOwnStatementLosesIt(t *testing.T) {
+	tm := NewTransactionManager(nil, newTestUUIDGenerator())
+	for _, cause := range []error{
+		&pgconn.PgError{Code: pgerrcode.AdminShutdown, Severity: "FATAL"},
+		&pgconn.PgError{Code: pgerrcode.CrashShutdown, Severity: "FATAL"},
+		&pgconn.PgError{Code: pgerrcode.IdleInTransactionSessionTimeout, Severity: "FATAL"},
+		io.ErrUnexpectedEOF,
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			raw := fmt.Errorf("query: %w", cause)
 			err := classifyError(raw)
+			if !hasStorageUnavailableMarker(err) || errors.Is(err, spi.ErrTxNotFound) {
+				t.Errorf("classifyError: want storage-unavailable without tx-not-found: %v", err)
+			}
+			err = tm.classifyTxError("tx-1", raw)
 			if !hasStorageUnavailableMarker(err) || !errors.Is(err, spi.ErrTxNotFound) {
-				t.Fatalf("want storage-unavailable and tx-not-found: %v", err)
+				t.Errorf("classifyTxError: want storage-unavailable and tx-not-found: %v", err)
 			}
 		})
 	}
@@ -217,6 +261,40 @@ func TestStatement_TerminatedSessionReclaimsTheTransaction(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// TestGetSubmitTime_TerminatedSessionIsNotAMissingTransaction — the lookup
+// runs on the pool. Losing its session says nothing about the transaction it
+// asks for, and "no such transaction" would be a false answer.
+func TestGetSubmitTime_TerminatedSessionIsNotAMissingTransaction(t *testing.T) {
+	f := newAbortFixture(t, time.Minute)
+	ctx := classifyTestCtx()
+	admin, err := pgx.Connect(ctx, testDBURL(t))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	// pgxpool replaces a dead connection idle for over a second, so a stall
+	// between the kill and the lookup costs a retry.
+	for range 5 {
+		var pid int
+		if err := f.pool.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatalf("read pid: %v", err)
+		}
+		if _, err := admin.Exec(ctx, `SELECT pg_terminate_backend($1, 10000)`, pid); err != nil {
+			t.Fatalf("terminate backend: %v", err)
+		}
+		_, err = f.tm.GetSubmitTime(ctx, uuid.NewString())
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) {
+			continue
+		}
+		if !hasStorageUnavailableMarker(err) || errors.Is(err, spi.ErrTxNotFound) {
+			t.Fatalf("want storage-unavailable without tx-not-found: %v", err)
+		}
+		return
+	}
+	t.Fatalf("no lookup met the terminated session; last error: %v", err)
 }
 
 // limitedRole creates a login role that may use the migrated schema, and

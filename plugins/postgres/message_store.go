@@ -15,7 +15,7 @@ import (
 
 // messageStore implements spi.MessageStore backed by PostgreSQL.
 type messageStore struct {
-	q        Querier
+	q        unjoinedQuerier
 	tenantID spi.TenantID
 }
 
@@ -42,7 +42,9 @@ func (s *messageStore) Save(ctx context.Context, id string, header spi.MessageHe
 		return fmt.Errorf("failed to read message payload: %w", err)
 	}
 
-	_, err = s.q.Exec(ctx,
+	// In a transaction of its own: each request mints a new message id, so a
+	// retry of a save that did commit would store a second message.
+	err = s.q.execInOwnTx(ctx,
 		`INSERT INTO messages (tenant_id, message_id, header, metadata, payload)
 		 VALUES ($1, $2, $3, $4, $5)
 		 ON CONFLICT (tenant_id, message_id) DO UPDATE

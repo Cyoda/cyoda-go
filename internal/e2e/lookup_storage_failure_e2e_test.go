@@ -286,29 +286,27 @@ func TestE2E_TrustedKeyMutations_StorageFailureIsNotNotFound(t *testing.T) {
 		countFailures(t, probeAfterKill(t, k, post(base+"/reactivate", reactivateBody), post(base+"/reactivate", reactivateBody)))
 	})
 
-	// Delete is not repeatable — a successful one removes the key and every
-	// later attempt is a genuine 404 — so it runs once, last, on its own key.
-	const deleteKid = "lookupfail-trusted-delete"
-	registerTrustedTestKey(t, h, deleteKid)
-	warm := func() (int, string) {
-		resp := h.DoAuth(t, http.MethodGet, "/api/oauth/keys/trusted", "", "")
-		return resp.StatusCode, h.readBody(t, resp)
-	}
-	if status, body := warm(); status >= 500 {
-		t.Fatalf("warm-up listing failed: %d %s", status, body)
-	}
-	if killed := k.kill(t); killed == 0 {
-		t.Fatal("no harness session to terminate before the delete")
-	}
-	resp := h.DoAuth(t, http.MethodDelete, "/api/oauth/keys/trusted/"+deleteKid, "", "")
-	body := h.readBody(t, resp)
-	t.Logf("delete after kill: status=%d body=%s", resp.StatusCode, body)
-	assertStorageOutageAnswer(t, resp.StatusCode, body)
+	// A delete that succeeds makes every later one a genuine 404, so each
+	// cycle registers a key of its own.
+	t.Run("delete", func(t *testing.T) {
+		n := 0
+		deleteKid := func() string { return fmt.Sprintf("lookupfail-trusted-delete-%d", n) }
+		warm := func() (int, string) {
+			n++
+			registerTrustedTestKey(t, h, deleteKid())
+			return http.StatusOK, ""
+		}
+		del := func() (int, string) {
+			resp := h.DoAuth(t, http.MethodDelete, "/api/oauth/keys/trusted/"+deleteKid(), "", "")
+			return resp.StatusCode, h.readBody(t, resp)
+		}
+		countFailures(t, probeAfterKill(t, k, warm, del))
+	})
 
 	// The other direction, on the same running backend: a keyId that was never
 	// registered is still 404 TRUSTED_KEY_NOT_FOUND.
-	resp = h.DoAuth(t, http.MethodDelete, "/api/oauth/keys/trusted/never-registered", "", "")
-	body = h.readBody(t, resp)
+	resp := h.DoAuth(t, http.MethodDelete, "/api/oauth/keys/trusted/never-registered", "", "")
+	body := h.readBody(t, resp)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("unknown keyId: status = %d, want 404; body: %s", resp.StatusCode, body)
 	}

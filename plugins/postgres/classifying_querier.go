@@ -139,7 +139,7 @@ func (c classifiedQuerier) QueryRow(ctx context.Context, sql string, args ...any
 //
 // It reports spi.ErrStorageUnavailable too — the transaction is gone
 // either way, so the work cannot complete and a retry on a fresh one may well
-// succeed — but it is a distinct type from idleInTxAbortError because the
+// succeed — but it is a distinct type from sessionEndedError because the
 // operator-facing message never names the cause: a registry miss follows a
 // reclaimed session, a failed commit, or a transaction that simply finished,
 // and the log line must not guess which. What the SPI sentinel classifies as

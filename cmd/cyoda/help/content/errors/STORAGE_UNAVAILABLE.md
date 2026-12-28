@@ -35,7 +35,7 @@ A statement cancelled by `CYODA_POSTGRES_STATEMENT_TIMEOUT` is **not** reported 
 
 A database that is out of disk space or memory is **not** reported here either: it stays so until an operator acts. The answer is a `500` with a ticket, and the server log names the cause.
 
-A commit whose connection ended before the database answered is a `500` with a ticket too, not this code: the write may have been applied. Read the data before sending it again.
+When the connection ends while the commit of an entity write or a message is under way, the answer is a `500` with a ticket too, not this code: the write may have been applied. Read the data before sending it again.
 
 See `cyoda help config database` for the pool and ceiling settings.
 
