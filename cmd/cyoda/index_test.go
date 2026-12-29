@@ -136,12 +136,11 @@ func TestRunIndex_SQLite(t *testing.T) {
 	}
 }
 
-// TestIndexCommand_DriverPanicExits1: the SQLite driver panics, instead of
-// returning an error, when SQLite reports an error inside an index's
-// definition at an offset past the end of the statement that ran: here
-// REINDEX of an index over a function this binary lacks. The command exits
-// 1, as on any runtime error, and does not crash.
-func TestIndexCommand_DriverPanicExits1(t *testing.T) {
+// TestIndexCommand_UnknownFunctionExits1: a REINDEX of an index over a function
+// this binary lacks exits 1, as any runtime error, and logs SQLite's reason.
+// SQLite reports the error at an offset inside the index's definition, past the
+// end of the statement that ran.
+func TestIndexCommand_UnknownFunctionExits1(t *testing.T) {
 	isolateEnvFiles(t)
 	path := filepath.Join(t.TempDir(), "cyoda.db")
 	f, err := sqlite.NewStoreFactoryForTest(context.Background(), path)
@@ -194,8 +193,9 @@ func TestIndexCommand_DriverPanicExits1(t *testing.T) {
 		t.Errorf("exit code = %d; want 1; log %v", code, records)
 	}
 	if !slices.ContainsFunc(records, func(r map[string]any) bool {
-		return r["level"] == "ERROR" && r["msg"] == "command panicked" && r["command"] == "index"
+		return r["level"] == "ERROR" && r["msg"] == "index statement failed" && r["kind"] == "REINDEX" &&
+			strings.Contains(fmt.Sprint(r["err"]), "unknown function: no_such_function")
 	}) {
-		t.Errorf("no ERROR record of the index command's panic: %v", records)
+		t.Errorf("no ERROR record of the failed statement: %v", records)
 	}
 }
