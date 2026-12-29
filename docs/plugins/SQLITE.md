@@ -85,6 +85,17 @@ serves, has its `data` read once more for the output. An `ORDER BY entity_id`
 over current state is served by `idx_entities_model_id` and reads each
 document once.
 
+**Latest versions.** A read at an instant and a read inside a transaction
+select each entity's latest version at or before the instant. For one entity,
+`idx_entity_versions_submit_time` finds its versions. For a model,
+`idx_entity_versions_model` on `entity_versions (tenant_id, model_name,
+model_version, entity_id, submit_time, version)` holds every column the
+selection needs. The cost follows the entity's or the model's versions, not the
+tenant's. The join order is fixed (`CROSS JOIN`), and the plans hold without
+planner statistics: the plugin gathers none (no `ANALYZE`, no `PRAGMA
+optimize`). `TestPlans_FollowTheRowsNotTheTenantsHistory` pins these plans and
+that of the commit's audit stamp, with and without statistics.
+
 **Operator indexes.** The plugin creates no index on entity data; `cyoda help
 crud` (Index guidance — sqlite) lists the expressions an operator indexes per
 field type. Each documented index has the prefix `(tenant_id, model_name,
@@ -186,6 +197,8 @@ as the postgres plugin. Runs automatically on startup when
 - `000016` converts `models`, `kv_store`, `messages`, `sm_audit_events` and
   `search_jobs` from `WITHOUT ROWID` to rowid tables, with their BLOB columns
   last.
+- `000017` rebuilds `idx_entity_versions_model` with `entity_id`,
+  `submit_time` and `version` after the model columns.
 
 ## Canonical entity-ID order
 

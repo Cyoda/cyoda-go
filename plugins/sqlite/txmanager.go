@@ -916,6 +916,10 @@ func (m *transactionManager) Commit(ctx context.Context, txID string) error {
 	return nil
 }
 
+// stampAuditEventsSQL stamps every audit event labelled with a transaction with
+// its commit instant; every commit runs it (see flushToSQLite).
+const stampAuditEventsSQL = "UPDATE sm_audit_events SET timestamp = ? WHERE tenant_id = ? AND transaction_id = ?"
+
 // flushToSQLite performs the atomic write of the transaction's buffered
 // entities and deletes to SQLite within a single SQLite transaction.
 func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.TransactionState, submitTime time.Time, scheduledOps []scheduledTaskOp, auditEvents []stagedAuditEvent) error {
@@ -1087,9 +1091,7 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 			return fmt.Errorf("record staged audit event %s: %w", st.event.TimeUUID, classifyRejection(err))
 		}
 	}
-	_, err = sqlTx.ExecContext(ctx,
-		"UPDATE sm_audit_events SET timestamp = ? WHERE tenant_id = ? AND transaction_id = ?",
-		submitMicro, tid, tx.ID)
+	_, err = sqlTx.ExecContext(ctx, stampAuditEventsSQL, submitMicro, tid, tx.ID)
 	if err != nil {
 		return fmt.Errorf("stamp audit events: %w", err)
 	}

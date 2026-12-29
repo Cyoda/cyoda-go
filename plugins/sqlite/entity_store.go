@@ -492,6 +492,10 @@ var getSnapshotQuery = latestVersionBase("tenant_id = ? AND entity_id = ? AND su
 var liveAtSnapshotQuery = latestVersionMetaBase("1", "tenant_id = ? AND entity_id = ? AND submit_time <= ?") +
 	" WHERE ev.change_type != 'DELETED'"
 
+// getAsAtQuery selects the entity's latest version at an instant, a deleted one
+// included; it binds tenant, entity id, instant, tenant.
+var getAsAtQuery = latestVersionBase("tenant_id = ? AND entity_id = ? AND submit_time <= ?")
+
 // liveAtSnapshot reports whether the entity is live at snapshotTime.
 func (s *entityStore) liveAtSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (bool, error) {
 	var one int
@@ -545,8 +549,7 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 	// The latest version at asAt decides. A DELETED version means the
 	// entity did not exist then: not found.
 	asAtMicro := timeToMicro(asAt)
-	row := s.db.QueryRowContext(ctx,
-		latestVersionBase("tenant_id = ? AND entity_id = ? AND submit_time <= ?"),
+	row := s.db.QueryRowContext(ctx, getAsAtQuery,
 		string(s.tenantID), entityID, asAtMicro,
 		string(s.tenantID))
 	e, err := scanEntity(row)

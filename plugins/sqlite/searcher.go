@@ -213,8 +213,8 @@ func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.S
 // order), at most limit of them (-1: no bound) after skipping offset. Every
 // point-in-time and in-transaction full-row read runs it, so they all agree
 // with getSnapshot. No index serves any order of the latest-version join, not
-// even entity_id order (the join is driven by the submit-time index and
-// sorts), so the statement is always late-materialised (lateRowsQuery).
+// even entity_id order (SQLite sorts the join's rows for it too), so the
+// statement is always late-materialised (lateRowsQuery).
 func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro int64, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
 	base := func(projection string) (string, []any) {
 		return s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)

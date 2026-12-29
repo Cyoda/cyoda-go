@@ -106,18 +106,21 @@ func latestVersionMetaBase(projection, latestWhere string) string {
 	return latestVersions(projection, versionMetaAsEntity, latestWhere)
 }
 
-// latestVersions is the one latest-version join the version bases share.
+// latestVersions is the one latest-version join the version bases share. The
+// CROSS JOIN fixes the order: SQLite finds the latest version numbers first
+// and fetches each row by primary key. Left to choose, and without planner
+// statistics, it reads every version of the tenant instead.
 func latestVersions(projection, versionColumns, latestWhere string) string {
 	return `SELECT ` + projection + `
 	        FROM (
 	            SELECT ` + versionColumns + `
-	            FROM entity_versions ev
-	            INNER JOIN (
+	            FROM (
 	                SELECT entity_id, MAX(version) AS max_ver
 	                FROM entity_versions
 	                WHERE ` + latestWhere + `
 	                GROUP BY entity_id
-	            ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
+	            ) latest
+	            CROSS JOIN entity_versions ev ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
 	            WHERE ev.tenant_id = ?
 	        ) ev`
 }
