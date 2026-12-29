@@ -278,6 +278,17 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   the same way, a compute node's callback whose separate read connection is
   lost no longer ends the transaction it joined.
 
+- **SQLite: writes and reads no longer slow down with the tenant's history.**
+  Three kinds of statement read every row the tenant had ever written: the
+  audit stamp of every commit; every read of an entity inside a transaction
+  or as at an instant, which each update and transition makes; and every read
+  of a model inside a transaction or at an instant. Each now reads the rows of
+  its transaction, entity or model. Measured: an update in a tenant with
+  30,000 entities went from 4.0 ms to 1.5 ms, and a page at an instant of a
+  100-entity model, in a tenant with 100,000 versions, from 86 ms to 0.5 ms.
+  A write costs about 0.1 ms more (at 200,000 versions), for a wider index.
+  Migration `000017` rebuilds that index at the first start. No `ANALYZE` is needed.
+
 - **A workflow export keeps a processor's `attachEntity: false`.** The export
   left it out, and an import reads an absent `attachEntity` as `true`, so
   importing an export again made the processor receive the entity payload it

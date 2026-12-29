@@ -89,35 +89,48 @@ const versionMetaAsEntity = `ev.entity_id, ev.tenant_id, ev.model_name, ev.model
 
 const versionAsEntity = versionMetaAsEntity + `, ev.data`
 
-// latestVersionBase selects, as evEntityColumnList, the latest version of
-// each entity whose versions latestWhere admits (it names entity_versions'
-// own columns and binds its own arguments, which precede one more for the
-// tenant). The derived table is aliased ev, so a caller appends
-// " WHERE ev...." and orders by ev.<entity column name>; deleted versions are
-// included, for the caller to exclude or decide on.
-func latestVersionBase(latestWhere string) string {
-	return latestVersions(evEntityColumnList, versionAsEntity, latestWhere)
+// entityVersionsAt selects, for latestVersions, one entity's versions at or
+// before an instant; it binds tenant, entity id, instant. The index is named
+// because SQLite takes a tenant that has grown since an ANALYZE for a few rows
+// and then reads all of the tenant's versions through
+// idx_entity_versions_model.
+const entityVersionsAt = `INDEXED BY idx_entity_versions_submit_time
+	                WHERE tenant_id = ? AND entity_id = ? AND submit_time <= ?`
+
+// latestVersionBase selects, as evEntityColumnList, one entity's latest version
+// at or before an instant; it binds tenant, entity id, instant, tenant. The
+// derived table is aliased ev, so a caller appends " WHERE ev...."; a deleted
+// version is included, for the caller to exclude or decide on.
+func latestVersionBase() string {
+	return latestVersions(evEntityColumnList, versionAsEntity, entityVersionsAt)
 }
 
 // latestVersionMetaBase is latestVersionBase without the document: the
 // derived table ev carries every metadata column under its entity name, and
 // projection selects from them. A statement built on it reads no data.
-func latestVersionMetaBase(projection, latestWhere string) string {
-	return latestVersions(projection, versionMetaAsEntity, latestWhere)
+func latestVersionMetaBase(projection string) string {
+	return latestVersions(projection, versionMetaAsEntity, entityVersionsAt)
 }
 
-// latestVersions is the one latest-version join the version bases share.
-func latestVersions(projection, versionColumns, latestWhere string) string {
+// latestVersions is the one latest-version join the version bases share. The
+// CROSS JOIN fixes the order: SQLite finds the latest version numbers first
+// and fetches each row by primary key. Left to choose, and without planner
+// statistics, it reads every version of the tenant instead.
+//
+// selection follows "FROM entity_versions": the WHERE clause that admits the
+// versions, after an INDEXED BY where one is needed. It names entity_versions'
+// own columns and binds its own arguments, which precede one more for the
+// tenant.
+func latestVersions(projection, versionColumns, selection string) string {
 	return `SELECT ` + projection + `
 	        FROM (
 	            SELECT ` + versionColumns + `
-	            FROM entity_versions ev
-	            INNER JOIN (
+	            FROM (
 	                SELECT entity_id, MAX(version) AS max_ver
-	                FROM entity_versions
-	                WHERE ` + latestWhere + `
+	                FROM entity_versions ` + selection + `
 	                GROUP BY entity_id
-	            ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
+	            ) latest
+	            CROSS JOIN entity_versions ev ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
 	            WHERE ev.tenant_id = ?
 	        ) ev`
 }
