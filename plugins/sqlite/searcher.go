@@ -201,7 +201,7 @@ func entityIDOrder(keys []orderKey) bool {
 // tx).
 func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
 	query := latestVersions(projection, versionColumns,
-		"tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
+		"WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
 		" WHERE ev.change_type != 'DELETED'"
 	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
 	return query, args

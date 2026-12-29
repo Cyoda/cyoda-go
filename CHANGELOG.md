@@ -288,6 +288,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   100-entity model, in a tenant with 100,000 versions, from 86 ms to 0.5 ms.
   A write costs up to 0.1 ms more, for a wider index. Migration `000017`
   rebuilds that index at the first start. No `ANALYZE` is needed.
+
 - **A workflow export keeps a processor's `attachEntity: false`.** The export
   left it out, and an import reads an absent `attachEntity` as `true`, so
   importing an export again made the processor receive the entity payload it

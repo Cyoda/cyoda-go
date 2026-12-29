@@ -91,10 +91,12 @@ select each entity's latest version at or before the instant. For one entity,
 `idx_entity_versions_model` on `entity_versions (tenant_id, model_name,
 model_version, entity_id, submit_time, version)` holds every column the
 selection needs. The cost follows the entity's or the model's versions, not the
-tenant's. The join order is fixed (`CROSS JOIN`), and the plans hold without
-planner statistics: the plugin gathers none (no `ANALYZE`, no `PRAGMA
-optimize`). `TestPlans_FollowTheRowsNotTheTenantsHistory` pins these plans and
-that of the commit's audit stamp, with and without statistics.
+tenant's. The join order is fixed (`CROSS JOIN`) and the single-entity
+selection names its index (`INDEXED BY`), so the plans hold without planner
+statistics, which the plugin does not gather (no `ANALYZE`, no `PRAGMA
+optimize`), and with those an operator's `ANALYZE` leaves, also for a tenant
+that has grown since. `TestPlans_FollowTheRowsNotTheTenantsHistory` pins these
+plans and that of the commit's audit stamp in all three cases.
 
 **Operator indexes.** The plugin creates no index on entity data; `cyoda help
 crud` (Index guidance — sqlite) lists the expressions an operator indexes per
