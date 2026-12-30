@@ -284,8 +284,9 @@ func Internal(message string, err error) *AppError {
 		return withDetail(Operational(http.StatusUnprocessableEntity, ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid"), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrEntityModelMismatch) {
+		// No client request can cause it, so it is logged as the defect it is.
 		return withDetail(Operational(http.StatusBadRequest, ErrCodeEntityModelMismatch,
-			"entity's model is fixed at creation; this save specified a different model"), err)
+			"entity's model is fixed at creation; this save specified a different model").WithLogLevel(slog.LevelError), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrConflict) {
 		return withDetail(Operational(http.StatusConflict, ErrCodeConflict, "transaction conflict — retry").AsRetryable(), err)
@@ -311,7 +312,7 @@ func Internal(message string, err error) *AppError {
 // a result the engine could not interpret) — the code needs a matching
 // errors/<CODE>.md topic (TestErrCode_Parity enforces the pairing). Unlike
 // Internal, this does not remap known sentinel errors (unique-violation,
-// partial-key, tx-conflict) to their dedicated 4xx codes; callers with a
+// partial-key, model-mismatch, tx-conflict) to their dedicated 4xx codes; callers with a
 // custom code are not passing those sentinels.
 func InternalWithCode(code, message string, err error) *AppError {
 	detail := ""
