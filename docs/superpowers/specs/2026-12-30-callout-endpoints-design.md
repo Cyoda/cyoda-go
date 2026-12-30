@@ -53,7 +53,7 @@ endpoints:
 
 Startup fails on: a file that is missing, unreadable or not valid YAML; an unknown key; an unknown `login`; a
 missing field; empty `tags`; an invalid tenant id; a `url` that is not `http` or `https`, or that has a user, a
-path, a query or a fragment; two entries with the same tenant and name. An `http` URL that is not loopback logs
+path (a trailing slash included), a query, a fragment, an upper-case host or its scheme's default port; two entries with the same tenant and name. An `http` URL that is not loopback logs
 a WARN, because entity data then travels in clear.
 
 `login: google` sends a Google-signed ID token for the URL, from the metadata server, in
