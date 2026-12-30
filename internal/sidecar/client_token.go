@@ -73,6 +73,17 @@ func (c *ClientToken) Bearer(ctx context.Context) (string, error) {
 	}
 }
 
+// Forget makes Bearer get a new token if token is the current one. Of many
+// callers whose requests were refused with the same token, only the first ends
+// its use, and a late one does not end that of the token which replaced it.
+func (c *ClientToken) Forget(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if token == c.token {
+		c.token, c.renewAt = "", time.Time{}
+	}
+}
+
 // current returns the token, or the request that gets the next one.
 func (c *ClientToken) current() (string, *tokenRequest) {
 	c.mu.Lock()

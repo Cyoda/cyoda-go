@@ -133,6 +133,52 @@ func TestClientToken_OneRequestForConcurrentCallers(t *testing.T) {
 	})
 }
 
+func TestClientToken_Forget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		c := NewClientToken(mustURL(t, "http://cyoda.example"), testTenant, "c", testSecret)
+		c.transport = answers(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(time.Second)
+			issue(w, fmt.Sprintf("tok-%d", requests.Add(1)), 3600)
+		})
+		if got, err := c.Bearer(t.Context()); got != "tok-1" || err != nil {
+			t.Fatalf("Bearer = %q, %v", got, err)
+		}
+		// Many callers are told at once that tok-1 is refused.
+		for range 10 {
+			go func() {
+				c.Forget("tok-1")
+				if got, err := c.Bearer(t.Context()); got != "tok-2" || err != nil {
+					t.Errorf("Bearer = %q, %v; want tok-2", got, err)
+				}
+			}()
+		}
+		time.Sleep(2 * time.Second)
+		c.Forget("tok-1") // one that comes late
+		if got, err := c.Bearer(t.Context()); got != "tok-2" || err != nil {
+			t.Errorf("Bearer = %q, %v; want tok-2", got, err)
+		}
+		if n := requests.Load(); n != 2 {
+			t.Errorf("%d requests, want 2", n)
+		}
+	})
+}
+
+// The failure is the caller's to log.
+func TestClientToken_BrokenAnswerNotLogged(t *testing.T) {
+	log := captureLog(t)
+	c := tokenEndpoint(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, "{")
+	})
+	if _, err := c.Bearer(t.Context()); err == nil {
+		t.Error("a broken answer gave a token")
+	}
+	if log.String() != "" {
+		t.Errorf("log = %q, want nothing", log)
+	}
+}
+
 func TestClientToken_Failure(t *testing.T) {
 	respond := func(status int, body string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
