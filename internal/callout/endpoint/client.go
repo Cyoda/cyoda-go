@@ -15,6 +15,10 @@ import (
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
+// serverlessKey is the metadata key of the login to Google's serverless
+// platform. The platform reads it in place of Authorization.
+const serverlessKey = "x-serverless-authorization"
+
 // Options is what a Client needs from the server around it.
 type Options struct {
 	// Token returns the callout token for an endpoint's URL and tenant. Nil: no
@@ -36,13 +40,14 @@ type Options struct {
 type Client struct {
 	options Options
 	conns   *connections
+	google  *googleLogin
 }
 
 var _ internalgrpc.EndpointDialer = (*Client)(nil)
 
 // NewClient returns a client that holds no connection yet.
 func NewClient(o Options) *Client {
-	return &Client{options: o, conns: newConnections()}
+	return &Client{options: o, conns: newConnections(), google: newGoogleLogin(googleMetadataServer)}
 }
 
 // Close breaks off every open stream and lets no new one open.
@@ -67,15 +72,16 @@ func (c *Client) Open(ctx context.Context, ep *internalgrpc.Endpoint) (internalg
 	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) { // realtime: ready budget
 		<-ctx.Done()
 	}
+	// Not wrapped: a cause can repeat what the other end sent.
+	cause := redact(err, header)
 	switch ctx.Err() {
 	case nil:
-		// Not wrapped: a cause can repeat what the other end sent.
-		err = fmt.Errorf("failed to open a callout stream: %s", redact(err, header))
+		err = fmt.Errorf("failed to open a callout stream: %s", cause)
 	case context.Canceled:
 		log.Debug("caller left while an endpoint was not ready yet")
 		return nil, fmt.Errorf("the endpoint was not ready yet: %w", ctx.Err())
 	default:
-		err = fmt.Errorf("the endpoint was not ready in time: %w", ctx.Err())
+		err = fmt.Errorf("the endpoint was not ready in time (%s): %w", cause, ctx.Err())
 	}
 	log.Error("endpoint could not be reached", "err", err)
 	return nil, err
@@ -118,13 +124,20 @@ func (c *Client) addLogins(ctx context.Context, ep *internalgrpc.Endpoint, heade
 		}
 		header.Set(calloutstream.TokenKey, token)
 	}
+	if ep.Login == LoginGoogle {
+		token, err := c.google.token(ctx, ep.URL)
+		if err != nil {
+			return fmt.Errorf("failed to get a Google ID token: %w", err)
+		}
+		header.Set(serverlessKey, "Bearer "+token)
+	}
 	return nil
 }
 
 // redact returns err's text without the logins in header and the other secrets.
 // The other end knows them, and an error can hold text it chose.
 func redact(err error, header http.Header, secrets ...string) string {
-	secrets = append(secrets, header.Get(calloutstream.TokenKey))
+	secrets = append(secrets, header.Get(calloutstream.TokenKey), strings.TrimPrefix(header.Get(serverlessKey), "Bearer "))
 	text := err.Error()
 	for _, secret := range secrets {
 		if secret != "" {

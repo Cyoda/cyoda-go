@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -559,6 +560,38 @@ func TestClient_LogsNameAndCauseOnly(t *testing.T) {
 	}
 	if strings.Contains(got, token) || strings.Contains(err.Error(), token) {
 		t.Errorf("the token is shown: log %s, error %v", got, err)
+	}
+}
+
+// An HTTP/2 server can end a connection with a text of its choice, which
+// net/http puts in its error.
+func TestClient_LogsNoTokenTheServerRepeats(t *testing.T) {
+	const token = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln"
+	lis := listen(t, "127.0.0.1:0")
+	go func() {
+		conn, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		payload := string([]byte{0, 0, 0, 1, 0, 0, 0, 2}) + "refused " + token // the last stream taken, the code
+		conn.Write([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0})                          // SETTINGS
+		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		io.Copy(io.Discard, conn) // the client's opening and its request
+		conn.SetReadDeadline(time.Time{})
+		io.WriteString(conn, string([]byte{0, 0, byte(len(payload)), 7, 0, 0, 0, 0, 0})+payload) // GOAWAY
+		conn.(countedConn).Conn.(*net.TCPConn).CloseWrite()
+		io.Copy(io.Discard, conn)
+	}()
+	logs := captureLogs(t)
+	c := newClient(t, endpoint.Options{Token: func(context.Context, string, spi.TenantID) (string, error) { return token, nil }})
+	s, err := c.Open(within(t, patience), at(lis.url()))
+	if err == nil {
+		s.Close()
+		t.Fatal("Open succeeded")
+	}
+	if got := logs.String(); !strings.Contains(got, "refused [redacted]") || strings.Contains(got+err.Error(), token) {
+		t.Errorf("want the cause without the token: log %s, error %v", got, err)
 	}
 }
 
