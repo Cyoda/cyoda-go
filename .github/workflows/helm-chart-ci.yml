@@ -181,6 +181,59 @@ jobs:
         run: |
           grep -qE '^\s+terminationGracePeriodSeconds: 390$' /tmp/default.yaml
 
+      - name: helm template — extra volumes reach the cyoda container
+        run: |
+          args=(
+            --set postgres.existingSecret=test-dsn
+            --set jwt.existingSecret=test-jwt
+            --set cluster.hmacSecret.existingSecret=test-hmac
+            --set monitoring.metricsBearer.existingSecret=test-metrics-bearer
+            --set 'gateway.parentRefs[0].name=test-gw'
+            --set 'gateway.http.hostnames[0]=cyoda.example.com'
+            --set 'gateway.grpc.hostnames[0]=grpc.cyoda.example.com'
+          )
+          helm template cyoda deploy/helm/cyoda "${args[@]}" > /tmp/no-extra.yaml
+          helm template cyoda deploy/helm/cyoda "${args[@]}" \
+            --set-json 'extraVolumes=[{"name":"callout-endpoints","configMap":{"name":"callout-endpoints"}}]' \
+            --set-json 'extraVolumeMounts=[{"name":"callout-endpoints","mountPath":"/etc/cyoda/callouts","readOnly":true}]' \
+            > /tmp/extra-volumes.yaml
+          kubeconform -strict -kubernetes-version 1.31.0 \
+            -skip HTTPRoute,GRPCRoute,ServiceMonitor \
+            /tmp/extra-volumes.yaml
+          # The two values add these lines and change nothing else.
+          diff /tmp/no-extra.yaml /tmp/extra-volumes.yaml | grep '^[<>]' > /tmp/extra-volumes.diff || true
+          diff - /tmp/extra-volumes.diff <<'EOF'
+          >             - mountPath: /etc/cyoda/callouts
+          >               name: callout-endpoints
+          >               readOnly: true
+          >         - configMap:
+          >             name: callout-endpoints
+          >           name: callout-endpoints
+          EOF
+          echo "PASS: the volume and its mount rendered, nothing else changed."
+
+      - name: helm template — schema rejects an extra volume or mount without its name or path
+        run: |
+          for bad in 'extraVolumes=[{"configMap":{"name":"x"}}]' 'extraVolumeMounts=[{"name":"x"}]'; do
+            set +e
+            output=$(helm template cyoda deploy/helm/cyoda \
+              --set postgres.existingSecret=test-dsn \
+              --set jwt.existingSecret=test-jwt \
+              --set cluster.hmacSecret.existingSecret=test-hmac \
+              --set monitoring.metricsBearer.existingSecret=test-metrics-bearer \
+              --set 'gateway.parentRefs[0].name=test-gw' \
+              --set-json "$bad" \
+              2>&1)
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ] || ! echo "$output" | grep -q "missing property"; then
+              echo "FAIL: expected the schema to refuse $bad; got status $status:"
+              echo "$output"
+              exit 1
+            fi
+          done
+          echo "PASS: schema rejected a volume with no name and a mount with no path."
+
       - name: helm template — schema rejects a zero grace period
         run: |
           set +e

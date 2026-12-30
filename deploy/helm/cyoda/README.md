@@ -212,12 +212,49 @@ callout deadline = (1 + CYODA_RETRY_FIXED_NUM_RETRIES) × CYODA_CALLOUT_RESPONSE
                    + CYODA_DISPATCH_WAIT_TIMEOUT + CYODA_CALLOUT_HANDOVER_ALLOWANCE
 ```
 
-— 375 s at the binary's defaults. If you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`
+— 375 s at the binary's defaults. With callout endpoints (below) the callout
+deadline also has `CYODA_CALLOUT_READY_TIMEOUT_MS` and the pauses between
+tries, 396.75 s in all, and with `CYODA_HTTP_SERVE_GRPC=true` the worst case is
+2 s longer: set `terminationGracePeriodSeconds=400` when you list endpoints. If
+you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`
 or any of those callout settings through `extraEnv`, raise
 `terminationGracePeriodSeconds` to match. A pod killed before it has recorded
 its runs' outcomes leaves its tasks to another node, which takes them over
 after `CYODA_SCHEDULER_STALE_AFTER` (default `2m`). See `cyoda help run`
 (SHUTDOWN TIMING).
+
+### Extra volumes: the list of callout endpoints
+
+`extraVolumes` adds volumes to the cyoda pods and `extraVolumeMounts` mounts
+them in the cyoda container. Both are empty by default, and take Kubernetes
+volume and volume-mount entries as they are. The volume names `secrets` and
+`tmp` and the paths `/etc/cyoda/secrets` and `/tmp` are taken by the chart. The
+migration Job does not get the volumes.
+
+The usual use is the file that lists the compute nodes cyoda calls
+(`cyoda help callout-endpoints`):
+
+```bash
+kubectl create configmap callout-endpoints -n cyoda --from-file=endpoints.yaml
+```
+
+```yaml
+extraVolumes:
+  - name: callout-endpoints
+    configMap:
+      name: callout-endpoints
+extraVolumeMounts:
+  - name: callout-endpoints
+    mountPath: /etc/cyoda/callouts
+    readOnly: true
+extraEnv:
+  - name: CYODA_CALLOUT_ENDPOINTS_FILE
+    value: /etc/cyoda/callouts/endpoints.yaml
+terminationGracePeriodSeconds: 400
+```
+
+cyoda reads the file at startup only. After a change of the ConfigMap, run
+`kubectl rollout restart statefulset/cyoda -n cyoda`.
 
 ## Using with GitOps (Argo CD)
 

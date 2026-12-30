@@ -9,6 +9,7 @@ see_also:
   - config
   - config.database
   - config.auth
+  - callout-endpoints
   - quickstart
 ---
 
@@ -114,6 +115,12 @@ Key within the HMAC Secret whose value is the hex-encoded HMAC secret. The binar
 
 **`extraEnv`** — list — default `[]`
 Arbitrary additional env vars injected into the StatefulSet container. Each entry is `{name, value}` or `{name, valueFrom}`. Use for OTel configuration (`CYODA_OTEL_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, etc.), feature flags, and tuning knobs. Do not set `CYODA_*_FILE` credential vars or the four chart-managed credential env vars here — the chart sets those and Kubernetes rejects duplicates.
+
+**`extraVolumes`** — list — default `[]`
+Volumes added to the cyoda pods, each a Kubernetes volume with a `name`. The names `secrets` and `tmp` are taken by the chart. The migration Job does not get them. Use it for a file that a setting names, such as the list of callout endpoints; see EXAMPLES.
+
+**`extraVolumeMounts`** — list — default `[]`
+Mounts of these volumes in the cyoda container, each a Kubernetes volume mount with `name` and `mountPath`. The paths `/etc/cyoda/secrets` and `/tmp` are taken by the chart.
 
 **`service.type`** — string — default `ClusterIP`
 Kubernetes Service type for the main Service (ports 8080, 9090, 9091). Accepted values: `ClusterIP`, `NodePort`, `LoadBalancer`.
@@ -256,7 +263,7 @@ Tolerations for the StatefulSet pod spec.
 Affinity rules for the StatefulSet pod spec.
 
 **`terminationGracePeriodSeconds`** — integer — default `390`
-Seconds Kubernetes waits after `SIGTERM` before it kills a pod. It must cover the node's worst-case shutdown, `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds, which is 375 s at the binary's defaults. Raise it when you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`, `CYODA_RETRY_FIXED_NUM_RETRIES`, `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`, `CYODA_DISPATCH_WAIT_TIMEOUT` or `CYODA_CALLOUT_HANDOVER_ALLOWANCE`. Must be `>= 1`. See `cyoda help run` (SHUTDOWN TIMING).
+Seconds Kubernetes waits after `SIGTERM` before it kills a pod. It must cover the node's worst-case shutdown, `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds, which is 375 s at the binary's defaults. Raise it when you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`, `CYODA_RETRY_FIXED_NUM_RETRIES`, `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`, `CYODA_DISPATCH_WAIT_TIMEOUT` or `CYODA_CALLOUT_HANDOVER_ALLOWANCE`. Set `400` when you list callout endpoints (`CYODA_CALLOUT_ENDPOINTS_FILE`): the worst case is then 396.75 s, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. Must be `>= 1`. See `cyoda help run` (SHUTDOWN TIMING).
 
 **`nameOverride`** — string — default `""`
 Override the chart name component of generated resource names.
@@ -270,7 +277,7 @@ The chart renders the following Kubernetes objects. Conditional objects note the
 
 **Always rendered:**
 
-- `StatefulSet` (`apps/v1`) — the cyoda workload. `podManagementPolicy: Parallel`. `updateStrategy: RollingUpdate`. `terminationGracePeriodSeconds` from values (default `390`). No `volumeClaimTemplates` (cyoda is stateless vs. PostgreSQL). Mounts a projected Secret volume at `/etc/cyoda/secrets` (mode `0400`) and an `emptyDir` at `/tmp`. Runs as UID/GID 65532, non-root, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`.
+- `StatefulSet` (`apps/v1`) — the cyoda workload. `podManagementPolicy: Parallel`. `updateStrategy: RollingUpdate`. `terminationGracePeriodSeconds` from values (default `390`). No `volumeClaimTemplates` (cyoda is stateless vs. PostgreSQL). Mounts a projected Secret volume at `/etc/cyoda/secrets` (mode `0400`), an `emptyDir` at `/tmp`, and the `extraVolumeMounts`. Runs as UID/GID 65532, non-root, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`.
 - `Service` (`v1`) — ClusterIP Service exposing ports `8080` (http), `9090` (grpc), `9091` (metrics).
 - `Service` (headless, `v1`) — `clusterIP: None`, `publishNotReadyAddresses: true`. Exposes port `7946` TCP and UDP for gossip (memberlist). Used as the `serviceName` for the StatefulSet.
 - `ConfigMap` (`v1`) — non-sensitive env vars loaded via `envFrom`. Contains: `CYODA_HTTP_PORT`, `CYODA_GRPC_PORT`, `CYODA_ADMIN_PORT`, `CYODA_HTTP_BIND_ADDRESS`, `CYODA_GRPC_BIND_ADDRESS`, `CYODA_ADMIN_BIND_ADDRESS`, `CYODA_METRICS_REQUIRE_AUTH`, `CYODA_IAM_MODE`, `CYODA_REQUIRE_JWT`, `CYODA_STORAGE_BACKEND`, `CYODA_POSTGRES_AUTO_MIGRATE`, `CYODA_POSTGRES_ENTITY_PERIODS`, `CYODA_CLUSTER_ENABLED`, `CYODA_SEED_NODES`, `CYODA_LOG_LEVEL`, `CYODA_JWT_ISSUER`, and `CYODA_JWT_EXPIRY_SECONDS`. Is a Helm pre-install/pre-upgrade hook with weight `-10`.
@@ -463,6 +470,21 @@ helm install cyoda cyoda/cyoda \
 
 An environment value must be a string. `--set` reads `true`, `false` and numbers as YAML scalars of those types, which the chart's schema refuses for `extraEnv[].value`; pass such values with `--set-string`, or quote them in a values file (`value: "true"`).
 
+**With compute nodes that cyoda calls (a list of callout endpoints):**
+
+```
+kubectl create configmap callout-endpoints --namespace cyoda \
+  --from-file=endpoints.yaml
+
+helm upgrade cyoda cyoda/cyoda --namespace cyoda --reset-then-reuse-values \
+  --set-json 'extraVolumes=[{"name":"callout-endpoints","configMap":{"name":"callout-endpoints"}}]' \
+  --set-json 'extraVolumeMounts=[{"name":"callout-endpoints","mountPath":"/etc/cyoda/callouts","readOnly":true}]' \
+  --set-json 'extraEnv=[{"name":"CYODA_CALLOUT_ENDPOINTS_FILE","value":"/etc/cyoda/callouts/endpoints.yaml"}]' \
+  --set terminationGracePeriodSeconds=400
+```
+
+Each of these lists replaces the release's whole list: name every entry you keep. cyoda reads the file at startup only. After a change of the ConfigMap, restart the pods: `kubectl rollout restart statefulset/cyoda --namespace cyoda`. For the file's format see `cyoda help callout-endpoints`.
+
 **With trusted-key registration and admin clients enabled (via extraEnv):**
 
 The chart has no dedicated values for the IAM feature flags. Every replica gets the same value, and changing it rolls the pods, which the flags need because each node reads them at startup (see `cyoda help auth integration`).
@@ -521,4 +543,5 @@ helm install cyoda cyoda/cyoda \
 - config
 - config.database
 - config.auth
+- callout-endpoints
 - quickstart
