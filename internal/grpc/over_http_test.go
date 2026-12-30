@@ -3,6 +3,7 @@ package grpc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
@@ -622,6 +624,97 @@ func TestGRPCOverHTTP_ServerStopsDuringAStream(t *testing.T) {
 	s.Stop()
 	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
 		t.Errorf("a stream the server broke off: %v, want Unavailable", err)
+	}
+}
+
+// A request whose client is slow to read the end of its answer is in progress
+// after the gRPC server has drained. Finish waits for it, and ends it when the
+// time is up: on the HTTP port and on a callout's stream.
+func TestGRPCOverHTTP_Finish(t *testing.T) {
+	const size = 20 << 10
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t))
+	closeBridge()
+	h.Finish(t.Context()) // returns when there is nothing to wait for
+
+	for door, serve := range map[string]func(t *testing.T, h http.Handler) *http.Transport{
+		"HTTP port": func(t *testing.T, h http.Handler) *http.Transport {
+			srv := httptest.NewUnstartedServer(h)
+			srv.Config.Protocols = new(http.Protocols)
+			srv.Config.Protocols.SetUnencryptedHTTP2(true)
+			srv.Start()
+			t.Cleanup(srv.Close)
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return h2cTransport(conn)
+		},
+		"callout's stream": func(t *testing.T, h http.Handler) *http.Transport {
+			pnode, cnode := callbackConn(t)
+			t.Cleanup(NewCallbackDoor(http.NotFoundHandler(), h).Serve(pnode, thisPass))
+			return h2cTransport(cnode)
+		},
+	} {
+		for name, reads := range map[string]bool{"a client that reads on": true, "a client that does not": false} {
+			t.Run(door+", "+name, func(t *testing.T) {
+				s := newEchoServer(t)
+				h, closeBridge := GRPCOverHTTP(s)
+				tr := serve(t, h)
+				tr.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}
+				t.Cleanup(tr.CloseIdleConnections)
+				message, err := proto.Marshal(&cepb.CloudEvent{Id: strings.Repeat("x", size)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req, err := http.NewRequestWithContext(callbackContext(t), http.MethodPost, "http://pnode"+cyodapb.CloudEventsService_EntityManage_FullMethodName,
+					bytes.NewReader(append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(message))), message...)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/grpc")
+				req.Header.Set(proxy.GRPCTxTokenKey, thisPass)
+				resp, err := (&http.Client{Transport: tr}).Do(req)
+				if err != nil {
+					t.Fatalf("entityManage: %v", err)
+				}
+				defer resp.Body.Close()
+
+				closeBridge()
+				s.GracefulStop() // the server has handed over the whole answer
+				ctx, timeUp := context.WithCancel(t.Context())
+				defer timeUp()
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					h.Finish(ctx)
+				}()
+				select {
+				case <-finished:
+					t.Fatal("Finish did not wait for the answer to be read")
+				case <-time.After(100 * time.Millisecond):
+				}
+				if !reads {
+					timeUp()
+				}
+				if reads {
+					n, err := io.Copy(io.Discard, resp.Body)
+					if err != nil || n < size || resp.Trailer.Get("Grpc-Status") != "0" {
+						t.Errorf("%d bytes, status %q, %v; want the whole answer", n, resp.Trailer.Get("Grpc-Status"), err)
+					}
+				}
+				select {
+				case <-finished:
+				case <-time.After(10 * time.Second):
+					t.Fatal("Finish still waits")
+				}
+				if !reads {
+					time.Sleep(2 * lastWrite)
+				}
+				if n, err := io.Copy(io.Discard, resp.Body); !reads && (err == nil || n >= size) {
+					t.Errorf("%d bytes, %v; want an answer that breaks off", n, err)
+				}
+			})
+		}
 	}
 }
 

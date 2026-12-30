@@ -158,7 +158,7 @@ func rest(t *testing.T, method, url, body string) string {
 func setUpModel(t *testing.T, httpAddr string) {
 	t.Helper()
 	base := "http://" + httpAddr + "/model"
-	rest(t, http.MethodPost, base+"/import/JSON/SAMPLE_DATA/order/1", `{"n":1}`)
+	rest(t, http.MethodPost, base+"/import/JSON/SAMPLE_DATA/order/1", `{"n":1,"s":"x"}`)
 	rest(t, http.MethodPut, base+"/order/1/lock", "")
 	rest(t, http.MethodPost, base+"/order/1/workflow/import", `{"importMode":"REPLACE","workflows":[{
 		"version":"1.1","name":"wf","initialState":"NONE","active":true,"states":{
@@ -186,10 +186,13 @@ func createOrder(ctx context.Context, conn *grpc.ClientConn, request *cepb.Cloud
 	return answer.TransactionInfo.EntityIDs[0], nil
 }
 
-func orderRequest(t *testing.T) *cepb.CloudEvent {
+func orderRequest(t *testing.T) *cepb.CloudEvent { return orderWith(t, map[string]any{"n": 1}) }
+
+func orderWith(t *testing.T, data map[string]any) *cepb.CloudEvent {
+	t.Helper()
 	return event(t, internalgrpc.EntityCreateRequest, map[string]any{
 		"id": "create", "dataFormat": "JSON",
-		"payload": map[string]any{"model": map[string]any{"name": "order", "version": 1}, "data": map[string]any{"n": 1}},
+		"payload": map[string]any{"model": map[string]any{"name": "order", "version": 1}, "data": data},
 	})
 }
 
@@ -376,6 +379,74 @@ func TestRunServers_DrainsGRPCOnTheHTTPPort(t *testing.T) {
 		if r["level"] == "ERROR" {
 			t.Errorf("logged at ERROR: %v", r)
 		}
+	}
+}
+
+// A client that leaves an answer unread is cut off when the drain's time is up,
+// as on the gRPC port. It does not hold up the HTTP server to its own limit,
+// which would be an error in the log.
+func TestRunServers_UnreadGRPCAnswersEndWithTheDrain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		configure []func(*app.Config)
+		// block returns once the server cannot write on.
+		block func(t *testing.T, addr string)
+	}{
+		"a client without a token and a window of one byte": {
+			[]func(*app.Config){serveGRPC, withJWT(t)},
+			func(t *testing.T, addr string) {
+				client := h2cClient(t)
+				client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
+				client.Timeout = 0
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+					"http://"+addr+grpc_health_v1.Health_Check_FullMethodName, strings.NewReader("\x00\x00\x00\x00\x00"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/grpc")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("Check: %v", err)
+				}
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			},
+		},
+		"a member that stopped reading": {
+			[]func(*app.Config){serveGRPC},
+			func(t *testing.T, addr string) {
+				setUpModel(t, addr)
+				stream, err := cyodapb.NewCloudEventsServiceClient(dialGRPC(t, addr)).StartStreaming(t.Context())
+				if err != nil {
+					t.Fatalf("startStreaming: %v", err)
+				}
+				if err := stream.Send(event(t, internalgrpc.CalculationMemberJoinEvent, map[string]any{"id": "join", "tags": []string{"t"}})); err != nil {
+					t.Fatalf("send the join: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("the greet: %v", err)
+				}
+				// The callout carries an entity too large for all that is under way unread.
+				creator, request := dialGRPC(t, addr), orderWith(t, map[string]any{"s": strings.Repeat("x", 2<<20)})
+				go func() { _, _ = createOrder(t.Context(), creator, request) }()
+				time.Sleep(time.Second)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			records := captureLog(t, slog.LevelDebug, func() {
+				addr, stop := startServers(t, tc.configure...)
+				tc.block(t, addr)
+				start := time.Now()
+				stop()
+				if took := time.Since(start); took < shutdownDrainBudget || took > shutdownDrainBudget+3*time.Second {
+					t.Errorf("the shutdown took %v, want the drain's %v and little more", took, shutdownDrainBudget)
+				}
+			})
+			for _, r := range records {
+				if r["level"] == "ERROR" {
+					t.Errorf("logged at ERROR: %v", r)
+				}
+			}
+		})
 	}
 }
 

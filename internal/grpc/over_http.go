@@ -6,10 +6,12 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,10 @@ const (
 	// answerWindow is how many bytes of an answer the bridge takes from the gRPC
 	// server before the client has read them.
 	answerWindow = 64 << 10
+
+	// lastWrite is how long a request that Finish does not wait for any more can
+	// still write to its client, such as the status that says why it ended.
+	lastWrite = 500 * time.Millisecond
 
 	serverStopped = "the gRPC server has stopped"
 )
@@ -53,8 +59,12 @@ func IsGRPC(r *http.Request) bool {
 // and leaves s as it is: new requests are answered Unavailable, and those in
 // progress run on, for a stop of s to drain or end. Close the bridge before s is
 // stopped. A stop that finds it open is logged at ERROR when a request meets it.
-func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
-	b := &grpcBridge{listener: &bridgeListener{Listener: bufconn.Listen(bridgeBuffer)}}
+// After the stop, Finish ends what is left of the requests.
+func GRPCOverHTTP(s *googlegrpc.Server) (h *GRPCBridge, close func()) {
+	b := &GRPCBridge{
+		listener: &bridgeListener{Listener: bufconn.Listen(bridgeBuffer)},
+		open:     make(map[*bridgeRequest]struct{}),
+	}
 	var h2c http.Protocols
 	h2c.SetUnencryptedHTTP2(true)
 	b.transport = &http.Transport{
@@ -84,13 +94,66 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 	}
 }
 
-// grpcBridge is the handler of GRPCOverHTTP.
-type grpcBridge struct {
+// GRPCBridge is the handler of GRPCOverHTTP.
+type GRPCBridge struct {
 	listener  *bridgeListener
 	transport *http.Transport
 	proxyLog  *log.Logger
 	closing   atomic.Bool // by its owner, so that no stop is a failure
 	logGone   sync.Once
+
+	mu   sync.Mutex
+	open map[*bridgeRequest]struct{} // the requests in progress
+}
+
+// bridgeRequest is a request in progress. Its fields do not change.
+type bridgeRequest struct {
+	client *http.ResponseController // not to be used once the request has left GRPCBridge.open
+	ended  chan struct{}
+}
+
+// begin enters a request among those in progress, until end is called.
+func (b *GRPCBridge) begin(client *http.ResponseController) (end func()) {
+	r := &bridgeRequest{client: client, ended: make(chan struct{})}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.open[r] = struct{}{}
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		delete(b.open, r)
+		close(r.ended)
+	}
+}
+
+// Finish waits for the requests in progress to end. Call it after close and a
+// stop of the gRPC server: what remains then are answers, or their ends, that
+// clients have yet to read. When ctx ends, a request still in progress gets
+// lastWrite more to write to its client and is then reset. Without that, a
+// client that does not read would hold it for as long as it stays connected.
+func (b *GRPCBridge) Finish(ctx context.Context) {
+	b.mu.Lock()
+	open := slices.Collect(maps.Keys(b.open))
+	b.mu.Unlock()
+	for _, r := range open {
+		select {
+		case <-r.ended:
+		case <-ctx.Done():
+			b.cutOff()
+			return
+		}
+	}
+}
+
+// cutOff limits the time in which the requests in progress can write.
+func (b *GRPCBridge) cutOff() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	until := time.Now().Add(lastWrite) // realtime: a limit on a write to the network
+	for r := range b.open {
+		// Lifting the limit worked for this request, so setting it does.
+		_ = r.client.SetWriteDeadline(until)
+	}
 }
 
 // bridgeListener knows that it is closed. The gRPC server closes it when it
@@ -133,7 +196,7 @@ func (c *bridgeConn) SetDeadline(t time.Time) error      { return (*c.conn.Load(
 func (c *bridgeConn) SetReadDeadline(t time.Time) error  { return (*c.conn.Load()).SetReadDeadline(t) }
 func (c *bridgeConn) SetWriteDeadline(t time.Time) error { return (*c.conn.Load()).SetWriteDeadline(t) }
 
-func (b *grpcBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeGRPCStatus(w, codes.InvalidArgument, "a gRPC request is a POST")
 		return
@@ -144,6 +207,7 @@ func (b *grpcBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGRPCStatus(w, codes.Internal, "internal error")
 		return
 	}
+	defer b.begin(rc)()
 	deadline, limited := clientDeadline(r)
 	notForwarded := func(w http.ResponseWriter, r *http.Request, err error) {
 		expired := limited && !time.Now().Before(deadline) // realtime: the client's own time limit
@@ -207,7 +271,7 @@ func (a *bridgeAnswer) Read(p []byte) (int, error) {
 // failure of this node, and the listener tells it: the server also closes a
 // connection because of what the client sent. It is logged once, because how
 // many requests meet a stopped server is up to the clients.
-func (b *grpcBridge) notForwarded(w http.ResponseWriter, r *http.Request, expired bool, err error) {
+func (b *GRPCBridge) notForwarded(w http.ResponseWriter, r *http.Request, expired bool, err error) {
 	attrs := []any{"pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err}
 	switch {
 	case expired:

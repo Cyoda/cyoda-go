@@ -23,9 +23,10 @@ import (
 const shutdownDrainBudget = 10 * time.Second
 
 // grpcWindDown is what the HTTP server gets on top of shutdownDrainBudget when it
-// serves gRPC. A member's stream never ends by itself: App.StopGRPC cuts it off
-// when its own budget, the same one, is spent, and Shutdown looks only every half
-// second whether the requests have ended.
+// serves gRPC. A member's stream never ends by itself, nor does an answer that
+// its client does not read: App.StopGRPC cuts them off when its own budget, the
+// same one, is spent. That takes up to half a second, and Shutdown looks only
+// every half second whether the requests have ended.
 const grpcWindDown = 2 * time.Second
 
 // serverListeners are the bound sockets runServers serves on. The caller
@@ -102,7 +103,8 @@ func warnMockIAMExposure(iamMode string, ls serverListeners) {
 // blocks until rootCtx is cancelled (typically by SIGINT/SIGTERM via
 // signal.NotifyContext in runServe). On cancel it first drains the scheduler
 // through drainScheduler, while every server still serves, and then drains
-// each server within shutdownDrainBudget, invokes a.Shutdown() to release
+// each server within shutdownDrainBudget (the HTTP server, when it serves gRPC,
+// within grpcWindDown more), invokes a.Shutdown() to release
 // background goroutines and cluster resources, and a.Close() to release the
 // storage factory + run the gRPC graceful-stop dance with deadline. Every
 // server closes its own listener on the way out, on the serve-failure paths

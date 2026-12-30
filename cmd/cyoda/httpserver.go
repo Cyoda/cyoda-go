@@ -19,9 +19,10 @@ const (
 //
 // The time limits do not apply to gRPC requests, so a client that has gone is
 // found as on the gRPC port, by a ping and with the same settings. A load
-// balancer sends the requests of many clients over one connection: a request
-// whose body goes unread has a small share of the connection's window, so that it
-// does not hold up the others. MaxHeaderBytes stays at net/http's default of
+// balancer sends the requests of many clients over one connection, and a body
+// that goes unread takes from the window they share. The window of one request is
+// small enough that it takes about 16 of them to hold up the others, and large
+// enough for a body to arrive fast from far away. MaxHeaderBytes stays at net/http's default of
 // 1 MiB, because it must stay well below the 16 MiB of header the gRPC server
 // takes.
 func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {

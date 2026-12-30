@@ -70,8 +70,9 @@ type App struct {
 	memberRegistry     *internalgrpc.MemberRegistry
 	grpcServer         *internalgrpc.Server
 	handler            http.Handler
-	closeGRPCOverHTTP  func()           // nil unless the HTTP port or a callout's stream serves gRPC
-	endpoints          *endpoint.Client // nil unless the operator lists endpoints
+	grpcOverHTTP       *internalgrpc.GRPCBridge // nil unless the HTTP port or a callout's stream serves gRPC
+	closeGRPCOverHTTP  func()                   // set with grpcOverHTTP
+	endpoints          *endpoint.Client         // nil unless the operator lists endpoints
 	tokenSigner        *token.Signer
 	selfNodeID         string
 	nodeRegistry       contract.NodeRegistry
@@ -820,21 +821,20 @@ func New(cfg Config) *App {
 	// cluster routing and auth do for a REST one, and CORS is for browsers, which
 	// cannot speak gRPC.
 	restHandler := a.handler
-	var grpcHandler http.Handler
 	if cfg.HTTP.ServeGRPC || endpoints != nil {
-		grpcHandler, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer())
+		a.grpcOverHTTP, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer())
 	}
 	if cfg.HTTP.ServeGRPC {
 		a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if internalgrpc.IsGRPC(r) {
-				grpcHandler.ServeHTTP(w, r)
+				a.grpcOverHTTP.ServeHTTP(w, r)
 				return
 			}
 			restHandler.ServeHTTP(w, r)
 		})
 	}
 	if endpoints != nil {
-		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, grpcHandler))
+		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, a.grpcOverHTTP))
 		localDispatcher.UseEndpoints(endpoints, a.endpoints)
 	}
 
@@ -1045,7 +1045,8 @@ func (a *App) NodeRegistry() contract.NodeRegistry          { return a.nodeRegis
 // gRPCGracefulStopBudget is the upper bound on graceful drain at shutdown.
 // Matched to shutdownDrainBudget, the HTTP and admin drain deadline in
 // cmd/cyoda/run.go, so a caller can predict total stop time as
-// ~max(http, admin, grpc) drain budgets.
+// ~max(http, admin, grpc) drain budgets. With gRPC on the HTTP port the HTTP
+// budget is grpcWindDown (there) longer.
 const gRPCGracefulStopBudget = 10 * time.Second
 
 // searchDrainBudget bounds how long Shutdown waits for in-flight async
@@ -1127,23 +1128,32 @@ func (a *App) StopGRPC() {
 		}
 		// First the way in over HTTP, so that a request which comes there from
 		// now on, a callback on a callout's stream included, is refused as one
-		// that is expected. Those in progress drain with the rest.
-		if a.closeGRPCOverHTTP != nil {
+		// that is expected. Those in progress drain with the rest, until their
+		// clients have the answers.
+		if a.grpcOverHTTP != nil {
 			a.closeGRPCOverHTTP()
 		}
+		budget, cancel := context.WithTimeout(context.Background(), gRPCGracefulStopBudget)
+		defer cancel()
 		done := make(chan struct{})
 		go func() {
 			a.grpcServer.GracefulStop()
+			if a.grpcOverHTTP != nil {
+				a.grpcOverHTTP.Finish(budget)
+			}
 			close(done)
 		}()
 		select {
 		case <-done:
 			// Graceful drain completed within budget.
-		case <-time.After(gRPCGracefulStopBudget):
+		case <-budget.Done():
 			slog.Warn("gRPC graceful stop deadline exceeded; forcing",
 				"phase", "shutdown",
 				"budget", gRPCGracefulStopBudget.String())
 			a.grpcServer.GRPCServer().Stop()
+			if a.grpcOverHTTP != nil {
+				a.grpcOverHTTP.Finish(budget) // whose time is up: ends them
+			}
 		}
 	})
 }
