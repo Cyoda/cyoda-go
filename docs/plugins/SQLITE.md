@@ -198,6 +198,12 @@ of the change level. The store checks no model state and
 counts no entities: the API keeps the model rules (`cyoda help models`,
 LIFECYCLE).
 
+**Commit-time model check.** Before anything else, the commit flush reads the
+stored row of every entity the transaction saved, also of one it deleted again.
+A row of another model refuses the commit (`spi.ErrEntityModelMismatch`): a
+write outside a transaction created it after the save, and an entity's model
+never changes.
+
 **Commit-time key check.** A save inside a transaction does no unique-key
 work. In the commit flush, `commitClaims` reads the unique-key definitions of
 the stored model of every entity whose final write is a save with the flush's own SQL

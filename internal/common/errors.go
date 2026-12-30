@@ -273,7 +273,7 @@ func Internal(message string, err error) *AppError {
 	if appErr := EpochMismatch(err); appErr != nil {
 		return appErr
 	}
-	// The three sentinel answers below keep the store's text as Detail, which
+	// The four sentinel answers below keep the store's text as Detail, which
 	// is logged and never answered. It is not attached as a cause: a cause
 	// would put the sentinel in the answer's unwrap chain, where a caller
 	// classifying an unwrapped conflict would read it again.
@@ -282,6 +282,10 @@ func Internal(message string, err error) *AppError {
 	}
 	if err != nil && errors.Is(err, spi.ErrPartialUniqueKey) {
 		return withDetail(Operational(http.StatusUnprocessableEntity, ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid"), err)
+	}
+	if err != nil && errors.Is(err, spi.ErrEntityModelMismatch) {
+		return withDetail(Operational(http.StatusBadRequest, ErrCodeEntityModelMismatch,
+			"entity's model is fixed at creation; this save specified a different model"), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrConflict) {
 		return withDetail(Operational(http.StatusConflict, ErrCodeConflict, "transaction conflict — retry").AsRetryable(), err)

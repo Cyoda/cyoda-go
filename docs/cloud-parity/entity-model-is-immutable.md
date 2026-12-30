@@ -29,7 +29,9 @@ flush or commit — so that an in-transaction sequence cannot slip past it.
 | `POST /entity/{entityName}/{modelVersion}` and the collection / update / patch forms | `ENTITY_MODEL_MISMATCH` | `400` | the save targets an existing entity whose stored model reference differs |
 
 Not retryable. The problem-detail body carries the offending entity's id in
-`properties.entityId`.
+`properties.entityId` when the save itself is refused. A backend may also
+refuse at commit, when the entity was created under another model after the
+save; that answer carries no `entityId`, and the server log names the entity.
 
 **No current client request can produce it.** Creating an entity mints a
 fresh entity ID, and every update path copies the stored entity's model
