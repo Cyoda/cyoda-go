@@ -149,8 +149,7 @@ func (s *stream) deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) 
 		return notDelivered(fmt.Errorf("the stream broke before the work: %w", err))
 	}
 	if err == nil && pass != "" {
-		// Not earlier: the server end of an HTTP/2 connection begins with a
-		// write, and nothing may come before the work.
+		// Not earlier: no frame of the callbacks may come before the work.
 		defer s.callbacks(w.tunnel, pass)()
 	}
 

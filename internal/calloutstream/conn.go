@@ -27,9 +27,9 @@ const (
 
 // Conn is one end of a connection whose bytes travel as frames of a stream.
 // Write sends frames; the stream's receive loop passes the ones that arrive to
-// Feed, and Read returns their bytes. The bytes in between are buffered: both
-// ends of an HTTP/2 connection begin with a write, and would wait for each
-// other for ever if a write had to wait for the other end's read.
+// Feed, and Read returns their bytes. The bytes in between are buffered, so that a
+// write does not wait for the other end's read: two ends that both write first
+// and read later would wait for each other for ever.
 //
 // The stream belongs to the caller, who closes the Conn when the stream ends.
 // Close does not end the stream.
