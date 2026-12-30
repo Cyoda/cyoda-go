@@ -157,9 +157,10 @@ func (s *RemoteKeySource) read() (map[string]*rsa.PublicKey, error) {
 }
 
 // parseKeySet returns the RS256 signature keys of a key document by kid. Any
-// other entry is left out, so a token that names it is refused; signature keys and
-// unreadable entries left out are counted in the log. A document without a keys member is not a
-// key set and is an error, as is one that uses a kid twice; an empty set is not.
+// other entry is left out, so a token that names it is refused; signature keys
+// and unreadable entries left out are counted in the log. A document without a
+// keys member is not a key set and is an error, as is one that uses a kid
+// twice; an empty set is not.
 func parseKeySet(doc []byte) (map[string]*rsa.PublicKey, error) {
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
