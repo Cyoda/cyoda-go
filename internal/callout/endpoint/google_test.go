@@ -99,6 +99,26 @@ func TestGoogleLogin_CachedUntilShortlyBeforeExpiry(t *testing.T) {
 	}
 }
 
+// The wall clock can be set back, and the token expires all the same.
+func TestGoogleLogin_ExpiresWhenTheClockIsSetBack(t *testing.T) {
+	var asked atomic.Int32
+	c := googleClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, idToken(time.Hour, asked.Add(1)))
+	})
+	lis := startCnode(t, readyThenWait)
+	for range 2 {
+		s, err := c.Open(within(t, patience), atGoogle(lis.url()))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		s.Close()
+		c.WallClockSetBack(time.Hour)
+	}
+	if got := asked.Load(); got != 2 {
+		t.Errorf("the metadata server was asked %d times, want 2", got)
+	}
+}
+
 func TestGoogleLogin_FailureIsAnOpenError(t *testing.T) {
 	for name, tc := range map[string]struct {
 		serve http.HandlerFunc

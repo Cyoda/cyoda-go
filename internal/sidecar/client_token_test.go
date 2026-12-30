@@ -13,6 +13,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 )
 
 const testSecret = "s3cr:et/+"
@@ -89,6 +90,32 @@ func TestClientToken_RenewedBeforeExpiry(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The monotonic clock can stand still while the machine is suspended, and the
+// token expires all the same.
+func TestClientToken_ExpiresWhileSuspended(t *testing.T) {
+	issued := 0
+	c := tokenEndpoint(t, func(w http.ResponseWriter, _ *http.Request) {
+		issued++
+		issue(w, fmt.Sprintf("tok-%d", issued), 3600)
+	})
+	if got, err := c.Bearer(t.Context()); got != "tok-1" || err != nil {
+		t.Fatalf("Bearer = %q, %v", got, err)
+	}
+	c.mu.Lock()
+	wallBack(&c.asked, time.Hour)
+	c.mu.Unlock()
+	if got, err := c.Bearer(t.Context()); got != "tok-2" || err != nil {
+		t.Errorf("Bearer after an hour of suspension = %q, %v; want tok-2", got, err)
+	}
+}
+
+// wallBack moves the wall clock reading of a t from time.Now back by d and leaves
+// the monotonic one: d has passed since for the first clock only. Package time
+// offers no way to do this; the seconds are at bit 30 of the first word.
+func wallBack(t *time.Time, d time.Duration) {
+	*(*uint64)(unsafe.Pointer(t)) -= uint64(d/time.Second) << 30
 }
 
 // Callers that come together get the token of one request, and one that leaves

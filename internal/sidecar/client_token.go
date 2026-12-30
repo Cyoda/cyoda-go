@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 const (
@@ -35,7 +37,8 @@ type ClientToken struct {
 
 	mu      sync.Mutex
 	token   string
-	renewAt time.Time
+	asked   time.Time     // when the request for token began
+	usable  time.Duration // how long after that token is used
 	running *tokenRequest // nil while none is
 }
 
@@ -80,7 +83,7 @@ func (c *ClientToken) Forget(token string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if token == c.token {
-		c.token, c.renewAt = "", time.Time{}
+		c.token, c.usable = "", 0
 	}
 }
 
@@ -88,25 +91,25 @@ func (c *ClientToken) Forget(token string) {
 func (c *ClientToken) current() (string, *tokenRequest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := time.Now() // realtime: token validity
-	if now.Before(c.renewAt) {
+	if common.Elapsed(c.asked) < c.usable {
 		return c.token, nil
 	}
 	if c.running == nil {
 		c.running = &tokenRequest{done: make(chan struct{})}
-		go c.renew(c.running, now)
+		go c.renew(c.running)
 	}
 	return "", c.running
 }
 
-// renew carries out request, which began at now.
-func (c *ClientToken) renew(request *tokenRequest, now time.Time) {
+// renew carries out request.
+func (c *ClientToken) renew(request *tokenRequest) {
+	asked := time.Now() // realtime: token validity
 	token, life, err := c.fetch()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err == nil {
-		c.token = token
-		c.renewAt = now.Add(time.Duration(float64(life) * tokenUse))
+		c.token, c.asked = token, asked
+		c.usable = time.Duration(float64(life) * tokenUse)
 	}
 	c.running = nil
 	request.token, request.err = token, err

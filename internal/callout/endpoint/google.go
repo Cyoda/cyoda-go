@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cyoda/cyoda-go/internal/auth"
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 const (
@@ -32,8 +33,9 @@ type googleLogin struct {
 }
 
 type googleToken struct {
-	text    string
-	expires time.Time
+	text   string
+	asked  time.Time     // when the request for it began
+	usable time.Duration // how long after that it is used
 }
 
 func newGoogleLogin(server string) *googleLogin {
@@ -54,7 +56,7 @@ func (g *googleLogin) token(ctx context.Context, audience string) (string, error
 	g.mu.Lock()
 	cached := g.tokens[audience]
 	g.mu.Unlock()
-	if time.Until(cached.expires) > googleTokenMargin { // realtime: auth validity
+	if common.Elapsed(cached.asked) < cached.usable {
 		return cached.text, nil
 	}
 	fresh, err := g.fetch(ctx, audience)
@@ -68,6 +70,7 @@ func (g *googleLogin) token(ctx context.Context, audience string) (string, error
 }
 
 func (g *googleLogin) fetch(ctx context.Context, audience string) (googleToken, error) {
+	asked := time.Now() // realtime: auth validity
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		g.server+"/computeMetadata/v1/instance/service-accounts/default/identity?audience="+url.QueryEscape(audience), nil)
 	if err != nil {
@@ -96,5 +99,6 @@ func (g *googleLogin) fetch(ctx context.Context, audience string) (googleToken, 
 	if !ok {
 		return googleToken{}, errors.New("the metadata server's answer is not a token that expires")
 	}
-	return googleToken{text: text, expires: time.Unix(int64(exp), 0)}, nil
+	life := time.Unix(int64(exp), 0).Sub(asked)
+	return googleToken{text: text, asked: asked, usable: life - googleTokenMargin}, nil
 }
