@@ -149,9 +149,17 @@ Always answer a failure of your own logic with `200` and `success: false`. The m
 **More than once.** The same work can reach you again in two ways:
 
 - **Another try of the same callout.** It has the same `requestId`. Another instance may still be working on the earlier try, and what its callbacks have written can still be there (`cyoda help workflows`, *Repeating a processor*).
-- **A new callout for the same work,** with a new `requestId`. This happens when the client repeats an operation that failed, or when cyoda runs a scheduled transition again. What callbacks with the transaction token wrote was undone with the failed operation. What you did in other systems, or without the token, was not.
+- **A new callout for the same work,** with a new `requestId`. This happens when the client repeats an operation, or when cyoda runs a scheduled transition again.
 
-So `requestId` alone does not protect an effect outside cyoda. Before you charge a card or send a message, take a key from your own data that is the same for every repeat, for example the order's number with the name of the step, and give it to the other system as its idempotency key.
+For a new callout, do not assume that what you did before is gone:
+
+- What callbacks with the transaction token wrote is undone when that transaction is rolled back. It stands when the transaction was committed. That is so when a later `COMMIT_BEFORE_DISPATCH` processor of the same run had committed it before the operation failed, and when the operation succeeded but its client did not get the answer and repeats it. See `cyoda help workflows`, *What a failed callout leaves behind*.
+- What you did without the token, or in other systems, always stands.
+
+So `requestId` alone does not protect against doing the work twice, in cyoda or outside it. Take a key from your own data that is the same for every repeat, for example the order's number with the name of the step:
+
+- **Before you create an entity in a callback,** search for the one with this key, and create it only if it is not there. A composite unique key on its model (`cyoda help models`) is a second guard, but no replacement for the search: the callback that creates the second entity succeeds, and then the commit is refused, so that the whole operation fails with `409 UNIQUE_VIOLATION`.
+- **Before you charge a card or send a message,** give the key to the other system as its idempotency key.
 
 Each callout comes on a connection of its own, and many can come at the same time. The sidecar does not limit their number. Limit it on the platform, or in the application.
 
@@ -172,11 +180,11 @@ A **callback** is a request to cyoda that the application makes while it works o
 **When a callback fails.** An error over REST is a JSON object with `detail` (the text) and `properties`, in which `errorCode` is the code. `properties.retryable` is `true` when you may repeat the request, and otherwise absent. In a gRPC error envelope these are `error.message`, which begins with the code, and `error.retryable`. For a callback with the transaction token:
 
 - **`retryable` is `true`** — none of the callback's writes were kept. Wait a little and send it again with the same transaction token. An example is `503 TRANSACTION_BUSY`. Limit the number of repeats, and stay within the answer limit of the callout.
-- **You cannot tell whether a write was kept** — answer the callout with `success: false`. This is so when you got no answer at all, and with a `502 CALLBACK_FORWARD_FAILED` without `retryable` whose text says that cyoda may have carried the callback out.
+- **You cannot tell whether a write was kept** — answer the callout with `success: false`. This is so when you got no answer at all, with a `502 CALLBACK_FORWARD_FAILED` without `retryable` whose text says that cyoda may have carried the callback out, and with a `503 TRANSACTION_NODE_UNAVAILABLE` without `retryable`, which you can get when you send the callback to cyoda's public address yourself.
 - **`410 CALLOUT_SUPERSEDED`** — stop. Nobody waits for your answer to this callout.
 - **Any other error** — do not repeat the callback. Decide whether your work can go on without it. If not, answer the callout with `success: false`.
 
-When you answer `success: false` because a retryable error did not go away, set `retryable` to `true` in your answer: the client then knows that it may repeat the operation. A request without the transaction token is not part of the callout: treat its errors as any client does (`cyoda help auth integration`, *ERRORS AND RETRIES*).
+When you answer `success: false` because a retryable error did not go away, set `retryable` to `true` in your answer: the client then knows that it may repeat the operation. A request without the transaction token is not part of the callout: `cyoda help errors` says what `retryable` means there. If you got no answer to a write, repeat it only if doing it twice does no harm.
 
 **Answers of the sidecar itself.** All others are cyoda's own.
 
@@ -261,6 +269,8 @@ const CYODA = process.env.CYODA ?? 'http://127.0.0.1:8091/api'; // the sidecar's
 
 // A callback. With the callout's token it joins the callout's transaction.
 // One that is refused with a retryable error is sent again, up to four times.
+// That is right for callbacks with the token. Without it, let only a write that
+// is safe to repeat be sent again.
 async function callback(callout, method, path, body) {
   const headers = {};
   if (callout.token) headers['X-Tx-Token'] = callout.token;
