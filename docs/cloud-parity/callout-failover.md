@@ -69,6 +69,10 @@ explicit null, and `ExternalizerBase.kt:322` reads it non-null
 rather than reading success out of it. cyoda-go read those bytes as success
 until this change; it no longer does, so this asks nothing of Cloud either.
 
+An answer of another callout's kind is refused as one that could not be read,
+too: a criteria response that names the `requestId` of a processor callout fails
+that callout (`400 WORKFLOW_FAILED`, not retryable), whatever it reports.
+
 **Departure 1 — `idempotent`, default `false`.** A boolean on a processor's
 `config` (workflow schema 1.5). It is the author's declaration that the
 processor may be run more than once for one callout — possibly only partly,

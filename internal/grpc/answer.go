@@ -140,6 +140,12 @@ type functionAnswer struct {
 // whose type is not one of the three, comes back marked Unreadable, with the
 // request id recovered on its own where the payload still gives one.
 func parseAnswer(eventType string, payload json.RawMessage) (requestID string, resp *ProcessingResponse) {
+	requestID, resp = decodeByType(eventType, payload)
+	resp.eventType = eventType
+	return requestID, resp
+}
+
+func decodeByType(eventType string, payload json.RawMessage) (requestID string, resp *ProcessingResponse) {
 	switch eventType {
 	case EntityProcessorCalculationResponse:
 		var a processorAnswer
@@ -227,6 +233,13 @@ func (d *ProcessorDispatcher) readAnswer(ctx context.Context, call Callout, resp
 	// out of an answer whose verdict has just been discarded would be
 	// trusting the same answer twice over; what was wrong reaches the
 	// client in the unreadable-answer message instead.
+	//
+	// The type comes first. An answer of another kind can decode and report
+	// success, and carries nothing this callout asked for: read on, it would be
+	// a success without data.
+	if resp.eventType != "" && resp.eventType != call.answerType {
+		resp = &ProcessingResponse{Unreadable: unreadableOtherType}
+	}
 	if resp.Unreadable != "" {
 		return CalloutResult{}, memberResponseUnreadable(
 			unreadableAnswerError{resp.Unreadable}, resp.Unreadable,

@@ -74,6 +74,10 @@ type ProcessingResponse struct {
 	// member. dispatchCalloutToMember uses this to surface a distinguishable
 	// 503 COMPUTE_MEMBER_DISCONNECTED instead of a generic failure.
 	Disconnected bool
+	// eventType is the event type the answer arrived as; readAnswer refuses one
+	// that is not the callout's. parseAnswer sets it on every answer from a
+	// stream; it is empty on a response made in this process.
+	eventType string
 	// decodeErr is why the answer did not decode, for the log. Its text can
 	// quote the answer, so only its shape is ever written.
 	decodeErr error

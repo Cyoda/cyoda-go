@@ -171,8 +171,7 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 }
 
 // endpointAnswer decodes the answer an endpoint gave to call. The stream
-// carries one callout, so an answer that is not of the callout's kind, or does
-// not name it, is unreadable at once.
+// carries one callout, so an answer that does not name it is unreadable at once.
 func endpointAnswer(call Callout, ce *cepb.CloudEvent, id string) *ProcessingResponse {
 	eventType, payload, err := ParseCloudEvent(ce)
 	if err != nil {
@@ -184,14 +183,11 @@ func endpointAnswer(call Callout, ce *cepb.CloudEvent, id string) *ProcessingRes
 		warnUndecodable(eventType, id, call.RequestID, resp.decodeErr)
 	}
 	switch {
-	case resp.Unreadable != "":
-		return resp
-	case eventType != call.answerType:
-		return &ProcessingResponse{Unreadable: unreadableOtherType}
+	case resp.Unreadable != "": // keeps its own reason
 	case requestID == "":
-		return &ProcessingResponse{Unreadable: unreadableNoRequestID}
+		resp.Unreadable = unreadableNoRequestID
 	case requestID != call.RequestID:
-		return &ProcessingResponse{Unreadable: unreadableRequestID}
+		resp.Unreadable = unreadableRequestID
 	}
 	return resp
 }
