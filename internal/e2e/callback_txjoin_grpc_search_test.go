@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"testing"
 
-	"google.golang.org/grpc/metadata"
-
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
@@ -52,14 +50,8 @@ type grpcSearchResult struct {
 // grpcCtx builds an outgoing gRPC context carrying the member's bearer and,
 // when joinTok is non-empty, the tx-token metadata that joins T.
 func (h *callbackHarness) grpcCtx(joinTok string) context.Context {
-	ctx := context.Background()
-	if tok, _ := h.bearerVal.Load().(string); tok != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok)
-	}
-	if joinTok != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, internalgrpcTxTokenKey, joinTok)
-	}
-	return ctx
+	tok, _ := h.bearerVal.Load().(string)
+	return h.grpcCtxAs(tok, joinTok)
 }
 
 // internalgrpcTxTokenKey mirrors proxy.GRPCTxTokenKey ("tx-token"); duplicated

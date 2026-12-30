@@ -460,32 +460,8 @@ func (h *callbackHarness) ownerCtx() context.Context {
 // callback is the goroutine-safe HTTP call issued from inside a processor. It
 // does not take *testing.T (it runs off the test goroutine).
 func (h *callbackHarness) callback(method, path, body, txToken string) (callbackResult, error) {
-	var r io.Reader
-	if body != "" {
-		r = strings.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(h.ownerCtx(), method, h.baseURL+path, r)
-	if err != nil {
-		return callbackResult{}, err
-	}
-	if tok, _ := h.bearerVal.Load().(string); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if txToken != "" {
-		req.Header.Set("X-Tx-Token", txToken)
-	}
-	client := h.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return callbackResult{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	return callbackResult{StatusCode: resp.StatusCode, Body: string(raw)}, nil
+	tok, _ := h.bearerVal.Load().(string)
+	return h.callbackBearer(method, path, body, txToken, tok)
 }
 
 // --- HTTP API convenience (against this stack) ---
