@@ -249,7 +249,7 @@ func (d *ProcessorDispatcher) readAnswer(ctx context.Context, call Callout, resp
 	if resp.Unreadable != "" {
 		return CalloutResult{}, memberResponseUnreadable(
 			unreadableAnswerError{resp.Unreadable}, resp.Unreadable,
-			label, name, id, call.RequestID)
+			call, id)
 	}
 	// The reason and the failure text reach the state-machine audit trail,
 	// which cannot hold U+0000 (PostgreSQL refuses it in jsonb), and a
@@ -257,7 +257,7 @@ func (d *ProcessorDispatcher) readAnswer(ctx context.Context, call Callout, resp
 	// reason, the functions of TRANSITION_MAKE and WORKFLOW_FOUND). So such
 	// an answer is not read at all.
 	if strings.ContainsRune(resp.Reason, 0) || strings.ContainsRune(resp.Error, 0) {
-		return CalloutResult{}, memberResponseUnreadable(errMemberTextNUL, memberTextNULReason, label, name, id, call.RequestID)
+		return CalloutResult{}, memberResponseUnreadable(errMemberTextNUL, memberTextNULReason, call, id)
 	}
 	// mapResponse reads what the answer says it did, which only an answer
 	// reporting success has said. A member reporting a failure owes no
@@ -266,7 +266,7 @@ func (d *ProcessorDispatcher) readAnswer(ctx context.Context, call Callout, resp
 	if resp.Success {
 		var err error
 		if result, err = call.mapResponse(resp); err != nil {
-			return CalloutResult{}, memberResponseUnreadable(err, mapResponseReason(err), label, name, id, call.RequestID)
+			return CalloutResult{}, memberResponseUnreadable(err, mapResponseReason(err), call, id)
 		}
 	}
 	// The answer could be read, so its warnings are the member's own and

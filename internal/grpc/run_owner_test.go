@@ -574,6 +574,7 @@ func TestRunOwner_ErrorLinesNameTheTenant(t *testing.T) {
 		"deadline before ready":  {neverReady(), deadline, "dispatch cut off by the callout deadline"},
 		"deadline before answer": {silent(), deadline, "dispatch cut off by the callout deadline"},
 		"no answer in time":      {silent(), none, "dispatch timeout"},
+		"answer unreadable":      {replies(t, EntityProcessorCalculationResponse, `{"requestId":"req-fixed","success":null}`), none, "compute member response could not be read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := captureSlog(t)

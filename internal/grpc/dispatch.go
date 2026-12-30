@@ -353,7 +353,7 @@ const memberTextNULReason = "a reason or error text held U+0000"
 // NewCriteriaCallout's): CalloutFailure.Error() returns Err's text verbatim
 // once Err is set, bypassing Message entirely, which would undo the
 // sanitizing done here.
-func memberResponseUnreadable(err error, reason, label, name, memberID, requestID string) *contract.CalloutFailure {
+func memberResponseUnreadable(err error, reason string, call Callout, memberID string) *contract.CalloutFailure {
 	msg := unreadableAnswerMessage
 	if reason != "" {
 		msg += ": " + reason
@@ -362,8 +362,8 @@ func memberResponseUnreadable(err error, reason, label, name, memberID, requestI
 	// message alike. It is logged because JSONErrorShape renders a non-JSON
 	// error as its type alone, which no longer tells one unreadable answer
 	// from another now that they share a type.
-	slog.Error("compute member response could not be read", "pkg", "grpc", "label", label, "name", name,
-		"memberId", memberID, "requestId", requestID, "reason", loggedReason(reason),
+	slog.Error("compute member response could not be read", "pkg", "grpc", "label", call.Kind.String(), "name", call.Name,
+		"memberId", memberID, "tenantId", string(call.TenantID), "requestId", call.RequestID, "reason", loggedReason(reason),
 		"error", common.JSONErrorShape(err))
 	return &contract.CalloutFailure{Kind: contract.Terminal, Message: msg}
 }
