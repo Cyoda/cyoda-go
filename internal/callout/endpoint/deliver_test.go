@@ -1,0 +1,499 @@
+package endpoint_test
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
+	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
+	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
+)
+
+// afterWork says ready, takes the work and does the rest.
+func afterWork(rest func(calloutServer) error) func(calloutServer) error {
+	return func(s calloutServer) error {
+		if err := sendReady(s); err != nil {
+			return err
+		}
+		if _, err := s.Recv(); err != nil {
+			return err
+		}
+		return rest(s)
+	}
+}
+
+// send is a compute node that sends f after the work and then waits.
+func send(f *cyodapb.CalloutFrame) func(calloutServer) error {
+	return afterWork(func(s calloutServer) error {
+		if err := s.Send(f); err != nil {
+			return err
+		}
+		<-s.Context().Done()
+		return nil
+	})
+}
+
+func appFailed(reason cyodapb.AppFailed_Reason, httpStatus int32) *cyodapb.CalloutFrame {
+	return &cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_AppFailed{AppFailed: &cyodapb.AppFailed{Reason: reason, Status: httpStatus}}}
+}
+
+func notDelivered() *cyodapb.CalloutFrame {
+	return &cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_NotDelivered{NotDelivered: &cyodapb.NotDelivered{}}}
+}
+
+func tunnel(p []byte) *cyodapb.CalloutFrame {
+	return &cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Tunnel{Tunnel: p}}
+}
+
+// eventFilling returns an event whose frame has size bytes on the stream.
+func eventFilling(t *testing.T, size int, frame func(*cepb.CloudEvent) *cyodapb.CalloutFrame) *cepb.CloudEvent {
+	t.Helper()
+	ce := event(strings.Repeat("x", size-100))
+	missing := size - proto.Size(frame(ce))
+	ce = event(strings.Repeat("x", size-100+missing))
+	if got := proto.Size(frame(ce)); got != size {
+		t.Fatalf("the frame has %d bytes, want %d", got, size)
+	}
+	return ce
+}
+
+func workFrame(ce *cepb.CloudEvent) *cyodapb.CalloutFrame {
+	return &cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Work{Work: ce}}
+}
+
+func answerFrame(ce *cepb.CloudEvent) *cyodapb.CalloutFrame {
+	return &cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Answer{Answer: ce}}
+}
+
+func TestDeliver_EachFrameGivesItsDelivery(t *testing.T) {
+	lost := internalgrpc.Delivery{Lost: true}
+	for name, tc := range map[string]struct {
+		serve func(calloutServer) error
+		want  internalgrpc.Delivery
+	}{
+		"answer": {send(answerFrame(event("done"))), internalgrpc.Delivery{Answer: event("done")}},
+		"answer and end": {afterWork(func(s calloutServer) error { return sendAnswer(s, "done") }),
+			internalgrpc.Delivery{Answer: event("done")}},
+		"not delivered": {send(notDelivered()), internalgrpc.Delivery{NotDelivered: true}},
+		"application's status": {send(appFailed(cyodapb.AppFailed_STATUS, 502)),
+			internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 502}},
+		"application's answer not JSON": {send(appFailed(cyodapb.AppFailed_NOT_JSON, 0)),
+			internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_NOT_JSON}},
+		"unknown frame":      {send(&cyodapb.CalloutFrame{}), lost},
+		"ready again":        {send(&cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Ready{Ready: &cyodapb.Ready{}}}), lost},
+		"work from the node": {send(workFrame(event("yours"))), lost},
+		"a callback without a pass": {
+			send(tunnel([]byte("PRI"))), lost},
+		"ended":             {afterWork(func(calloutServer) error { return nil }), lost},
+		"ended with status": {afterWork(func(calloutServer) error { return status.Error(codes.ResourceExhausted, "no") }), lost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lis := startCnode(t, tc.serve)
+			c := newClient(t, endpoint.Options{Callbacks: func(net.Conn, string) func() {
+				t.Error("callbacks served for a callout without a pass")
+				return func() {}
+			}})
+			s := open(t, c, lis.url())
+			defer s.Close()
+			got := s.Deliver(within(t, patience), event("work"), "")
+			if !proto.Equal(got.Answer, tc.want.Answer) {
+				t.Errorf("Answer = %v, want %v", got.Answer, tc.want.Answer)
+			}
+			got.Answer, tc.want.Answer = nil, nil
+			if got != tc.want {
+				t.Errorf("Delivery = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeliver_WorkReachesTheCnodeUnchanged(t *testing.T) {
+	received := make(chan *cyodapb.CalloutFrame, 1)
+	lis := startCnode(t, func(s calloutServer) error {
+		if err := sendReady(s); err != nil {
+			return err
+		}
+		f, err := s.Recv()
+		if err != nil {
+			return err
+		}
+		received <- f
+		return sendAnswer(s, "ok")
+	})
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	defer s.Close()
+	s.Deliver(within(t, patience), event("work"), "")
+	if got := await(t, received); !proto.Equal(got, workFrame(event("work"))) {
+		t.Errorf("the compute node got %v", got)
+	}
+}
+
+func TestDeliver_TheLargestMessagesPass(t *testing.T) {
+	work := eventFilling(t, calloutstream.MaxMessage, workFrame)
+	answer := eventFilling(t, calloutstream.MaxMessage, answerFrame)
+	lis := startCnode(t, afterWork(func(s calloutServer) error { return s.Send(answerFrame(answer)) }),
+		grpc.MaxSendMsgSize(2*calloutstream.MaxMessage))
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	defer s.Close()
+	if del := s.Deliver(within(t, patience), work, ""); !proto.Equal(del.Answer, answer) {
+		t.Errorf("no answer: Lost %v, AppFailed %v, NotDelivered %v", del.Lost, del.AppFailed, del.NotDelivered)
+	}
+}
+
+// An answer that is too large is the application's failure and would repeat on
+// every compute node.
+func TestDeliver_AnswerOverTheLimit(t *testing.T) {
+	answer := eventFilling(t, calloutstream.MaxMessage+1, answerFrame)
+	lis := startCnode(t, send(answerFrame(answer)), grpc.MaxSendMsgSize(2*calloutstream.MaxMessage))
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	defer s.Close()
+	want := internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}
+	if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
+		t.Errorf("Delivery = %+v, want %+v", del, want)
+	}
+}
+
+func TestDeliver_WorkOverTheLimitIsNotSent(t *testing.T) {
+	received := make(chan error, 1)
+	lis := startCnode(t, func(s calloutServer) error {
+		if err := sendReady(s); err != nil {
+			return err
+		}
+		_, err := s.Recv()
+		received <- err
+		return err
+	}, grpc.MaxRecvMsgSize(2*calloutstream.MaxMessage))
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	want := internalgrpc.Delivery{NotDelivered: true}
+	if del := s.Deliver(within(t, patience), eventFilling(t, calloutstream.MaxMessage+1, workFrame), ""); del != want {
+		t.Errorf("Delivery = %+v, want %+v", del, want)
+	}
+	s.Close()
+	if err := await(t, received); err == nil {
+		t.Error("the compute node got the work")
+	}
+}
+
+func TestDeliver_StreamBrokenBeforeTheWork(t *testing.T) {
+	received := make(chan struct{}, 1)
+	for name, end := range map[string]func(calloutServer) error{
+		"ended":        func(calloutServer) error { return nil },
+		"out of order": func(s calloutServer) error { return sendAnswer(s, "early") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			lis := startCnode(t, func(s calloutServer) error {
+				if err := sendReady(s); err != nil {
+					return err
+				}
+				defer func() { received <- struct{}{} }()
+				return end(s)
+			})
+			s := open(t, newClient(t, endpoint.Options{}), lis.url())
+			defer s.Close()
+			await(t, received)
+			time.Sleep(200 * time.Millisecond) // for the end to arrive
+			want := internalgrpc.Delivery{NotDelivered: true}
+			if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
+				t.Errorf("Delivery = %+v, want %+v", del, want)
+			}
+		})
+	}
+}
+
+func TestDeliver_ServerGoneAfterTheWork(t *testing.T) {
+	lis := listen(t, "127.0.0.1:0")
+	var gs *grpc.Server
+	started := make(chan struct{})
+	gs = serveCnode(t, lis, func(s calloutServer) error {
+		<-started
+		return afterWork(func(s calloutServer) error { go gs.Stop(); <-s.Context().Done(); return nil })(s)
+	})
+	close(started)
+	logs := captureLogs(t)
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	defer s.Close()
+	want := internalgrpc.Delivery{Lost: true}
+	if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
+		t.Errorf("Delivery = %+v, want %+v", del, want)
+	}
+	// The caller logs the failure at ERROR, without the cause it does not know.
+	got := logs.String()
+	if !strings.Contains(got, "level=WARN") || !strings.Contains(got, "memberId=orders") || strings.Contains(got, "level=ERROR") {
+		t.Errorf("want one WARN with the cause and no ERROR: %s", got)
+	}
+}
+
+func TestDeliver_CancelReachesTheCnode(t *testing.T) {
+	cancelled := make(chan struct{})
+	lis := startCnode(t, afterWork(func(s calloutServer) error {
+		<-s.Context().Done()
+		close(cancelled)
+		return nil
+	}))
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	if del := s.Deliver(within(t, 200*time.Millisecond), event("work"), ""); del != (internalgrpc.Delivery{}) {
+		t.Errorf("Delivery = %+v, want none: the context ended first", del)
+	}
+	s.Close()
+	await(t, cancelled)
+}
+
+// valve passes bytes between a client and a server until it is shut: then it
+// takes no more from the client.
+func valve(t *testing.T, target string) (url string, shut func()) {
+	t.Helper()
+	lis := listen(t, "127.0.0.1:0")
+	closed := make(chan struct{})
+	go func() {
+		for {
+			in, err := lis.Listener.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				in.Close()
+				return
+			}
+			t.Cleanup(func() { in.Close(); out.Close() })
+			go io.Copy(in, out)
+			go func() {
+				buf := make([]byte, 4<<10)
+				for {
+					n, err := in.Read(buf)
+					if err != nil {
+						out.Close()
+						return
+					}
+					select {
+					case <-closed:
+						return
+					default:
+						out.Write(buf[:n])
+					}
+				}
+			}()
+		}
+	}()
+	return lis.url(), sync.OnceFunc(func() { close(closed) })
+}
+
+// A compute node that hangs must not hold the callout, whose transaction is
+// open: Deliver ends with its context and Close at once.
+func TestDeliver_HungCnodeDoesNotHoldTheCallout(t *testing.T) {
+	const window = 32 << 20
+	// More than the client takes in while nobody reads the callbacks.
+	flood := func(s calloutServer) error {
+		for range 200 {
+			if err := s.Send(tunnel(make([]byte, 32<<10))); err != nil {
+				return err
+			}
+		}
+		<-s.Context().Done()
+		return nil
+	}
+	for name, start := range map[string]func(*testing.T) (string, func()){
+		"takes no work": func(t *testing.T) (string, func()) {
+			return startCnode(t, readyThenWait).url(), func() {}
+		},
+		"takes no bytes": func(t *testing.T) (string, func()) {
+			lis := startCnode(t, func(s calloutServer) error {
+				if err := sendReady(s); err != nil {
+					return err
+				}
+				time.Sleep(100 * time.Millisecond) // the client is writing the work by then
+				return flood(s)
+			}, grpc.InitialWindowSize(window), grpc.InitialConnWindowSize(window))
+			return valve(t, lis.Addr().String())
+		},
+		"sends more than is read": func(t *testing.T) (string, func()) {
+			return startCnode(t, afterWork(flood)).url(), func() {}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			url, shut := start(t)
+			c := newClient(t, endpoint.Options{Callbacks: func(net.Conn, string) func() { return func() {} }})
+			s := open(t, c, url)
+			shut()
+			begin := time.Now()
+			del := s.Deliver(within(t, 500*time.Millisecond), event(strings.Repeat("x", 12<<20)), "pass")
+			s.Close()
+			if took := time.Since(begin); took > patience/2 {
+				t.Errorf("Deliver and Close took %v", took)
+			}
+			if del != (internalgrpc.Delivery{}) {
+				t.Errorf("Delivery = %+v, want none: the context ended first", del)
+			}
+		})
+	}
+}
+
+// serveHTTP is a Callbacks that serves h on the connection.
+func serveHTTP(h http.Handler) func(net.Conn, string) func() {
+	return func(conn net.Conn, _ string) func() {
+		var h2c http.Protocols
+		h2c.SetUnencryptedHTTP2(true)
+		srv := &http.Server{Handler: h, Protocols: &h2c}
+		one := make(chan net.Conn, 1)
+		one <- conn
+		go srv.Serve(chanListener(one))
+		return func() { conn.Close(); srv.Close() }
+	}
+}
+
+type chanListener chan net.Conn
+
+func (l chanListener) Accept() (net.Conn, error) {
+	c, ok := <-l
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+func (l chanListener) Close() error   { close(l); return nil }
+func (l chanListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// callbackClient opens the compute node's end of the callback connection.
+func callbackClient(s calloutServer) (*http.ClientConn, error) {
+	conn := calloutstream.New(func(p []byte) error { return s.Send(tunnel(p)) })
+	go func() {
+		defer conn.Close()
+		for {
+			f, err := s.Recv()
+			if err != nil || conn.Feed(f.GetTunnel()) != nil {
+				return
+			}
+		}
+	}()
+	var h2c http.Protocols
+	h2c.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{Protocols: &h2c, DialContext: func(context.Context, string, string) (net.Conn, error) { return conn, nil }}
+	return tr.NewClientConn(s.Context(), "http", "cyoda:80")
+}
+
+// callback posts body to cyoda and returns the answer.
+func callback(cc *http.ClientConn, body string) (string, error) {
+	req, err := http.NewRequest(http.MethodPost, "http://cyoda/", strings.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	resp, err := cc.RoundTrip(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return string(b), err
+}
+
+func TestDeliver_CallbackServedOnTheStream(t *testing.T) {
+	large := strings.Repeat("y", 3<<20)
+	lis := startCnode(t, afterWork(func(s calloutServer) error {
+		cc, err := callbackClient(s)
+		if err != nil {
+			return err
+		}
+		got, err := callback(cc, large)
+		if err != nil {
+			return err
+		}
+		if got != large {
+			got = "a changed body"
+		} else {
+			got = "served"
+		}
+		return sendAnswer(s, got)
+	}))
+	var stopped atomic.Bool
+	c := newClient(t, endpoint.Options{Callbacks: func(conn net.Conn, pass string) func() {
+		if pass != "the-pass" {
+			t.Errorf("pass = %q", pass)
+		}
+		stop := serveHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) }))(conn, pass)
+		return func() { stopped.Store(true); stop() }
+	}})
+	s := open(t, c, lis.url())
+	defer s.Close()
+	del := s.Deliver(within(t, patience), event("work"), "the-pass")
+	if del.Answer.GetTextData() != "served" || !del.SawCallback {
+		t.Errorf("Delivery = %+v, want the answer and SawCallback", del)
+	}
+	if !stopped.Load() {
+		t.Error("the callbacks were not stopped with the try")
+	}
+}
+
+// SawCallback proves that the application had the work, so the opening of the
+// callback connection alone, which the compute node does for every callout with
+// a pass, must not set it.
+func TestDeliver_SawCallbackOnlyAfterARequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		call bool
+		end  func(calloutServer) error
+		want internalgrpc.Delivery
+	}{
+		"no callback, not delivered": {false, func(s calloutServer) error { return s.Send(notDelivered()) },
+			internalgrpc.Delivery{NotDelivered: true}},
+		"callback, not delivered": {true, func(s calloutServer) error { return s.Send(notDelivered()) },
+			internalgrpc.Delivery{NotDelivered: true, SawCallback: true}},
+		"callback, lost": {true, func(calloutServer) error { return nil },
+			internalgrpc.Delivery{Lost: true, SawCallback: true}},
+		"callback, no answer": {true, func(s calloutServer) error { <-s.Context().Done(); return nil },
+			internalgrpc.Delivery{SawCallback: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lis := startCnode(t, afterWork(func(s calloutServer) error {
+				cc, err := callbackClient(s)
+				if err != nil {
+					return err
+				}
+				if tc.call {
+					if _, err := callback(cc, "x"); err != nil {
+						return err
+					}
+				} else {
+					time.Sleep(100 * time.Millisecond) // for the connection to open
+				}
+				return tc.end(s)
+			}))
+			c := newClient(t, endpoint.Options{Callbacks: serveHTTP(http.NotFoundHandler())})
+			s := open(t, c, lis.url())
+			defer s.Close()
+			if del := s.Deliver(within(t, time.Second), event("work"), "pass"); del != tc.want {
+				t.Errorf("Delivery = %+v, want %+v", del, tc.want)
+			}
+		})
+	}
+}
+
+// Callbacks that ended, by stop or by the other end's fault, are not a verdict.
+func TestDeliver_AnswerAfterTheCallbacksEnded(t *testing.T) {
+	lis := startCnode(t, afterWork(func(s calloutServer) error {
+		for range 100 {
+			if err := s.Send(tunnel(make([]byte, 32<<10))); err != nil { // not HTTP/2
+				return err
+			}
+		}
+		return sendAnswer(s, "done")
+	}))
+	c := newClient(t, endpoint.Options{Callbacks: func(conn net.Conn, _ string) func() { conn.Close(); return func() {} }})
+	s := open(t, c, lis.url())
+	defer s.Close()
+	if del := s.Deliver(within(t, patience), event("work"), "pass"); del.Answer.GetTextData() != "done" {
+		t.Errorf("Delivery = %+v, want the answer", del)
+	}
+}
