@@ -8,9 +8,12 @@ import (
 	"slices"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
 	"github.com/cyoda/cyoda-go/internal/logging"
@@ -35,7 +38,8 @@ type EndpointDialer interface {
 // EndpointStream is one try on an endpoint that is ready.
 type EndpointStream interface {
 	// Deliver hands ce over, serves the callbacks that carry pass, and returns
-	// when the try has ended or ctx has. It is called at most once.
+	// when the try has ended or ctx has. It is called at most once. The frame
+	// that carries ce has at most calloutstream.MaxMessage bytes.
 	Deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) Delivery
 	// Close ends the stream. It is called exactly once, after Deliver if that
 	// was called.
@@ -108,6 +112,21 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 		return failedTry(failure, false)
 	}
 
+	// A callout too large to send is refused before a compute node is started for
+	// it. This pass only gives the size: it lives too short to be sent once the
+	// endpoint is ready, and the one that is has the same length.
+	pass, err := d.mintPass(call, major, minor)
+	if err != nil {
+		return passNotMinted(err)
+	}
+	AttachTxToken(ce, pass)
+	if size := proto.Size(&cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Work{Work: ce}}); size > calloutstream.MaxMessage {
+		slog.Error("callout is larger than an endpoint can be sent", "pkg", "grpc", "memberId", ep.Name, "tenantId", string(ep.TenantID), "label", label, "name", call.Name,
+			"requestId", call.RequestID, "bytes", size, "limit", calloutstream.MaxMessage)
+		return failedTry(&contract.CalloutFailure{Kind: contract.Terminal, Message: fmt.Sprintf(
+			"%s dispatch to compute member %q: the callout is larger than the limit of %d MiB", label, ep.Name, calloutstream.MaxMessage>>20)}, false)
+	}
+
 	start := time.Now() // realtime: ready budget
 	openCtx, cancelOpen := context.WithTimeout(ctx, ready.Left())
 	stream, err := d.dialer.Open(openCtx, ep)
@@ -131,7 +150,7 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 		return failedTry(unavailableMember(contract.NoHandOff, fmt.Sprintf("compute member could not be reached for %s dispatch", label)), false)
 	}
 
-	pass, err := d.mintPass(call, major, minor)
+	pass, err = d.mintPass(call, major, minor)
 	if err != nil {
 		return passNotMinted(err)
 	}

@@ -13,9 +13,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	spi "github.com/cyoda/cyoda-go-spi"
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
 )
@@ -156,7 +159,9 @@ func TestRunOwner_FailureTable(t *testing.T) {
 		handedOff bool
 		retryable *bool // the member's own verdict
 		message   string
+		entity    int // bytes of the entity the callout carries; 0: none
 	}{
+		"callout over the limit":             {entity: calloutstream.MaxMessage, endpoint: repliesAs(t, "orders"), kind: contract.Terminal, message: `compute member "orders": the callout is larger than the limit of 16 MiB`},
 		"no connection":                      {endpoint: unreachable(), kind: contract.NoHandOff, code: disconnected, message: "could not be reached"},
 		"not ready within the budget":        {endpoint: neverReady(), kind: contract.NoHandOff, code: timeout, message: "not ready"},
 		"not delivered":                      {endpoint: ends(Delivery{NotDelivered: true}), kind: contract.NoHandOff, code: disconnected},
@@ -184,6 +189,9 @@ func TestRunOwner_FailureTable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d, dialer := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
 			call := processorCall("x", false, 50*time.Millisecond)
+			if tc.entity > 0 {
+				call = callWithEntity(tc.entity)
+			}
 
 			res := d.RunOwner(testContext(), call, 4, NewReadyBudget(100*time.Millisecond))
 
@@ -226,6 +234,47 @@ func TestRunOwner_FailureTable(t *testing.T) {
 				t.Errorf("%d streams closed, want %d", dialer.closed, want)
 			}
 		})
+	}
+}
+
+// callWithEntity is a repeat-safe callout that carries an entity of size bytes.
+func callWithEntity(size int) Callout {
+	entity, proc := testEntity(), testProcessor("x", 0)
+	entity.Data = []byte(`"` + strings.Repeat("x", size-2) + `"`)
+	proc.Config.AttachEntity = true
+	return armed(NewProcessorCallout(testTenantID, entity, proc, "wf1", "t1", "tx-1"), true, time.Minute)
+}
+
+// A callout that no stream can carry is known before a compute node is started
+// for it, the pass included, and would fail on every other.
+func TestRunOwner_CalloutOverTheLimit(t *testing.T) {
+	const limit = calloutstream.MaxMessage
+	run := func(entity int) (LocalResult, *fakeDialer, int) {
+		var sent int
+		answers := repliesAs(t, "a").deliver
+		measure := fakeEndpoint{deliver: func(ctx context.Context, ce *cepb.CloudEvent, pass string) Delivery {
+			if pass == "" {
+				t.Error("the callout has no pass")
+			}
+			sent = proto.Size(&cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Work{Work: ce}})
+			return answers(ctx, ce, pass)
+		}}
+		d, dialer := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("a"), endpointNamed("b")}, measure, measure)
+		return d.RunOwner(testContext(), callWithEntity(entity), 4, budget()), dialer, sent
+	}
+	const probe = limit - 10_000
+	_, _, sent := run(probe)
+	largest := probe + limit - sent
+
+	if res, _, sent := run(largest); !res.OK() || sent != limit {
+		t.Fatalf("a callout of %d bytes, want %d: failure %v", sent, limit, res.Failure)
+	}
+	res, dialer, _ := run(largest + 1)
+	if res.Failure == nil || res.Failure.Kind != contract.Terminal || res.HandedOff || res.TriesUsed != 1 {
+		t.Errorf("res = %+v, want one Terminal try, not handed off", res)
+	}
+	if got := dialer.openedNames(); len(got) != 0 {
+		t.Errorf("opened %v, want none", got)
 	}
 }
 

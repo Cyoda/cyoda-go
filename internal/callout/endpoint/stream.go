@@ -262,11 +262,7 @@ func encode(f *cyodapb.CalloutFrame) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode a frame: %w", err)
 	}
-	size := len(b) - messagePrefix
-	if size > calloutstream.MaxMessage {
-		return nil, errTooLarge
-	}
-	binary.BigEndian.PutUint32(b[1:], uint32(size))
+	binary.BigEndian.PutUint32(b[1:], uint32(len(b)-messagePrefix))
 	return b, nil
 }
 

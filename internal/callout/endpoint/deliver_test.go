@@ -167,27 +167,6 @@ func TestDeliver_AnswerOverTheLimit(t *testing.T) {
 	}
 }
 
-func TestDeliver_WorkOverTheLimitIsNotSent(t *testing.T) {
-	received := make(chan error, 1)
-	lis := startCnode(t, func(s calloutServer) error {
-		if err := sendReady(s); err != nil {
-			return err
-		}
-		_, err := s.Recv()
-		received <- err
-		return err
-	}, grpc.MaxRecvMsgSize(2*calloutstream.MaxMessage))
-	s := open(t, newClient(t, endpoint.Options{}), lis.url())
-	want := internalgrpc.Delivery{NotDelivered: true}
-	if del := s.Deliver(within(t, patience), eventFilling(t, calloutstream.MaxMessage+1, workFrame), ""); del != want {
-		t.Errorf("Delivery = %+v, want %+v", del, want)
-	}
-	s.Close()
-	if err := await(t, received); err == nil {
-		t.Error("the compute node got the work")
-	}
-}
-
 func TestDeliver_StreamBrokenBeforeTheWork(t *testing.T) {
 	received := make(chan struct{}, 1)
 	for name, end := range map[string]func(calloutServer) error{
