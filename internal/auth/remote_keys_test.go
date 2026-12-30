@@ -1,10 +1,12 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -174,7 +176,11 @@ func TestRemoteKeySource_FailedReadIsKeysUnavailable(t *testing.T) {
 		"status 503":    func(s *jwksServer) { s.status = http.StatusServiceUnavailable },
 		"not JSON":      func(s *jwksServer) { s.body = "<html></html>" },
 		"no key set":    func(s *jwksServer) { s.body = `{"error":"x"}` },
-		"too large":     func(s *jwksServer) { s.body += strings.Repeat(" ", 1<<20) },
+		"duplicate kid": func(s *jwksServer) {
+			entry := strings.TrimSuffix(strings.TrimPrefix(s.body, `{"keys":[`), `]}`)
+			s.body = `{"keys":[` + entry + "," + entry + `]}`
+		},
+		"too large": func(s *jwksServer) { s.body += strings.Repeat(" ", 1<<20) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -279,5 +285,40 @@ func TestRemoteKeySource_IgnoresKeysOfOtherUse(t *testing.T) {
 				requireKey(t, src, good)
 			})
 		})
+	}
+}
+
+// TestRemoteKeySource_LogsSkippedSignatureKeys: a signature key this source
+// cannot use is counted in the log, without its values; a key of another use is
+// nothing to report.
+func TestRemoteKeySource_LogsSkippedSignatureKeys(t *testing.T) {
+	good := testJWK(t, "good-kid")
+	encryption, algorithm, modulus, nameless := good, good, good, good
+	encryption.KID, encryption.Use = "encryption-kid", "enc"
+	algorithm.KID, algorithm.Alg = "algorithm-kid", "RS512"
+	modulus.KID, modulus.N = "modulus-kid", "AQAB"
+	nameless.KID = ""
+
+	logOf := func(t *testing.T, entries ...jwkEntry) string {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		defer slog.SetDefault(prev)
+		_, src := newJWKSServer(entries...)
+		requireKey(t, src, good)
+		return buf.String()
+	}
+
+	if got := logOf(t, good, encryption); got != "" {
+		t.Errorf("logged %q for a set without unusable signature keys", got)
+	}
+	got := logOf(t, algorithm, nameless, good, nameless, modulus)
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "count=4") {
+		t.Errorf("log = %q, want one line with count=4", got)
+	}
+	for _, value := range []string{"algorithm-kid", "modulus-kid", "RS512", "AQAB"} {
+		if strings.Contains(got, value) {
+			t.Errorf("log repeats %q: %q", value, got)
+		}
 	}
 }

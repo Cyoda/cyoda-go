@@ -258,7 +258,7 @@ func (s *KVKeyStore) VerificationKey(kid string) (*rsa.PublicKey, error) {
 	if stale {
 		why = " (store stale)"
 	}
-	return nil, fmt.Errorf("%w: %q%s", ErrKeyPairNotFound, kid, why)
+	return nil, fmt.Errorf("%w%s", ErrKeyPairNotFound, why)
 }
 
 // publishable reports whether a key pair belongs in JWKS: its window has not

@@ -38,7 +38,8 @@ func NewValidatorFromSource(src KeySource, issuer string) *JWKSValidator {
 
 // Validate parses and validates a JWT token string. On success it returns the
 // principal and, for a client-credentials token that carries cgen, the
-// client-token marker (nil otherwise).
+// client-token marker (nil otherwise). No error carries a value of the token:
+// it reaches the log, and the token is the caller's own text.
 func (v *JWKSValidator) Validate(tokenString string) (*spi.UserContext, *contract.ClientToken, error) {
 	parsed, err := Parse(tokenString)
 	if err != nil {
@@ -56,7 +57,7 @@ func (v *JWKSValidator) Validate(tokenString string) (*spi.UserContext, *contrac
 
 	publicKey, err := v.source.GetKey(kid)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to resolve key %q: %w", kid, err)
+		return nil, nil, fmt.Errorf("failed to resolve key: %w", err)
 	}
 
 	if err := Verify(parsed.SigningInput, parsed.Signature, publicKey); err != nil {
@@ -69,7 +70,7 @@ func (v *JWKSValidator) Validate(tokenString string) (*spi.UserContext, *contrac
 
 	iss, _ := parsed.Claims["iss"].(string)
 	if iss != v.issuer {
-		return nil, nil, fmt.Errorf("%w: token iss=%q, expected %q", ErrIssuerMismatch, iss, v.issuer)
+		return nil, nil, fmt.Errorf("%w: expected %q", ErrIssuerMismatch, v.issuer)
 	}
 
 	audience := func() string {
@@ -255,7 +256,8 @@ func secretGeneration(raw any) (uint64, error) {
 
 // checkAudience verifies that the token's aud claim contains the expected
 // audience. RFC 7519 §4.1.3 permits aud to be a single string or an array
-// of strings; both forms are accepted here.
+// of strings; both forms are accepted here. The error names the expected
+// audience, never the token's.
 func checkAudience(claim any, expected string) error {
 	if claim == nil {
 		return fmt.Errorf("missing aud claim (required: %q)", expected)
@@ -265,7 +267,7 @@ func checkAudience(claim any, expected string) error {
 		if v == expected {
 			return nil
 		}
-		return fmt.Errorf("aud mismatch: token carries %q, want %q", v, expected)
+		return fmt.Errorf("aud mismatch: want %q", expected)
 	case []any:
 		for _, a := range v {
 			if s, ok := a.(string); ok && s == expected {

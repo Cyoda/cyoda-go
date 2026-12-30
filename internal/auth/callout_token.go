@@ -56,8 +56,7 @@ func MintCalloutToken(ctx context.Context, keys KeyStore, req CalloutTokenReques
 func VerifyCalloutToken(tok string, keys KeySource, audience string, tenant spi.TenantID) error {
 	parsed, err := Parse(tok)
 	if err != nil {
-		// The decoder's error quotes the character it stops at.
-		return errors.New("malformed callout token")
+		return fmt.Errorf("malformed callout token: %w", err)
 	}
 	if typ, _ := parsed.Header["typ"].(string); typ != calloutTokenType {
 		return fmt.Errorf("callout token refused: typ is not %s", calloutTokenType)
@@ -74,8 +73,7 @@ func VerifyCalloutToken(tok string, keys KeySource, audience string, tenant spi.
 		return fmt.Errorf("failed to verify callout token: %w", err)
 	}
 	if err != nil {
-		// A key source's own error may name the kid.
-		return fmt.Errorf("callout token refused: %w", ErrKeyNotFound)
+		return fmt.Errorf("callout token refused: %w", err)
 	}
 	if err := Verify(parsed.SigningInput, parsed.Signature, key); err != nil {
 		return fmt.Errorf("callout token refused: %w", ErrSignatureFailure)

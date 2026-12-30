@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -56,8 +57,10 @@ func NewRemoteKeySource(jwksURL string, client *http.Client) *RemoteKeySource {
 }
 
 // GetKey returns the public key of kid. The error matches ErrKeyNotFound if
-// the server does not publish the key, and ErrKeysUnavailable if the server
-// could not be asked. It never carries the kid.
+// the last read did not contain the key, and ErrKeysUnavailable if the last
+// read failed. Within remoteKeysPause of a read the server is not asked again,
+// so a key published since then is not found until the pause is over. The error
+// never carries the kid.
 func (s *RemoteKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 	if key := s.known(kid); key != nil {
 		return key, nil
@@ -76,7 +79,7 @@ func (s *RemoteKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 func (s *RemoteKeySource) known(kid string) *rsa.PublicKey {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if time.Since(s.asOf) >= remoteKeysMaxAge { // realtime: auth key and token validity
+	if age(s.asOf) >= remoteKeysMaxAge {
 		return nil
 	}
 	return s.keys[kid]
@@ -116,7 +119,15 @@ func (s *RemoteKeySource) refresh(kid string) error {
 func (s *RemoteKeySource) lastRead() (recent bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Since(s.lastEnd) < remoteKeysPause, s.lastErr // realtime: throttling of key reads
+	return age(s.lastEnd) < remoteKeysPause, s.lastErr
+}
+
+// age returns the time since t by the monotonic or the wall clock, whichever
+// says more. The monotonic clock can stand still while the host or container is
+// suspended, and the wall clock can be set back.
+func age(t time.Time) time.Duration {
+	now := time.Now() // realtime: age and throttling of key reads
+	return max(now.Sub(t), now.Round(0).Sub(t.Round(0)))
 }
 
 // read fetches the document and returns its keys by kid.
@@ -146,8 +157,9 @@ func (s *RemoteKeySource) read() (map[string]*rsa.PublicKey, error) {
 }
 
 // parseKeySet returns the RS256 signature keys of a key document by kid. Any
-// other entry is left out, so a token that names it is refused. A document
-// without a keys member is not a key set and is an error; an empty set is not.
+// other entry is left out, so a token that names it is refused; signature keys and
+// unreadable entries left out are counted in the log. A document without a keys member is not a
+// key set and is an error, as is one that uses a kid twice; an empty set is not.
 func parseKeySet(doc []byte) (map[string]*rsa.PublicKey, error) {
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -159,19 +171,30 @@ func parseKeySet(doc []byte) (map[string]*rsa.PublicKey, error) {
 		return nil, errors.New("failed to parse keys: document has no key set")
 	}
 	keys := make(map[string]*rsa.PublicKey, len(set.Keys))
+	seen := make(map[string]bool, len(set.Keys))
+	skipped := 0
 	for _, raw := range set.Keys {
 		var entry jwkEntry
 		if err := strictjson.Decode(raw, &entry, strictjson.AllowUnknownMembers); err != nil {
+			skipped++
 			continue
 		}
-		if entry.Use != "sig" || entry.Alg != "RS256" {
+		if entry.KID != "" && seen[entry.KID] {
+			return nil, errors.New("failed to parse keys: document uses a kid twice")
+		}
+		seen[entry.KID] = true
+		if entry.Use != "sig" {
 			continue
 		}
 		key, err := parseRSAPublicKeyFromJWK(raw)
-		if err != nil {
+		if err != nil || entry.Alg != "RS256" || entry.KID == "" {
+			skipped++
 			continue
 		}
 		keys[entry.KID] = key
+	}
+	if skipped > 0 {
+		slog.Warn("skipped published signature keys that cannot be used", "pkg", "auth", "count", skipped)
 	}
 	return keys, nil
 }
