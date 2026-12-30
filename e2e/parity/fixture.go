@@ -60,8 +60,9 @@ type BackendFixture interface {
 // FreshStackFixture is an OPTIONAL capability: a fixture that implements it
 // starts a cyoda-go stack of its own on a fresh store, for a scenario that
 // changes something instance-wide (the platform clock, the operator's list of
-// compute nodes) and so cannot share the fixture's server. Like ComputeClientFixture it is not part of
-// BackendFixture: a scenario that needs it skips on a fixture without it.
+// compute nodes) and so cannot share the fixture's server. Like
+// ComputeClientFixture it is not part of BackendFixture: a scenario that needs
+// it skips on a fixture without it.
 type FreshStackFixture interface {
 	// NewFreshStack starts a single-node stack (cluster mode off) with no
 	// compute client, on a store no other stack uses, with

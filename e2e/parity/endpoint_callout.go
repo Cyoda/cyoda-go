@@ -427,6 +427,7 @@ func RunEndpointCallbacks(t *testing.T, fixture BackendFixture) {
 
 	for _, door := range doors {
 		t.Run(door.name, func(t *testing.T) {
+			s.takeReceived() // what an earlier subtest that failed has left
 			parent, child := "ep-cb-"+door.name, "ep-cb-child-"+door.name
 			cbSetupModel(t, s.c, child, cbSampleSecondary, cbSecondaryWorkflow)
 			cbSetupModel(t, s.c, parent, calloutSample, calloutProcessorWF("ep-cb-wf", door.name, epTag, nil))
@@ -498,6 +499,7 @@ func RunEndpointRetryRule(t *testing.T, fixture BackendFixture) {
 	})
 
 	t.Run("before-hand-off", func(t *testing.T) {
+		s.takeReceived() // what an earlier subtest that failed has left
 		const model = "ep-retry-before"
 		cbSetupModel(t, s.c, model, calloutSample, calloutProcessorWF("ep-retry-wf", "steady", epTag, nil))
 		// The stack's first callout, so it opens the first connection.
@@ -512,6 +514,7 @@ func RunEndpointRetryRule(t *testing.T, fixture BackendFixture) {
 	})
 
 	t.Run("after-hand-off", func(t *testing.T) {
+		s.takeReceived() // what an earlier subtest that failed has left
 		cc := calloutCase{c: s.c, model: "ep-retry-after"}
 		cbSetupModel(t, cc.c, cc.model, calloutSample, calloutProcessorWF("ep-retry-wf", "second-time", epTag, nil))
 		status, body, err := cc.c.CreateEntityRaw(t, cc.model, 1, calloutSample)
@@ -526,6 +529,7 @@ func RunEndpointRetryRule(t *testing.T, fixture BackendFixture) {
 	})
 
 	t.Run("after-hand-off-idempotent", func(t *testing.T) {
+		s.takeReceived() // what an earlier subtest that failed has left
 		const model = "ep-retry-idempotent"
 		cbSetupModel(t, s.c, model, calloutSample, calloutProcessorWF("ep-retry-wf", "second-time", epTag, map[string]any{"idempotent": true}))
 		s.create(t, model, calloutSample, "ACTIVE")

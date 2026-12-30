@@ -219,7 +219,9 @@ store), `TransactionManager.LatestRecordedTime`, a `CreateJob` that stamps
 for every business stamp. Its conformance harness sets `ClockFactory` and its
 parity fixture implements `parity.FreshStackFixture`; without them the clock
 cases, the `ScheduledTasks/SchedulerActivity/*` cases and the clock scenarios
-skip. [cyoda-go-cassandra#117](https://github.com/Cyoda/cyoda-go-cassandra/issues/117) tracks it.
+skip, and from `v0.10.0` the scenarios `EndpointCalloutKinds`,
+`EndpointCallbacks` and `EndpointRetryRule` too, which also need the fresh stack
+to accept the tokens of the fixture's `NewTenant`. [cyoda-go-cassandra#117](https://github.com/Cyoda/cyoda-go-cassandra/issues/117) tracks it.
 Also for `v0.9.0`: the store check. A plugin implements `StoreFactory.Ping`
 and passes the `spitest` `Ping/*` cases; the parity scenario
 `PlatformClusterStatus` needs it to report the store as reachable. A plugin
