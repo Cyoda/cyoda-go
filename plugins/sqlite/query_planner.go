@@ -89,14 +89,14 @@ func plannablePart(n spi.PushNode) *spi.PushNode {
 		return nil
 	}
 	part := spi.PushNode{Op: n.Op}
+	size, deepest := 0, 0 // of the members taken: their leaves, their most conjuncts
 	for _, c := range n.Children {
-		if len(part.Children) == maxPushedConjuncts {
-			break
+		withC, deepestC := size+leaves(c), max(deepest, conjuncts(c))
+		if withC > maxPushedLeaves || len(part.Children)+1+deepestC > maxPushedConjuncts {
+			continue
 		}
 		part.Children = append(part.Children, c)
-		if !plannable(part) {
-			part.Children = part.Children[:len(part.Children)-1]
-		}
+		size, deepest = withC, deepestC
 	}
 	if len(part.Children) == 0 {
 		return nil
