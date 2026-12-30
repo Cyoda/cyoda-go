@@ -31,8 +31,7 @@ Cyoda stores entities and moves them through workflows. A workflow step can call
 ```
 
 - Cyoda finds the compute node in a list that you write. It opens a connection for each callout, so the compute node can scale to zero.
-- `cyoda sidecar` turns a callout into an HTTP `POST` to your application. The application needs no cyoda library and no gRPC.
-- The database is Cloud SQL for PostgreSQL 18.
+- `cyoda sidecar` turns a callout into an HTTP `POST` to your application.
 
 **One pnode instance only.** Run the pnode with a maximum of one instance. Several pnodes form a cluster and must reach each other directly, which instances of a Cloud Run service cannot do. To run several pnodes, use Kubernetes (`cyoda help helm`).
 
@@ -49,7 +48,7 @@ During a deployment, and sometimes for a short time at a traffic peak, two insta
 
 A pnode that is asleep does nothing at all. A scheduled transition that falls due waits until a request wakes the pnode. If the schedule has a time limit (`timeoutMs`) and the limit has passed by then, it never fires. A request can wake the pnode in time: let [Cloud Scheduler](https://cloud.google.com/scheduler/docs) call `$PNODE_URL/api/health` 5 minutes before a schedule is due, and every 5 minutes until the work is done. After the last request the pnode stays awake for at most 15 minutes. If schedules can fall due at any time, keep it always on.
 
-**Billing setting of the pnode: always instance-based** (`--no-cpu-throttling`), in both columns. Cloud Run's other setting, request-based billing, gives an instance CPU only while it handles a request. The pnode also works between requests: it fires schedules, runs asynchronous searches, and reads from the database, every minute, which signing keys are valid. Without CPU for ten minutes it refuses every token with `401` until it has done so again. With instance-based billing and a minimum of 0, an instance still stops at most 15 minutes after its last request.
+**Billing setting of the pnode: always instance-based** (`--no-cpu-throttling`), in both columns. Cloud Run's other setting, request-based billing, gives an instance CPU only while it handles a request. The pnode also works between requests: it fires schedules, runs asynchronous searches, and reads from the database, every minute, which signing keys are valid. Without CPU for ten minutes it refuses every token with `401` until it has done so again.
 
 **Billing setting of the compute node: request-based**, the default. All its work happens within a request: the callout. While no callout is open it costs next to nothing. For work that goes on after the answer, read [Long background work](#long-background-work).
 
@@ -57,7 +56,7 @@ A pnode that is asleep does nothing at all. A scheduled transition that falls du
 
 Run the commands in [Cloud Shell](https://cloud.google.com/shell/docs), which has `gcloud`, Docker, `openssl`, `jq` and `curl` ready, or in `bash` on your own Linux computer with these programs. You need the role Owner in a project with billing enabled.
 
-**If a step fails, correct the cause and run the step again.** All steps are made for that. On a second run a `create` command says that the thing exists already; ignore this and go on.
+**If a step fails, correct the cause and run the step again.** Do the same if the connection breaks in the middle. On a second run a `create` command says that the thing exists already; ignore this and go on. A block that writes a file replaces it: after changes of your own, edit the file and run only the commands below it.
 
 ### 1. Set the variables
 
@@ -65,25 +64,16 @@ Change the first three values before you run the block:
 
 - `PROJECT` is the id of your Google Cloud project.
 - `REGION` is one of Google's [regions](https://cloud.google.com/run/docs/locations).
-- `TENANT` is a name of your choice. Cyoda keeps the data of each tenant apart. Up to 100 letters, digits, `.`, `_` and `-`, the first a letter or digit; not `SYSTEM` or `PLATFORM`. It appears in addresses and logs.
+- `TENANT` is a name of your choice. Cyoda keeps the data of each tenant apart. Up to 100 letters, digits, `.`, `_` and `-`, the first a letter or digit; not `SYSTEM` or `PLATFORM`. It appears in addresses and logs. Data stays with its tenant, so do not change the name later.
 
 ```bash
 mkdir -p ~/cyoda-run && cd ~/cyoda-run
-cat > env.sh <<'END'
+[ -e env.sh ] || cat > env.sh <<'END'
 export PROJECT=your-project-id
 export REGION=us-central1
 export TENANT=acme
 export CYODA_IMAGE=ghcr.io/cyoda/cyoda:0.10.0
 export APP_TAG=1
-
-export CLOUDSDK_CORE_PROJECT=$PROJECT CLOUDSDK_RUN_REGION=$REGION
-export PROJECT_NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
-export PNODE_URL=https://cyoda-$PROJECT_NUMBER.$REGION.run.app
-export CNODE_URL=https://greeter-$PROJECT_NUMBER.$REGION.run.app
-export PNODE_SA=cyoda-pnode@$PROJECT.iam.gserviceaccount.com
-export CNODE_SA=cyoda-greeter@$PROJECT.iam.gserviceaccount.com
-export DB_CONNECTION=$PROJECT:$REGION:cyoda-db
-export APP_IMAGE=$REGION-docker.pkg.dev/$PROJECT/apps/greeter
 
 # The cyoda program. "cyoda help TOPIC" shows its manual.
 cyoda() { docker run --rm "$CYODA_IMAGE" "$@"; }
@@ -120,12 +110,21 @@ check_callout() {
   id=$(jq -r '.[0].entityIds[0]' <<<"$answer" 2>/dev/null) || { echo "$answer"; return 1; }
   api "$PNODE_URL/api/entity/$id" | jq '{state: .meta.state, data}'
 }
+
+export CLOUDSDK_CORE_PROJECT=$PROJECT CLOUDSDK_RUN_REGION=$REGION
+export PROJECT_NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
+export PNODE_URL=https://cyoda-${PROJECT_NUMBER:?not found}.$REGION.run.app
+export CNODE_URL=https://greeter-${PROJECT_NUMBER:?not found}.$REGION.run.app
+export PNODE_SA=cyoda-pnode@$PROJECT.iam.gserviceaccount.com
+export CNODE_SA=cyoda-greeter@$PROJECT.iam.gserviceaccount.com
+export DB_CONNECTION=$PROJECT:$REGION:cyoda-db
+export APP_IMAGE=$REGION-docker.pkg.dev/$PROJECT/apps/greeter
 END
 source env.sh
 echo "$PNODE_URL"
 ```
 
-The last line prints an address with a number after `cyoda-`. Cloud Run derives a service's address from its name, the project number and the region, so both addresses are known before the services exist.
+The last line prints an address with a number after `cyoda-`. If it does not, correct a value with, for example, `set_env PROJECT other-id`; the block never replaces an existing `env.sh`. Cloud Run derives a service's address from its name, the project number and the region, so both addresses are known before the services exist.
 
 **After each break, run `cd ~/cyoda-run && source env.sh` first.** A new shell has none of these variables and commands. Keep the files of `~/cyoda-run` in version control: every later release needs them, none holds a secret, and Google deletes the home directory of a Cloud Shell that nobody has used for 120 days.
 
@@ -178,11 +177,11 @@ If a command here or below says that a service account does not exist, wait a mi
 **The signing key.** The pnode signs its tokens with it. Whoever has it can do everything in cyoda. It goes straight into Secret Manager.
 
 ```bash
-gcloud secrets versions access latest --secret=cyoda-signing-key >/dev/null 2>&1 ||
-  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | store cyoda-signing-key
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 |
+  gcloud secrets create cyoda-signing-key --data-file=-
 ```
 
-**The database user and the database address.** The block makes a new password at each run and keeps it only in the secret.
+**The database user and the database address.** Each run of the block sets a new password and keeps it only in the secret. **If the pnode runs already, run `restart_pnode` directly afterwards:** it cannot open new connections with the old password.
 
 ```bash
 (
@@ -221,7 +220,7 @@ done
 
 ### 6. Deploy the pnode
 
-For a pnode that sleeps when idle, write `--min-instances=0`.
+For a pnode that sleeps when idle, write `--min-instances=0`. On a running pnode the block sets all environment variables back to those shown; to change one setting, see [A new setting of the pnode](#a-new-setting-of-the-pnode).
 
 ```bash
 gcloud run deploy cyoda --image="$CYODA_IMAGE" --service-account="$PNODE_SA" \
@@ -245,11 +244,12 @@ api "$PNODE_URL/api/account"        # shows your tenant and two roles
 
 ### 7. Create the compute node's client
 
-A **client** is an account for a program: an id and a secret. The compute node makes its callbacks with it. Cyoda shows the secret once, so the block stores it without printing it. If the client exists already, the block gives it a new secret.
+A **client** is an account for a program: an id and a secret. The compute node makes its callbacks with it. Cyoda shows the secret once, so the block stores it without printing it. If the client exists already, the block gives it a new secret, and the old one ends at once. **If the compute node runs already, run `bash deploy-greeter.sh` directly afterwards.**
 
 ```bash
-CLIENT=$(api -X POST "$PNODE_URL/api/clients?clientId=greeter-node") ||
-  CLIENT=$(api -X PUT "$PNODE_URL/api/clients/greeter-node/secret")
+CLIENT=$(api -X POST -d '' "$PNODE_URL/api/clients?clientId=greeter-node")
+[[ $CLIENT != *M2M_CLIENT_EXISTS* ]] ||
+  CLIENT=$(api -X PUT -d '' "$PNODE_URL/api/clients/greeter-node/secret")
 if jq -e .client_secret <<<"$CLIENT" >/dev/null; then
   jq -j .client_secret <<<"$CLIENT" | store greeter-client-secret
 else
@@ -266,7 +266,7 @@ Your own programs that call cyoda get clients in the same way: `cyoda help auth 
 
 ### 8. Build the application
 
-This application has one processor, `greet`. It reads the entity from cyoda with a callback and adds a greeting. The parts around it are those of the example in `cyoda help callout-endpoints`, which also shows criteria and schedule functions.
+This application has one processor, `greet`. It reads the entity from cyoda with a callback and adds a greeting. `cyoda help callout-endpoints` has a longer example, with criteria and schedule functions.
 
 ```bash
 cat > app.mjs <<'END'
@@ -408,9 +408,8 @@ bash deploy-greeter.sh
 What matters in this file:
 
 - **Only one container has `ports`:** the sidecar. It gets all requests from outside; none reaches the application's port 9000. The name `h2c` makes Cloud Run speak HTTP/2 to it, which callouts need. The sidecar listens on `0.0.0.0`, or Cloud Run cannot reach it.
-- **The application calls `127.0.0.1:8091`** for callbacks. The containers of an instance share this address. `localhost` can mean an IPv6 address, where the port is not open.
-- **The application has probes of its own.** The sidecar's port is open before the application listens, so a check of that port says nothing about the application. The sidecar waits for the application once, at its start, and does not watch it afterwards.
-- **No start order is set.** Both containers start at the same time, and the sidecar takes no callout before the application listens.
+- **The application calls `127.0.0.1:8091`** for callbacks, not `localhost`. The containers of an instance share this address.
+- **The application has probes of its own,** because the sidecar's port says nothing about it.
 
 `cyoda help cli sidecar` lists the sidecar's settings.
 
@@ -428,7 +427,7 @@ A **model** describes one kind of entity; cyoda derives it from a sample. The mo
 
 ```bash
 api -d '{"name":"Ada","greeting":"Hello"}' "$PNODE_URL/api/model/import/JSON/SAMPLE_DATA/visitor/1"
-api -X PUT "$PNODE_URL/api/model/visitor/1/lock"
+api -X PUT -d '' "$PNODE_URL/api/model/visitor/1/lock"
 
 cat > workflow.json <<'END'
 {"importMode": "MERGE", "workflows": [{
@@ -474,7 +473,8 @@ To replace the example:
 3. Let it go on serving for 10 seconds after SIGTERM.
 4. Give the processors in your workflow the names that the application knows, and a tag from `endpoints.yaml`.
 5. Set CPU, memory, `containerConcurrency` and `timeoutSeconds` for your work: [Settings and sizes](#settings-and-sizes).
-6. Release it: [A new version of your application](#a-new-version-of-your-application).
+6. Change `check_callout` in `env.sh` so that it creates an entity of your own model. It is used after every change below, and each run leaves one entity.
+7. Release it: [A new version of your application](#a-new-version-of-your-application).
 
 ## Settings and sizes
 
@@ -487,12 +487,7 @@ Cloud Run ends a request that takes longer than the service's timeout, at most 6
 | Compute node | one try: the ready time + the longest answer limit | 20 s + 60 s = 80 s | 120 s |
 | Pnode | all callouts that one request waits for, one after another | 176.75 s for one callout: 4 tries × 30 s, and 56.75 s of waiting; 296.75 s if a workflow sets the longest answer limit, 60 s | 600 s, enough for two |
 
-For other settings:
-
-- compute node: `CYODA_CALLOUT_READY_TIMEOUT_MS` + `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`, and some seconds more;
-- one callout at the pnode: (`CYODA_RETRY_FIXED_NUM_RETRIES` (3) + 1) × answer limit (`CYODA_CALLOUT_RESPONSE_TIMEOUT_MS`, 30 s) + `CYODA_DISPATCH_WAIT_TIMEOUT` (5 s) + `CYODA_CALLOUT_HANDOVER_ALLOWANCE` (30 s) + ready time (20 s) + pauses between tries (1.75 s for four tries). Multiply by the callouts of the longest request.
-
-These are limits for bad days. A normal callout takes as long as your code does. Your clients need a timeout at least as long as the pnode's. See `cyoda help config grpc`.
+These are limits; a normal callout takes as long as your code does. Your clients need a timeout at least as long as the pnode's. If you change the settings of tries and limits, `cyoda help config grpc` says how the times add up.
 
 ### Database connections
 
@@ -509,7 +504,7 @@ An operation in a transaction holds a connection of the main pool while it waits
 
 ### Load
 
-- **Pnode.** One instance takes at most 80 requests per CPU at one time, Cloud Run's default. Further requests wait, and then fail with `429`. For more load, raise `--cpu` and `--memory`, `--concurrency`, the main pool, and the database, in step. There is no second instance to help.
+- **Pnode.** One instance takes at most 80 requests per CPU at one time, Cloud Run's default. Further requests wait, and then fail with `429`; so do callouts when all compute nodes are full. For more load, raise `--cpu` and `--memory`, `--concurrency`, the main pool, and the database, in step. There is no second instance to help.
 - **Compute node.** One instance takes `containerConcurrency` callouts at one time, and Cloud Run starts up to `maxScale` instances. Choose the first for your code and the second for your budget. Set `minScale: "1"` if the first callout after a pause must not wait for a start.
 - **Slow start of the application.** A callout waits 20 s for the compute node to be ready, over all its tries. If your application needs longer, make it start faster, keep one instance, or raise `CYODA_CALLOUT_READY_TIMEOUT_MS` and both timeouts.
 
@@ -523,11 +518,11 @@ The pnode here serves REST only. If programs call it by gRPC, turn on both setti
 gcloud run services update cyoda --use-http2 --update-env-vars=CYODA_HTTP_SERVE_GRPC=true
 ```
 
-`--use-http2` makes Cloud Run speak HTTP/2 to the container for every request, and without `CYODA_HTTP_SERVE_GRPC` the pnode does not understand it. REST clients that use HTTP/1.1 go on as before, because Cloud Run stands between. Callbacks in the transaction of a callout need neither setting, gRPC included: they come on the callout's own connection. A compute node that dials in by gRPC keeps a request open, so the pnode never sleeps, and it must connect again when the request timeout ends the stream.
+`--use-http2` makes Cloud Run speak HTTP/2 to the container for every request, and without `CYODA_HTTP_SERVE_GRPC` the pnode does not understand it. REST clients that use HTTP/1.1 go on as before, because Cloud Run stands between.
 
 ### Another database
 
-Any PostgreSQL 18 works if the pnode can reach it: put its address into the secret `cyoda-db-url` and leave out `--add-cloudsql-instances`. Neon is a PostgreSQL service that itself stops when idle, so it saves money only where the pnode sleeps; a pnode that is awake asks the database for work every second. Neon runs in another cloud than Google's, so every statement travels further. It has not been tested with this setup.
+Any PostgreSQL 18 works if the pnode can reach it: put its address into the secret `cyoda-db-url` and leave out `--add-cloudsql-instances`. Neon, which itself stops when idle, saves money only where the pnode sleeps; it runs in another cloud and has not been tested with this setup.
 
 ## Who may call what
 
@@ -547,17 +542,16 @@ The pnode is on the public internet. Its token endpoint must answer callers that
 
 ## When instances stop
 
-Cloud Run can stop an idle instance at any time, one that is kept as a minimum too. It sends SIGTERM and ends the instance 10 seconds later. This time cannot be changed. An instance that still handles requests normally gets time to finish them first.
+Cloud Run can stop an idle instance at any time, one that is kept as a minimum too. It sends SIGTERM and ends the instance 10 seconds later. This time cannot be changed.
 
 **Pnode.** A complete shutdown can take longer than 10 s (`cyoda help run`, SHUTDOWN TIMING). On Cloud Run everything ends after 10 s. What this means:
 
-- **Operations of clients** are requests, so Cloud Run lets them finish before it stops the instance. In the rare case that it does not, the client gets an error. The database undoes what was not committed.
-- **Scheduled transitions** are not requests, and Cloud Run does not wait for them. `CYODA_SCHEDULER_SHUTDOWN_DRAIN=2s` makes the pnode give up such work after 2 s, so that it can hand it back within the 10 s, and the next pnode starts it at once. With the default of 20 s the time would run out first, and the next pnode would wait 2 minutes before it takes over.
-- **Processors in scheduled transitions** should be safe to repeat and marked `"idempotent": true`. A run that was cut while another kind of processor was working ends as `FAILED` and is not repeated. `GET /api/scheduled-tasks` lists such runs.
-- **Asynchronous searches** are not requests either. One that is cut off starts again on the next pnode after about 5 minutes. A pnode that may sleep can also stop during a long search that nobody asks about.
-- **Callbacks during the stop.** A callback on the callout's own connection still works over REST. A new gRPC callback is refused.
+- **Operations of clients** are requests, so Cloud Run normally lets them finish first.
+- **Scheduled transitions** are not requests, and Cloud Run does not wait for them. `CYODA_SCHEDULER_SHUTDOWN_DRAIN=2s` makes the pnode give up such work after 2 s, so that it can hand it back within the 10 s, and the next pnode starts it at once. With the default of 20 s the next pnode would take over only after 2 minutes.
+- **Processors in scheduled transitions** should be safe to repeat and marked `"idempotent": true`. A run that is cut in another processor ends as `FAILED` and is not repeated: `cyoda help scheduled-tasks`.
+- **Asynchronous searches** are not requests either. One that is cut off starts again on the next pnode after about 5 minutes.
 
-**Compute node.** On SIGTERM the sidecar takes no new callout and gives the open ones up to 10 s. The application gets SIGTERM at the same moment. It must go on serving during that time, as the example does.
+**Compute node.** The sidecar gives open callouts up to 10 s. The application gets SIGTERM at the same moment and must go on serving during that time, as the example does.
 
 ## Upgrades and going back
 
@@ -568,9 +562,10 @@ Do not change models, workflows or signing keys while a deployment runs: see [On
 Take a new tag for each version. Callouts in progress finish on the old instances.
 
 ```bash
-cd ~/cyoda-run && source env.sh && set_env APP_TAG 2 &&
-  docker build --platform=linux/amd64 -t "$APP_IMAGE:$APP_TAG" . &&
-  docker push "$APP_IMAGE:$APP_TAG" && bash deploy-greeter.sh
+TAG=2
+cd ~/cyoda-run && source env.sh &&
+  docker build --platform=linux/amd64 -t "$APP_IMAGE:$TAG" . && docker push "$APP_IMAGE:$TAG" &&
+  set_env APP_TAG "$TAG" && bash deploy-greeter.sh
 gcloud run services describe greeter --format='value(spec.template.spec.containers[].image)'
 check_callout
 ```
@@ -597,12 +592,20 @@ gcloud run services logs read cyoda --limit=5
 
 The second command must show an error of Google and no longer `{"status":"UP"}`. Requests in progress still finish, so also wait until the log shows a new `shutdown complete`. Repeat the last command until it does. If the line has not come after 11 minutes, a little more than the request timeout, the pnode was asleep or was cut off, and you can go on too.
 
+**Make a backup. Run this once.** Do not repeat it after the new version has started: the backup would hold the changed database.
+
+```bash
+gcloud sql backups create --instance=cyoda-db --description="before 0.10.1"
+gcloud sql backups list --instance=cyoda-db --format='table(id,enqueuedTime,type,status,description)'
+```
+
+Write the number of the new version into the description. Go on when the list shows this backup as `SUCCESSFUL`, also if the connection broke.
+
 **Install the new version.** Write its number in the first line. If a command fails, those after it do not run; correct the cause and run the block again.
 
 ```bash
 NEW=0.10.1
-gcloud sql backups create --instance=cyoda-db --description="before $NEW" &&
-  set_env CYODA_IMAGE "ghcr.io/cyoda/cyoda:$NEW" &&
+cd ~/cyoda-run && source env.sh && set_env CYODA_IMAGE "ghcr.io/cyoda/cyoda:$NEW" &&
   bash deploy-greeter.sh &&
   gcloud run services update cyoda --image="$CYODA_IMAGE" &&
   gcloud run services update cyoda --scaling=auto
@@ -620,24 +623,28 @@ A pnode has 30 s to connect and change the database (`CYODA_STARTUP_TIMEOUT`). F
 **To go back,** stop the pnode as above. If the new version has changed the database, restore the backup. **Everything written since the backup is lost.**
 
 ```bash
-gcloud sql backups list --instance=cyoda-db
+gcloud sql backups list --instance=cyoda-db --format='table(id,enqueuedTime,type,status,description)'
 ```
+
+Take the one that says `before` and the new version. If there are several, take the last one made before the new version first started. Restore it once, while the pnode is stopped:
 
 ```bash
 BACKUP_ID=the-id-from-the-list
 gcloud sql backups restore "$BACKUP_ID" --restore-instance=cyoda-db --quiet
 ```
 
+The restore also brings back the database password and the client secrets of that time. If you changed the password since, run the database block of [step 5](#5-create-the-secrets) now.
+
 Then start the earlier version, and check it as above:
 
 ```bash
 OLD=0.10.0
-set_env CYODA_IMAGE "ghcr.io/cyoda/cyoda:$OLD" && bash deploy-greeter.sh &&
+cd ~/cyoda-run && source env.sh && set_env CYODA_IMAGE "ghcr.io/cyoda/cyoda:$OLD" && bash deploy-greeter.sh &&
   gcloud run services update cyoda --image="$CYODA_IMAGE" &&
   gcloud run services update cyoda --scaling=auto
 ```
 
-A restore also brings back the passwords and client secrets of that time. If you changed one since the backup, change it again.
+If you changed the client secret since the backup, run the block of [step 7](#7-create-the-compute-nodes-client) and `bash deploy-greeter.sh` now.
 
 ### Changing the list of compute nodes
 
@@ -655,14 +662,16 @@ Each secret is changed by storing a new one and starting new instances.
 |---|---|---|
 | Client secret of the compute node | the block of [step 7](#7-create-the-compute-nodes-client), then `bash deploy-greeter.sh` | callbacks can fail for up to a few minutes. To avoid this, use a second client: `cyoda help auth integration`, ROTATION. |
 | Database password | the database block of [step 5](#5-create-the-secrets), then `restart_pnode` | the running pnode cannot open new connections |
-| Signing key | the block below | all tokens end at once, and clients must fetch new ones |
+| Signing key | the block below | all tokens end, and clients must fetch new ones. Until the restart is complete, `api` is refused too, and operations in progress can fail. |
 
 ```bash
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | store cyoda-signing-key &&
   restart_pnode
 ```
 
-Check with `check_callout`. The signing key can also be changed without ending the tokens in use: `cyoda help config auth`, *JWT signing keypair rotation*. If the key may have leaked, use this block.
+If the connection breaks, run `restart_pnode`. Check with `check_callout`. If the old key may have leaked, find its version with `gcloud secrets versions list cyoda-signing-key` and end it with `gcloud secrets versions disable VERSION --secret=cyoda-signing-key`.
+
+Cyoda can also sign client tokens with a new key pair without ending those in use; the key in the secret then stays valid: `cyoda help config auth`, *JWT signing keypair rotation*.
 
 ## Long background work
 
@@ -675,14 +684,14 @@ A callout has an answer limit of 60 s at most, and the compute node gets CPU onl
 Take care of three things:
 
 - **The job can start although the operation is undone.** The processor starts the job before cyoda commits. Let the worker read the entity first, and try again later if it is not in the expected state.
-- **The job can be started twice.** Build its name from your own data, for example an order number and its step. `requestId` is not enough: `cyoda help callout-endpoints`, *More than once*.
+- **The job can be started twice.** Build its name from your own data, for example an order number and its step. See `cyoda help callout-endpoints`, *More than once*.
 - **The worker can fail.** Give the waiting state a scheduled transition as a time limit. The pnode must then be always on.
 
 If you have a backend already, it can be the worker. A Cloud Run service that works on after it has answered needs instance-based billing and a minimum of one instance.
 
 ## Logs
 
-Both programs write to Cloud Logging. Google's own messages, such as refused requests and failed starts, are there too.
+Both programs write to Cloud Logging.
 
 ```bash
 gcloud run services logs read cyoda --limit=50
@@ -690,11 +699,11 @@ gcloud run services logs read greeter --limit=50
 gcloud run services logs read cyoda --log-filter='textPayload:"level=ERROR"' --freshness=1h
 ```
 
-Cyoda writes the level into the text, as `level=ERROR`. The severity that Cloud Logging shows does not follow it, so filter by the text. For more detail set `CYODA_LOG_LEVEL=debug`. An error `500` has a `ticket`: search the log for it. Tokens and secrets are not logged.
+Cyoda writes the level into the text, as `level=ERROR`. The severity that Cloud Logging shows does not follow it, so filter by the text. An error `500` has a `ticket`: search the log for it. Tokens and secrets are not logged.
 
 ## Troubleshooting
 
-A client often sees only `503 COMPUTE_MEMBER_DISCONNECTED`, or `503 CALLOUT_FAILED` with a list of failed tries. The cause is in the log of one of the two services. `cyoda help errors CODE` explains each code.
+`cyoda help errors CODE` explains the code that a client gets. For `503 COMPUTE_MEMBER_DISCONNECTED` and `503 CALLOUT_FAILED` the cause is in the log of one of the two services.
 
 | Symptom | Cause | Remedy |
 |---|---|---|
@@ -702,20 +711,13 @@ A client often sees only `503 COMPUTE_MEMBER_DISCONNECTED`, or `503 CALLOUT_FAIL
 | Pnode log: cannot connect to the database | The role `roles/cloudsql.client`, `--add-cloudsql-instances`, or the address in `cyoda-db-url` is missing or wrong | Repeat steps 4 to 6. |
 | Pnode log: `endpoint could not be reached` with `HTTP status 403` | Google refused the pnode at the compute node's service | Repeat the `run.invoker` command of [step 9](#9-deploy-the-compute-node). Check `login: google`. A new permission can need some minutes. |
 | The same with `HTTP status 401` or `404` | `url` in the list is not the address of the service | Compare it with `echo "$CNODE_URL"`. |
-| Pnode log: `failed to get a Google ID token` | The pnode does not run on Google Cloud, or has no service account | Deploy it with `--service-account`. |
 | Greeter log: `caller of a callout refused` | The callout token is not meant for this compute node | `CYODA_SIDECAR_AUDIENCE` must be exactly the `url` in the list, `CYODA_SIDECAR_TENANT_ID` its `tenant`, and `CYODA_SIDECAR_CYODA_URL` the pnode that calls. |
 | Greeter log: `cannot check the caller of a callout` | The sidecar cannot read the pnode's keys | Open `$PNODE_URL/api/.well-known/jwks.json`. Check `CYODA_SIDECAR_CYODA_URL`; it ends with `/api`. |
 | `503 NO_COMPUTE_MEMBER_FOR_TAG` | No entry of the list has this tenant and tag | The entry's `tenant` must be the tenant of the client that made the request; one of its `tags` must be in `calculationNodesTags`. After a change of the list, store it and restart the pnode: [Changing the list](#changing-the-list-of-compute-nodes). |
 | `503 DISPATCH_TIMEOUT`, "member not ready"; greeter log: `waiting for the application to accept connections` | The application does not listen on the port in `CYODA_SIDECAR_APP_URL`, or starts too slowly | Read the application's log. Compare the ports. See *Slow start* under [Load](#load). |
 | `503 DISPATCH_TIMEOUT`, "no response" | The application took longer than the answer limit | Make it faster, raise `responseTimeoutMs` in the workflow (at most 60 s), or see [Long background work](#long-background-work). |
-| Greeter log: `the application gave no answer to a callout` | The application crashed, or answered with an error status or not with JSON | Read the application's log. Answer a failure with `200` and `success: false`. |
-| `400 WORKFLOW_FAILED` | Your code answered `success: false`, or its answer was not valid | The message is in the answer. |
-| A callback gets `403 FORBIDDEN` | The application called another host name than `127.0.0.1`, or copied the headers `Origin` or `Sec-Fetch-Site` of another request, or sent an `Authorization` of its own without `ROLE_M2M` | Correct the request. Without `Authorization` the sidecar uses its client. |
-| A callback gets `410 CALLOUT_SUPERSEDED` | The callout has ended: it was answered, timed out, or its connection broke | Stop the work. Finish all callbacks before you answer. |
+| A callback gets `403 FORBIDDEN` (for `410` see `cyoda help errors CALLOUT_SUPERSEDED`) | The application called another host name than `127.0.0.1`, or copied the headers `Origin` or `Sec-Fetch-Site` of another request, or sent an `Authorization` of its own without `ROLE_M2M` | Correct the request. Without `Authorization` the sidecar uses its client. |
 | A callback gets `502 CALLBACK_FORWARD_FAILED` | The sidecar could not reach the pnode, or its client was refused | Read the greeter log. Check the client id and the tenant. If the client is refused, make a new secret: [Changing secrets](#changing-secrets). |
-| `401` from the pnode for a token that worked | The token is older than 5 minutes, or signed with another key | Get a new token. |
-| `429`, or requests that wait long | All request slots of the only pnode, or of all compute nodes, are taken | See [Load](#load). |
-| `504` | The service's request timeout is too short | See [Request timeouts](#request-timeouts). |
 | A scheduled transition does not fire | The pnode is asleep, or the run ended as `FAILED` | Set `--min-instances=1`. Look at `GET /api/scheduled-tasks`. |
 
 ## Cost
@@ -737,7 +739,7 @@ Assumptions:
 - Not included: taxes, discounts, traffic to the internet, images, logs and secrets. Traffic between the two services in one region is free.
 - Cloud Run's free tier, once per billing account, is not subtracted. For instance-based billing it takes off up to $5.22 a month.
 
-**When nobody uses it,** it costs $80.61 a month always on, and $28.05 asleep: the pnode if it is on, the database, storage and backups. The compute node then costs nothing. The database is always on. A database for production with 1 vCPU and 3.75 GiB costs $49.31 instead of $25.55, and twice that with a standby.
+**When nobody uses it,** it costs $80.61 a month always on, and $28.05 asleep: the pnode if it is on, the database, storage and backups. A database for production with 1 vCPU and 3.75 GiB costs $49.31 instead of $25.55, and twice that with a standby.
 
 Calculate your own case with [Google's calculator](https://cloud.google.com/products/calculator). Set a [budget alert](https://cloud.google.com/billing/docs/how-to/budgets) for the project.
 
@@ -778,11 +780,13 @@ gcloud projects remove-iam-policy-binding "$PROJECT" \
   --member="serviceAccount:$PNODE_SA" --role=roles/cloudsql.client --condition=None
 gcloud iam service-accounts delete "$PNODE_SA" --quiet
 gcloud iam service-accounts delete "$CNODE_SA" --quiet
-rm -r ~/cyoda-run
 ```
 
-Backups can outlive the instance. This lists them; delete each with `gcloud sql backups delete NAME`:
+Backups can outlive the instance. List them, and delete each one by its `NAME`:
 
 ```bash
-gcloud sql backups list --instance=-
+gcloud sql backups list
+gcloud sql backups delete NAME
 ```
+
+When nothing is left, run `rm -r ~/cyoda-run`.
