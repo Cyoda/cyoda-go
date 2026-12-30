@@ -54,9 +54,10 @@ func startServers(t *testing.T, configure ...func(*app.Config)) (httpAddr string
 	return ls.http.Addr().String(), stop
 }
 
-func dialGRPC(t *testing.T, addr string) *grpc.ClientConn {
+func dialGRPC(t *testing.T, addr string, opts ...grpc.DialOption) *grpc.ClientConn {
 	t.Helper()
-	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///"+addr, opts...)
 	if err != nil {
 		t.Fatalf("grpc client: %v", err)
 	}
@@ -314,66 +315,30 @@ func TestHTTPServer_StreamOutlivesTheReadTimeout(t *testing.T) {
 	_ = compute.Close()
 }
 
-// A routine restart: a call in progress on the HTTP port ends well, a member
-// that does not leave is cut off when the drain's time is up, clients that keep
-// calling are refused, and none of it is an error in the log.
+// TestRunServers_DrainsGRPCOnTheHTTPPort shuts servers down with gRPC in use on
+// the HTTP port. Each case waits for the drain's time to be up, so they run side
+// by side, each with servers of its own. They share the log, in which none may
+// leave an error.
 func TestRunServers_DrainsGRPCOnTheHTTPPort(t *testing.T) {
 	records := captureLog(t, slog.LevelDebug, func() {
-		addr, stop := startServers(t, serveGRPC)
-		setUpModel(t, addr)
-		m := joinMember(t, dialGRPC(t, addr))
-		created := make(chan error, 1)
-		creator, request := dialGRPC(t, addr), orderRequest(t)
-		go func() {
-			_, err := createOrder(t.Context(), creator, request)
-			created <- err
-		}()
-		callout := <-m.callouts
-
-		probe := grpc_health_v1.NewHealthClient(dialGRPC(t, addr))
-		if _, err := probe.Check(testContext(t), &grpc_health_v1.HealthCheckRequest{}); err != nil {
-			t.Fatalf("Check: %v", err)
-		}
-		start := time.Now()
-		stopped, refused := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(stopped)
-			stop()
-		}()
-		var calls sync.WaitGroup
-		calls.Go(func() {
-			signal := sync.OnceFunc(func() { close(refused) })
-			for {
-				select {
-				case <-stopped:
-					return
-				case <-time.After(time.Millisecond):
-				}
-				_, err := probe.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
-				if err == nil {
-					continue
-				}
-				if status.Code(err) != codes.Unavailable {
-					t.Errorf("a call during the shutdown: %v, want Unavailable", err)
-				}
-				signal()
+		t.Run("cases", func(t *testing.T) { // returns when all of them have ended
+			t.Run("a routine restart", func(t *testing.T) {
+				t.Parallel()
+				testRoutineRestart(t)
+			})
+			for name, tc := range unreadAnswers {
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					addr, stop := startServers(t, tc.configure(t)...)
+					tc.block(t, addr)
+					start := time.Now()
+					stop()
+					if took := time.Since(start); took < shutdownDrainBudget || took > shutdownDrainBudget+3*time.Second {
+						t.Errorf("the shutdown took %v, want the drain's %v and little more", took, shutdownDrainBudget)
+					}
+				})
 			}
 		})
-
-		<-refused
-		m.callouts <- callout
-		m.answer(t)
-		if err := <-created; err != nil {
-			t.Errorf("the call in progress: %v", err)
-		}
-		if err := <-m.ended; status.Code(err) != codes.Unavailable {
-			t.Errorf("the member's stream ended with %v, want Unavailable", err)
-		}
-		<-stopped
-		if took := time.Since(start); took > shutdownDrainBudget+3*time.Second {
-			t.Errorf("the shutdown took %v", took)
-		}
-		calls.Wait()
 	})
 	for _, r := range records {
 		if r["level"] == "ERROR" {
@@ -382,72 +347,141 @@ func TestRunServers_DrainsGRPCOnTheHTTPPort(t *testing.T) {
 	}
 }
 
+// A call in progress on the HTTP port ends well, a member that does not leave is
+// cut off when the drain's time is up, and clients that keep calling are refused.
+func testRoutineRestart(t *testing.T) {
+	addr, stop := startServers(t, serveGRPC)
+	setUpModel(t, addr)
+	m := joinMember(t, dialGRPC(t, addr))
+	created := make(chan error, 1)
+	creator, request := dialGRPC(t, addr), orderRequest(t)
+	go func() {
+		_, err := createOrder(t.Context(), creator, request)
+		created <- err
+	}()
+	callout := <-m.callouts
+
+	probe := grpc_health_v1.NewHealthClient(dialGRPC(t, addr))
+	if _, err := probe.Check(testContext(t), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	start := time.Now()
+	stopped, refused := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		stop()
+	}()
+	var calls sync.WaitGroup
+	calls.Go(func() {
+		signal := sync.OnceFunc(func() { close(refused) })
+		for {
+			select {
+			case <-stopped:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			_, err := probe.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+			if err == nil {
+				continue
+			}
+			if status.Code(err) != codes.Unavailable {
+				t.Errorf("a call during the shutdown: %v, want Unavailable", err)
+			}
+			signal()
+		}
+	})
+
+	<-refused
+	m.callouts <- callout
+	m.answer(t)
+	if err := <-created; err != nil {
+		t.Errorf("the call in progress: %v", err)
+	}
+	if err := <-m.ended; status.Code(err) != codes.Unavailable {
+		t.Errorf("the member's stream ended with %v, want Unavailable", err)
+	}
+	<-stopped
+	if took := time.Since(start); took > shutdownDrainBudget+3*time.Second {
+		t.Errorf("the shutdown took %v", took)
+	}
+	calls.Wait()
+}
+
 // A client that leaves an answer unread is cut off when the drain's time is up,
 // as on the gRPC port. It does not hold up the HTTP server to its own limit,
 // which would be an error in the log.
-func TestRunServers_UnreadGRPCAnswersEndWithTheDrain(t *testing.T) {
-	for name, tc := range map[string]struct {
-		configure []func(*app.Config)
-		// block returns once the server cannot write on.
-		block func(t *testing.T, addr string)
-	}{
-		"a client without a token and a window of one byte": {
-			[]func(*app.Config){serveGRPC, withJWT(t)},
-			func(t *testing.T, addr string) {
-				client := h2cClient(t)
-				client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
-				client.Timeout = 0
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
-					"http://"+addr+grpc_health_v1.Health_Check_FullMethodName, strings.NewReader("\x00\x00\x00\x00\x00"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Content-Type", "application/grpc")
-				resp, err := client.Do(req)
-				if err != nil {
-					t.Fatalf("Check: %v", err)
-				}
-				t.Cleanup(func() { _ = resp.Body.Close() })
-			},
-		},
-		"a member that stopped reading": {
-			[]func(*app.Config){serveGRPC},
-			func(t *testing.T, addr string) {
-				setUpModel(t, addr)
-				stream, err := cyodapb.NewCloudEventsServiceClient(dialGRPC(t, addr)).StartStreaming(t.Context())
-				if err != nil {
-					t.Fatalf("startStreaming: %v", err)
-				}
-				if err := stream.Send(event(t, internalgrpc.CalculationMemberJoinEvent, map[string]any{"id": "join", "tags": []string{"t"}})); err != nil {
-					t.Fatalf("send the join: %v", err)
-				}
-				if _, err := stream.Recv(); err != nil {
-					t.Fatalf("the greet: %v", err)
-				}
-				// The callout carries an entity too large for all that is under way unread.
-				creator, request := dialGRPC(t, addr), orderWith(t, map[string]any{"s": strings.Repeat("x", 2<<20)})
-				go func() { _, _ = createOrder(t.Context(), creator, request) }()
-				time.Sleep(time.Second)
-			},
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			records := captureLog(t, slog.LevelDebug, func() {
-				addr, stop := startServers(t, tc.configure...)
-				tc.block(t, addr)
-				start := time.Now()
-				stop()
-				if took := time.Since(start); took < shutdownDrainBudget || took > shutdownDrainBudget+3*time.Second {
-					t.Errorf("the shutdown took %v, want the drain's %v and little more", took, shutdownDrainBudget)
-				}
-			})
-			for _, r := range records {
-				if r["level"] == "ERROR" {
-					t.Errorf("logged at ERROR: %v", r)
-				}
+var unreadAnswers = map[string]struct {
+	configure func(t *testing.T) []func(*app.Config)
+	// block returns once the server cannot write on.
+	block func(t *testing.T, addr string)
+}{
+	"a client without a token and a window of one byte": {
+		func(t *testing.T) []func(*app.Config) { return []func(*app.Config){serveGRPC, withJWT(t)} },
+		func(t *testing.T, addr string) {
+			client := h2cClient(t)
+			client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1}
+			client.Timeout = 0
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+				"http://"+addr+grpc_health_v1.Health_Check_FullMethodName, strings.NewReader("\x00\x00\x00\x00\x00"))
+			if err != nil {
+				t.Fatal(err)
 			}
-		})
+			req.Header.Set("Content-Type", "application/grpc")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+		},
+	},
+	"a member that stopped reading": {
+		func(*testing.T) []func(*app.Config) { return []func(*app.Config){serveGRPC} },
+		func(t *testing.T, addr string) {
+			setUpModel(t, addr)
+			const window = 64 << 10 // the least that gRPC takes
+			used := make(chan struct{})
+			conn := dialGRPC(t, addr, grpc.WithInitialWindowSize(window),
+				grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+					c, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
+					return &signalConn{Conn: c, left: window, reached: used}, err
+				}))
+			stream, err := cyodapb.NewCloudEventsServiceClient(conn).StartStreaming(t.Context())
+			if err != nil {
+				t.Fatalf("startStreaming: %v", err)
+			}
+			if err := stream.Send(event(t, internalgrpc.CalculationMemberJoinEvent, map[string]any{"id": "join", "tags": []string{"t"}})); err != nil {
+				t.Fatalf("send the join: %v", err)
+			}
+			if _, err := stream.Recv(); err != nil {
+				t.Fatalf("the greet: %v", err)
+			}
+			// The callout carries an entity many times larger than the stream's
+			// window, which opens again only when the member reads.
+			creator, request := dialGRPC(t, addr), orderWith(t, map[string]any{"s": strings.Repeat("x", 2<<20)})
+			go func() { _, _ = createOrder(t.Context(), creator, request) }()
+			select {
+			case <-used:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the callout did not fill the window within 20s")
+			}
+		},
+	},
+}
+
+// signalConn closes reached when left more bytes have been read from it.
+type signalConn struct {
+	net.Conn
+	left    int
+	reached chan struct{}
+}
+
+func (c *signalConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.left > 0 && c.left <= n {
+		close(c.reached)
 	}
+	c.left -= n
+	return n, err
 }
 
 // A client that is gone does not end its requests, whose time limits are
