@@ -557,6 +557,13 @@ func TestNumericMargin(t *testing.T) {
 	} {
 		check(lit)
 	}
+	// An exponent longer than any integer type holds.
+	for n := 5; n < 900; n += 7 {
+		for _, digit := range []string{"0", "2", "9"} {
+			check("1e4" + strings.Repeat(digit, n))
+			check("1e-4" + strings.Repeat(digit, n))
+		}
+	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 100_000 {
 		check(halfwayLiteral(rng))

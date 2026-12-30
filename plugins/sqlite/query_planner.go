@@ -425,8 +425,8 @@ func (f storedField) numberWithin(bounds string) string {
 // the operand.
 //
 // The operand is converted by Go, correctly rounded, and the stored number by
-// SQLite, whose conversion is not shown to be. sqlite3AtoF (SQLite 3.54.1,
-// translated in github.com/ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032)
+// SQLite, whose conversion is not shown to be. sqlite3AtoF (SQLite 3.55.0,
+// translated in github.com/ncruces/go-sqlite3-wasm/v6@v6.8.35500/sqlite3.go:47903)
 // keeps the first 19 or 20 significant digits and drops the rest toward zero,
 // a relative error below 5.5e-19. That is far below half a step, so dropping
 // them moves the result at most one step from the correctly rounded one. The
@@ -440,10 +440,10 @@ func (f storedField) numberWithin(bounds string) string {
 const numericMarginSteps = 2
 
 // longLiteralLength is the length in characters up to which a stored number's
-// conversion is relied on. sqlite3AtoF reads a written exponent of 100,000 or
-// more as 10,000, so a literal with 100,000 zeros behind the point and an
-// exponent that cancels them reads as 0. A shorter literal cannot cancel such
-// an exponent: its value is beyond binary64 either way.
+// conversion is relied on. sqlite3AtoF reads a written exponent exactly
+// up to 2^32 only (earlier versions up to 100,000), so a literal with as many
+// zeros that such an exponent cancels reads as another number. A literal of
+// this length cannot cancel one: its value is beyond binary64.
 const longLiteralLength = 1000
 
 // numericBounds are the binary64 values numericMarginSteps below and above v.
