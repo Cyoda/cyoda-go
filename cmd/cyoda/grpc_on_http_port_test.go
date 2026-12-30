@@ -25,6 +25,7 @@ import (
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/app"
+	"github.com/cyoda/cyoda-go/internal/common"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
@@ -419,8 +420,8 @@ func TestRunServers_DrainsGRPCOnTheHTTPPort(t *testing.T) {
 					tc.block(t, addr)
 					start := time.Now()
 					stop()
-					if took := time.Since(start); took < shutdownDrainBudget || took > shutdownDrainBudget+3*time.Second {
-						t.Errorf("the shutdown took %v, want the drain's %v and little more", took, shutdownDrainBudget)
+					if took := time.Since(start); took < tc.held-time.Second || took > tc.held+3*time.Second {
+						t.Errorf("the shutdown took %v, want about %v", took, tc.held)
 					}
 				})
 			}
@@ -494,12 +495,13 @@ func testRoutineRestart(t *testing.T) {
 }
 
 // A client that leaves an answer unread is cut off when the drain's time is up,
-// as on the gRPC port. It does not hold up the HTTP server to its own limit,
+// as on the gRPC port, or before that if it is not verified. It does not hold up the HTTP server to its own limit,
 // which would be an error in the log.
 var unreadAnswers = map[string]struct {
 	configure func(t *testing.T) []func(*app.Config)
 	// block returns once the server cannot write on.
 	block func(t *testing.T, addr string)
+	held  time.Duration // how long that holds up the shutdown
 }{
 	"a client without a token and a window of one byte": {
 		func(t *testing.T) []func(*app.Config) { return []func(*app.Config){serveGRPC, withJWT(t)} },
@@ -519,6 +521,7 @@ var unreadAnswers = map[string]struct {
 			}
 			t.Cleanup(func() { _ = resp.Body.Close() })
 		},
+		common.UnverifiedTime,
 	},
 	"a member that stopped reading": {
 		func(*testing.T) []func(*app.Config) { return []func(*app.Config){serveGRPC} },
@@ -551,6 +554,7 @@ var unreadAnswers = map[string]struct {
 				t.Fatal("the callout did not fill the window within 20s")
 			}
 		},
+		shutdownDrainBudget,
 	},
 }
 

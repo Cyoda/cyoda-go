@@ -37,8 +37,9 @@ func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {
 			MaxReceiveBufferPerConnection: http2ConnectionWindow,
 			SendPingTimeout:               time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second,
 			PingTimeout:                   time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second,
-			// A client that keeps sending gets no ping. It is given up when it has
-			// not taken a byte for as long as a silent one may be silent.
+			// A client that keeps sending gets no ping. If it reads nothing, its
+			// connection is closed after one or two of these times, as part of a
+			// write can still go through in the first.
 			WriteByteTimeout: time.Duration(cfg.GRPC.KeepAliveInterval+cfg.GRPC.KeepAliveTimeout) * time.Second,
 		}
 		common.LimitUnverified(srv)
