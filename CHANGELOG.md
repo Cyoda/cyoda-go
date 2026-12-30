@@ -222,6 +222,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   changing its unique keys are done only on an idle system, and operators
   ensure it.
 
+- **The WARN for a rejected token names nothing of the token.** Its `detail` gives
+  the reason and the issuer or audience that was expected, and no longer the
+  token's own key id, issuer, audience or algorithm.
+
 - **PostgreSQL: reads of a model at a `pointInTime` cost less.** A list,
   search, count, statistics read, conditional delete and async search at an
   instant looked up the history of every entity the model had ever held. They
