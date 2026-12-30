@@ -59,16 +59,26 @@ type BackendFixture interface {
 
 // FreshStackFixture is an OPTIONAL capability: a fixture that implements it
 // starts a cyoda-go stack of its own on a fresh store, for a scenario that
-// changes something instance-wide (the platform clock) and so cannot share
-// the fixture's server. Like ComputeClientFixture it is not part of
+// changes something instance-wide (the platform clock, the operator's list of
+// compute nodes) and so cannot share the fixture's server. Like ComputeClientFixture it is not part of
 // BackendFixture: a scenario that needs it skips on a fixture without it.
 type FreshStackFixture interface {
 	// NewFreshStack starts a single-node stack (cluster mode off) with no
 	// compute client, on a store no other stack uses, with
 	// CYODA_CLOCK_CONTROL_ENABLED=true and env set on top of the fixture's
-	// own settings. The fixture stops it with
-	// t.Cleanup. It t.Fatals on failure.
+	// own settings. The stack accepts the tokens of the fixture's NewTenant, so
+	// that env can name a tenant. The fixture stops it with t.Cleanup. It
+	// t.Fatals on failure.
 	NewFreshStack(t *testing.T, env map[string]string) FreshStack
+}
+
+func requireFreshStack(t *testing.T, fixture BackendFixture) FreshStackFixture {
+	t.Helper()
+	f, ok := fixture.(FreshStackFixture)
+	if !ok {
+		t.Skip("the fixture does not implement FreshStackFixture: the scenario needs a stack of its own")
+	}
+	return f
 }
 
 // FreshStack is a running fresh stack. It mints tokens as a BackendFixture
