@@ -1253,6 +1253,49 @@ func TestCallbacks_BrokenOffOnTheStream(t *testing.T) {
 	})
 }
 
+// The stream can be gone before the callout's own code has seen it. A callback
+// that is still being sent is the first to notice, and its answer ends just
+// before the connection has an error. That moment is short, so the test looks for
+// it many times; the race detector makes it longer.
+func TestCallbacks_StreamGoneWhileAnsweredAndSending(t *testing.T) {
+	for i := range 100 {
+		log := captureLog(t)
+		var gone atomic.Bool
+		var pnode, cnode *calloutstream.Conn
+		pnode = calloutstream.New(func(p []byte) error { return cnode.Feed(p) })
+		cnode = calloutstream.New(func(p []byte) error {
+			if gone.Load() {
+				return errStreamEnded
+			}
+			return pnode.Feed(p)
+		})
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = http.NewResponseController(w).Flush()
+			_, _ = io.Copy(io.Discard, r.Body)
+		})
+		end := internalgrpc.NewCallbackDoor(h, h).Serve(pnode, "the-pass")
+		inner, err := newInnerClient(t.Context(), cnode)
+		if err != nil {
+			t.Fatalf("inner client: %v", err)
+		}
+		o := unreachable(t)
+		o.Streams = NewStreams()
+		o.Streams.add("the-pass", inner)
+
+		resp := do(t, 2, http.MethodPost, "http://"+door(t, o)+"/", zeros{}, http.Header{proxy.TxTokenHeader: {"the-pass"}})
+		gone.Store(true)
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Error("the answer ended well")
+		}
+		resp.Body.Close()
+		inner.Close()
+		end()
+		if s := log.String(); strings.Count(s, "answer of cyoda broke off") != 1 || strings.Contains(s, "level=ERROR") {
+			t.Fatalf("callback %d: log = %q, want one INFO line", i, s)
+		}
+	}
+}
+
 // A token that cyoda refuses is not used again.
 func TestCallbacks_RefusedTokenForgotten(t *testing.T) {
 	unauthenticated := node(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })

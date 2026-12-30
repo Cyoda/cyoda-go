@@ -3,6 +3,7 @@ package calloutstream
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -24,6 +25,10 @@ const (
 	maxUnread = 1 << 20  // the most received bytes held for Read
 	blockSize = 32 << 10 // the piece in which memory for them is taken and freed
 )
+
+// ErrSend marks the failure of a Write whose frame could not be sent. The
+// stream is gone or broken, and nothing more can be written.
+var ErrSend = errors.New("failed to send a frame")
 
 // Conn is one end of a connection whose bytes travel as frames of a stream.
 // Write sends frames; the stream's receive loop passes the ones that arrive to
@@ -184,7 +189,7 @@ func (c *Conn) sendFrame(p []byte) error {
 	case sent && sendErr == nil:
 		return nil
 	case sent:
-		c.writeErr = fmt.Errorf("failed to send a frame: %w", sendErr)
+		c.writeErr = fmt.Errorf("%w: %w", ErrSend, sendErr)
 	case c.closed:
 		return net.ErrClosed
 	default:
@@ -194,7 +199,8 @@ func (c *Conn) sendFrame(p []byte) error {
 }
 
 // Close makes every pending and later Read, Write and Feed return
-// net.ErrClosed. Bytes not yet read are dropped.
+// net.ErrClosed, except one of no bytes, which does nothing and succeeds.
+// Bytes not yet read are dropped.
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

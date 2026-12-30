@@ -317,10 +317,10 @@ func TestConn_SendErrorFailsTheConnection(t *testing.T) {
 	})
 	defer c.Close()
 
-	if n, err := c.Write(make([]byte, 2*maxFrame)); n != maxFrame || !errors.Is(err, lost) {
-		t.Fatalf("Write = %d, %v; want one frame written and the send error", n, err)
+	if n, err := c.Write(make([]byte, 2*maxFrame)); n != maxFrame || !errors.Is(err, lost) || !errors.Is(err, ErrSend) {
+		t.Fatalf("Write = %d, %v; want one frame written, the send error and ErrSend", n, err)
 	}
-	if _, err := c.Write([]byte("x")); !errors.Is(err, lost) || sends != 2 {
+	if _, err := c.Write([]byte("x")); !errors.Is(err, lost) || !errors.Is(err, ErrSend) || sends != 2 {
 		t.Fatalf("Write after a failed one = %v after %d sends", err, sends)
 	}
 }

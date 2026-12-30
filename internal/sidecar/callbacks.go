@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
 	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
 	"github.com/cyoda/cyoda-go/internal/common"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
@@ -103,10 +104,12 @@ func (c *callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.forward(w, r, address, stream, func(err error) refusal {
-		// A callout is taken out of Streams before its connection is closed, and
-		// a connection that breaks has an error before its callbacks fail. If
-		// neither is so, cyoda dropped this one callback.
-		if now, open := c.Streams.find(pass); open && now == stream && stream.Err() == nil {
+		// A callout is taken out of Streams before its connection is closed. A
+		// connection that breaks has an error before its callbacks fail, except
+		// for one that breaks while a callback is sent: that callback's answer can
+		// end first, with the error of the send. If none of these is so, cyoda
+		// dropped this one callback.
+		if now, open := c.Streams.find(pass); open && now == stream && stream.Err() == nil && !errors.Is(err, calloutstream.ErrSend) {
 			return lost(err)
 		}
 		return superseded(err)
