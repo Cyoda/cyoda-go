@@ -65,8 +65,9 @@ func TestGRPCOnHTTPPort(t *testing.T) {
 	}
 }
 
-// serveHTTPPort serves h as the binary's HTTP port does when it serves gRPC, and
-// returns the address.
+// serveHTTPPort serves h on a port that takes the protocols of the binary's HTTP
+// port when it serves gRPC, and returns the address. The time limits, windows and
+// pings of the binary's server are not set.
 func serveHTTPPort(t *testing.T, h http.Handler) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
