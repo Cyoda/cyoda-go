@@ -131,9 +131,9 @@ func publicCyoda(t *testing.T) string {
 	return listen(t, http.HandlerFunc(ok), false).URL
 }
 
-// wantRefused opens streams until one is refused. One that is opened just after
-// the reason to refuse it can still be taken.
-func wantRefused(t *testing.T, client cyodapb.CalloutServiceClient) {
+// untilRefused opens streams until one is refused and returns its error. One that is
+// opened just after the reason to refuse it can still be taken.
+func untilRefused(t *testing.T, client cyodapb.CalloutServiceClient) error {
 	t.Helper()
 	first := func() error {
 		ctx, cancel := context.WithTimeout(t.Context(), patience)
@@ -148,7 +148,12 @@ func wantRefused(t *testing.T, client cyodapb.CalloutServiceClient) {
 	for deadline := time.Now().Add(patience); err == nil && time.Now().Before(deadline); err = first() {
 		time.Sleep(time.Millisecond)
 	}
-	if status.Code(err) != codes.Unavailable {
+	return err
+}
+
+func wantRefused(t *testing.T, client cyodapb.CalloutServiceClient) {
+	t.Helper()
+	if err := untilRefused(t, client); status.Code(err) != codes.Unavailable {
 		t.Errorf("a new stream ends with %v, want Unavailable", err)
 	}
 }
@@ -270,6 +275,30 @@ func TestRun_Stopped(t *testing.T) {
 			c.Close()
 			t.Errorf("%s is still open", addr)
 		}
+	}
+}
+
+// The gRPC server tells its connections of a stop only when no new one is still
+// in its handshake. Until then they take streams, which the sidecar refuses.
+func TestRun_StoppedDuringAHandshake(t *testing.T) {
+	r := start(t, testConfig(echoApplication(t), publicCyoda(t)))
+	client := calloutClient(t, r.callouts)
+	_, cancel := openReady(t, client)
+	defer cancel()
+	silent, err := net.Dial("tcp", r.callouts)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer silent.Close()
+	// The server speaks too in the handshake, which shows that it has begun.
+	_ = silent.SetReadDeadline(time.Now().Add(patience))
+	if _, err := silent.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("the handshake did not begin: %v", err)
+	}
+
+	r.stop()
+	if err := untilRefused(t, client); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "takes no new callouts") {
+		t.Errorf("a new stream ends with %v, want the sidecar's own refusal", err)
 	}
 }
 

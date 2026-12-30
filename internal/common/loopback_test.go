@@ -6,6 +6,7 @@ func TestIsLoopbackHost(t *testing.T) {
 	for host, want := range map[string]bool{
 		"localhost":          true,
 		"LOCALHOST":          true,
+		"localho\u017ft":     false, // a long s, which case folding makes an s
 		"127.0.0.1":          true,
 		"127.1.2.3":          true,
 		"::1":                true,

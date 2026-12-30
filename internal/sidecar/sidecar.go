@@ -167,7 +167,9 @@ func (s *Sidecar) Run(ctx context.Context, callouts, callbacks net.Listener) err
 func (s *Sidecar) drain(callouts *grpc.Server, callbacks *http.Server) {
 	limit, cancel := context.WithTimeout(context.Background(), drainLimit)
 	defer cancel()
-	// A connection takes new streams until its other end has heard of the stop.
+	// GracefulStop alone would go on taking streams: a connection takes them until
+	// its other end has heard of the stop, and hears of it only when no new
+	// connection is still in its handshake.
 	s.callouts.Drain()
 	finished := make(chan struct{})
 	go func() {
