@@ -134,6 +134,31 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Added
 
+- **Cyoda can call compute nodes at an address.** An operator lists compute
+  nodes in the file `CYODA_CALLOUT_ENDPOINTS_FILE` names. For each try of a
+  callout cyoda opens one gRPC stream to such an address, and the compute node's
+  callbacks come back on it, joined to the transaction. The compute node keeps no
+  stream open, so it can run on a platform that starts instances on request.
+  `CYODA_CALLOUT_READY_TIMEOUT_MS` (default `20000`) is the time a callout waits
+  for one to be ready. Workflow definitions do not change. A callout to such an
+  address may take longer in all, 176.75 s instead of 155 s at the defaults. See
+  `cyoda help callout-endpoints`.
+
+- **`cyoda sidecar` gives callouts to an application as plain HTTP requests.** It
+  runs beside the application, checks that cyoda is the caller, posts each callout,
+  and takes the application's requests to cyoda, which join the callout's
+  transaction when they carry its token. A callback it cannot pass on is answered
+  `502 CALLBACK_FORWARD_FAILED`, a new error code. See `cyoda help cli sidecar`.
+
+- **`CYODA_HTTP_SERVE_GRPC` (default `false`) serves gRPC on the HTTP port as
+  well,** over HTTP/2 without TLS, for a platform that exposes one port. The gRPC
+  port stays open. With it the HTTP server drains for up to 12 seconds at shutdown
+  instead of 10. See `cyoda help config`.
+
+- **Helm: `extraVolumes` and `extraVolumeMounts`** add volumes to the cyoda pods,
+  for example for the list of callout endpoints. Both are empty by default. With
+  such a list set `terminationGracePeriodSeconds: 400`. See `cyoda help helm`.
+
 - **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
   or without the period table.** The table makes counts and statistics by state
   at an old `pointInTime` cost about the same as at a recent one; each commit
@@ -277,6 +302,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Fixed
 
+- **An answer of the wrong kind from a compute node is refused.** A compute node
+  that answered a processor callout with a criterion's or a function's response was
+  taken to have succeeded with no data, and the operation went on. The callout now
+  fails with `400 WORKFLOW_FAILED`, not retryable.
+- **A long request path is cut in the log.** The log line of a refused request held
+  its whole path, up to about 1 MiB, also before authentication.
 - **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
   retryable, not an opaque `500`.** This covers a server that is starting up,
   shutting down or in crash recovery, one with no connection slot left, one

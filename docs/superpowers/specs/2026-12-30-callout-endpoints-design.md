@@ -82,7 +82,7 @@ tokens already issued expire, but not the callouts to it; removing the entry and
 | `answer` | cnode → pnode | the response CloudEvent, the same one a dial-in member sends; ends the try |
 | `not_delivered` | cnode → pnode | the application was not reached; ends the try |
 | `app_failed` | cnode → pnode | the application's HTTP answer is not an answer: status and a reason code; ends the try |
-| `bytes` | both | the callback connection (§4) |
+| `tunnel` | both | the callback connection (§4) |
 
 1. The pnode opens the stream and waits for `ready`.
 2. It draws the fencing number before the try, as today, and mints the pass when `ready` has arrived.
@@ -110,6 +110,9 @@ is used up, no further try of an endpoint starts.
 | `app_failed`: status 5xx, or the connection to the application lost after it was opened | NoAnswer | 503 `COMPUTE_MEMBER_DISCONNECTED`, retryable |
 | `app_failed`: any other status, a redirect included; not JSON; larger than the limit | Terminal | 400 `WORKFLOW_FAILED` |
 | `answer` that cannot be read, or whose `requestId` is missing or not the callout's | Terminal | 400 `WORKFLOW_FAILED` |
+| `answer` of another callout's kind, for example a criterion's to a processor; a dial-in member's too | Terminal | 400 `WORKFLOW_FAILED` |
+| `work` larger than 16 MiB: not sent, and no stream is opened | Terminal | 400 `WORKFLOW_FAILED` |
+| the pnode is stopping and breaks the stream off | Terminal | 503 `COMPUTE_MEMBER_DISCONNECTED`, retryable |
 | `answer` with `success: false` | MemberFailed | 400 `WORKFLOW_FAILED`, the member's `retryable` |
 
 After several tries the existing rule decides: a last failure that forbids another try is answered with its own
@@ -138,10 +141,10 @@ two run side by side during every rollout even when the maximum is one. A callba
 reaches the wrong instance part of the time and fails. The stream always ends at the right one. It is also what
 lets #788 add nodes later without touching callouts.
 
-**How.** The `bytes` frames of a stream carry one ordinary HTTP/2 connection. The cnode is its client, the pnode
+**How.** The `tunnel` frames of a stream carry one ordinary HTTP/2 connection. The cnode is its client, the pnode
 its server. HTTP/2 brings concurrent requests, flow control, cancellation and trailers, so nothing of that is
 defined here. gRPC calls are HTTP/2 requests and need no treatment of their own. Neither side may stop reading
-`bytes` frames while an `answer` can still arrive.
+`tunnel` frames while an `answer` can still arrive.
 
 The pnode serves the inner connection from its existing doors, in process: a REST request by the public HTTP
 handler chain, a gRPC request by the gRPC server, over an in-memory listener so that a graceful stop drains it.
@@ -207,8 +210,8 @@ In mock IAM mode there is no signing key, and no token is sent.
 mode: the attributes as `ce-…` headers (`ce-id`, `ce-type`, `ce-time`, `ce-cyodatxtoken` and the auth context
 among them), the event's JSON as the body. The application answers `200`, `Content-Type: application/json`, with
 the JSON a dial-in member would send, `requestId` included. The sidecar changes neither body and follows no
-redirect. It sends `not_delivered` only when the connection was refused, never once a byte may have been
-written.
+redirect. It sends `not_delivered` when it could not connect to the application, for whatever reason, and never
+once a byte may have been written.
 
 **The callback door** takes REST and gRPC on one port, HTTP/1.1 and HTTP/2. It is always bound to loopback and
 that is not a setting, because whoever reaches it acts as the cnode. Paths are the pnode's own, so an application
@@ -219,10 +222,17 @@ only changes the host it calls. The sidecar treats the pass as an opaque key:
 | pass of an open stream | sends it on that stream | the pnode's own answer |
 | pass of no open stream | refuses it; nothing is sent | 410 `CALLOUT_SUPERSEDED`; on the four entity and search RPCs in their envelope; on others `FailedPrecondition` |
 | no pass | sends it to the pnode's public address | could not connect: 502 `CALLBACK_FORWARD_FAILED`, retryable, or `Unavailable`; lost later: the same code, not retryable, or `Unknown` |
+| pass of an open stream, but the pnode dropped this one callback while the callout goes on | | 502 `CALLBACK_FORWARD_FAILED`, not retryable, or `Unknown` |
+| no `Authorization`, and the sidecar's client gets no token | refuses it | 502 `CALLBACK_FORWARD_FAILED`, retryable unless the pnode refused the client |
+| an empty pass, more than one, a `CONNECT` or a target that is not a path | refuses it | 400 `BAD_REQUEST`, or `InvalidArgument` |
+| `Host` is not `localhost` or a loopback address, or the request comes from a web page (`Origin`, `Sec-Fetch-Site`) | refuses it | 403 `FORBIDDEN`, or `PermissionDenied` |
 
 `CALLBACK_FORWARD_FAILED` is a new error code with its help topic. If a stream breaks under an open callback,
 the answer is the 410 of the second row. The sidecar adds its client's bearer token to a request without
 `Authorization` and leaves any other as it is, so an application can state a user with an on-behalf-of token.
+When the pnode answers 401 to its own token, the sidecar drops the token, and the next callback gets a new one.
+The 403 is there because the door lends the cnode's credentials to whoever reaches it: a web page open on the
+same machine must not get them.
 
 **Settings**
 
@@ -240,8 +250,8 @@ the answer is the 410 of the second row. The sidecar adds its client's bearer to
 
 A missing or contradictory setting fails startup.
 
-**Life.** The callout door opens once the application's port accepts a connection. When a connection is refused
-later, the sidecar takes no new stream, lets the open ones finish, and exits with an error, so that the platform
+**Life.** Both ports open at the start. Callbacks are served at once, because an application may need cyoda to
+start; a callout waits until the application's port accepts a connection. When a connection is refused later, the sidecar takes no new stream, lets the open ones finish, and exits with an error, so that the platform
 replaces the instance. On SIGTERM it does the same and exits with success, within a 10 s limit.
 
 A cnode may implement `CalloutService` itself; the help topic is its contract.
@@ -252,7 +262,9 @@ A Cloud Run service has one port, and a cnode may make gRPC calls outside a tran
 `CYODA_HTTP_SERVE_GRPC` (default `false`) makes the HTTP port answer gRPC requests as well, over cleartext
 HTTP/2, by the same gRPC server and interceptors. The gRPC port stays as it is. The HTTP server's read and write
 timeouts do not apply to gRPC requests, which would otherwise cut a member's stream after five minutes. At
-shutdown gRPC requests drain as they do on the gRPC port.
+shutdown gRPC requests drain as they do on the gRPC port, and the HTTP server's own drain limit is 12 s instead
+of 10 s, so that it does not end before them. A new gRPC request is refused `Unavailable` from the start of the
+drain, a callback on a callout's stream included; REST callbacks of a running callout are served.
 
 ## 9. Documents and chart
 

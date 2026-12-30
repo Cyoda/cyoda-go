@@ -7,6 +7,7 @@ see_also:
   - workflows
   - cloudevents
   - cluster
+  - callout-endpoints
   - errors.COMPUTE_MEMBER_DISCONNECTED
   - errors.NO_COMPUTE_MEMBER_FOR_TAG
   - errors.DISPATCH_TIMEOUT
@@ -34,15 +35,15 @@ grpcurl -plaintext -import-path ./proto -proto cyoda/cyoda-cloud-api.proto local
 
 ## DESCRIPTION
 
-cyoda-go exposes two gRPC services: `CloudEventsService` (package `org.cyoda.cloud.api.grpc`) and the standard health service `grpc.health.v1.Health`. All `CloudEventsService` methods use the CloudEvents Protobuf envelope (`io.cloudevents.v1.CloudEvent`) as both request and response types. The event type string in the CloudEvent envelope selects the operation; the JSON payload in `text_data` (or `binary_data`) carries the operation-specific body.
+cyoda-go exposes two gRPC services: `CloudEventsService` (package `org.cyoda.cloud.api.grpc`) and the standard health service `grpc.health.v1.Health`. All `CloudEventsService` methods use the CloudEvents Protobuf envelope (`io.cloudevents.v1.CloudEvent`) as both request and response types. A third service, `CalloutService`, is served by compute nodes, not by cyoda: see `cyoda help callout-endpoints`. The event type string in the CloudEvent envelope selects the operation; the JSON payload in `text_data` (or `binary_data`) carries the operation-specific body.
 
-The primary use case is the compute member protocol: external workflow processors subscribe via `StartStreaming`, receive processor and criteria calculation requests, and respond over the same bidirectional stream.
+The primary use case is the compute member protocol: external workflow processors subscribe via `StartStreaming`, receive processor and criteria calculation requests, and respond over the same bidirectional stream. A compute node can also be one that cyoda calls at an address, so that it keeps no stream open: `cyoda help callout-endpoints`. The JSON of the requests and responses below is the same there.
 
 The secondary use case is programmatic entity and model management: `entityManage`, `entityManageCollection`, `entityModelManage`, `entitySearch`, and `entitySearchCollection` allow gRPC clients to perform the same CRUD operations as the REST API.
 
 ## CONNECTION
 
-**Endpoint**: `host:CYODA_GRPC_PORT` (default `localhost:9090`). The listener binds `CYODA_GRPC_BIND_ADDRESS`, loopback by default; a compute node on another host needs it set to `0.0.0.0` (see `cyoda help config grpc`).
+**Endpoint**: `host:CYODA_GRPC_PORT` (default `localhost:9090`). The listener binds `CYODA_GRPC_BIND_ADDRESS`, loopback by default; a compute node on another host needs it set to `0.0.0.0` (see `cyoda help config grpc`). With `CYODA_HTTP_SERVE_GRPC=true` the HTTP port (`CYODA_HTTP_PORT`) answers the same methods too, over HTTP/2 without TLS (see `cyoda help config`, Server options).
 
 **Transport**: plaintext TCP. The listener has no TLS of its own. In production, TLS is terminated by the ingress, gateway or service mesh in front of it (the Helm chart's `ingress.grpc.tls`); compute nodes connect through it and verify the server certificate, and only then may they rely on the identity attributes of a callout. Plaintext is for localhost or a private Docker network during development.
 
@@ -632,13 +633,15 @@ falls back to the default.
 
 A compute member declares its tags in `CalculationMemberJoinEvent.tags` as a string slice. The server routes a processor or criteria request to a member whose tags overlap with `calculationNodesTags` (comma-separated) from the processor or criteria config.
 
+An endpoint, a compute node that cyoda calls, has its tags in the operator's list and takes part as one more member (`cyoda help callout-endpoints`).
+
 Among the members of the authenticated tenant whose tags match, the server picks **round robin**: the member that was picked longest ago goes next, and a member that has just joined has never been picked and goes first. Tag matching uses intersection: the member must declare at least one tag that appears in the callout's `calculationNodesTags`. A member of another tenant is never chosen, whatever its tags. Clients that need one particular member to receive a callout must give that member a tag of its own.
 
 A callout may be tried on more than one member. **Every try carries the same `requestId`** (and the same `id`) in its payload, and the same `transactionId`. A member that de-duplicates on `requestId` will therefore treat a second delivery of the same callout — to itself after a reconnect, or seen by a shared de-duplication store behind several members — as a repeat, which is the intent. A new callout carries a new `requestId`, even when it does the same work again: the client repeating the operation, the scheduler retrying a scheduled run, or a `COMMIT_BEFORE_DISPATCH` processor dispatched again after its operation was repeated (see `cyoda help workflows`, PROCESSORS). Criteria and functions must have no effects: they may be given to another member whenever one does not answer. A processor is given to another member after it was handed the work only if its configuration declares it `idempotent`.
 
 When `calculationNodesTags` is empty, every member of the authenticated tenant matches, and the same round robin applies.
 
-**Client re-check.** A stream outlives the token that opened it: the token's expiry does not end the stream, and a compute node does not reconnect when it fetches a new token. Instead, the stream reads its client from the store once when it opens, before the member joins, and then every 60 seconds. It is refused, or closed, with `codes.Unauthenticated` when the client was deleted, belongs to another tenant, or had its secret reset since the token was issued: a token issued before `DELETE /clients/{clientId}` or `PUT /clients/{clientId}/secret` cannot open a stream, and an open stream ends within a minute of either. A compute node whose secret was reset reconnects with a token fetched with the new secret; if a freshly fetched token is refused again, its client is gone, and it stops rather than reconnecting in a loop. When the store cannot be read, or a read does not answer within 60 seconds, the stream is refused or closed with `codes.Unavailable`. Mock IAM mode has no client store and no re-check.
+**Client re-check.** A stream outlives the token that opened it: the token's expiry does not end the stream, and a compute node does not reconnect when it fetches a new token. Instead, the stream reads its client from the store once when it opens, before the member joins, and then every 60 seconds. It is refused, or closed, with `codes.Unauthenticated` when the client was deleted, belongs to another tenant, or had its secret reset since the token was issued: a token issued before `DELETE /clients/{clientId}` or `PUT /clients/{clientId}/secret` cannot open a stream, and an open stream ends within a minute of either. A compute node whose secret was reset reconnects with a token fetched with the new secret; if a freshly fetched token is refused again, its client is gone, and it stops rather than reconnecting in a loop. When the store cannot be read, or a read does not answer within 60 seconds, the stream is refused or closed with `codes.Unavailable`. Mock IAM mode has no client store and no re-check. An endpoint opens no such stream, so nothing here ends the callouts to it: the operator removes it from the list (`cyoda help auth clients`).
 
 In cluster mode each node tells its peers which tags its members serve, per tenant. A node tries its own matching members first and then hands the callout, with the tries that are left, to a peer that advertises the tag — see `cyoda help cluster`.
 
@@ -675,8 +678,8 @@ Operational 4xx errors carry the domain code (e.g. `CLIENT_ERROR`) and a human-r
 Callout errors the client of the failed operation sees (all `503`, retryable; none of them is an answer to a callback):
 
 - `errors.NO_COMPUTE_MEMBER_FOR_TAG` — no matching member appeared within `CYODA_DISPATCH_WAIT_TIMEOUT`
-- `errors.COMPUTE_MEMBER_DISCONNECTED` — the member's stream dropped after it was given the work
-- `errors.DISPATCH_TIMEOUT` — no answer within `responseTimeoutMs`
+- `errors.COMPUTE_MEMBER_DISCONNECTED` — the member could not be reached, or its connection was lost before it answered
+- `errors.DISPATCH_TIMEOUT` — no answer within `responseTimeoutMs`, or the member did not take the work in time
 - `errors.DISPATCH_FORWARD_FAILED` — the answer of the node a callout was handed to was lost
 - `errors.CALLOUT_FAILED` — more than one try failed; the message lists them
 
@@ -759,6 +762,7 @@ grpcurl -plaintext \
 - workflows
 - cloudevents
 - cluster
+- callout-endpoints
 - errors.COMPUTE_MEMBER_DISCONNECTED
 - errors.NO_COMPUTE_MEMBER_FOR_TAG
 - errors.DISPATCH_TIMEOUT

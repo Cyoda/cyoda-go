@@ -195,7 +195,9 @@ de-duplicating compute member can therefore recognise a repeat.
 
 **Departure 4 — no pause, and no delay setting.** Cloud sleeps its
 `delayMs` (500 ms by default) before every retry. cyoda-go moves straight to the
-next member: a pause helps only when about to look at the same thing again. The
+next member: a pause helps only when about to look at the same thing again. That
+is so for an endpoint, a compute node cyoda-go calls at an address, and only a
+callout that tried one pauses (`callout-endpoints.md`). The
 workflow carries neither the number of tries nor a delay — `retryPolicy` selects
 between "one try" and "the server's number".
 
@@ -215,7 +217,8 @@ node that answers that it has no matching member, costs no try. If a node's
 answer is lost, one try is counted though it may have made more. The time a
 callout may take is
 fixed when it starts — `tries × answer limit + the wait of §4 +
-CYODA_CALLOUT_HANDOVER_ALLOWANCE`, 155 s at the defaults — and no try starts
+CYODA_CALLOUT_HANDOVER_ALLOWANCE`, 155 s at the defaults; more when an endpoint
+matches, see `callout-endpoints.md` — and no try starts
 after it; one in progress is cut off at it and counts as "no answer".
 
 ## 4. Waiting for a member to exist
@@ -250,7 +253,8 @@ refused by another.
 The bound is what keeps a callout inside the one ceiling a transaction has:
 tries multiply the answer limit, and §3's hard limit on time is computed from
 it — 275 s with the answer limit at its upper bound and everything else at its
-default.
+default, and 296.75 s for a callout that an endpoint matches
+(`callout-endpoints.md`).
 
 ## 6. A compute member that was replaced is fenced
 
@@ -397,7 +401,8 @@ counterpart there; §1 to §5 do. The visible contract to match is:
    member's message and that verdict to the client.
 3. The statuses, codes and retryable flags of §2, the `CALLOUT_FAILED` message
    shape, and the rule that a single failure is reported as itself.
-4. No pause between one member and the next, and no delay setting.
+4. No pause between one member and the next, and no delay setting; the pause
+   before an endpoint is tried again is in `callout-endpoints.md`.
 5. Waiting for a member to exist as an allowance of its own that costs no try
    and applies whatever the `retryPolicy`.
 6. The upper bound on `responseTimeoutMs`, refused at import rather than

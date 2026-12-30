@@ -11,6 +11,7 @@ see_also:
   - cli.token
   - config.auth
   - grpc
+  - callout-endpoints
   - audit
   - errors
   - errors.UNAUTHORIZED
@@ -216,6 +217,8 @@ curl -X POST https://cyoda.example.com/api/tenants/acme/oauth/token \
 The answer has `access_token`, `token_type` and `expires_in` (the token's remaining life, at most `CYODA_JWT_EXPIRY_SECONDS`, 300 by default). Changes are recorded with the client as both attributed principal and executor (kind `service`). Cache the token and get a new one when less than 60 seconds remain. Never use an OBO token for work no user asked for. Work a user asked for is recorded for that user only when it runs with an OBO token for the user; a plain client's token records the client. If a job must act for a user, see WHEN ANOTHER PART ACTS FOR A USER.
 
 ## STEP 6 — CONNECT A COMPUTE NODE
+
+This step is for a compute node that opens a stream to cyoda. For one that cyoda calls at an address, the operator lists it, and `cyoda sidecar` gets the tokens and authenticates the callbacks: see `callout-endpoints`.
 
 Who: each compute-node service, with a plain client of its own that all its replicas share (STEP 2).
 
@@ -453,5 +456,6 @@ cyoda no longer accepts identity-provider tokens and no longer has a bootstrap c
 - `cyoda help cli token` — the operator's offline admin token
 - `cyoda help config auth` — server settings, the user-id rule, and the operator's incident procedures
 - `grpc` — the compute-node protocol and the callout attributes
+- `callout-endpoints` — compute nodes that cyoda calls at an address
 - `audit` — the identities recorded on audit events
 - `errors` — every error code

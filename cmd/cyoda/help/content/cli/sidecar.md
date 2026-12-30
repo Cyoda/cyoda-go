@@ -4,6 +4,7 @@ title: "cyoda sidecar — let a plain web service be a compute node"
 stability: stable
 see_also:
   - cli
+  - callout-endpoints
   - grpc
   - auth.clients
   - config
@@ -24,16 +25,16 @@ cli.sidecar — take callouts from cyoda and give them to an application as HTTP
 
 ## DESCRIPTION
 
-`cyoda sidecar` runs beside an application that speaks only HTTP, on the same host or as a second container of the same instance. Together they are a compute node that cyoda calls at an address. The sidecar opens no store and is not a cyoda node.
+`cyoda sidecar` runs beside an application that speaks only HTTP, on the same host or as a second container of the same instance. Together they are a compute node that cyoda calls at an address. The sidecar opens no store and is not a cyoda node. `cyoda help callout-endpoints` describes what the application must do, with a complete example.
 
 It has two ports:
 
 - **Callouts** — `CYODA_SIDECAR_BIND_ADDRESS:CYODA_SIDECAR_PORT` (default: `127.0.0.1:8090`). Cyoda calls the compute node here, by gRPC over cleartext HTTP/2. Let the platform or a proxy in front end TLS. Set the bind address to `0.0.0.0` when callers on other hosts, or the platform's own proxy, must reach it.
 - **Callbacks** — `127.0.0.1:CYODA_SIDECAR_CALLBACK_PORT` (default: `127.0.0.1:8091`). The application sends its requests to cyoda here. This port is always on loopback, which no setting changes: whoever reaches it acts as the compute node.
 
-**Callouts.** The sidecar posts each callout to `CYODA_SIDECAR_APP_URL` as a CloudEvent in the binary mode of the CloudEvents HTTP binding: the attributes are `ce-…` headers and the body is the event's JSON. The application answers `200` with `Content-Type: application/json` and the JSON that a compute node sends as its response, `requestId` included (see `cyoda help grpc`). A callout and its answer have at most 16 MiB each. Redirects are not followed.
+**Callouts.** The sidecar posts each callout to `CYODA_SIDECAR_APP_URL` as a CloudEvent in the binary mode of the CloudEvents HTTP binding: the attributes are `ce-…` headers and the body is the event's JSON. The application answers `200` with `Content-Type: application/json` and the JSON that a compute node sends as its response, `requestId` included. `cyoda help callout-endpoints` lists the headers, the answers and what cyoda makes of each. A callout and its answer have at most 16 MiB each. Redirects are not followed.
 
-**Callbacks.** The application calls the sidecar by `http://127.0.0.1:8091` in place of cyoda's address, with the same paths, over HTTP/1.1, HTTP/2 or gRPC. A request joins the callout's transaction when it carries the callout's transaction token, which is in the header `ce-cyodatxtoken`, as `X-Tx-Token` (HTTP) or `tx-token` metadata (gRPC). Without a transaction token the request goes to cyoda's public address. Once the callout has ended, a request with its transaction token is refused with `CALLOUT_SUPERSEDED`. When cyoda gives no answer the application gets `CALLBACK_FORWARD_FAILED`.
+**Callbacks.** The application calls the sidecar by `http://127.0.0.1:8091` in place of cyoda's address, with the same paths, over HTTP/1.1, HTTP/2 or gRPC. Write `127.0.0.1` and not `localhost`, which can mean `::1`, where the port is not open. The host of a request must be `localhost` or a loopback address, and the application must not copy the headers `Origin` and `Sec-Fetch-Site` of a request it received onto a callback. The sidecar refuses other hosts, and requests that these headers mark as sent by a web page, with `403 FORBIDDEN`. A request joins the callout's transaction when it carries the callout's transaction token, which is in the header `ce-cyodatxtoken`, as `X-Tx-Token` (HTTP) or `tx-token` metadata (gRPC). Without a transaction token the request goes to cyoda's public address. Once the callout has ended, a request with its transaction token is refused with `CALLOUT_SUPERSEDED`. When cyoda gives no answer the application gets `CALLBACK_FORWARD_FAILED`.
 
 With a client id and secret, the sidecar adds its client's bearer token to a request that has no `Authorization` header. It leaves any other `Authorization` as it is, so an application can send an on-behalf-of token. Without a client it adds nothing.
 
@@ -91,6 +92,7 @@ CYODA_SIDECAR_APP_URL=http://127.0.0.1:8080/callouts \
 ## SEE ALSO
 
 - cli
+- callout-endpoints
 - grpc
 - auth.clients
 - config

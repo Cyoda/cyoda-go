@@ -7,6 +7,7 @@ see_also:
   - auth
   - auth.integration
   - auth.tokens
+  - callout-endpoints
   - cli.token
   - config.auth
   - errors.M2M_CLIENT_EXISTS
@@ -128,7 +129,7 @@ Response (`200 OK`):
 }
 ```
 
-Deletion stops new token issuance at once on every node. Tokens the client already holds remain valid until their `exp`, at most `CYODA_JWT_EXPIRY_SECONDS` (300 s by default): a request is not checked against the client store. A compute-node stream opened with the client's token closes within a minute, and the client's tokens can no longer open one (see `grpc`).
+Deletion stops new token issuance at once on every node. Tokens the client already holds remain valid until their `exp`, at most `CYODA_JWT_EXPIRY_SECONDS` (300 s by default): a request is not checked against the client store. A compute-node stream opened with the client's token closes within a minute, and the client's tokens can no longer open one (see `grpc`). A compute node that cyoda calls at an address has no such stream: deleting its client ends its callbacks when their tokens expire, but it goes on getting callouts until the operator removes it from the list of endpoints and restarts cyoda (see `callout-endpoints`).
 
 ### Reset a client secret
 
@@ -139,7 +140,7 @@ curl -X PUT https://cyoda.example.com/api/clients/${CLIENT_ID}/secret \
   -H @- <<<"Authorization: Bearer ${ADMIN_TOKEN}"
 ```
 
-Response (`200 OK`) is `TechnicalUserCredentialsDto` — same shape as creation, carrying the new `client_secret`. Capture it before the connection closes. A reset ends the old secret at once, so every instance that still holds it fails until it gets the new one. To rotate without a gap, create a second client, move every instance onto it, then delete the old client; this needs one free slot under the cap (see `auth.integration`, ROTATION). Existing JWTs minted with the previous secret remain valid until their `exp`, at most `CYODA_JWT_EXPIRY_SECONDS`; only new token requests need the new secret. A compute-node stream opened with a token issued before the reset closes within a minute, and such a token can no longer open one, because the reset changes the client's secret generation (`cgen`, see `auth.tokens`).
+Response (`200 OK`) is `TechnicalUserCredentialsDto` — same shape as creation, carrying the new `client_secret`. Capture it before the connection closes. A reset ends the old secret at once, so every instance that still holds it fails until it gets the new one. To rotate without a gap, create a second client, move every instance onto it, then delete the old client; this needs one free slot under the cap (see `auth.integration`, ROTATION). Existing JWTs minted with the previous secret remain valid until their `exp`, at most `CYODA_JWT_EXPIRY_SECONDS`; only new token requests need the new secret. A compute-node stream opened with a token issued before the reset closes within a minute, and such a token can no longer open one, because the reset changes the client's secret generation (`cgen`, see `auth.tokens`). A reset does not stop the callouts to a compute node that cyoda calls at an address; its callbacks fail once its tokens have expired, until it has the new secret.
 
 ## TOKEN
 
@@ -186,6 +187,7 @@ A stored client that cannot be read back (a damaged record) is left out of `GET 
 ## SEE ALSO
 
 - `auth.tokens` — the token endpoint and JWT claim contract
+- `callout-endpoints` — compute nodes that cyoda calls, and how to stop the callouts to one
 - `cli.token` — sign the first admin token with the signing key
 - `config.auth` — `CYODA_IAM_M2M_ADMIN_ROLE_ENABLED`, `CYODA_IAM_M2M_CLIENT_MAX_PER_TENANT`
 - `openapi` — `cyoda help openapi tags` and look for the `User, Machine` tag
