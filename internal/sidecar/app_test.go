@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,14 +81,32 @@ func answerJSON(w http.ResponseWriter, body string) {
 	io.WriteString(w, body)
 }
 
+// logBuffer holds log text and may be read while others write.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // captureLog collects what is logged during the test.
-func captureLog(t *testing.T) *bytes.Buffer {
+func captureLog(t *testing.T) *logBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &logBuffer{}
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(old) })
-	return &buf
+	return buf
 }
 
 func TestApp_RequestHeaders(t *testing.T) {
@@ -286,7 +305,7 @@ func TestApp_GivenUp(t *testing.T) {
 		<-r.Context().Done()
 	})
 	app.Post(ctx, callout(""))
-	if log.Len() != 0 {
+	if log.String() != "" {
 		t.Errorf("log = %q, want nothing", log)
 	}
 }
