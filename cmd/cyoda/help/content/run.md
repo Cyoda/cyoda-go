@@ -106,7 +106,7 @@ The image uses `gcr.io/distroless/static` as its base. The binary is placed at `
 
 Exposed ports: `8080` (HTTP), `9090` (gRPC), `9091` (admin).
 
-The entrypoint is `/cyoda` with no default arguments. Subcommands (`serve`, `init`, `health`, `migrate`, `token`, `help`) are passed as Docker CMD arguments.
+The entrypoint is `/cyoda` with no default arguments. Subcommands (`serve`, `init`, `health`, `migrate`, `index`, `token`, `sidecar`, `help`) are passed as Docker CMD arguments.
 
 **Minimal run (in-memory + mock auth):**
 

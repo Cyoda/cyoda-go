@@ -49,12 +49,13 @@ The following variables support the `_FILE` suffix. Setting `CYODA_FOO_FILE=<pat
 - `CYODA_HMAC_SECRET` / `CYODA_HMAC_SECRET_FILE`
 - `CYODA_POSTGRES_URL` / `CYODA_POSTGRES_URL_FILE` (postgres backend)
 - `CYODA_METRICS_BEARER` / `CYODA_METRICS_BEARER_FILE`
+- `CYODA_SIDECAR_CLIENT_SECRET` / `CYODA_SIDECAR_CLIENT_SECRET_FILE` (`cyoda sidecar`)
 
 ### Profile loader
 
 `CYODA_PROFILES` is a comma-separated list of profile names. For each name `N`, a file `.env.N` is loaded from the working directory. This supports local development without exporting many variables. `CYODA_PROFILES` selects profile files only when it is set in the process environment.
 
-The server, `cyoda migrate`, `cyoda index`, `cyoda token` and `cyoda health` load env files in this order, a later file overriding an earlier one:
+The server, `cyoda migrate`, `cyoda index`, `cyoda token`, `cyoda health` and `cyoda sidecar` load env files in this order, a later file overriding an earlier one:
 
 1. The system config: `/etc/cyoda/cyoda.env` on Linux, `%ProgramData%\cyoda\cyoda.env` on Windows, none on macOS.
 2. The user config, written by `cyoda init`: `$XDG_CONFIG_HOME/cyoda/cyoda.env`, else `~/.config/cyoda/cyoda.env`; on Windows `%AppData%\cyoda\cyoda.env`.
@@ -112,6 +113,10 @@ loads `.env`, `.env.postgres` and `.env.otel` from the working directory.
 ### Cluster and dispatch
 
 See `config.cluster` for multi-node clustering, gossip, and cross-node dispatch variables.
+
+### Sidecar
+
+`cyoda sidecar` reads these variables, and the server does not. See `cyoda help cli sidecar` for their meaning and defaults: `CYODA_SIDECAR_APP_URL`, `CYODA_SIDECAR_CYODA_URL`, `CYODA_SIDECAR_CYODA_GRPC_URL`, `CYODA_SIDECAR_AUDIENCE`, `CYODA_SIDECAR_TENANT_ID`, `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET`, `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT`, `CYODA_SIDECAR_CALLBACK_PORT`, `CYODA_SIDECAR_CALLER_CHECK`.
 
 ## SEE ALSO
 

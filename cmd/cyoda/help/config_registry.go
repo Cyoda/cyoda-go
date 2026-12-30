@@ -123,6 +123,19 @@ var rootConfigVars = []ConfigVar{
 	{Name: "CYODA_COMPUTE_CLIENT_SECRET", Topic: "grpc", Type: "string", Default: "", Description: "Secret of the M2M client a compute node authenticates as (compute-client side). Never logged."},
 	{Name: "CYODA_COMPUTE_HTTP_BASE", Topic: "grpc", Type: "string", Default: "", Description: "HTTP base URL of the cyoda instance a compute node gets its token from and calls back into (compute-client side)."},
 
+	// --- sidecar (read by `cyoda sidecar`, not by the server) ---
+	{Name: "CYODA_SIDECAR_APP_URL", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "URL of the application to which cyoda sidecar posts callouts, path included."},
+	{Name: "CYODA_SIDECAR_CYODA_URL", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "Cyoda's public address with its context path."},
+	{Name: "CYODA_SIDECAR_CYODA_GRPC_URL", Topic: "sidecar", Type: "string", Default: "", Description: "Cyoda's public gRPC address, with http:// or https:// and without a path. Unset: the scheme and host of CYODA_SIDECAR_CYODA_URL."},
+	{Name: "CYODA_SIDECAR_AUDIENCE", Topic: "sidecar", Type: "string", Default: "", Description: "This compute node's URL exactly as in the operator's list of endpoints; required when CYODA_SIDECAR_CALLER_CHECK is token."},
+	{Name: "CYODA_SIDECAR_TENANT_ID", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "The tenant whose callouts the sidecar takes, and that of its M2M client."},
+	{Name: "CYODA_SIDECAR_CLIENT_ID", Topic: "sidecar", Type: "string", Default: "", Description: "Id of the sidecar's M2M client. Set it together with CYODA_SIDECAR_CLIENT_SECRET, or neither."},
+	{Name: "CYODA_SIDECAR_CLIENT_SECRET", Topic: "sidecar", Type: "string", Default: "", Description: "Secret of the sidecar's M2M client. Supports _FILE suffix."},
+	{Name: "CYODA_SIDECAR_BIND_ADDRESS", Topic: "sidecar", Type: "string", Default: "127.0.0.1", Description: "Bind address of the port for callouts: a bare host, IPv4 or IPv6, without brackets. The port for callbacks is always on loopback."},
+	{Name: "CYODA_SIDECAR_PORT", Topic: "sidecar", Type: "int", Default: "8090", Description: "Port on which the sidecar takes callouts."},
+	{Name: "CYODA_SIDECAR_CALLBACK_PORT", Topic: "sidecar", Type: "int", Default: "8091", Description: "Port on 127.0.0.1 on which the sidecar takes the application's requests to cyoda."},
+	{Name: "CYODA_SIDECAR_CALLER_CHECK", Topic: "sidecar", Type: "string", Default: "token", Description: "Who may send callouts: token (only the cyoda at CYODA_SIDECAR_CYODA_URL) or none (every caller; for a cyoda in mock IAM mode)."},
+
 	// --- scheduler ---
 	{Name: "CYODA_SCHEDULER_ENABLED", Topic: "scheduler", Type: "bool", Default: "true", Description: "Kill switch: a node with false claims no scheduled task."},
 	{Name: "CYODA_SCHEDULER_SCAN_INTERVAL", Topic: "scheduler", Type: "duration", Default: "1s", Description: "How often a node claims due scheduled tasks. Must be > 0; startup fails otherwise."},

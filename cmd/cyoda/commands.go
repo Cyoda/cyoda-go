@@ -80,6 +80,12 @@ var commands = []command{
 		run:         func(args []string) int { return runToken(args, os.Stdout, os.Stderr) },
 	},
 	{
+		names:    []string{"sidecar"},
+		synopsis: "cyoda sidecar",
+		topic:    "cli.sidecar",
+		run:      func([]string) int { return runSidecar() },
+	},
+	{
 		names:     []string{"help"},
 		synopsis:  "cyoda help [<topic>...] [--format=<fmt>]",
 		topic:     "cli.help",

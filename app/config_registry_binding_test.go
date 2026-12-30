@@ -201,7 +201,9 @@ func TestRootConfigVars_MatchDefaults(t *testing.T) {
 	cfg := app.DefaultConfig()
 	got := defaultFor(cfg)
 	for _, v := range help.RootConfigVars() {
-		if preConfigVars[v.Name] {
+		// The sidecar's settings are read by another command and bound to their
+		// defaults in package main.
+		if preConfigVars[v.Name] || v.Topic == "sidecar" {
 			continue
 		}
 		want, ok := got[v.Name]
