@@ -91,6 +91,10 @@ func listItems(data []byte) ([]*yaml.Node, error) {
 	var doc yaml.Node
 	// An empty file is io.EOF here and has no endpoints.
 	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		// Of the parser's errors only this one quotes the file.
+		if strings.Contains(err.Error(), "unknown anchor") {
+			return nil, errors.New("an alias (a value that begins with *) has no anchor")
+		}
 		return nil, err
 	}
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
@@ -108,7 +112,7 @@ func listItems(data []byte) ([]*yaml.Node, error) {
 				case !isName(key):
 					return nil, errKeyNotName
 				case key.Value != "endpoints":
-					return nil, unknownKey(key.Value)
+					return nil, unknownKey(key.Value, root.Content[i+1])
 				case list != nil:
 					return nil, errors.New("endpoints: given twice")
 				}
@@ -146,16 +150,27 @@ func isName(key *yaml.Node) bool {
 	return key.Kind == yaml.ScalarNode && !isNull(key)
 }
 
-// quotable reports whether an error may quote s. A URL can be written where a
-// key, a name or a tag belongs, and its user part, which ends in @, may hold a
-// password.
+// quotable reports whether an error may quote s, a name or a tag. A URL can be
+// written in its place, whose user part may hold a password. That part has a
+// colon before the password and ends in @; a comma in a password that is not
+// quoted can cut the end off.
 func quotable(s string) bool {
-	return !strings.Contains(s, "@")
+	return !strings.ContainsAny(s, "@:")
 }
 
-func unknownKey(key string) error {
-	if !quotable(key) {
-		return errors.New("unknown key")
+// quotableKey reports whether an error may quote a key with this value: it looks
+// like the name of a setting and has a value. In {url: https://user:pass,word@host}
+// the comma ends the URL, and the rest of the password is a key without a value.
+func quotableKey(key string, value *yaml.Node) bool {
+	const longest = 32
+	return len(key) <= longest && !isNull(value) && !strings.ContainsFunc(key, func(r rune) bool {
+		return !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' || r == '-')
+	})
+}
+
+func unknownKey(key string, value *yaml.Node) error {
+	if !quotableKey(key, value) {
+		return fmt.Errorf("unknown key near line %d", value.Line)
 	}
 	return fmt.Errorf("%s: unknown key", key)
 }
@@ -186,14 +201,14 @@ func entryFields(item *yaml.Node) (map[string]yaml.Node, error) {
 	}
 	seen := make(map[string]bool, len(n.Content)/2)
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		key := n.Content[i]
+		key, value := n.Content[i], n.Content[i+1]
 		switch {
 		case !isName(key):
 			return nil, errKeyNotName
-		case seen[key.Value] && quotable(key.Value):
+		case seen[key.Value] && quotableKey(key.Value, value):
 			return nil, fmt.Errorf("%s: given twice", key.Value)
 		case seen[key.Value]:
-			return nil, errors.New("a key is given twice")
+			return nil, fmt.Errorf("a key is given twice near line %d", key.Line)
 		}
 		seen[key.Value] = true
 	}
@@ -220,11 +235,11 @@ func parseEntry(item *yaml.Node) (Entry, *url.URL, error) {
 	}
 	// Sorted, so that an entry with several faults always reports the same one.
 	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		node := fields[key]
 		target, ok := targets[key]
 		if !ok {
-			return Entry{}, nil, unknownKey(key)
+			return Entry{}, nil, unknownKey(key, &node)
 		}
-		node := fields[key]
 		// The decoder's error quotes the value, so it is not passed on.
 		if node.Decode(target) != nil {
 			return Entry{}, nil, fmt.Errorf("%s: wrong type of value", key)

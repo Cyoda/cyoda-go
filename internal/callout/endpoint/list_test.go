@@ -83,6 +83,10 @@ func TestLoad_Refuses(t *testing.T) {
 		{"unknown top-level key", entryYAML() + "extra: 1\n", []string{"extra"}},
 		{"second document", entryYAML() + "---\n" + entryYAML(), []string{"document"}},
 		{"unknown key", entryYAML() + "    weight: 2\n", []string{"endpoints[0] (orders)", "weight"}},
+		{"unknown key without a value", entryYAML() + "    weight:\n", []string{"endpoints[0] (orders)", "unknown key near line 7"}},
+		{"unknown top-level key without a value", entryYAML() + "extra:\n", []string{"unknown key near line 7"}},
+		{"key without a value given twice", entryYAML() + "    weight:\n    weight:\n", []string{"endpoints[0] (orders)", "a key is given twice near line 8"}},
+		{"alias of nothing", entryYAML("name: orders", "name: *orders"), []string{"alias"}},
 		{"duplicate key", entryYAML() + "    login: none\n", []string{"endpoints[0] (orders)", "login: given twice"}},
 		{"entry not a mapping", entryYAML() + "  - orders\n", []string{"endpoints[1]:", "mapping"}},
 		{"null entry", entryYAML() + "  - ~\n", []string{"endpoints[1]:", "mapping"}},
@@ -145,6 +149,15 @@ func TestLoad_RefusalQuotesNoUserPart(t *testing.T) {
 		"file is a scalar":  secret + "\n",
 		"endpoints scalar":  "endpoints: " + secret + "\n",
 		"wrong type":        entryYAML("tags: [orders, billing]", "tags: "+secret),
+		// Unquoted in a flow collection, a comma in the password ends the URL.
+		"comma in url":         "endpoints:\n  - {name: orders, url: https://svcuser:x,hunter2,y@a.example.com}\n",
+		"comma in url, twice":  "endpoints:\n  - {url: https://svcuser:x,hunter2,hunter2,y@a.example.com}\n",
+		"comma, odd character": "endpoints:\n  - {url: https://svcuser:x,hunter2$: 1}\n",
+		"comma, long":          "endpoints:\n  - {url: https://svcuser:x,hunter2" + strings.Repeat("a", 60) + ": 1}\n",
+		"comma at the top":     "{url: https://svcuser:x,hunter2,y@a.example.com}\n",
+		"comma in name":        "endpoints:\n  - {name: https://svcuser:hunter2,x@a.example.com}\n",
+		"comma in tag":         entryYAML("[orders, billing]", "[https://svcuser:hunter2,x@a, https://svcuser:hunter2,x@a]"),
+		"comma, then a star":   "endpoints:\n  - {url: https://svcuser:x,*hunter2}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := endpoint.Load(writeList(t, content))
