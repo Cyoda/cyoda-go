@@ -753,7 +753,20 @@ Calculate your own case with [Google's calculator](https://cloud.google.com/prod
 
 ## What was measured
 
-On 2026-12-30 a prototype of this setup ran on Cloud Run, in one region, with a very small Node.js application and instances of 1 vCPU.
+On 2026-12-30 the setup of this page ran on Cloud Run, in one region, with the example application. Each number is from one run, not an average.
+
+| | Result |
+|---|---|
+| Steps 1 to 9 of the setup, run by a script | about 5.5 minutes |
+| Time until the permission of step 9 worked | 85 s |
+| New revision of the pnode under load, 20 s per callout | 7 requests, none failed |
+| New version of the application under load, 20 s per callout | 14 requests, none failed; 3 were still open on the old version when the new one took over |
+| Pnode stopped while scheduled transitions ran, 20 s per callout | 12 entities, none lost and none `FAILED`; all done 44 s after the next pnode was started |
+| First request while neither the pnode nor the compute node had an instance | 13.9 s, of which 10 s are a wait that was built into the application for this test |
+| `check_callout` with the compute node stopped, the same application | 15 s, with the two tokens that the command makes |
+| HTTP/1.1 client of a pnode with `--use-http2` | works |
+
+An earlier prototype gave these numbers on the same day, with a very small Node.js application and instances of 1 vCPU:
 
 | | Result |
 |---|---|
@@ -764,7 +777,7 @@ On 2026-12-30 a prototype of this setup ran on Cloud Run, in one region, with a 
 | Callout without any traffic for 45 s | not cut off |
 | Callback with a body of 8 MB | passed |
 
-Not measured on Google Cloud: several compute-node instances under load, a start with both pnode and compute node asleep, criteria, schedule functions, and gRPC callbacks. Your application's own start time adds to these numbers.
+Not measured on Google Cloud: several compute-node instances under load, criteria, schedule functions, and gRPC clients and callbacks. Your application's own start time adds to these numbers.
 
 ## Remove everything
 
