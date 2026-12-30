@@ -479,6 +479,46 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 	}
 }
 
+// Whoever can change what the sidecar reads as cyoda's keys can sign callouts.
+func TestRun_WarnsOfCallerKeysInClear(t *testing.T) {
+	for _, tc := range []struct {
+		name, cyodaURL, check, clientID string
+		keys, credentials               bool
+	}{
+		{"no client", "http://cyoda.example/api", CallerCheckToken, "", true, false},
+		{"client", "http://cyoda.example/api", CallerCheckToken, "c", true, true},
+		{"client, no check", "http://cyoda.example/api", CallerCheckNone, "c", false, true},
+		{"https", "https://cyoda.example/api", CallerCheckToken, "c", false, false},
+		{"loopback", "http://127.0.0.1:8080/api", CallerCheckToken, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			cfg := testConfig(echoApplication(t), tc.cyodaURL)
+			cfg.CallerCheck, cfg.Audience = tc.check, testAudience
+			if tc.clientID != "" {
+				cfg.ClientID, cfg.ClientSecret = tc.clientID, "hidden"
+			}
+			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			var keys, credentials bool
+			for line := range strings.Lines(log.String()) {
+				if !strings.Contains(line, "level=WARN") {
+					continue
+				}
+				if !strings.Contains(line, envCyodaURL) {
+					t.Errorf("warning = %q, want it to name %s", line, envCyodaURL)
+				}
+				keys = keys || strings.Contains(line, "the keys that verify callers")
+				credentials = credentials || strings.Contains(line, "the client's credentials")
+			}
+			if keys != tc.keys || credentials != tc.credentials {
+				t.Errorf("warned of keys: %v, of credentials: %v; want %v, %v; log:\n%s", keys, credentials, tc.keys, tc.credentials, log)
+			}
+		})
+	}
+}
+
 // wantOneError checks that log has one line at ERROR and that it holds err.
 func wantOneError(t *testing.T, log *logBuffer, err error) {
 	t.Helper()

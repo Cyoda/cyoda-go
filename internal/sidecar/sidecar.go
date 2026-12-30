@@ -44,7 +44,11 @@ type Sidecar struct {
 	app       *Application
 	callouts  *Callouts
 	callbacks http.Handler
-	inClear   []string // the settings whose URL takes the client's credentials without TLS
+	// inClear are the settings whose URL takes the client's credentials without
+	// TLS.
+	inClear []string
+	// keysInClear: the keys that verify callers come without TLS.
+	keysInClear bool
 }
 
 // New returns a sidecar for cfg. An error names the setting at fault.
@@ -73,7 +77,9 @@ func New(cfg Config) (*Sidecar, error) {
 		app:       a.app,
 		callouts:  NewCallouts(a.app, streams, check),
 		callbacks: NewCallbacks(options),
-		inClear:   credentialsInClear(cfg, a),
+
+		inClear:     credentialsInClear(cfg, a),
+		keysInClear: cfg.CallerCheck == CallerCheckToken && endpoint.SendsInClear(a.cyoda),
 	}, nil
 }
 
@@ -116,6 +122,10 @@ func (s *Sidecar) Run(ctx context.Context, callouts, callbacks net.Listener) err
 	if s.config.CallerCheck == CallerCheckNone && !onLoopback(callouts) {
 		slog.Warn("callouts are taken from every caller on a listener that is not on loopback: whoever reaches it can give the application work",
 			"pkg", "sidecar", "addr", callouts.Addr().String(), "setting", envCallerCheck)
+	}
+	if s.keysInClear {
+		slog.Warn("the keys that verify callers are read from cyoda without TLS: whoever is on the way there can put in keys of their own and give the application work; use https",
+			"pkg", "sidecar", "setting", envCyodaURL)
 	}
 	if len(s.inClear) > 0 {
 		slog.Warn("the client's credentials are sent to cyoda without TLS; use https", "pkg", "sidecar", "settings", s.inClear)
