@@ -201,6 +201,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   match. Every update of an entity writes to one more index
   (`idx_entities_model_modified`).
 
+- **Memory backend: reads of a model cost less.** A list, search, count,
+  statistics read and delete by condition walked every entity of the tenant,
+  and at a `pointInTime` or inside a transaction every version of each. They now
+  read only the model's entities at that instant, a list only up to its page.
+  Results are unchanged. Measured with 2,000 entities of 100 versions each: a
+  count at an instant went from 0.9 ms to 0.8 µs and a page of a list from
+  1.1 ms to 4 µs. A save takes about 1 µs more, and each version keeps some
+  400 to 650 bytes more memory.
+
 - **SQLite: reads of a model at a `pointInTime` or inside a transaction cost
   less.** A list, search, count, statistics read, delete by condition and async
   search read every version the model had ever had. They now take the entities

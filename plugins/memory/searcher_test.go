@@ -719,17 +719,9 @@ func TestSearch_PreExpiredCtxAborts(t *testing.T) {
 		t.Errorf("Search with pre-expired ctx: got %d results, want 0", len(got))
 	}
 
-	it, err := store.Iterate(deadCtx, modelRef, spi.Filter{}, spi.IterateOptions{})
-	if err != nil {
-		t.Fatalf("Iterate with pre-expired ctx: unexpected error opening iterator: %v", err)
+	if _, err := store.Iterate(deadCtx, modelRef, spi.Filter{}, spi.IterateOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Iterate with pre-expired ctx: err = %v, want chain containing context.DeadlineExceeded", err)
 	}
-	if it.Next() {
-		t.Fatalf("Iterate with pre-expired ctx: Next() = true, want false")
-	}
-	if !errors.Is(it.Err(), context.DeadlineExceeded) {
-		t.Errorf("Iterate with pre-expired ctx: Err() = %v, want chain containing context.DeadlineExceeded", it.Err())
-	}
-	_ = it.Close()
 }
 
 // TestSearch_PreExpiredCtxAborts_InTx: the read-your-own-writes overlay path

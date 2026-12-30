@@ -20,12 +20,11 @@ import (
 //     afterwards (see entityVersion's invariant godoc). This lets iterators
 //     walk the snapshot lock-free after the read-lock is released.
 //
-//   - D11: in-tx callers (spi.GetTransaction(ctx) != nil) overlay tx.Buffer
-//     and exclude tx.Deletes, matching the Search/GetPage in-tx branch in
-//     entity_store.go.
+//   - D11: in-tx callers (spi.GetTransaction(ctx) != nil) read the
+//     transaction's view (liveInTx), as Search and GetPage do.
 //
-//   - D14: the read lock is held only for the snapshot build (one append per
-//     matching entity). Filter evaluation and bucket tally happen lock-free.
+//   - D14: the read lock is held only to find the model's tree (liveAt). The
+//     walk, the filter evaluation and the bucket tally happen lock-free.
 //
 //   - D18: the bucket map is keyed by spi.EncodeGroupKey, the encoding the
 //     engine's tally keys its buckets by: the number 5 and the text "5" are
@@ -122,140 +121,43 @@ func (s *EntityStore) Iterate(
 // contributed to the snapshot (nil outside a transaction). Those are
 // own-writes: already write-set entries, never read-set entries.
 func (s *EntityStore) buildSnapshot(ctx context.Context, model spi.ModelRef, pit *time.Time) ([]*spi.Entity, map[string]struct{}, error) {
-	// PIT path: historical read, bypass tx overlay.
-	if pit != nil {
-		var snapshot []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			snapshot, snapErr = s.getAllSnapshotPointersUnlocked(ctx, model, *pit)
-		}()
-		if snapErr != nil {
-			return nil, nil, fmt.Errorf("Iterate: %w", snapErr)
+	tx := spi.GetTransaction(ctx)
+	if pit != nil || tx == nil {
+		live, err := s.liveAt(ctx, model, pit)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Iterate: %w", err)
+		}
+		snapshot, err := live.rows(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Iterate: %w", err)
 		}
 		return snapshot, nil, nil
 	}
 
-	tx := spi.GetTransaction(ctx)
-	if tx != nil {
-		// Mirror Search's in-tx branch: hold tx.OpMu.RLock across the
-		// snapshot read AND the buffer/deletes overlay so Commit/Rollback
-		// (tx.OpMu.Lock) can't race with us. Lock order: tx.OpMu before
-		// factory.entityMu.
-		tx.OpMu.RLock()
-		defer tx.OpMu.RUnlock()
-		if tx.RolledBack {
-			return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
-		}
-		if tx.Closed {
-			return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
-		}
-
-		var mainEntities []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			mainEntities, snapErr = s.getAllSnapshotPointersUnlocked(ctx, model, tx.SnapshotTime)
-		}()
-		if snapErr != nil {
-			return nil, nil, fmt.Errorf("Iterate: %w", snapErr)
-		}
-
-		merged := make(map[string]*spi.Entity, len(mainEntities))
-		for _, e := range mainEntities {
-			if !tx.Deletes[e.Meta.ID] {
-				merged[e.Meta.ID] = e
-			}
-		}
-		// Overlay tx.Buffer. The buffered *spi.Entity is owned by the tx
-		// and not yet committed; for snapshot semantics we copy it so the
-		// iterator can read it lock-free without aliasing live tx state.
-		bufferedIDs := make(map[string]struct{}, len(tx.Buffer))
-		for id, e := range tx.Buffer {
-			if e.Meta.ModelRef == model {
-				merged[id] = copyEntity(e)
-				bufferedIDs[id] = struct{}{}
-			}
-		}
-
-		snapshot := make([]*spi.Entity, 0, len(merged))
-		for _, e := range merged {
-			snapshot = append(snapshot, e)
-		}
-		return snapshot, bufferedIDs, nil
+	// Mirror Search's in-tx branch: hold tx.OpMu.RLock across the snapshot
+	// read AND the buffer/deletes overlay so Commit/Rollback (tx.OpMu.Lock)
+	// can't race with us. Lock order: tx.OpMu before factory.entityMu.
+	tx.OpMu.RLock()
+	defer tx.OpMu.RUnlock()
+	if tx.RolledBack {
+		return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
 	}
-
-	// Non-tx: latest committed version per entity matching the model.
-	var snapshot []*spi.Entity
-	func() {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		snapshot = make([]*spi.Entity, 0)
-		for _, versions := range s.factory.entityData[s.tenant] {
-			if len(versions) == 0 {
-				continue
-			}
-			latest := versions[len(versions)-1]
-			if latest.deleted {
-				continue
-			}
-			if latest.entity.Meta.ModelRef != model {
-				continue
-			}
-			// D20: capture the *spi.Entity pointer directly. The entityVersion
-			// invariant (immutable post-publish) guarantees lock-free read
-			// safety after we release the lock.
-			snapshot = append(snapshot, latest.entity)
-		}
-	}()
-	return snapshot, nil, nil
-}
-
-// getAllSnapshotPointersUnlocked returns all entities matching modelRef
-// that were visible at snapshotTime, as *spi.Entity pointers (not copies).
-// For Iterate / GroupedAggregate / Search / GetPage we deliberately do NOT
-// copy — the *spi.Entity pointer is heap-stable and the entityVersion
-// immutability invariant makes lock-free read safe.
-//
-// ctx gates the same amortized cancellation check the copying variant runs:
-// every 1024 entities (i&1023==0, true at i==0 too) so an already-expired or
-// since-expired ctx aborts the scan rather than walking the whole tenant
-// first. ctx.Err() is a lock-free atomic read, so running it under
-// entityMu.RLock() changes no locking structure.
-//
-// Caller must hold at least s.factory.entityMu.RLock().
-func (s *EntityStore) getAllSnapshotPointersUnlocked(ctx context.Context, modelRef spi.ModelRef, snapshotTime time.Time) ([]*spi.Entity, error) {
-	var result []*spi.Entity
-	i := 0
-	for _, versions := range s.factory.entityData[s.tenant] {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		i++
-		if len(versions) == 0 {
-			continue
-		}
-		var found *spi.Entity
-		for _, v := range versions {
-			if !v.submitTime.After(snapshotTime) {
-				if v.deleted {
-					found = nil
-				} else {
-					found = v.entity
-				}
-			} else {
-				break
-			}
-		}
-		if found != nil && found.Meta.ModelRef == modelRef {
-			result = append(result, found)
-		}
+	if tx.Closed {
+		return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
-	return result, nil
+	live, err := s.liveInTx(ctx, tx, model)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Iterate: %w", err)
+	}
+	snapshot, err := live.rows(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Iterate: %w", err)
+	}
+	bufferedIDs := make(map[string]struct{}, len(tx.Buffer))
+	for id := range tx.Buffer {
+		bufferedIDs[id] = struct{}{}
+	}
+	return snapshot, bufferedIDs, nil
 }
 
 // memoryIter walks a pre-built snapshot, applying the filter inside Next()

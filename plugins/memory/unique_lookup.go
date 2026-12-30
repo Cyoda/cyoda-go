@@ -7,7 +7,7 @@ import (
 )
 
 // committedRows returns the committed entities of modelRef a search outside a
-// transaction applies filter to: the model's entities at opts.PointInTime
+// transaction, or at an instant, applies filter to: the model's entities at opts.PointInTime
 // when it is set; at the current state, when filter's EQUALS leaves cover one
 // of opts.UniqueKeys (spi.PlanKeyLookup), the holders of the lookup's claims
 // (claimHoldersUnlocked); and its live entities otherwise. The pointers are
@@ -16,26 +16,23 @@ import (
 // The holders are a superset of the entities filter matches, and the caller
 // still applies filter to them, so the lookup changes only how rows are found.
 // The claim map and the entities are read under one hold of entityMu, so the
-// holders are the claims' current holders. A search inside a transaction never
-// comes here: it reads the committed entities as of its snapshot, and a value
-// a later commit moved would have the claims name its new holder and miss the
-// one the snapshot holds.
+// holders are the claims' current holders. A search of a transaction's view
+// never comes here: it reads the committed entities as of its snapshot, and a
+// value a later commit moved would have the claims name its new holder and miss
+// the one the snapshot holds.
 func (s *EntityStore) committedRows(ctx context.Context, modelRef spi.ModelRef, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	var l spi.KeyLookup
-	lookup := false
 	if opts.PointInTime == nil {
-		l, lookup = spi.PlanKeyLookup(filter, opts.UniqueKeys)
+		if l, ok := spi.PlanKeyLookup(filter, opts.UniqueKeys); ok {
+			s.factory.entityMu.RLock()
+			defer s.factory.entityMu.RUnlock()
+			return s.claimHoldersUnlocked(modelRef, l), nil
+		}
 	}
-	s.factory.entityMu.RLock()
-	defer s.factory.entityMu.RUnlock()
-	switch {
-	case opts.PointInTime != nil:
-		return s.getAllSnapshotPointersUnlocked(ctx, modelRef, *opts.PointInTime)
-	case lookup:
-		return s.claimHoldersUnlocked(modelRef, l), nil
-	default:
-		return s.currentStatePointersUnlocked(ctx, modelRef)
+	live, err := s.liveAt(ctx, modelRef, opts.PointInTime)
+	if err != nil {
+		return nil, err
 	}
+	return live.rows(ctx)
 }
 
 // claimHoldersUnlocked returns the current version of each entity of modelRef

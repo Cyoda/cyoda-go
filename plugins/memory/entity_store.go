@@ -1,9 +1,12 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"iter"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -177,37 +180,20 @@ func (s *EntityStore) pendingVersion(tx *spi.TransactionState, entity *spi.Entit
 	return cp
 }
 
-// getSnapshotVersion walks the version history for entityID and returns the
-// latest version whose submitTime <= snapshotTime. Caller must hold at least
+// getSnapshotVersion returns a copy of entityID's latest version whose
+// submitTime <= snapshotTime. Submit times increase from version to version,
+// so it is found by binary search. Caller must hold at least
 // s.factory.entityMu.RLock().
 func (s *EntityStore) getSnapshotVersion(entityID string, snapshotTime time.Time) (*spi.Entity, error) {
-	versions, ok := s.factory.entityData[s.tenant][entityID]
-	if !ok || len(versions) == 0 {
+	versions := s.factory.entityData[s.tenant][entityID]
+	v := lastFrom(versions, func(v entityVersion) time.Time { return v.submitTime }, &snapshotTime)
+	if v.deleted {
+		return nil, fmt.Errorf("entity %s was deleted at requested time: %w", entityID, spi.ErrNotFound)
+	}
+	if v.entity == nil {
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
-
-	var result *spi.Entity
-	var wasDeleted bool
-	for _, v := range versions {
-		if !v.submitTime.After(snapshotTime) {
-			if v.deleted {
-				result = nil
-				wasDeleted = true
-			} else {
-				result = v.entity
-				wasDeleted = false
-			}
-		} else {
-			break
-		}
-	}
-	if result == nil {
-		if wasDeleted {
-			return nil, fmt.Errorf("entity %s was deleted at requested time: %w", entityID, spi.ErrNotFound)
-		}
-		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
-	}
-	return copyEntity(result), nil
+	return copyEntity(v.entity), nil
 }
 
 // modelRefOfLocked returns the model reference id was first saved under, and
@@ -479,10 +465,6 @@ func (s *EntityStore) saveUnlocked(entity *spi.Entity) (int64, error) {
 		}
 	}
 
-	if s.factory.entityData[tid] == nil {
-		s.factory.entityData[tid] = make(map[string][]entityVersion)
-	}
-
 	versions := s.factory.entityData[tid][eid]
 	nextVersion := lastVersion(versions) + 1
 
@@ -530,8 +512,7 @@ func (s *EntityStore) saveUnlocked(entity *spi.Entity) (int64, error) {
 	}
 	copy(saved.Data, entity.Data)
 
-	// invariant: appended versions are immutable post-publish; see entityVersion godoc.
-	s.factory.entityData[tid][eid] = append(versions, entityVersion{
+	s.factory.appendVersion(tid, eid, entityVersion{
 		entity:         saved,
 		version:        nextVersion,
 		transactionID:  "",
@@ -615,34 +596,7 @@ func (s *EntityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 
 	s.factory.entityMu.RLock()
 	defer s.factory.entityMu.RUnlock()
-
-	versions, ok := s.factory.entityData[s.tenant][entityID]
-	if !ok || len(versions) == 0 {
-		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
-	}
-
-	var result *spi.Entity
-	var wasDeleted bool
-	for _, v := range versions {
-		if !v.submitTime.After(asAt) {
-			if v.deleted {
-				result = nil
-				wasDeleted = true
-			} else {
-				result = v.entity
-				wasDeleted = false
-			}
-		} else {
-			break
-		}
-	}
-	if result == nil {
-		if wasDeleted {
-			return nil, fmt.Errorf("entity %s was deleted at requested time: %w", entityID, spi.ErrNotFound)
-		}
-		return nil, fmt.Errorf("no version of entity %s exists at %v: %w", entityID, asAt, spi.ErrNotFound)
-	}
-	return copyEntity(result), nil
+	return s.getSnapshotVersion(entityID, asAt)
 }
 
 func (s *EntityStore) Delete(ctx context.Context, entityID string) error {
@@ -721,7 +675,7 @@ func (s *EntityStore) Delete(ctx context.Context, entityID string) error {
 	// guaranteed non-nil here.
 	// Stamped under the non-decreasing floor — see saveUnlocked.
 	deletedAt := s.factory.txManager.nextSubmitTime()
-	s.factory.entityData[s.tenant][entityID] = append(versions, entityVersion{
+	s.factory.appendVersion(s.tenant, entityID, entityVersion{
 		entity:         nil,
 		version:        lastVersion(versions) + 1,
 		transactionID:  "",
@@ -753,18 +707,14 @@ func (s *EntityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 			return fmt.Errorf("DeleteAll: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 		}
 		// Get all entities for the model (snapshot), mark each as deleted
-		// in tx. Wrap the entityMu hold in an IIFE so the unlock runs via
-		// defer. We only need each entity's id, so the pointer snapshot
-		// (no payload deep-copy) is enough.
-		var mainEntities []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			mainEntities, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, tx.SnapshotTime)
-		}()
-		if snapErr != nil {
-			return fmt.Errorf("DeleteAll: %w", snapErr)
+		// in tx.
+		live, err := s.liveAt(ctx, modelRef, &tx.SnapshotTime)
+		if err != nil {
+			return fmt.Errorf("DeleteAll: %w", err)
+		}
+		mainEntities, err := live.rows(ctx)
+		if err != nil {
+			return fmt.Errorf("DeleteAll: %w", err)
 		}
 
 		// Attribution captured once for this call (this caller, this ctx)
@@ -817,30 +767,25 @@ func (s *EntityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 	// whole sweep: a non-transactional DeleteAll is a single write.
 	now := s.factory.txManager.nextSubmitTime()
 	attributed, executor := spi.AttributionFor(ctx)
-	for eid, versions := range s.factory.entityData[s.tenant] {
-		if len(versions) == 0 {
-			continue
-		}
-		latest := versions[len(versions)-1]
-		if latest.deleted {
-			continue
-		}
-		if latest.entity.Meta.ModelRef == modelRef {
-			s.factory.entityData[s.tenant][eid] = append(versions, entityVersion{
-				entity:         nil,
-				version:        lastVersion(versions) + 1,
-				transactionID:  "",
-				submitTime:     now,
-				deleted:        true,
-				changeType:     "DELETED",
-				user:           attributed.ID,
-				changeUserKind: attributed.Kind,
-				executor:       executor,
-			})
-			// Release unique-key claims so freed values can be claimed immediately.
-			s.factory.releaseClaims(string(s.tenant), eid)
-		}
-	}
+	// The tree is the one before the sweep: the versions appended below make
+	// new ones.
+	s.factory.modelHistories[s.tenant][modelRef].liveAt(nil).walk(func(e *spi.Entity) bool {
+		eid := e.Meta.ID
+		s.factory.appendVersion(s.tenant, eid, entityVersion{
+			entity:         nil,
+			version:        e.Meta.Version + 1,
+			transactionID:  "",
+			submitTime:     now,
+			deleted:        true,
+			changeType:     "DELETED",
+			user:           attributed.ID,
+			changeUserKind: attributed.Kind,
+			executor:       executor,
+		})
+		// Release unique-key claims so freed values can be claimed immediately.
+		s.factory.releaseClaims(string(s.tenant), eid)
+		return true
+	})
 	return nil
 }
 
@@ -883,92 +828,16 @@ func (s *EntityStore) Exists(ctx context.Context, entityID string) (bool, error)
 	return !versions[len(versions)-1].deleted, nil
 }
 
-// countTx tallies the transaction's view of modelRef without copying: the
-// committed pointer snapshot at tx.SnapshotTime minus staged deletes, plus
-// buffered own-writes of the model. Caller holds tx.OpMu.RLock.
-func (s *EntityStore) countTx(ctx context.Context, tx *spi.TransactionState, modelRef spi.ModelRef, tally func(state string)) error {
-	var committed []*spi.Entity
-	var snapErr error
-	func() {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		committed, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, tx.SnapshotTime)
-	}()
-	if snapErr != nil {
-		return snapErr
-	}
-	for i, e := range committed {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if tx.Deletes[e.Meta.ID] {
-			continue
-		}
-		// Only a buffered write of the SAME model supersedes this committed
-		// row — that is how GetPage, Search/Iterate and buildSnapshot overlay
-		// the buffer. A buffered write of another model leaves the committed row
-		// standing in this model's view, so it must still be tallied.
-		if b, buffered := tx.Buffer[e.Meta.ID]; buffered && b.Meta.ModelRef == modelRef {
-			continue // the buffered version is tallied below
-		}
-		tally(e.Meta.State)
-	}
-	for id, e := range tx.Buffer {
-		if e.Meta.ModelRef != modelRef || tx.Deletes[id] {
-			continue
-		}
-		tally(e.Meta.State)
-	}
-	return nil
-}
-
 func (s *EntityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *time.Time) (int64, error) {
-	if asAt != nil {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		ents, err := s.getAllSnapshotPointersUnlocked(ctx, modelRef, *asAt)
-		if err != nil {
-			return 0, fmt.Errorf("Count: %w", err)
-		}
-		return int64(len(ents)), nil
+	counts, err := s.allStateCounts(ctx, modelRef, asAt)
+	if err != nil {
+		return 0, fmt.Errorf("Count: %w", err)
 	}
-	tx := spi.GetTransaction(ctx)
-	if tx != nil {
-		tx.OpMu.RLock()
-		defer tx.OpMu.RUnlock()
-		if tx.RolledBack {
-			return 0, fmt.Errorf("Count: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
-		}
-		if tx.Closed {
-			return 0, fmt.Errorf("Count: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
-		}
-		var n int64
-		if err := s.countTx(ctx, tx, modelRef, func(string) { n++ }); err != nil {
-			return 0, fmt.Errorf("Count: %w", err)
-		}
-		return n, nil
+	var total int64
+	for _, n := range counts {
+		total += n
 	}
-
-	// Non-transaction: existing behavior.
-	s.factory.entityMu.RLock()
-	defer s.factory.entityMu.RUnlock()
-
-	var count int64
-	for _, versions := range s.factory.entityData[s.tenant] {
-		if len(versions) == 0 {
-			continue
-		}
-		latest := versions[len(versions)-1]
-		if latest.deleted {
-			continue
-		}
-		if latest.entity.Meta.ModelRef == modelRef {
-			count++
-		}
-	}
-	return count, nil
+	return total, nil
 }
 
 // CountByState returns counts of non-deleted entities grouped by state for the
@@ -977,134 +846,42 @@ func (s *EntityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 	if states != nil && len(states) == 0 {
 		return map[string]int64{}, nil
 	}
-
-	var filter map[string]struct{}
-	if states != nil {
-		filter = make(map[string]struct{}, len(states))
-		for _, st := range states {
-			filter[st] = struct{}{}
-		}
+	counts, err := s.allStateCounts(ctx, modelRef, asAt)
+	if err != nil {
+		return nil, fmt.Errorf("CountByState: %w", err)
 	}
+	maps.DeleteFunc(counts, func(state string, n int64) bool {
+		return n == 0 || states != nil && !slices.Contains(states, state)
+	})
+	return counts, nil
+}
 
-	if asAt != nil {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		ents, err := s.getAllSnapshotPointersUnlocked(ctx, modelRef, *asAt)
-		if err != nil {
-			return nil, fmt.Errorf("CountByState: %w", err)
-		}
-		result := make(map[string]int64)
-		for _, e := range ents {
-			if filter != nil {
-				if _, ok := filter[e.Meta.State]; !ok {
-					continue
-				}
-			}
-			result[e.Meta.State]++
-		}
-		return result, nil
-	}
-
+// allStateCounts returns the number of modelRef's entities by state, in the
+// view a count reads: the committed one at asAt, else the transaction's, else
+// the current one. A state may be there with a count of 0.
+func (s *EntityStore) allStateCounts(ctx context.Context, modelRef spi.ModelRef, asAt *time.Time) (map[string]int64, error) {
 	tx := spi.GetTransaction(ctx)
-	if tx != nil {
-		tx.OpMu.RLock()
-		defer tx.OpMu.RUnlock()
-		if tx.RolledBack {
-			return nil, fmt.Errorf("CountByState: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
-		}
-		if tx.Closed {
-			return nil, fmt.Errorf("CountByState: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
-		}
-		result := make(map[string]int64)
-		err := s.countTx(ctx, tx, modelRef, func(st string) {
-			if filter != nil {
-				if _, ok := filter[st]; !ok {
-					return
-				}
-			}
-			result[st]++
-		})
-		if err != nil {
-			return nil, fmt.Errorf("CountByState: %w", err)
-		}
-		return result, nil
+	if asAt != nil || tx == nil {
+		return s.stateCountsAt(ctx, modelRef, asAt)
 	}
-
-	// Non-transaction: iterate latest versions directly.
-	s.factory.entityMu.RLock()
-	defer s.factory.entityMu.RUnlock()
-
-	result := make(map[string]int64)
-	for _, versions := range s.factory.entityData[s.tenant] {
-		if len(versions) == 0 {
-			continue
-		}
-		latest := versions[len(versions)-1]
-		if latest.deleted {
-			continue
-		}
-		if latest.entity.Meta.ModelRef != modelRef {
-			continue
-		}
-		st := latest.entity.Meta.State
-		if filter != nil {
-			if _, ok := filter[st]; !ok {
-				continue
-			}
-		}
-		result[st]++
+	tx.OpMu.RLock()
+	defer tx.OpMu.RUnlock()
+	if tx.RolledBack {
+		return nil, fmt.Errorf("%w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
 	}
-	return result, nil
+	if tx.Closed {
+		return nil, fmt.Errorf("%w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
+	}
+	return s.stateCountsInTx(ctx, tx, modelRef)
 }
 
-// currentStatePointersUnlocked returns the latest non-deleted *spi.Entity
-// pointer (uncopied — see copyEntity call sites for where copies are made)
-// per entity matching modelRef. Caller must hold at least
-// s.factory.entityMu.RLock().
-func (s *EntityStore) currentStatePointersUnlocked(ctx context.Context, modelRef spi.ModelRef) ([]*spi.Entity, error) {
-	result := make([]*spi.Entity, 0)
-	i := 0
-	for _, versions := range s.factory.entityData[s.tenant] {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		i++
-		if len(versions) == 0 {
-			continue
-		}
-		latest := versions[len(versions)-1]
-		if latest.deleted {
-			continue
-		}
-		if latest.entity.Meta.ModelRef == modelRef {
-			result = append(result, latest.entity)
-		}
+// copyEntities replaces each entity of rows by a copy the caller of the store
+// may change, and returns rows.
+func copyEntities(rows []*spi.Entity) []*spi.Entity {
+	for i, e := range rows {
+		rows[i] = copyEntity(e)
 	}
-	return result, nil
-}
-
-// pageSlice sorts rows byte-wise by entity ID — memory's documented
-// canonical order (see spi.OrderSpec's doc comment on Source=SourceMeta,
-// Path="id") — and returns a copied [offset:offset+limit) window. rows are
-// NOT copied before this call; only the entities that end up on the
-// returned page are copied, per GetPage's efficiency contract.
-func pageSlice(rows []*spi.Entity, limit, offset int) []*spi.Entity {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Meta.ID < rows[j].Meta.ID })
-	if offset >= len(rows) {
-		return []*spi.Entity{}
-	}
-	end := offset + limit
-	if end > len(rows) {
-		end = len(rows)
-	}
-	page := rows[offset:end]
-	out := make([]*spi.Entity, len(page))
-	for i, e := range page {
-		out[i] = copyEntity(e)
-	}
-	return out
+	return rows
 }
 
 // GetPage returns a page of modelRef's entities in memory's canonical
@@ -1123,27 +900,15 @@ func (s *EntityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 		return nil, fmt.Errorf("GetPage: offset must be >= 0")
 	}
 
-	if asAt != nil {
-		// Committed-only PIT snapshot — ignores any ambient transaction's
-		// overlay, mirroring Search/Iterate's PointInTime branch.
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		rows, err := s.getAllSnapshotPointersUnlocked(ctx, modelRef, *asAt)
-		if err != nil {
-			return nil, fmt.Errorf("GetPage: %w", err)
-		}
-		return pageSlice(rows, limit, offset), nil
-	}
-
 	tx := spi.GetTransaction(ctx)
-	if tx == nil {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		rows, err := s.currentStatePointersUnlocked(ctx, modelRef)
+	if asAt != nil || tx == nil {
+		// Committed-only: an instant ignores any ambient transaction's
+		// overlay, mirroring Search/Iterate's PointInTime branch.
+		live, err := s.liveAt(ctx, modelRef, asAt)
 		if err != nil {
 			return nil, fmt.Errorf("GetPage: %w", err)
 		}
-		return pageSlice(rows, limit, offset), nil
+		return copyEntities(live.page(limit, offset)), nil
 	}
 
 	// In-tx: merged committed ∪ write-set view. Hold tx.OpMu.RLock for the
@@ -1158,34 +923,11 @@ func (s *EntityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 	if tx.Closed {
 		return nil, fmt.Errorf("GetPage: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
-
-	var mainEntities []*spi.Entity
-	var snapErr error
-	func() {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		mainEntities, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, tx.SnapshotTime)
-	}()
-	if snapErr != nil {
-		return nil, fmt.Errorf("GetPage: %w", snapErr)
+	live, err := s.liveInTx(ctx, tx, modelRef)
+	if err != nil {
+		return nil, fmt.Errorf("GetPage: %w", err)
 	}
-
-	merged := make(map[string]*spi.Entity, len(mainEntities))
-	for _, e := range mainEntities {
-		if !tx.Deletes[e.Meta.ID] {
-			merged[e.Meta.ID] = e
-		}
-	}
-	for id, e := range tx.Buffer {
-		if e.Meta.ModelRef == modelRef {
-			merged[id] = e
-		}
-	}
-	rows := make([]*spi.Entity, 0, len(merged))
-	for _, e := range merged {
-		rows = append(rows, e)
-	}
-	page := pageSlice(rows, limit, offset)
+	page := copyEntities(live.page(limit, offset))
 	// Unconditional: every entity on the returned page enters the
 	// transaction's read-set — no TrackingRead knob, per GetPage's SPI doc
 	// comment (unlike Search/Iterate's opt-in TrackingRead).
@@ -1212,19 +954,16 @@ func (s *EntityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 	if !ok {
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
-	for _, v := range s.factory.entityData[s.tenant][entityID] {
-		if v.deleted || v.entity == nil {
-			continue
-		}
-		if v.entity.Meta.Version != version {
-			continue
-		}
+	versions := s.factory.entityData[s.tenant][entityID]
+	i, ok := slices.BinarySearchFunc(versions, version, func(v entityVersion, n int64) int { return cmp.Compare(v.version, n) })
+	if ok && !versions[i].deleted {
+		v := versions[i]
 		return &spi.EntityVersion{
 			Entity:         copyEntity(v.entity),
 			ChangeType:     v.changeType,
 			User:           v.user,
 			Timestamp:      v.submitTime,
-			Version:        v.entity.Meta.Version,
+			Version:        v.version,
 			AttributedKind: v.changeUserKind,
 			Executor:       v.executor,
 		}, nil

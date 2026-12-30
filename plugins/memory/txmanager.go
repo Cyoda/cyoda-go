@@ -970,10 +970,6 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 		}
 
 		for entityID, entity := range tx.Buffer {
-			if m.factory.entityData[tid] == nil {
-				m.factory.entityData[tid] = make(map[string][]entityVersion)
-			}
-
 			versions := m.factory.entityData[tid][entityID]
 			baseVersion := lastVersion(versions)
 			hasPrior := len(versions) > 0
@@ -1022,7 +1018,7 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 				saved.Meta.CreationDate = submitTime
 			}
 
-			m.factory.entityData[tid][entityID] = append(m.factory.entityData[tid][entityID], entityVersion{
+			m.factory.appendVersion(tid, entityID, entityVersion{
 				entity:         saved,
 				version:        nextVersion,
 				transactionID:  txID,
@@ -1051,9 +1047,6 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// restores both maps together.
 		for entityID := range tx.Deletes {
 			attribution := tx.DeleteAttribution[entityID]
-			if m.factory.entityData[tid] == nil {
-				m.factory.entityData[tid] = make(map[string][]entityVersion)
-			}
 			versions := m.factory.entityData[tid][entityID]
 			nextVersion := lastVersion(versions) + 1
 			// The tombstone's model reference is only needed when entityID
@@ -1068,7 +1061,7 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 			if len(versions) == 0 {
 				tombstoneModel = capturedDeletedBufferEntities[entityID].Meta.ModelRef
 			}
-			m.factory.entityData[tid][entityID] = append(versions, entityVersion{
+			m.factory.appendVersion(tid, entityID, entityVersion{
 				entity:         nil,
 				version:        nextVersion,
 				transactionID:  txID,

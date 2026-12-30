@@ -89,7 +89,8 @@ type TransactionState struct {
 8. Release the claims of every buffered and deleted entity, then
    flush tx.Buffer to factory.entityData (deep copy) and insert the
    final entities' claims
-9. Apply tx.Deletes (append tombstone versions)
+9. Apply tx.Deletes (append tombstone versions). Each version of steps
+   8 and 9 also updates its model's tree and counts (appendVersion)
 10. Apply the staged scheduled-task row writes (applyTaskOps)
 11. Append to committedLog: {txID, seq, submitTime, writeSet}
 12. Record submitTime in submitTimes map
@@ -156,6 +157,32 @@ boundaries defined by the SPI — see `plugins/memory/<type>_store.go`
 for each (`entity_store.go`, `model_store.go`, `kv_store.go`,
 `message_store.go`, `workflow_store.go`, `sm_audit_store.go`,
 `search_store.go`).
+
+### Model-wide reads
+
+`StoreFactory.entityData` holds every version of every entity. For the reads of
+a whole model (list, search, count, statistics, conditional delete), the plugin
+also keeps, per model, its live entities at every instant
+(`plugins/memory/model_history.go`):
+
+- **A tree per commit.** The live entities are in an immutable balanced tree
+  ordered by entity ID. A write makes a new tree that shares all nodes with the
+  previous one except those on the path to the written entity. Each tree is kept
+  under the submit time from which it holds.
+- **Counts by state.** For each state, the number of live entities and the
+  submit time from which it holds.
+
+A read finds the tree for its instant (now, a `pointInTime`, or the
+transaction's snapshot) by binary search and then reads it without a lock. A page
+costs the logarithm of the model's size plus the page, and a count or count by
+state costs a lookup per state. Neither the length of the history nor the
+tenant's other models add to it. Inside a transaction, the transaction's own
+writes are applied to the tree of its snapshot for each read, so a read
+costs more, the more the transaction has written.
+
+The price is paid on writes. Measured, a save outside a transaction takes about
+1.3 µs in a model of 1,000 entities and 2 µs in one of 100,000 (0.8 µs without
+the tree), and a version keeps some 400 to 650 bytes more.
 
 ## Canonical entity-ID order
 
