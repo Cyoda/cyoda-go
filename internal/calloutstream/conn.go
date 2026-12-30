@@ -13,6 +13,7 @@ import (
 const (
 	maxFrame  = 32 << 10 // the most bytes one frame carries
 	maxUnread = 1 << 20  // the most received bytes held for Read
+	blockSize = 32 << 10 // the piece in which memory for them is taken and freed
 )
 
 // Conn is one end of a connection whose bytes travel as frames of a stream.
@@ -27,12 +28,15 @@ type Conn struct {
 	send func(p []byte) error
 
 	writing sync.Mutex // held for a whole Write; taken before mu
-	frame   []byte     // the frame being sent; guarded by writing
 
-	mu            sync.Mutex
-	changed       sync.Cond // on mu; signalled at every change of the fields below
-	closed        bool
-	unread        bytes.Buffer
+	mu      sync.Mutex
+	changed sync.Cond // on mu; signalled at every change of the fields below
+	closed  bool
+	// The unread bytes, oldest first. Every block but the last is filled to its
+	// capacity, and a block goes when it is filled and read, so the memory held
+	// is less than two blocks above the unread bytes.
+	blocks        [][]byte
+	unread        int   // bytes in blocks
 	writeErr      error // the failure that ended writing
 	readDeadline  deadline
 	writeDeadline deadline
@@ -46,10 +50,16 @@ type deadline struct {
 	passed bool
 }
 
-// New returns a connection that sends each frame with send. The connection
-// calls send from one goroutine at a time; send must not keep p after it
-// returns. A send still running when Close or a write deadline ends the Write
-// is left to finish, which it must do when the stream ends.
+// New returns a connection that sends each frame with send, which may keep p.
+//
+// The connection makes one call of send at a time. The caller serialises send
+// with the stream's other senders and with CloseSend. Close and a write
+// deadline do not wait for a call of send: it may still be running after them,
+// or even begin just after Close has returned. It must return when the stream
+// ends.
+//
+// Close must be called from outside the loop that calls Feed: a loop blocked in
+// Feed does not see the stream end, and only Close or a Read ends its wait.
 func New(send func(p []byte) error) *Conn {
 	c := &Conn{send: send}
 	c.changed.L = &c.mu
@@ -62,14 +72,21 @@ func (c *Conn) Feed(p []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for len(p) > 0 {
-		for !c.closed && c.unread.Len() >= maxUnread {
+		for !c.closed && c.unread == maxUnread {
 			c.changed.Wait()
 		}
 		if c.closed {
 			return net.ErrClosed
 		}
-		n := min(len(p), maxUnread-c.unread.Len())
-		c.unread.Write(p[:n])
+		last := len(c.blocks) - 1
+		if last < 0 || len(c.blocks[last]) == cap(c.blocks[last]) {
+			c.blocks = append(c.blocks, make([]byte, 0, blockSize))
+			last++
+		}
+		b := c.blocks[last]
+		n := min(len(p), cap(b)-len(b), maxUnread-c.unread)
+		c.blocks[last] = append(b, p[:n]...)
+		c.unread += n
 		p = p[n:]
 		c.changed.Broadcast()
 	}
@@ -77,9 +94,12 @@ func (c *Conn) Feed(p []byte) error {
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for !c.closed && !c.readDeadline.passed && c.unread.Len() == 0 {
+	for !c.closed && !c.readDeadline.passed && c.unread == 0 {
 		c.changed.Wait()
 	}
 	if c.closed {
@@ -88,14 +108,25 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.readDeadline.passed {
 		return 0, os.ErrDeadlineExceeded
 	}
-	n, err := c.unread.Read(p)
+	n := 0
+	for n < len(p) && c.unread > 0 {
+		m := copy(p[n:], c.blocks[0])
+		n += m
+		c.unread -= m
+		c.blocks[0] = c.blocks[0][m:]
+		if cap(c.blocks[0]) == 0 {
+			c.blocks[0] = nil
+			c.blocks = c.blocks[1:]
+		}
+	}
 	c.changed.Broadcast()
-	return n, err
+	return n, nil
 }
 
-// Write returns when all of p is sent. After a failed send or a write that
-// timed out, every further Write fails: whether the last frame was sent is not
-// known, so nothing can follow it.
+// Write returns when all of p is sent. When a send fails, or the deadline passes
+// while a frame is being sent, every further Write fails: whether that frame was
+// sent is not known, so nothing can follow it. A deadline that passes between
+// frames does not end writing: Write works again once the deadline is moved.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.writing.Lock()
 	defer c.writing.Unlock()
@@ -124,11 +155,10 @@ func (c *Conn) sendFrame(p []byte) error {
 		return os.ErrDeadlineExceeded
 	}
 
-	// send cannot be interrupted, so it runs on its own and works on a copy:
-	// the caller of Write may use p again as soon as Write returns. A send that
-	// is left behind keeps the copy, and no other frame follows it.
-	c.frame = append(c.frame[:0], p...)
-	frame := c.frame
+	// send cannot be interrupted, so it runs on its own. It gets a copy: the
+	// caller of Write may use p again as soon as Write returns, and a gRPC
+	// message must not change after it is sent.
+	frame := bytes.Clone(p)
 	var sent bool
 	var sendErr error
 	go func() {
@@ -160,7 +190,7 @@ func (c *Conn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	c.unread = bytes.Buffer{}
+	c.blocks, c.unread = nil, 0
 	c.readDeadline.stop()
 	c.writeDeadline.stop()
 	c.changed.Broadcast()

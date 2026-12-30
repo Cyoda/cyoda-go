@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -112,6 +113,7 @@ func openTunnel(t *testing.T, h http.Handler) *Conn {
 		t.Fatalf("open the stream: %v", err)
 	}
 	served := newConn(stream)
+	t.Cleanup(func() { served.Close() })
 	go receive(stream, served)
 
 	inner := &oneConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
@@ -122,6 +124,7 @@ func openTunnel(t *testing.T, h http.Handler) *Conn {
 
 	select {
 	case c := <-node.conns:
+		t.Cleanup(func() { c.Close() })
 		return c
 	case <-time.After(10 * time.Second):
 		t.Fatal("the stream did not reach the compute node")
@@ -281,10 +284,10 @@ func TestConn_GRPCThroughIt(t *testing.T) {
 
 func TestConn_WriteSendsSmallFrames(t *testing.T) {
 	var sizes []int
-	var sent []byte
+	var sent [][]byte // the frames themselves: send may keep them
 	c := New(func(p []byte) error {
 		sizes = append(sizes, len(p))
-		sent = append(sent, p...)
+		sent = append(sent, p)
 		return nil
 	})
 	defer c.Close()
@@ -297,7 +300,7 @@ func TestConn_WriteSendsSmallFrames(t *testing.T) {
 	if len(sizes) != 3 || sizes[0] != 32<<10 || sizes[1] != 32<<10 || sizes[2] != 1 {
 		t.Fatalf("frame sizes = %v", sizes)
 	}
-	if !bytes.Equal(sent, data) {
+	if !bytes.Equal(bytes.Join(sent, nil), data) {
 		t.Fatal("the frames do not hold the written bytes")
 	}
 }
@@ -351,6 +354,51 @@ func TestConn_FeedWaitsForTheReader(t *testing.T) {
 		}
 		if !bytes.Equal(got, data) {
 			t.Fatal("the bytes read differ from the bytes fed")
+		}
+	})
+}
+
+func TestConn_HoldsLittleMoreThanTheUnreadBytes(t *testing.T) {
+	c := New(nil)
+	defer c.Close()
+	data := make([]byte, 1<<20)
+	rand.Read(data)
+	piece := make([]byte, 1000)
+
+	before := heapInUse()
+	if err := c.Feed(data); err != nil {
+		t.Fatalf("Feed: %v", err)
+	}
+	// Three times the buffer, in small pieces, with 1 MiB unread throughout.
+	for range 3 * len(data) / len(piece) {
+		if n, err := c.Read(piece); n != len(piece) || err != nil {
+			t.Fatalf("Read = %d, %v", n, err)
+		}
+		if err := c.Feed(piece); err != nil {
+			t.Fatalf("Feed: %v", err)
+		}
+	}
+	held := int64(heapInUse()) - int64(before)
+	runtime.KeepAlive(data)
+	if limit := int64(len(data) + 128<<10); held > limit {
+		t.Fatalf("%d bytes held for 1 MiB unread, want at most %d", held, limit)
+	}
+}
+
+func heapInUse() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func TestConn_ZeroLengthReadDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(nil)
+		defer c.Close()
+		c.SetReadDeadline(time.Now().Add(time.Second)) // ends a read that blocks
+		if n, err := c.Read(nil); n != 0 || err != nil {
+			t.Fatalf("Read = %d, %v; want 0, nil", n, err)
 		}
 	})
 }
@@ -459,6 +507,23 @@ func TestConn_Deadlines(t *testing.T) {
 				t.Fatalf("read without a deadline: %v", err)
 			}
 		})
+	})
+
+	t.Run("a write refused past its deadline does not end writing", func(t *testing.T) {
+		var sent strings.Builder
+		c := New(func(p []byte) error { sent.Write(p); return nil })
+		defer c.Close()
+		c.SetWriteDeadline(time.Unix(1, 0))
+		if err := write(c); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write past its deadline: %v", err)
+		}
+		c.SetWriteDeadline(time.Time{})
+		if err := write(c); err != nil {
+			t.Fatalf("write without a deadline: %v", err)
+		}
+		if sent.String() != "x" {
+			t.Fatalf("sent %q, want only the second write", sent.String())
+		}
 	})
 
 	// The frame of a write that timed out may still be sent, so nothing can
