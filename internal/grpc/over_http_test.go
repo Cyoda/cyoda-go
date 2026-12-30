@@ -1,12 +1,18 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -293,6 +299,148 @@ func TestGRPCOverHTTP_RefusesWhenTheLimitsStay(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, cyodapb.CloudEventsService_EntityManage_FullMethodName, nil))
 	if got := w.Result().Trailer.Get("Grpc-Status"); got != "13" {
 		t.Errorf("status %q, want 13, Internal", got)
+	}
+}
+
+// limitedRecorder is a ResponseRecorder with time limits to lift.
+type limitedRecorder struct{ *httptest.ResponseRecorder }
+
+func (limitedRecorder) SetReadDeadline(time.Time) error  { return nil }
+func (limitedRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+func newGRPCRequest(ctx context.Context, method string, body io.Reader) *http.Request {
+	r := httptest.NewRequestWithContext(ctx, method, cyodapb.CloudEventsService_EntityManage_FullMethodName, body)
+	r.ProtoMajor = 2
+	r.Header.Set("Content-Type", "application/grpc")
+	return r
+}
+
+// Only a failure on the server's side is logged as one.
+func TestGRPCOverHTTP_RequestNotForwarded(t *testing.T) {
+	up := func(*googlegrpc.Server) {}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, tc := range map[string]struct {
+		prepare func(*googlegrpc.Server)
+		request *http.Request
+		want    codes.Code
+		errors  int
+	}{
+		"the server has stopped": {(*googlegrpc.Server).Stop,
+			newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")), codes.Unavailable, 1},
+		"the client has cancelled": {up,
+			newGRPCRequest(gone, http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")), codes.Unavailable, 0},
+		"the client's body breaks off": {up,
+			newGRPCRequest(t.Context(), http.MethodPost, iotest.ErrReader(errors.New("stream reset"))), codes.Unavailable, 0},
+		"not a POST": {(*googlegrpc.Server).Stop,
+			newGRPCRequest(t.Context(), http.MethodGet, nil), codes.InvalidArgument, 0},
+		"a CONNECT": {(*googlegrpc.Server).Stop,
+			newGRPCRequest(t.Context(), http.MethodConnect, nil), codes.InvalidArgument, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			s := newEchoServer(t)
+			h, closeBridge := GRPCOverHTTP(s)
+			t.Cleanup(closeBridge)
+			tc.prepare(s)
+			w := limitedRecorder{httptest.NewRecorder()}
+			h.ServeHTTP(w, tc.request)
+			if got := w.Result().Trailer.Get("Grpc-Status"); got != strconv.Itoa(int(tc.want)) {
+				t.Errorf("status %q, want %d, %v", got, tc.want, tc.want)
+			}
+			if got := logs.lines("ERROR"); len(got) != tc.errors {
+				t.Errorf("logged at ERROR: %q, want %d lines", got, tc.errors)
+			}
+			if got := logs.lines("WARN"); len(got) != 0 {
+				t.Errorf("logged at WARN: %q, want nothing", got)
+			}
+		})
+	}
+}
+
+// floodServer answers with 16 MiB in messages of 16 KiB and counts what it has
+// handed over.
+type floodServer struct {
+	cyodapb.UnimplementedCloudEventsServiceServer
+	sent *atomic.Int64
+}
+
+func (f floodServer) EntitySearchCollection(_ *cepb.CloudEvent, s googlegrpc.ServerStreamingServer[cepb.CloudEvent]) error {
+	const size = 16 << 10
+	ce := &cepb.CloudEvent{Data: &cepb.CloudEvent_BinaryData{BinaryData: make([]byte, size)}}
+	for range 1024 {
+		if err := s.Send(ce); err != nil {
+			return err
+		}
+		f.sent.Add(size)
+	}
+	return nil
+}
+
+// stalledRecorder is the writer of an answer whose client reads nothing.
+type stalledRecorder struct {
+	limitedRecorder
+	release chan struct{}
+}
+
+func (s stalledRecorder) Write(p []byte) (int, error) {
+	<-s.release
+	return s.ResponseRecorder.Write(p)
+}
+
+// An answer the client leaves unread stops the server; it is not collected in
+// memory.
+func TestGRPCOverHTTP_UnreadAnswerIsNotCollected(t *testing.T) {
+	var sent atomic.Int64
+	s := googlegrpc.NewServer()
+	cyodapb.RegisterCloudEventsServiceServer(s, floodServer{sent: &sent})
+	t.Cleanup(s.Stop)
+	h, closeBridge := GRPCOverHTTP(s)
+	t.Cleanup(closeBridge)
+	r := newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00"))
+	r.URL.Path = cyodapb.CloudEventsService_EntitySearchCollection_FullMethodName
+	w := stalledRecorder{limitedRecorder{httptest.NewRecorder()}, make(chan struct{})}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		h.ServeHTTP(w, r)
+	}()
+
+	// Wait until the server gets nothing more off its hands. Not in a synctest
+	// bubble: the proxy holds a mutex during the stalled write.
+	for before := int64(-1); before <= 0 || before != sent.Load(); {
+		before = sent.Load()
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got := sent.Load(); got > 512<<10 {
+		t.Errorf("%d bytes taken of an answer nobody reads, want at most 512 KiB", got)
+	}
+	close(w.release)
+	<-served
+	if got := sent.Load(); got != 16<<20 {
+		t.Errorf("%d bytes sent in the end, want 16 MiB", got)
+	}
+}
+
+// A message is far larger than what may be under way unread.
+func TestGRPCOverHTTP_LargeMessage(t *testing.T) {
+	const size, limit = 16 << 20, 17 << 20
+	s := googlegrpc.NewServer(googlegrpc.MaxRecvMsgSize(limit))
+	cyodapb.RegisterCloudEventsServiceServer(s, echoServer{})
+	t.Cleanup(s.Stop)
+	client, closeBridge := overHTTP(t, s, 0)
+	t.Cleanup(closeBridge)
+	stream, err := client.StartStreaming(callbackContext(t), googlegrpc.MaxCallRecvMsgSize(limit))
+	if err != nil {
+		t.Fatalf("startStreaming: %v", err)
+	}
+	body := bytes.Repeat([]byte("0123456789abcdef"), size/16)
+	if err := stream.Send(&cepb.CloudEvent{Data: &cepb.CloudEvent_BinaryData{BinaryData: body}}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	ce, err := stream.Recv()
+	if err != nil || !bytes.Equal(ce.GetBinaryData(), body) {
+		t.Errorf("answered %d bytes, %v; want the %d sent", len(ce.GetBinaryData()), err, size)
 	}
 }
 

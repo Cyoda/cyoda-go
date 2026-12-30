@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"crypto/subtle"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -10,6 +11,13 @@ import (
 
 	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
 	"github.com/cyoda/cyoda-go/internal/common"
+)
+
+// What one try's connection holds of request bodies that no handler has read
+// yet, for one request and for all of them.
+const (
+	callbackRequestWindow    = 256 << 10
+	callbackConnectionWindow = 1 << 20
 )
 
 // CallbackDoor serves the callbacks a compute node makes on a callout's own
@@ -29,7 +37,8 @@ func NewCallbackDoor(rest, grpc http.Handler) *CallbackDoor {
 
 // Serve serves the callbacks of one try of a callout on conn. Only a request
 // that carries pass, the transaction token of this very try, reaches a handler;
-// with an empty pass none does. No time limit applies.
+// with an empty pass none does. No time limit applies. Four callbacks that each
+// leave 256 KiB of their body unread hold up the bodies of the others.
 //
 // stop is called when the try ends. It closes conn and ends the contexts of the
 // callbacks still running. It does not wait for their handlers: a request that
@@ -54,6 +63,12 @@ func (d *CallbackDoor) Serve(conn net.Conn, pass string) (stop func()) {
 			next.ServeHTTP(w, r)
 		}),
 		Protocols: &h2c,
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerStream:     callbackRequestWindow,
+			MaxReceiveBufferPerConnection: callbackConnectionWindow,
+		},
+		// Broken connections, which are the compute node's doing, and panics.
+		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
 		// "OPTIONS *" needs the pass as well: without this net/http answers it.
 		DisableGeneralOptionsHandler: true,
 	}

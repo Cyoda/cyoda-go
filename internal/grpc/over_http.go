@@ -3,6 +3,8 @@ package grpc
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,6 +21,10 @@ import (
 // bridgeBuffer is how many bytes the in-memory connection to the gRPC server
 // holds in each direction.
 const bridgeBuffer = 1 << 20
+
+// answerWindow is how many bytes of one answer the bridge takes from the gRPC
+// server before the client has read them.
+const answerWindow = 64 << 10
 
 // IsGRPC reports whether r is a gRPC request.
 func IsGRPC(r *http.Request) bool {
@@ -52,7 +58,11 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 	var h2c http.Protocols
 	h2c.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
-		Protocols:          &h2c,
+		Protocols: &h2c,
+		// The window of the whole connection stays at its default of 1 GiB: all
+		// clients share the connection, and with a small one the answers some
+		// leave unread would hold up those of the others.
+		HTTP2:              &http.HTTP2Config{MaxReceiveBufferPerStream: answerWindow},
 		DisableCompression: true, // it would add a header of its own to the request
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return listener.DialContext(ctx)
@@ -68,20 +78,25 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 			r.Out.URL.Scheme, r.Out.URL.Host = "http", "grpc"
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() == nil {
-				slog.Warn("gRPC request was not forwarded", "pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err)
+			if r.Context().Err() == nil && !errors.Is(err, errRequestBody) {
+				slog.Error("failed to forward a gRPC request", "pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err)
 			}
 			writeGRPCStatus(w, codes.Unavailable, "the gRPC server did not answer")
 		},
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
 	h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeGRPCStatus(w, codes.InvalidArgument, "a gRPC request is a POST")
+			return
+		}
 		rc := http.NewResponseController(w)
 		if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
 			slog.Error("failed to lift the time limits of a gRPC request", "pkg", "grpc", "err", err)
 			writeGRPCStatus(w, codes.Internal, "internal error")
 			return
 		}
+		r.Body = requestBody{r.Body}
 		bridge.ServeHTTP(w, r)
 	})
 	return h, func() {
@@ -89,4 +104,19 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 		serving.Wait()
 		transport.CloseIdleConnections()
 	}
+}
+
+// errRequestBody marks a failure to read the client's request body. It is the
+// client's doing, and can be seen before the request's context ends.
+var errRequestBody = errors.New("failed to read the request body")
+
+// requestBody marks the errors of a request body with errRequestBody.
+type requestBody struct{ io.ReadCloser }
+
+func (b requestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("%w: %w", errRequestBody, err)
+	}
+	return n, err
 }

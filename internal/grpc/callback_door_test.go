@@ -308,40 +308,78 @@ func TestCallbackDoor_GRPCUnaryAndStream(t *testing.T) {
 	}
 }
 
-// A callback whose handler reads nothing holds up neither the connection's
-// other callbacks nor the frames that arrive.
-func TestCallbackDoor_SlowCallbackHoldsUpNothing(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{})
-	rest := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/slow" {
-			close(started)
-			<-release
+// Callbacks whose handlers read nothing hold up neither the body of another
+// callback nor the frames that arrive.
+func TestCallbackDoor_SlowCallbacksHoldUpNothing(t *testing.T) {
+	const slowCallbacks = 3
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		rest := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/slow" {
+				<-release
+			}
+			n, err := io.Copy(io.Discard, r.Body)
+			if err != nil || n != r.ContentLength {
+				t.Errorf("%s: read %d of %d bytes, %v", r.URL.Path, n, r.ContentLength, err)
+			}
+		})
+		pnode, cnode := callbackConn(t)
+		t.Cleanup(NewCallbackDoor(rest, rest).Serve(pnode, thisPass))
+		transport := h2cTransport(cnode)
+		ctx := callbackContext(t)
+		send := func(path string, size int) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://pnode"+path, bytes.NewReader(make([]byte, size)))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("X-Tx-Token", thisPass)
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				return err
+			}
+			return resp.Body.Close()
+		}
+		// The first request makes the connection the others share.
+		if err := send("/fast", 1); err != nil {
+			t.Fatalf("the first callback: %v", err)
+		}
+		slow := make(chan error, slowCallbacks)
+		for range slowCallbacks {
+			go func() { slow <- send("/slow", 4<<20) }()
+		}
+		synctest.Wait() // each has sent all it may
+		if err := send("/fast", 16<<10); err != nil {
+			t.Errorf("a callback beside slow ones: %v", err)
+		}
+		close(release)
+		for range slowCallbacks {
+			if err := <-slow; err != nil {
+				t.Errorf("a slow callback: %v", err)
+			}
 		}
 	})
-	client := callbackHTTP(t, NewCallbackDoor(rest, rest), thisPass)
+}
+
+// What net/http has to say about the connection goes to the server's log.
+func TestCallbackDoor_BrokenConnectionIsLogged(t *testing.T) {
+	logs := captureLogs(t)
+	pnode, cnode := callbackConn(t)
+	t.Cleanup(NewCallbackDoor(http.NotFoundHandler(), http.NotFoundHandler()).Serve(pnode, thisPass))
+	// The greeting, then a DATA frame for a request that was never made.
+	frames := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+	if _, err := io.WriteString(cnode, frames); err != nil {
+		t.Fatalf("failed to write the frames: %v", err)
+	}
 	ctx := callbackContext(t)
-	send := func(path string, body io.Reader) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://pnode"+path, body)
-		if err != nil {
-			return err
+	for len(logs.lines("WARN")) == 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("no WARN line")
+		case <-time.After(5 * time.Millisecond):
 		}
-		req.Header.Set("X-Tx-Token", thisPass)
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		return resp.Body.Close()
 	}
-	slow := make(chan error, 1)
-	go func() { slow <- send("/slow", bytes.NewReader(make([]byte, 4<<20))) }()
-	<-started
-	if err := send("/fast", nil); err != nil {
-		t.Errorf("a callback beside a slow one: %v", err)
-	}
-	close(release)
-	if err := <-slow; err != nil {
-		t.Errorf("the slow callback: %v", err)
+	if line := logs.lines("WARN")[0]; !strings.Contains(line, "callout-stream") {
+		t.Errorf("logged %q, want the connection named", line)
 	}
 }
 
