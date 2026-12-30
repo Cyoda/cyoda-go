@@ -30,11 +30,31 @@ type sqlPlan struct {
 // rows of entities.
 const liveRowTerm = "deleted = 0"
 
+// maxPushedLeaves is the most leaves a filter may push. A chain of conditions
+// is as deep an expression as it is long, and SQLite refuses one more than
+// 1,000 operators deep. The time it takes to plan a statement grows with the
+// square of their number: 0.1 s for 1,000, more than 4 s for the 10,000 a
+// request may have, which the re-check decides much faster.
+const maxPushedLeaves = 800
+
+// leaves is the number of leaves of a pushed tree.
+func leaves(n spi.PushNode) int {
+	if n.Leaf != nil {
+		return 1
+	}
+	sum := 0
+	for _, c := range n.Children {
+		sum += leaves(c)
+	}
+	return sum
+}
+
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
 // and renders its pushed part. Every read that takes a filter plans through
 // it, and the condition applies to entities and to the versions a read at an
-// instant selects alike (snapshotRows). The zero Filter matches everything and gives the
-// zero plan.
+// instant selects alike (snapshotRows). The zero Filter matches everything and
+// gives the zero plan. A filter with too many leaves (maxPushedLeaves) pushes
+// nothing: its residual decides every row.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error
 // (spi.ErrUnevaluableLeaf), whatever the rest of it would push.
@@ -43,13 +63,21 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 	if err != nil {
 		return sqlPlan{}, err
 	}
-	plan := sqlPlan{residual: push.Residual}
-	if push.Pushed != nil {
-		if plan.where, plan.args, err = nodeSQL(*push.Pushed); err != nil {
+	if push.Pushed == nil {
+		return sqlPlan{residual: push.Residual}, nil
+	}
+	if leaves(*push.Pushed) > maxPushedLeaves {
+		whole, err := spi.Prepare(filter)
+		if err != nil {
 			return sqlPlan{}, err
 		}
+		return sqlPlan{residual: &whole}, nil
 	}
-	return plan, nil
+	where, args, err := nodeSQL(*push.Pushed)
+	if err != nil {
+		return sqlPlan{}, err
+	}
+	return sqlPlan{where: where, args: args, residual: push.Residual}, nil
 }
 
 // classifyLeaf says how well SQL answers a leaf.

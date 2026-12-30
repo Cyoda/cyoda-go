@@ -1866,8 +1866,8 @@ the read is committed-only, ignoring any ambient transaction. Postgres
 backs this with the `idx_entities_model_entity_id` index on
 `(tenant_id, model_name, model_version, entity_id COLLATE "C")`, which covers
 every entity of a model, live or deleted, in byte-wise order, so that a page,
-now or at an instant, can walk it and stop at the page's end. sqlite adds a
-`(tenant_id, model_name, model_version, entity_id)` index.
+now or at an instant, can walk it and stop at the page's end. sqlite walks an
+index on the same columns, `idx_entities_model_id`, the same way.
 
 **Model-wide reads at an instant (PostgreSQL).** Count, count by state,
 grouped statistics, search, async search and the selection of a conditional
@@ -1880,6 +1880,13 @@ schema is created or upgraded, and a node whose setting differs from the
 database does not start. Every read gives the same result in both modes. See
 [ADR 0006](adr/0006-postgres-point-in-time-reads.md) and
 `docs/plugins/POSTGRES.md`.
+
+**Model-wide reads at an instant (SQLite).** The same reads, and every read of
+a model inside a transaction (at the transaction's snapshot), read the same
+two parts. The entities changed since the instant are found through
+`idx_entities_model_changed`, and the version of each by one index lookup in
+`entity_versions`. See [ADR 0007](adr/0007-sqlite-point-in-time-reads.md) and
+`docs/plugins/SQLITE.md`.
 
 **History reads.** Two purpose-built reads serve history:
 

@@ -21,9 +21,9 @@ import (
 //
 // A model-wide read takes the unchanged entities from entities and the changed
 // ones from entity_versions, in one statement (snapshotRows). A page walks the
-// model in entity_id order instead (pageAtQuery). Neither reads a version that
-// was replaced before T or an entity deleted before T, except that the walk
-// passes over the latter.
+// model in entity_id order instead (getPageAsAtQuery). Neither reads a version that
+// was replaced before T, or an entity deleted before T, except that the walk
+// passes over the index entries of the latter.
 
 // candidatePart is one part of the rows a full-row read selects from: rows of
 // table that already satisfy the read's filter.

@@ -187,6 +187,36 @@ func TestIndexUse_DocumentedExpressions(t *testing.T) {
 		})
 	}
 
+	// At an instant, and so inside a transaction, the same indexes serve a
+	// condition on the entities unchanged since.
+	at := time.Now().Add(time.Hour)
+	for _, c := range []struct {
+		name    string
+		filter  spi.Filter
+		indexes []string
+	}{
+		{"String EQUALS", eq("s", "s-01234", spi.String), []string{"iu_text"}},
+		{"numeric EQUALS", eq("n", json.Number("1234"), spi.Integer), []string{"iu_number", "iu_number_len"}},
+		{"String EQUALS or date EQUALS", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{
+			eq("s", "s-01234", spi.String), eq("d", "2002-01-05", spi.LocalDate)}}, []string{"iu_text", "iu_date"}},
+		{"rare state", rare, []string{"idx_entities_state"}},
+	} {
+		t.Run("at an instant: "+c.name, func(t *testing.T) {
+			opts := spi.SearchOptions{ModelName: ref.EntityName, ModelVersion: ref.ModelVersion, Limit: 100, PointInTime: &at}
+			query, args, err := sqlite.CommittedSearchQueryForTest(factory, spi.TenantID(tenant), c.filter, opts)
+			if err != nil {
+				t.Fatalf("statement: %v", err)
+			}
+			plan := explainQueryPlan(t, sqlite.ReadDBForTest(factory), query, args...)
+			for _, ix := range c.indexes {
+				used := "SEARCH entities USING INDEX " + ix + " (tenant_id=? AND model_name=? AND model_version=? AND "
+				if !strings.Contains(plan, used) {
+					t.Errorf("the plan lacks %q:\n%s\n%s", used, query, plan)
+				}
+			}
+		})
+	}
+
 	t.Run("control: a connection without the function cannot write but reads", func(t *testing.T) {
 		plain, err := driver.Open("file:" + path)
 		if err != nil {

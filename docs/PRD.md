@@ -132,11 +132,11 @@ composite index (`idx_ev_bitemporal` on
 postgres plugin). A page of a model at an instant (`GetPage(asAt)`) walks
 the model in id order and seeks the version only of the entities changed
 since. A model-wide historical read (`Iterate(pointInTime)`, point-in-time
-search, counts and grouped statistics) takes, in the postgres plugin, each entity unchanged since the
-instant from its current row. The version of an entity changed since is
-found through an index: in the period table, which records the period of
-every replaced version, or, on a database installed without that table, by
-one seek per entity in its history. No version-chain scan, no rebuild, no
+search, counts and grouped statistics) takes, in the postgres and sqlite
+plugins, each entity unchanged since the instant from its current row. The
+version of an entity changed since is found through an index: by one seek per
+entity in its history, or, on a PostgreSQL database installed with the period
+table, in that table, which records the period of every replaced version. No version-chain scan, no rebuild, no
 reconstruction from an event log.
 
 This combination — transactional safety with no phantom-wide

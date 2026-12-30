@@ -201,6 +201,19 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   match. Every update of an entity writes to one more index
   (`idx_entities_model_modified`).
 
+- **SQLite: reads of a model at a `pointInTime` or inside a transaction cost
+  less.** A list, search, count, statistics read, delete by condition and async
+  search read every version the model had ever had. They now take the entities
+  unchanged since the instant from the current state, where the state index and
+  an operator's data-field indexes serve a condition, and look up only those
+  changed since. A page of a list stops at the page's end. Results are
+  unchanged. Measured: a count by state of a model with 10,000 entities of 40
+  versions each went from 133 ms to 3.5 ms at a recent instant and from 114 ms
+  to 30 ms at an old one. Migration `000018` changes the indexes at the first
+  start. It refuses a database whose entities hold history from before v0.9.0
+  that such a read would misread: the data is unchanged, the migration version
+  is left marked dirty at 18, and the database must be created anew.
+
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
@@ -277,6 +290,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   It answered `400 no such transaction` for a transaction that did commit. In
   the same way, a compute node's callback whose separate read connection is
   lost no longer ends the transaction it joined.
+
+- **SQLite: a condition with more than about 1,000 entries is answered.** A
+  request may have 10,000. SQLite refused the statement and the request failed
+  with `500`. A condition with more than 800 entries is now tested on every
+  entity of the model.
 
 - **SQLite: writes and reads no longer slow down with the tenant's history.**
   Three kinds of statement read every row the tenant had ever written: the
