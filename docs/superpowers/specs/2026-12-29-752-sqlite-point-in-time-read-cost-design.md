@@ -79,9 +79,10 @@ page's end.
 - An OR of two terms gets a third that matches no row: SQLite combines the conditions of an OR of exactly two
   terms pairwise, and nested or side by side these exhaust its memory at 20 levels.
 - A part projects the document, or a value of it, only when the read uses it.
-- Of a condition that would push more than 800 leaves, only the conditions of its outer AND that fit are pushed,
-  and the Go re-check decides, now and at T: SQLite
-  refuses an expression 1,000 deep and plans in time quadratic in the entries, and a request may have 10,000.
+- A condition is pushed when it has at most 800 leaves and at most 100 members of ANDs on a path to a leaf. Of an
+  outer AND over a bound the members that fit are pushed, of anything else nothing, and the Go re-check decides,
+  now and at T: SQLite refuses an expression 1,000 deep and plans in time quadratic in the entries, slowest for
+  ANDs on a file with operator indexes and statistics. A request may have 10,000 entries.
 - Where a search has a `LIMIT` in SQL, each part stops at it. It is one more than the search may return, so a
   part that is cut means a refused search. The order is asked for above the parts
   (SQLite may sort each and merge). A subquery with a `LIMIT` around each part (-1 for none) also keeps SQLite from pushing the order into the

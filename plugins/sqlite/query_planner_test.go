@@ -626,3 +626,50 @@ func TestPlanFor_LiveRowTermInEveryOrTerm(t *testing.T) {
 		})
 	}
 }
+
+// TestPlanFor_BoundsWhatItPushes: SQL gets all of an OR of 800 conditions, the
+// first 100 members of a longer AND, and nothing of an OR that is over either
+// bound. What it does not get in full is decided by the re-check.
+func TestPlanFor_BoundsWhatItPushes(t *testing.T) {
+	// SQL alone decides a condition on the state.
+	group := func(op spi.FilterOp, n int, member spi.Filter) spi.Filter {
+		g := spi.Filter{Op: op}
+		for range n {
+			g.Children = append(g.Children, member)
+		}
+		return g
+	}
+	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s"}
+	or := func(members ...spi.Filter) spi.Filter { return spi.Filter{Op: spi.FilterOr, Children: members} }
+	and := func(members ...spi.Filter) spi.Filter { return spi.Filter{Op: spi.FilterAnd, Children: members} }
+	for _, tc := range []struct {
+		name   string
+		filter spi.Filter
+		pushed int // conditions in the SQL
+		exact  bool
+	}{
+		{"OR of 800", group(spi.FilterOr, 800, state), 800, true},
+		{"OR of 801", group(spi.FilterOr, 801, state), 0, false},
+		{"AND of 100", group(spi.FilterAnd, 100, state), 100, true},
+		{"AND of 101", group(spi.FilterAnd, 101, state), 100, false},
+		{"condition beside an OR of 801", and(group(spi.FilterOr, 801, state), state), 1, false},
+		{"condition beside an OR of 700", and(group(spi.FilterOr, 700, state), state), 701, true},
+		{"OR of ANDs of 100", or(group(spi.FilterAnd, 100, state), group(spi.FilterAnd, 100, state)), 200, true},
+		{"OR that holds an AND of 101", or(group(spi.FilterAnd, 101, state), state), 0, false},
+		{"AND of 60 in an OR in an AND of 60", and(append(group(spi.FilterAnd, 59, state).Children,
+			or(group(spi.FilterAnd, 60, state), state))...), 59, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planFor(tc.filter)
+			if err != nil {
+				t.Fatalf("planFor: %v", err)
+			}
+			if got := len(plan.args); got != tc.pushed {
+				t.Errorf("%d conditions pushed, want %d", got, tc.pushed)
+			}
+			if exact := plan.residual == nil; exact != tc.exact {
+				t.Errorf("SQL alone decides = %t, want %t", exact, tc.exact)
+			}
+		})
+	}
+}

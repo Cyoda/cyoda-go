@@ -39,12 +39,35 @@ const liveRowTerm = "deleted = 0"
 // the OR to be read through indexes.
 const noRow = "state = NULL AND " + liveRowTerm
 
-// maxPushedLeaves is the most leaves a filter may push. A chain of conditions
-// is as deep an expression as it is long, and SQLite refuses one more than
-// 1,000 operators deep. The time it takes to plan a statement grows with the
-// square of their number: 0.1 s for 1,000, more than 4 s for the 10,000 a
-// request may have, which the re-check decides much faster.
-const maxPushedLeaves = 800
+// maxPushedLeaves and maxPushedConjuncts bound what a filter may push. A chain
+// of conditions is as deep an expression as it is long, and SQLite refuses one
+// more than 1,000 operators deep. The time to plan a statement grows with the
+// square of the number of conditions, and most with those joined by AND, each
+// of which SQLite tries on each index: on a file with a dozen operator indexes
+// and statistics, an OR of 800 conditions takes up to 0.6 s and an AND of 800 up
+// to 7 s. The re-check decides what is not pushed.
+const (
+	maxPushedLeaves    = 800
+	maxPushedConjuncts = 100
+)
+
+// plannable reports whether n is within the two bounds.
+func plannable(n spi.PushNode) bool {
+	return leaves(n) <= maxPushedLeaves && conjuncts(n) <= maxPushedConjuncts
+}
+
+// conjuncts is the most members of AND groups on a path from n to a leaf, the
+// members beside the path included.
+func conjuncts(n spi.PushNode) int {
+	most := 0
+	for _, c := range n.Children {
+		most = max(most, conjuncts(c))
+	}
+	if n.Leaf == nil && n.Op == spi.FilterAnd {
+		most += len(n.Children)
+	}
+	return most
+}
 
 // leaves is the number of leaves of a pushed tree.
 func leaves(n spi.PushNode) int {
@@ -58,18 +81,21 @@ func leaves(n spi.PushNode) int {
 	return sum
 }
 
-// withinLeafLimit is a part of n, which has too many leaves, that has few
-// enough and selects every row n does: of an AND the conditions that fit, in
-// their order, of anything else nothing.
-func withinLeafLimit(n spi.PushNode) *spi.PushNode {
+// plannablePart is a part of n, which is not plannable, that is and selects
+// every row n does: of an AND the conditions that fit, in their order, of
+// anything else nothing.
+func plannablePart(n spi.PushNode) *spi.PushNode {
 	if n.Op != spi.FilterAnd {
 		return nil
 	}
-	part, room := spi.PushNode{Op: n.Op}, maxPushedLeaves
+	part := spi.PushNode{Op: n.Op}
 	for _, c := range n.Children {
-		if size := leaves(c); size <= room {
-			part.Children = append(part.Children, c)
-			room -= size
+		if len(part.Children) == maxPushedConjuncts {
+			break
+		}
+		part.Children = append(part.Children, c)
+		if !plannable(part) {
+			part.Children = part.Children[:len(part.Children)-1]
 		}
 	}
 	if len(part.Children) == 0 {
@@ -82,7 +108,7 @@ func withinLeafLimit(n spi.PushNode) *spi.PushNode {
 // and renders its pushed part. Every read that takes a filter plans through
 // it, and the condition applies to entities and to the versions a read at an
 // instant selects alike (snapshotRows). The zero Filter matches everything and
-// gives the zero plan. Of a filter with too many leaves (maxPushedLeaves) it
+// gives the zero plan. Of a filter with too many conditions (plannable) it
 // pushes a part, and the residual decides every row that part selects.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error
@@ -96,13 +122,13 @@ func planFor(filter spi.Filter) (sqlPlan, error) {
 		return sqlPlan{residual: push.Residual}, nil
 	}
 	pushed, residual := push.Pushed, push.Residual
-	if leaves(*pushed) > maxPushedLeaves {
+	if !plannable(*pushed) {
 		whole, err := spi.Prepare(filter)
 		if err != nil {
 			return sqlPlan{}, err
 		}
 		residual = &whole
-		if pushed = withinLeafLimit(*pushed); pushed == nil {
+		if pushed = plannablePart(*pushed); pushed == nil {
 			return sqlPlan{residual: residual}, nil
 		}
 	}

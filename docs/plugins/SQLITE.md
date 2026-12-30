@@ -135,11 +135,12 @@ that term alone, so a condition repeats
 served by one of its two indexes, and the terms of an OR of conditions or of a
 field's declared types. A read at an instant or inside a transaction renders
 the same condition in both its parts, and these indexes serve it in the part
-of the unchanged entities; they serve no sort of such a read. Of a
-condition with more than 800 entries SQL applies only those members of its
-outer AND that fit within 800, and none of an outer OR: SQLite refuses an
-expression more than 1,000 operators deep, and its planning time grows with the
-square of the entries. The rest is tested in Go. An OR of two terms is rendered with a third that
+of the unchanged entities; they serve no sort of such a read. SQL gets a
+condition of at most 800 entries, with at most 100 members of ANDs on a path to
+an entry. Of a larger outer AND it gets the members that fit, and of a larger
+outer OR nothing: SQLite refuses an expression more than 1,000 operators deep,
+and its planning time grows with the square of the entries, most with those of
+an AND. The rest is tested in Go. An OR of two terms is rendered with a third that
 matches no row (`state = NULL`): SQLite's work to plan nested ORs of exactly two
 terms doubles with each, until it runs out of memory. A data sort renders the
 class's key, then one `cyoda_sort_tail` term (the kind of a value of another
