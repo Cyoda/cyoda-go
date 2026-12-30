@@ -51,6 +51,8 @@ A compute node behind an endpoint is made in one of two ways:
 - **With the sidecar.** `cyoda sidecar` runs beside your application and turns each callout into an HTTP `POST`. The application is a plain web service in any language. Read CALLOUTS AS HTTP REQUESTS and CALLBACKS below, and `cyoda help cli sidecar` for the settings.
 - **Without the sidecar.** The compute node serves the gRPC service `CalloutService` itself. Read WITHOUT THE SIDECAR as well.
 
+A step-by-step guide for Google Cloud Run is in `docs/google-cloud-run.md` of the cyoda-go repository.
+
 ## THE LIST OF ENDPOINTS
 
 `CYODA_CALLOUT_ENDPOINTS_FILE` names a YAML file with one list, `endpoints`. Each entry has these five fields. All are required, and no other field is accepted.
