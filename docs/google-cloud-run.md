@@ -541,7 +541,7 @@ Any PostgreSQL 18 works if the pnode can reach it: put its address into the secr
 | Compute node, second check | the sidecar: each call must carry a token signed by your pnode, for this address and this tenant | another program that may invoke the service by mistake, and work of another tenant |
 | Callback port | open only inside the instance | everyone outside. Whoever reaches it acts as the compute node. |
 
-The pnode is on the public internet. Its token endpoint must answer callers that have no token yet, and nothing here limits how often one address may try. For production:
+The pnode is on the public internet. Its token endpoint must answer callers that have no token yet, and nothing here limits how often one address may try. In general, cyoda limits what a caller without a token can hold and for how long, but not the number of requests or connections: protection from floods belongs to the load balancer in front. For production:
 
 1. Put an [external Application Load Balancer](https://docs.cloud.google.com/load-balancing/docs/https/setting-up-https-serverless) in front of the service `cyoda`. You need a domain and a certificate.
 2. Add a [Cloud Armor rate limit](https://docs.cloud.google.com/armor/docs/rate-limiting-overview) for the path `^/api/tenants/[^/]+/oauth/token$`.
