@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -45,6 +46,13 @@ func TestPlans_FollowTheRowsNotTheTenantsHistory(t *testing.T) {
 			      SELECT ?3, ?1 || (i/4), ?1, '1', i%4 + 1, 'UPDATED', 's', '', 'x' || i, '', '', '', i, i, jsonb('{}') FROM c`,
 				m.name, m.rows, tenant)
 		}
+		// One entity in ten is deleted.
+		exec(`INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, state, transition,
+		          change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id,
+		          created_at, updated_at, data)
+		      SELECT tenant_id, entity_id, model_name, model_version, version, (submit_time/4)%10 = 0, state, '', change_type, '',
+		             '', '', '', '', submit_time-3, submit_time, data
+		      FROM entity_versions WHERE tenant_id = ?1 AND version = 4`, tenant)
 		exec(`WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i < 3999)
 		      INSERT INTO sm_audit_events (tenant_id, entity_id, event_id, transaction_id, timestamp, doc)
 		      SELECT ?1, 'e' || (i/4), 'v' || i, 'x' || (i/4), i, jsonb('{}') FROM c`, tenant)
@@ -57,8 +65,14 @@ func TestPlans_FollowTheRowsNotTheTenantsHistory(t *testing.T) {
 		entityID = "11111111-1111-4111-8111-111111111111"
 
 		ofEntity = "(tenant_id=? AND entity_id=? AND submit_time<?)"
-		ofModel  = "COVERING INDEX idx_entity_versions_model (tenant_id=? AND model_name=? AND model_version=?)"
-		theRow   = "SEARCH ev USING INDEX sqlite_autoindex_entity_versions_1 (tenant_id=? AND entity_id=? AND version=?)"
+		// The entities changed since the instant, and the version of each.
+		changed   = "SEARCH x USING COVERING INDEX idx_entities_model_changed (tenant_id=? AND model_name=? AND model_version=? AND <expr>>?)"
+		itsLatest = "SEARCH v USING COVERING INDEX idx_entity_versions_submit_time (tenant_id=? AND entity_id=? AND submit_time<?)"
+		byRowid   = "SEARCH ev USING INTEGER PRIMARY KEY (rowid=?)"
+		// The entities unchanged since: the live rows, by a partial index, or in a
+		// tenant grown since an ANALYZE by one whose entries say which are live.
+		unchanged = "SEARCH entities USING INDEX idx_entities_(model|state|model_id) (tenant_id=? AND model_name=? AND model_version=?)"
+		theRow    = "SEARCH ev USING INDEX sqlite_autoindex_entity_versions_1 (tenant_id=? AND entity_id=? AND version=?)"
 	)
 	check := func(t *testing.T, tenant string) {
 		t.Helper()
@@ -66,18 +80,19 @@ func TestPlans_FollowTheRowsNotTheTenantsHistory(t *testing.T) {
 		opts := spi.SearchOptions{ModelName: "small", ModelVersion: "1"}
 		rowsQuery := func(filter spi.Filter) (string, []any) {
 			t.Helper()
-			plan, err := planFor(filter, versionRows)
+			plan, err := planFor(filter)
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
-			q, args, err := s.snapshotRowsQuery(opts, at, plan, nil, 50, 0)
+			q, args, err := s.snapshotRowsQuery(opts, at, plan, nil, 50)
 			if err != nil {
 				t.Fatalf("snapshotRowsQuery: %v", err)
 			}
 			return q, args
 		}
-		idStateQ, idStateArgs := s.snapshotIDStateBase(opts, at)
-		pageQ, pageArgs := rowsQuery(spi.Filter{})
+		idStateQ, idStateArgs := s.snapshotIDStateQuery(opts, at)
+		countQ, countArgs := s.snapshotCountByStateQuery(opts, at)
+		rowsQ, rowsArgs := rowsQuery(spi.Filter{})
 		byIDQ, byIDArgs := rowsQuery(spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "id",
 			Value: entityID, Declared: []spi.DataType{spi.UUIDType}})
 		entityArgs := []any{tenant, "big7", at, tenant}
@@ -92,9 +107,16 @@ func TestPlans_FollowTheRowsNotTheTenantsHistory(t *testing.T) {
 			{"entity at a snapshot", getSnapshotQuery, entityArgs, []string{ofEntity, theRow}},
 			{"entity live at a snapshot", liveAtSnapshotQuery, entityArgs, []string{ofEntity, theRow}},
 			{"entity at an instant", getAsAtQuery, entityArgs, []string{ofEntity, theRow}},
-			{"model's rows", pageQ, pageArgs, []string{ofModel, theRow}},
-			{"model's ids and states", idStateQ, idStateArgs, []string{ofModel, theRow}},
-			{"model's rows filtered by id", byIDQ, byIDArgs, []string{"entity_id=? AND submit_time<?)", theRow}},
+			{"model's rows", rowsQ, rowsArgs, []string{unchanged, changed, itsLatest, byRowid}},
+			{"model's ids and states", idStateQ, idStateArgs, []string{unchanged, changed, itsLatest, byRowid}},
+			{"model's counts by state", countQ, countArgs, []string{
+				"SEARCH entities USING COVERING INDEX idx_entities_state (tenant_id=? AND model_name=? AND model_version=?)",
+				changed, itsLatest, byRowid}},
+			{"model's rows filtered by id", byIDQ, byIDArgs, []string{
+				"SEARCH entities USING INDEX sqlite_autoindex_entities_1 (tenant_id=? AND entity_id=?)",
+				"AND entity_id=?)", itsLatest, byRowid}},
+			{"page of the model", getPageAsAtQuery, []any{tenant, "small", "1", at, 10, 0}, []string{
+				"SEARCH x USING COVERING INDEX idx_entities_model_id (tenant_id=? AND model_name=? AND model_version=?)", itsLatest, byRowid}},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				rows, err := f.db.Query("EXPLAIN QUERY PLAN "+c.query, c.args...)
@@ -116,9 +138,14 @@ func TestPlans_FollowTheRowsNotTheTenantsHistory(t *testing.T) {
 				}
 				plan := strings.Join(steps, "\n")
 				for _, want := range c.want {
-					if !strings.Contains(plan, want) {
+					const choice = "(model|state|model_id)"
+					pattern := strings.ReplaceAll(regexp.QuoteMeta(want), regexp.QuoteMeta(choice), choice)
+					if !regexp.MustCompile(pattern).MatchString(plan) {
 						t.Errorf("plan lacks %q:\n%s", want, plan)
 					}
+				}
+				if c.name == "page of the model" && strings.Contains(plan, "TEMP B-TREE") {
+					t.Errorf("a page sorts:\n%s", plan)
 				}
 				if strings.Contains(plan, "(tenant_id=?)") {
 					t.Errorf("plan reads all the tenant's rows:\n%s", plan)

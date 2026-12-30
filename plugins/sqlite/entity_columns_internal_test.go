@@ -39,7 +39,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 			return s.currentRowsQuery(opts, plan, order, -1)
 		}, nil},
 		{"version", func(plan sqlPlan, order []spi.OrderSpec) (string, []any, error) {
-			return s.snapshotRowsQuery(opts, timeToMicro(at), plan, order, -1, 0)
+			return s.snapshotRowsQuery(opts, timeToMicro(at), plan, order, -1)
 		}, &at},
 	}
 
@@ -49,7 +49,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 	for name := range metaFieldColumn {
 		for _, b := range bases {
 			t.Run(b.name+"/"+name, func(t *testing.T) {
-				plan, err := planFor(spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: name}, rowsAt(b.pointInTime))
+				plan, err := planFor(spi.Filter{Op: spi.FilterNotNull, Source: spi.SourceMeta, Path: name})
 				if err != nil {
 					t.Fatalf("planFor: %v", err)
 				}
@@ -57,8 +57,7 @@ func TestMetaFieldColumns_EveryNameEveryBase(t *testing.T) {
 				if err != nil {
 					t.Fatalf("search statement: %v", err)
 				}
-				grouped, groupedArgs, _ := s.groupedAggregateQuery(model, []string{"state"},
-					[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
+				grouped, groupedArgs, _ := s.groupedAggregateQuery(model, []string{"state"}, nil, plan,
 					spi.GroupedAggregationsOptions{PointInTime: b.pointInTime, MaxBuckets: 10})
 				stmts := []struct {
 					q    string
@@ -130,12 +129,11 @@ func TestGroupedByState_ReadsStateIndexOnly(t *testing.T) {
 		"unfiltered":   {},
 		"state filter": {Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "S", Declared: []spi.DataType{spi.String}},
 	} {
-		plan, err := planFor(filter, currentRows)
+		plan, err := planFor(filter)
 		if err != nil {
 			t.Fatalf("%s: planFor: %v", name, err)
 		}
-		q, args, db := s.groupedAggregateQuery(model, []string{"state"},
-			[]string{"state AS gk_0", "COUNT(*) AS gs_count"}, plan,
+		q, args, db := s.groupedAggregateQuery(model, []string{"state"}, nil, plan,
 			spi.GroupedAggregationsOptions{MaxBuckets: 10})
 		rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
 		if err != nil {
