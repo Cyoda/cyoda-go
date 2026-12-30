@@ -126,6 +126,9 @@ type progress struct {
 	// noCnode is what the latest pass that made no try reported.
 	noCnode *contract.CalloutFailure
 	stats   contract.CalloutStats
+	// paused is the time spent in the pauses between passes over an endpoint.
+	// It is no part of stats.Waited, the wait for a cnode to exist.
+	paused time.Duration
 	// handedOff is set once the work may have reached a cnode — a try of the
 	// owner's that may have handed it off (LocalResult.HandedOff: Member.Send
 	// returned nil, or an endpoint was sent the work and did not prove that its
@@ -201,14 +204,16 @@ func (c *Coordinator) run(ctx context.Context, call internalgrpc.Callout) (inter
 		*stats = p.stats
 	}
 	// The one INFO line of a callout, and only for a callout that was not
-	// ordinary: one try, answered, no wait. The cnode's own failure text is
-	// tenant content; it goes to the client and is not repeated here.
-	if used > 1 || p.stats.Waited > 0 {
+	// ordinary: one try, answered, no wait and no pause. The cnode's own
+	// failure text is tenant content; it goes to the client and is not repeated
+	// here.
+	if used > 1 || p.stats.Waited > 0 || p.paused > 0 {
 		slog.Info("callout needed more than one try or waited", "pkg", "callout",
 			"kind", call.Kind.String(), "name", call.Name, "tenantId", string(call.TenantID), "tags", call.Tags,
 			"entityId", call.EntityID, "requestId", call.RequestID,
 			"tries", used, "handOvers", len(p.stats.HandOvers),
-			"waitedMs", p.stats.Waited.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds(), // realtime: callout wait and deadline
+			"waitedMs", p.stats.Waited.Milliseconds(), "pausedMs", p.paused.Milliseconds(),
+			"elapsedMs", time.Since(start).Milliseconds(), // realtime: callout wait and deadline
 			"succeeded", err == nil)
 	}
 	return result, withHandOffProof(err, p.handedOff)
@@ -293,7 +298,9 @@ func (c *Coordinator) loop(cctx context.Context, call internalgrpc.Callout, numb
 			pause := pauseBefore(pauses)
 			slog.Debug("callout pauses before it tries its endpoints again", "pkg", "callout", "kind", call.Kind.String(), "name", call.Name,
 				"requestId", call.RequestID, "tags", call.Tags, "pauseMs", pause.Milliseconds(), "triesLeft", p.triesLeft)
-			if !sleep(cctx, pause) {
+			paused, full := sleep(cctx, pause)
+			p.paused += paused
+			if !full {
 				return none, p.stop(cctx)
 			}
 			continue
@@ -491,15 +498,17 @@ func waitForChange(ctx context.Context, localChanged, peersChanged <-chan struct
 	}
 }
 
-// sleep waits for d and reports whether it did: false when ctx ended first.
-func sleep(ctx context.Context, d time.Duration) bool {
+// sleep waits for d. It reports the time spent and whether that was all of d:
+// false when ctx ended first.
+func sleep(ctx context.Context, d time.Duration) (time.Duration, bool) {
+	start := time.Now() // realtime: callout wait and deadline
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return true
+		return d, true
 	case <-ctx.Done():
-		return false
+		return min(time.Since(start), d), false // realtime: callout wait and deadline
 	}
 }
 

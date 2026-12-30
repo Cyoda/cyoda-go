@@ -340,6 +340,23 @@ func TestLoop_BudgetUsedUpStops(t *testing.T) {
 			wantElapsed(t, start, time.Second)
 		})
 	})
+	t.Run("after the peers were asked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := newEnv(t, Config{FixedNumRetries: 3, Patience: patience, ReadyTimeout: time.Second})
+			router := newScriptedRouter("node-b")
+			router.script("node-b", peerAnswers("node-b"))
+			e.owner.peers = router
+			ep := e.useEndpoint(down(time.Minute))
+			start := time.Now()
+
+			by, err := e.dispatchFunction(userCtx(tenantA), "x", "")
+
+			if err != nil || by != "node-b" || ep.tries() != 1 {
+				t.Errorf("answered by %q after %d tries of the endpoint, err %v; want the peer after 1", by, ep.tries(), err)
+			}
+			wantElapsed(t, start, time.Second)
+		})
+	})
 	t.Run("over several passes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := newEnv(t, Config{FixedNumRetries: 9, Patience: patience, ReadyTimeout: time.Second})
