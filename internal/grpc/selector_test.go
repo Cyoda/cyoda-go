@@ -7,6 +7,15 @@ import (
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 )
 
+// membersOf returns the members the selector tests register, as candidates.
+func membersOf(reg *MemberRegistry) []Candidate {
+	var out []Candidate
+	for _, m := range reg.Candidates("tenant-1", "x") {
+		out = append(out, m)
+	}
+	return out
+}
+
 func TestRoundRobinSelector_AlternatesAndANewMemberGoesFirst(t *testing.T) {
 	reg := NewMemberRegistry()
 	sel := NewRoundRobinSelector(reg)
@@ -14,7 +23,7 @@ func TestRoundRobinSelector_AlternatesAndANewMemberGoesFirst(t *testing.T) {
 		m := reg.Register(id, "tenant-1", []string{"x"}, noopSend, nil)
 		t.Cleanup(func() { reg.Unregister(m) })
 	}
-	pick := func() string { return sel.Select(reg.Candidates("tenant-1", "x")).ID }
+	pick := func() string { return sel.Select(membersOf(reg)).CandidateID() }
 
 	register("m-1")
 	register("m-2")
@@ -41,12 +50,12 @@ func TestRoundRobinSelector_ChoosesOnlyAmongWhatItIsGiven(t *testing.T) {
 	t.Cleanup(func() { reg.Unregister(a); reg.Unregister(b) })
 
 	for i := 0; i < 3; i++ {
-		if got := sel.Select([]*Member{b}); got != b {
-			t.Fatalf("Select([m-2]) = %s", got.ID)
+		if got := sel.Select([]Candidate{b}); got != b {
+			t.Fatalf("Select([m-2]) = %s", got.CandidateID())
 		}
 	}
-	if got := sel.Select(reg.Candidates("tenant-1", "x")); got != a {
-		t.Fatalf("m-1 was never picked and must go first, got %s", got.ID)
+	if got := sel.Select(membersOf(reg)); got != a {
+		t.Fatalf("m-1 was never picked and must go first, got %s", got.CandidateID())
 	}
 }
 
@@ -66,7 +75,7 @@ func TestRoundRobinSelector_ConcurrentPicksAreSpreadEvenly(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			id := sel.Select(reg.Candidates("tenant-1", "x")).ID
+			id := sel.Select(membersOf(reg)).CandidateID()
 			mu.Lock()
 			defer mu.Unlock()
 			picks[id]++

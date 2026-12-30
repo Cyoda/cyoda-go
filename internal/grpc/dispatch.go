@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -158,6 +157,26 @@ func (d *ProcessorDispatcher) buildCalloutEvent(call Callout) (*cepb.CloudEvent,
 	return ce, nil
 }
 
+// buildRequestEvent is the request CloudEvent of a try on the compute node id,
+// with the auth context and without the pass. Its failures are Terminal: they
+// would repeat identically on any cnode.
+func (d *ProcessorDispatcher) buildRequestEvent(call Callout, id string) (*cepb.CloudEvent, *contract.CalloutFailure) {
+	label := call.Kind.String()
+	ce, err := d.buildCalloutEvent(call)
+	if err != nil {
+		return nil, terminalFailure(fmt.Errorf("failed to build %s cloud event: %w", label, err), id, call.RequestID)
+	}
+	if err := AttachAuthContext(ce, call.Identity); err != nil {
+		// The cause names the principal; the client-safe Message does not.
+		return nil, &contract.CalloutFailure{
+			Kind:    contract.Terminal,
+			Message: "auth context unavailable for dispatch",
+			Err:     fmt.Errorf("failed to attach auth context to %s cloud event: %w", label, err),
+		}
+	}
+	return ce, nil
+}
+
 // dispatchCalloutToMember makes one try: it wraps the callout's request in a
 // CloudEvent carrying the auth context and pass, tracks the request, hands it
 // to the member's writer, and waits for the tracked response or the answer
@@ -192,17 +211,9 @@ func (d *ProcessorDispatcher) dispatchCalloutToMember(ctx context.Context, membe
 	label, name, requestID := call.Kind.String(), call.Name, call.RequestID
 	limitMs := call.AnswerLimit.Milliseconds()
 
-	ce, err := d.buildCalloutEvent(call)
-	if err != nil {
-		return CalloutResult{}, terminalFailure(fmt.Errorf("failed to build %s cloud event: %w", label, err), member.ID, requestID), false, nil
-	}
-	if err := AttachAuthContext(ce, call.Identity); err != nil {
-		// The cause names the principal; the client-safe Message does not.
-		return CalloutResult{}, &contract.CalloutFailure{
-			Kind:    contract.Terminal,
-			Message: "auth context unavailable for dispatch",
-			Err:     fmt.Errorf("failed to attach auth context to %s cloud event: %w", label, err),
-		}, false, nil
+	ce, failure := d.buildRequestEvent(call, member.ID)
+	if failure != nil {
+		return CalloutResult{}, failure, false, nil
 	}
 	AttachTxToken(ce, pass)
 
@@ -255,81 +266,36 @@ func (d *ProcessorDispatcher) dispatchCalloutToMember(ctx context.Context, membe
 	// nil response could ever have earned.
 	select {
 	case resp := <-ch:
-		// Read the answer before anything in it is believed. An answer whose
-		// `success` is the literal null reports neither success nor failure,
-		// and one whose content the callout's own mapResponse cannot make
-		// sense of is no better: both are refused here, for all three kinds
-		// alike, and nothing in either reaches the client — not a verdict, not
-		// a payload, not a result, and not a warning. Trusting a member's text
-		// out of an answer whose verdict has just been discarded would be
-		// trusting the same answer twice over; what was wrong reaches the
-		// client in the unreadable-answer message instead.
-		if resp.Unreadable != "" {
-			return CalloutResult{}, memberResponseUnreadable(
-				unreadableAnswerError{resp.Unreadable}, resp.Unreadable,
-				label, name, member.ID, requestID), true, nil
-		}
 		if resp.Disconnected {
 			slog.Error("member disconnected mid-dispatch", "pkg", "grpc", "memberId", member.ID, "label", label, "name", name, "requestId", requestID)
 			return CalloutResult{}, appFailure(contract.NoAnswer, disconnectedErr(label)), true, nil
 		}
-		// The reason and the failure text reach the state-machine audit trail,
-		// which cannot hold U+0000 (PostgreSQL refuses it in jsonb), and a
-		// criterion's reason is copied into later events too (FINISH's stop
-		// reason, the functions of TRANSITION_MAKE and WORKFLOW_FOUND). So such
-		// an answer is not read at all.
-		if strings.ContainsRune(resp.Reason, 0) || strings.ContainsRune(resp.Error, 0) {
-			return CalloutResult{}, memberResponseUnreadable(errMemberTextNUL, memberTextNULReason, label, name, member.ID, requestID), true, nil
-		}
-		// mapResponse reads what the answer says it did, which only an answer
-		// reporting success has said. A member reporting a failure owes no
-		// verdict, payload or result, and its answer is perfectly readable.
-		var result CalloutResult
-		if resp.Success {
-			var err error
-			if result, err = call.mapResponse(resp); err != nil {
-				return CalloutResult{}, memberResponseUnreadable(err, mapResponseReason(err), label, name, member.ID, requestID), true, nil
-			}
-		}
-		// The answer could be read, so its warnings are the member's own and
-		// are surfaced, keyed by callout name so the client sees which callout
-		// warned — including from a member that reported a failure, whose
-		// warnings say what went wrong beside its message. Bounded here, where
-		// the member's own text becomes the client's, in the same way and for
-		// the same reason as its failure message below.
-		kept := resp.Warnings
-		if len(kept) > maxMemberWarnings {
-			kept = kept[:maxMemberWarnings]
-		}
-		for _, w := range kept {
-			common.AddWarning(ctx, fmt.Sprintf("%s %s: %s", label, name, boundMemberText(w)))
-		}
-		if len(resp.Warnings) > maxMemberWarnings {
-			common.AddWarning(ctx, fmt.Sprintf("%s %s: further warnings from the compute member were omitted", label, name))
-		}
-		if !resp.Success {
-			failure := &contract.CalloutFailure{Kind: contract.MemberFailed, Message: label + " returned failure", Retryable: resp.Retryable}
-			if resp.Error != "" {
-				failure.MemberText = boundMemberText(resp.Error)
-				failure.Message = failure.MemberText
-			}
-			return CalloutResult{}, failure, true, nil
-		}
-		slog.Debug("dispatch completed", "pkg", "grpc", "memberId", member.ID, "label", label, "name", name, "requestId", requestID)
-		return result, nil, true, nil
+		result, failure := d.readAnswer(ctx, call, resp, member.ID)
+		return result, failure, true, nil
 	case <-callCtx.Done():
-		if ctx.Err() != nil {
-			if calloutDeadlinePassed(ctx) {
-				slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "response", "memberId", member.ID, "label", label, "name", name, "requestId", requestID)
-				return CalloutResult{}, appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
-					fmt.Sprintf("%s dispatch cut off at the callout deadline: no response", label)).AsRetryable()), true, nil
-			}
-			return CalloutResult{}, nil, true, ctx.Err()
-		}
-		slog.Error("dispatch timeout", "pkg", "grpc", "phase", "response", "memberId", member.ID, "label", label, "name", name, "requestId", requestID, "timeout", call.AnswerLimit)
-		return CalloutResult{}, appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
-			fmt.Sprintf("%s dispatch timed out after %dms: no response", label, limitMs)).AsRetryable()), true, nil
+		failure, ctxErr := noAnswerInTime(ctx, call, member.ID)
+		return CalloutResult{}, failure, true, ctxErr
 	}
+}
+
+// noAnswerInTime is a try that ended after the hand-off, before an answer,
+// because its context ended. ctx is the callout's context, not the one the
+// answer limit bounds: when ctx itself has ended for another reason than the
+// callout's own deadline, its error is returned unchanged and there is no
+// failure.
+func noAnswerInTime(ctx context.Context, call Callout, id string) (*contract.CalloutFailure, error) {
+	label := call.Kind.String()
+	if ctx.Err() != nil {
+		if calloutDeadlinePassed(ctx) {
+			slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "response", "memberId", id, "label", label, "name", call.Name, "requestId", call.RequestID)
+			return appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
+				fmt.Sprintf("%s dispatch cut off at the callout deadline: no response", label)).AsRetryable()), nil
+		}
+		return nil, ctx.Err()
+	}
+	slog.Error("dispatch timeout", "pkg", "grpc", "phase", "response", "memberId", id, "label", label, "name", call.Name, "requestId", call.RequestID, "timeout", call.AnswerLimit)
+	return appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
+		fmt.Sprintf("%s dispatch timed out after %dms: no response", label, call.AnswerLimit.Milliseconds())).AsRetryable()), nil
 }
 
 // appFailure is a failure of the given kind carrying appErr, with its code and

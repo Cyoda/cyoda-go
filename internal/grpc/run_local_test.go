@@ -102,12 +102,12 @@ type goneOnPick struct {
 	ids   map[string]struct{}
 }
 
-func (s goneOnPick) Select(candidates []*Member) *Member {
-	m := s.inner.Select(candidates)
-	if _, leaves := s.ids[m.ID]; leaves {
-		m.Evict(errors.New("gone"))
+func (s goneOnPick) Select(candidates []Candidate) Candidate {
+	c := s.inner.Select(candidates)
+	if _, leaves := s.ids[c.CandidateID()]; leaves {
+		c.(*Member).Evict(errors.New("gone"))
 	}
-	return m
+	return c
 }
 
 // dispatcherGoneOnPick is the local procedure over reg whose cnodes named in ids

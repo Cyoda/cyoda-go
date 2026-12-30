@@ -90,7 +90,7 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 	var last *contract.CalloutFailure
 	// Keyed by the Member, not its id: a cnode that re-registered under the
 	// same id is a new connection and may be tried.
-	tried := make(map[*Member]struct{})
+	tried := make(map[Candidate]struct{})
 
 	for res.TriesUsed < maxTries {
 		if err := ctx.Err(); err != nil {
@@ -100,7 +100,7 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 			res.CtxErr = err
 			return res
 		}
-		var untried []*Member
+		var untried []Candidate
 		for _, m := range d.registry.Candidates(call.TenantID, call.Tags) {
 			if _, done := tried[m]; !done {
 				untried = append(untried, m)
@@ -109,8 +109,8 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 		if len(untried) == 0 {
 			break
 		}
-		member := d.selector.Select(untried)
-		tried[member] = struct{}{}
+		candidate := d.selector.Select(untried)
+		tried[candidate] = struct{}{}
 		major, minor := call.Number.Next()
 		// Numbering waits on the owner for the joined requests of the
 		// callout's earlier passes still in progress, and one can run past
@@ -125,34 +125,27 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 			return res
 		}
 		res.TriesUsed++
+		id := candidate.CandidateID()
 
 		slog.Debug("callout try", "pkg", "grpc", "kind", call.Kind.String(), "name", call.Name,
-			"memberId", member.ID, "entityId", call.EntityID, "requestId", call.RequestID,
+			"memberId", id, "entityId", call.EntityID, "requestId", call.RequestID,
 			"try", res.TriesUsed, "major", major, "minor", minor)
 
-		pass, err := d.mintPass(call, major, minor)
-		if err != nil {
-			// Would fail identically for any cnode; and a try without its pass
-			// would leave the cnode's callbacks outside the transaction.
-			last = appFailure(contract.Terminal, common.Internal("failed to mint transaction pass", err))
-			res.Attempts = append(res.Attempts, contract.CalloutAttempt{MemberID: member.ID, Kind: contract.Terminal, Cause: "internal error"})
-			break
-		}
-		result, failure, handedOff, ctxErr := d.dispatchCalloutToMember(ctx, member, call, pass)
-		if handedOff {
+		out := d.tryMember(ctx, candidate.(*Member), call, major, minor)
+		if out.handedOff {
 			res.HandedOff = true
 		}
-		if ctxErr != nil {
-			res.CtxErr = ctxErr
+		if out.ctxErr != nil {
+			res.CtxErr = out.ctxErr
 			return res
 		}
-		if failure == nil {
-			res.Result = result
+		if out.failure == nil {
+			res.Result = out.result
 			return res
 		}
-		res.Attempts = append(res.Attempts, contract.CalloutAttempt{MemberID: member.ID, Kind: failure.Kind, Cause: failure.Message})
-		last = failure
-		if !failure.Kind.MayTryAnother(call.RepeatSafe) {
+		res.Attempts = append(res.Attempts, contract.CalloutAttempt{MemberID: id, Kind: out.failure.Kind, Cause: out.cause})
+		last = out.failure
+		if !out.failure.Kind.MayTryAnother(call.RepeatSafe) {
 			break
 		}
 	}
@@ -173,4 +166,42 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 	}
 	res.Failure = last
 	return res
+}
+
+// tryOutcome is what one try produced: result when both failure and ctxErr are
+// nil. See dispatchCalloutToMember for what each means.
+type tryOutcome struct {
+	result  CalloutResult
+	failure *contract.CalloutFailure
+	// cause is the failure's client-safe text in the list of attempts.
+	cause     string
+	handedOff bool
+	ctxErr    error
+}
+
+func failedTry(failure *contract.CalloutFailure, handedOff bool) tryOutcome {
+	return tryOutcome{failure: failure, cause: failure.Message, handedOff: handedOff}
+}
+
+// passNotMinted is a try whose pass could not be minted. It would fail
+// identically for any cnode; and a try without its pass would leave the cnode's
+// callbacks outside the transaction.
+func passNotMinted(err error) tryOutcome {
+	return tryOutcome{
+		failure: appFailure(contract.Terminal, common.Internal("failed to mint transaction pass", err)),
+		cause:   "internal error",
+	}
+}
+
+// tryMember makes one try on a cnode that dialled in.
+func (d *ProcessorDispatcher) tryMember(ctx context.Context, member *Member, call Callout, major, minor uint32) tryOutcome {
+	pass, err := d.mintPass(call, major, minor)
+	if err != nil {
+		return passNotMinted(err)
+	}
+	result, failure, handedOff, ctxErr := d.dispatchCalloutToMember(ctx, member, call, pass)
+	if failure != nil {
+		return failedTry(failure, handedOff)
+	}
+	return tryOutcome{result: result, handedOff: handedOff, ctxErr: ctxErr}
 }
