@@ -1,0 +1,579 @@
+package sidecar
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
+	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
+	"github.com/cyoda/cyoda-go/internal/auth"
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
+	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
+)
+
+// running is a sidecar in Run.
+type running struct {
+	callouts, callbacks string // the addresses
+	stop                context.CancelFunc
+	ended               chan struct{}
+	err                 error // of Run; set before ended is closed
+}
+
+// result waits until Run has returned.
+func (r *running) result(t *testing.T) error {
+	t.Helper()
+	select {
+	case <-r.ended:
+		return r.err
+	case <-time.After(2 * drainLimit):
+		t.Fatal("Run did not return")
+		return nil
+	}
+}
+
+// testConfig is the configuration of a sidecar without a caller check.
+func testConfig(appURL, cyodaURL string) Config {
+	return Config{AppURL: appURL, CyodaURL: cyodaURL, TenantID: testTenant, CallerCheck: CallerCheckNone, BindAddress: "127.0.0.1"}
+}
+
+func newSidecar(t *testing.T, cfg Config) *Sidecar {
+	t.Helper()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+// start runs a sidecar until the test ends.
+func start(t *testing.T, cfg Config) *running {
+	t.Helper()
+	s := newSidecar(t, cfg)
+	callouts, callbacks, err := s.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	r := &running{callouts: callouts.Addr().String(), callbacks: callbacks.Addr().String(), stop: stop, ended: make(chan struct{})}
+	go func() {
+		defer close(r.ended)
+		r.err = s.Run(ctx, callouts, callbacks)
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-r.ended
+	})
+	return r
+}
+
+// calloutClient returns a client of the callout door at addr with the limits of
+// a cyoda node.
+func calloutClient(t *testing.T, addr string) cyodapb.CalloutServiceClient {
+	t.Helper()
+	cc, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(calloutstream.MaxMessage)))
+	if err != nil {
+		t.Fatalf("grpc client: %v", err)
+	}
+	t.Cleanup(func() { cc.Close() })
+	return cyodapb.NewCalloutServiceClient(cc)
+}
+
+// slowApplication answers each callout when it receives from proceed, and
+// reports each on called. closeDoor makes it accept no more connections.
+func slowApplication(t *testing.T) (url string, called, proceed chan struct{}, closeDoor func()) {
+	t.Helper()
+	called, proceed = make(chan struct{}, 8), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		called <- struct{}{}
+		select {
+		case <-proceed:
+			answerJSON(w, answerBody)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, called, proceed, func() { srv.Listener.Close() }
+}
+
+func echoApplication(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.Copy(w, r.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// publicCyoda is a cyoda node's public address, which answers every callback.
+func publicCyoda(t *testing.T) string {
+	t.Helper()
+	return listen(t, http.HandlerFunc(ok), false).URL
+}
+
+func wantRefused(t *testing.T, client cyodapb.CalloutServiceClient) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
+	defer cancel()
+	s, err := client.Callout(ctx) // it can fail here, if a new connection is needed
+	if err == nil {
+		_, err = s.Recv()
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("a new stream ends with %v, want Unavailable", err)
+	}
+}
+
+func TestRun_WaitsForTheApplication(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	r := start(t, testConfig("http://"+addr, publicCyoda(t)))
+
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
+	defer cancel()
+	client := calloutClient(t, r.callouts)
+	var s cyodapb.CalloutService_CalloutClient
+	ready := make(chan error, 1)
+	go func() {
+		var err error
+		if s, err = client.Callout(ctx); err == nil {
+			_, err = s.Recv()
+		}
+		ready <- err
+	}()
+	// The application may need cyoda to start.
+	if resp := do(t, 1, http.MethodGet, "http://"+r.callbacks+"/api/model/", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Errorf("a callback before the application listens: status %d", resp.StatusCode)
+	}
+	select {
+	case err := <-ready:
+		t.Fatalf("the stream was answered before the application listens (error %v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if lis, err = net.Listen("tcp", addr); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	app := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { answerJSON(w, answerBody) })}
+	go app.Serve(lis)
+	t.Cleanup(func() { app.Close() })
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatalf("first frame: %v", err)
+		}
+	case <-time.After(patience):
+		t.Fatal("the stream is not answered although the application listens")
+	}
+	send(t, s, workFrame(""))
+	wantAnswerAndEnd(t, s)
+}
+
+func TestRun_StoppedWhileWaiting(t *testing.T) {
+	r := start(t, testConfig(refusedApplication(t).url.String(), publicCyoda(t)))
+	time.Sleep(50 * time.Millisecond)
+	began := time.Now()
+	r.stop()
+	if err := r.result(t); err != nil {
+		t.Errorf("Run = %v, want nil", err)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("Run took %v to return", took)
+	}
+}
+
+func TestRun_ApplicationGone(t *testing.T) {
+	app, called, proceed, closeDoor := slowApplication(t)
+	r := start(t, testConfig(app, publicCyoda(t)))
+	client := calloutClient(t, r.callouts)
+	first, _ := openReady(t, client)
+	send(t, first, workFrame(""))
+	wait(t, called, "the application is called")
+
+	closeDoor()
+	second, _ := openReady(t, client)
+	send(t, second, workFrame(""))
+	if f, err := second.Recv(); err != nil || f.GetNotDelivered() == nil {
+		t.Fatalf("frame = %v, %v; want not_delivered", f, err)
+	}
+	wantRefused(t, client)
+
+	select {
+	case <-r.ended:
+		t.Fatalf("Run returned %v while a callout was open", r.err)
+	default:
+	}
+	close(proceed)
+	wantAnswerAndEnd(t, first)
+	if err := r.result(t); err == nil {
+		t.Error("Run = nil, want an error")
+	}
+}
+
+func TestRun_Stopped(t *testing.T) {
+	app, called, proceed, _ := slowApplication(t)
+	r := start(t, testConfig(app, publicCyoda(t)))
+	client := calloutClient(t, r.callouts)
+	s, _ := openReady(t, client)
+	frames := serveCallbacks(t, s, ok)
+	send(t, s, workFrame("the-pass"))
+	wait(t, called, "the application is called")
+
+	r.stop()
+	wantRefused(t, client)
+	h := http.Header{proxy.TxTokenHeader: {"the-pass"}}
+	if resp := do(t, 1, http.MethodGet, "http://"+r.callbacks+"/api/entity/1", nil, h); resp.StatusCode != http.StatusOK {
+		t.Errorf("a callback of the open callout: status %d", resp.StatusCode)
+	}
+	close(proceed)
+	if f := <-frames; f.GetAnswer() == nil {
+		t.Errorf("frame = %v, want the answer", f)
+	}
+	if err := r.result(t); err != nil {
+		t.Errorf("Run = %v, want nil", err)
+	}
+	for _, addr := range []string{r.callouts, r.callbacks} {
+		if c, err := net.Dial("tcp", addr); err == nil {
+			c.Close()
+			t.Errorf("%s is still open", addr)
+		}
+	}
+}
+
+// Neither an application that does not answer nor a connection on which nothing
+// was ever sent holds the sidecar up.
+func TestRun_DrainLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes as long as the limit")
+	}
+	app, called, _, _ := slowApplication(t)
+	r := start(t, testConfig(app, publicCyoda(t)))
+	s, cancel := open(t, calloutClient(t, r.callouts))
+	defer cancel()
+	if f, err := s.Recv(); err != nil || f.GetReady() == nil {
+		t.Fatalf("first frame = %v, %v; want ready", f, err)
+	}
+	send(t, s, workFrame(""))
+	wait(t, called, "the application is called")
+	silent, err := net.Dial("tcp", r.callouts)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer silent.Close()
+
+	began := time.Now()
+	r.stop()
+	if err := r.result(t); err != nil {
+		t.Errorf("Run = %v, want nil", err)
+	}
+	if took := time.Since(began); took < drainLimit-time.Second || took > drainLimit+2*time.Second {
+		t.Errorf("Run took %v to return, want about %v", took, drainLimit)
+	}
+	if f, err := s.Recv(); err == nil {
+		t.Errorf("the open stream got %v, want its end", f)
+	}
+}
+
+func TestRun_LargeMessages(t *testing.T) {
+	r := start(t, testConfig(echoApplication(t), publicCyoda(t)))
+	s, _ := openReady(t, calloutClient(t, r.callouts))
+	work := workFrame("")
+	body := `"` + strings.Repeat("x", calloutstream.MaxMessage-64<<10) + `"`
+	work.GetWork().Data = &cepb.CloudEvent_TextData{TextData: body}
+	send(t, s, work)
+	f, err := s.Recv()
+	if err != nil || f.GetAnswer().GetTextData() != body {
+		t.Errorf("an echoed body of %d bytes came back with %d bytes and the error %v", len(body), len(f.GetAnswer().GetTextData()), err)
+	}
+}
+
+// Metadata is read before the caller is checked.
+func TestRun_LargeMetadataRefused(t *testing.T) {
+	r := start(t, testConfig(echoApplication(t), publicCyoda(t)))
+	client := calloutClient(t, r.callouts)
+	_, cancel := openReady(t, client) // the client knows the limit from here on
+	defer cancel()
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x", strings.Repeat("x", maxCalloutHeader))
+	s, err := client.Callout(ctx)
+	if err == nil {
+		_, err = s.Recv()
+	}
+	if err == nil {
+		t.Error("the stream was accepted")
+	}
+}
+
+// at is a listener that says it is bound to addr.
+type at struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (l at) Addr() net.Addr { return l.addr }
+
+var everywhere = &net.TCPAddr{IP: net.IPv4zero, Port: 8090}
+
+// runBriefly runs a sidecar on listeners that it changes first, and stops it.
+func runBriefly(t *testing.T, cfg Config, change func(callouts, callbacks *net.Listener)) error {
+	t.Helper()
+	s := newSidecar(t, cfg)
+	callouts, callbacks, err := s.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	change(&callouts, &callbacks)
+	ctx, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	return s.Run(ctx, callouts, callbacks)
+}
+
+func TestRun_WarnsWithoutCallerCheck(t *testing.T) {
+	none := testConfig(echoApplication(t), publicCyoda(t))
+	token := none
+	token.CallerCheck, token.Audience = CallerCheckToken, testAudience
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		addr net.Addr // nil for loopback
+		want bool
+	}{
+		{"none, everywhere", none, everywhere, true},
+		{"none, loopback", none, nil, false},
+		{"token, everywhere", token, everywhere, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			err := runBriefly(t, tc.cfg, func(callouts, _ *net.Listener) {
+				if tc.addr != nil {
+					*callouts = at{*callouts, tc.addr}
+				}
+			})
+			if err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			if got := strings.Contains(log.String(), "level=WARN"); got != tc.want {
+				t.Errorf("a WARN = %v, want %v; log:\n%s", got, tc.want, log)
+			}
+		})
+	}
+}
+
+func TestRun_CallbacksOnLoopbackOnly(t *testing.T) {
+	err := runBriefly(t, testConfig(echoApplication(t), publicCyoda(t)), func(_, callbacks *net.Listener) {
+		*callbacks = at{*callbacks, everywhere}
+	})
+	if err == nil {
+		t.Error("Run took a callback listener that is not on loopback")
+	}
+}
+
+func TestListen(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:1")
+	cfg.BindAddress = "0.0.0.0"
+	callouts, callbacks, err := newSidecar(t, cfg).Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer callouts.Close()
+	defer callbacks.Close()
+	if ip := callouts.Addr().(*net.TCPAddr).IP; !ip.IsUnspecified() {
+		t.Errorf("callouts are taken on %v, want every address", ip)
+	}
+	if ip := callbacks.Addr().(*net.TCPAddr).IP; !ip.IsLoopback() {
+		t.Errorf("callbacks are taken on %v, want loopback", ip)
+	}
+}
+
+func TestListen_PortTaken(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer taken.Close()
+	port := taken.Addr().(*net.TCPAddr).Port
+	for setting, set := range map[string]func(*Config){
+		"CYODA_SIDECAR_PORT":          func(c *Config) { c.Port = port },
+		"CYODA_SIDECAR_CALLBACK_PORT": func(c *Config) { c.CallbackPort = port },
+	} {
+		cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:1")
+		set(&cfg)
+		if _, _, err := newSidecar(t, cfg).Listen(); err == nil || !strings.Contains(err.Error(), setting) {
+			t.Errorf("Listen = %v, want an error that names %s", err, setting)
+		}
+	}
+}
+
+func TestRun_ServerFails(t *testing.T) {
+	for name, choose := range map[string]func(callouts, callbacks net.Listener) net.Listener{
+		"callouts":  func(l, _ net.Listener) net.Listener { return l },
+		"callbacks": func(_, l net.Listener) net.Listener { return l },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSidecar(t, testConfig(echoApplication(t), publicCyoda(t)))
+			callouts, callbacks, err := s.Listen()
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			choose(callouts, callbacks).Close()
+			ctx, cancel := context.WithTimeout(t.Context(), patience)
+			defer cancel()
+			if err := s.Run(ctx, callouts, callbacks); err == nil {
+				t.Error("Run = nil, want an error")
+			}
+		})
+	}
+}
+
+// publishedKeys is the key document of a cyoda that signs with key.
+func publishedKeys(key *rsa.PublicKey) http.HandlerFunc {
+	text := base64.RawURLEncoding.EncodeToString
+	return func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]string{
+			"kty": "RSA", "kid": "k", "use": "sig", "alg": "RS256",
+			"n": text(key.N.Bytes()), "e": text(big.NewInt(int64(key.E)).Bytes()),
+		}}})
+	}
+}
+
+func TestRun_CallerCheck(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	token, err := auth.MintCalloutToken(t.Context(), signingKeys{key: key}, auth.CalloutTokenRequest{
+		Issuer: "cyoda", Audience: testAudience, Tenant: testTenant, TTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	for _, tc := range []struct {
+		name, context string // context is the context path of cyoda
+		token         string
+		want          codes.Code
+	}{
+		{"good token", "/api", token, codes.OK},
+		{"no token", "/api", "", codes.Unauthenticated},
+		{"keys behind a redirect", "/moved", token, codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.Handle("/api/.well-known/jwks.json", publishedKeys(&key.PublicKey))
+			mux.Handle("/moved/", http.RedirectHandler("/api/.well-known/jwks.json", http.StatusFound))
+			cyoda := httptest.NewServer(mux)
+			t.Cleanup(cyoda.Close)
+			cfg := testConfig(echoApplication(t), cyoda.URL+tc.context)
+			cfg.CallerCheck, cfg.Audience = CallerCheckToken, testAudience
+			r := start(t, cfg)
+
+			ctx, cancel := context.WithTimeout(t.Context(), patience)
+			defer cancel()
+			if tc.token != "" {
+				ctx = metadata.AppendToOutgoingContext(ctx, calloutstream.TokenKey, tc.token)
+			}
+			s, err := calloutClient(t, r.callouts).Callout(ctx)
+			if err != nil {
+				t.Fatalf("open the stream: %v", err)
+			}
+			if f, err := s.Recv(); status.Code(err) != tc.want {
+				t.Errorf("first frame = %v, %v; want %v", f, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_Callbacks(t *testing.T) {
+	seen := make(chan string, 1)
+	cyoda := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tenants/"+testTenant+"/oauth/token" {
+			issue(w, "tok", 3600)
+			return
+		}
+		seen <- fmt.Sprintf("%s %s %s", r.Method, r.RequestURI, r.Header.Get("Authorization"))
+	}))
+	cyoda.Config.DisableGeneralOptionsHandler = true
+	cyoda.Start()
+	t.Cleanup(cyoda.Close)
+	cfg := testConfig(echoApplication(t), cyoda.URL+"/api")
+
+	t.Run("with a client", func(t *testing.T) {
+		withClient := cfg
+		withClient.ClientID, withClient.ClientSecret = "c", testSecret
+		r := start(t, withClient)
+		for _, version := range []int{1, 2} {
+			do(t, version, http.MethodGet, "http://"+r.callbacks+"/api/model/", nil, nil)
+			if got := arrived(t, seen); got != "GET /api/model/ Bearer tok" {
+				t.Errorf("over HTTP/%d cyoda got %q", version, got)
+			}
+		}
+	})
+	t.Run("without a client", func(t *testing.T) {
+		r := start(t, cfg)
+		do(t, 1, http.MethodGet, "http://"+r.callbacks+"/api/model/", nil, nil)
+		if got := arrived(t, seen); got != "GET /api/model/ " {
+			t.Errorf("cyoda got %q, want no Authorization", got)
+		}
+		// net/http would answer this one by itself.
+		raw(t, r.callbacks, "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		if got := arrived(t, seen); !strings.HasPrefix(got, "OPTIONS ") {
+			t.Errorf("cyoda got %q", got)
+		}
+	})
+}
+
+func TestRun_LogsHowItRuns(t *testing.T) {
+	log := captureLog(t)
+	cfg := testConfig(echoApplication(t)+"/in?key=hidden", publicCyoda(t))
+	cfg.ClientID, cfg.ClientSecret = "c", "hidden"
+	r := start(t, cfg)
+	_, cancel := openReady(t, calloutClient(t, r.callouts))
+	cancel()
+	r.stop()
+	if err := r.result(t); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	for _, want := range []string{r.callouts, r.callbacks, "callerCheck=none", strings.TrimSuffix(cfg.AppURL, "/in?key=hidden")} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log does not name %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log.String(), "hidden") {
+		t.Errorf("the log has a secret:\n%s", log)
+	}
+}
+
+func TestNew_Refuses(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:1")
+	cfg.CallerCheck = CallerCheckToken
+	if _, err := New(cfg); err == nil {
+		t.Error("New took a caller check without an audience")
+	}
+	cfg = testConfig("http://127.0.0.1:1", "http://127.0.0.1:1")
+	cfg.TenantID = ""
+	if _, err := New(cfg); err == nil {
+		t.Error("New took a configuration without a tenant")
+	}
+}

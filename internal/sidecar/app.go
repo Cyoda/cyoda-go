@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -66,23 +67,9 @@ type Application struct {
 // address, an http or https URL with a host and without a user. The error does
 // not repeat the address, which may hold a password.
 func NewApplication(address string) (*Application, error) {
-	u, err := url.Parse(address)
+	u, err := parseServerURL(address)
 	if err != nil {
-		return nil, errors.New("the application's address is not a valid URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, errors.New("the application's URL must begin with http:// or https://")
-	}
-	if u.Hostname() == "" {
-		return nil, errors.New("the application's URL names no host")
-	}
-	if port := u.Port(); port != "" {
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return nil, errors.New("the port in the application's URL is not between 1 and 65535")
-		}
-	}
-	if u.User != nil {
-		return nil, errors.New("the application's URL must not name a user")
+		return nil, err
 	}
 	var http1 http.Protocols
 	http1.SetHTTP1(true)
@@ -103,9 +90,70 @@ func NewApplication(address string) (*Application, error) {
 	}, nil
 }
 
+// parseServerURL parses the address of a server: an http or https URL with a
+// host, without a user, and with a port that exists if it has one. No error
+// repeats a part of address, which may hold a password.
+func parseServerURL(address string) (*url.URL, error) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return nil, errors.New("not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("the URL must begin with http:// or https://")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("the URL names no host")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("the port in the URL is not between 1 and 65535")
+		}
+	}
+	if u.User != nil {
+		return nil, errors.New("the URL must not name a user")
+	}
+	return u, nil
+}
+
 // Refused returns a channel that is closed once the application has refused a
 // connection for a callout, which says that it no longer runs.
 func (a *Application) Refused() <-chan struct{} { return a.refused }
+
+// server returns the application's address without its path and query, which may
+// hold a secret.
+func (a *Application) server() string { return a.url.Scheme + "://" + a.url.Host }
+
+const (
+	// probePause is the time between two attempts to connect to an application
+	// that does not listen yet, and probeTimeout bounds one attempt.
+	probePause   = 100 * time.Millisecond
+	probeTimeout = 5 * time.Second
+)
+
+// awaitListening returns nil once the application accepts a connection, or the
+// error of ctx when that ends first.
+func (a *Application) awaitListening(ctx context.Context) error {
+	port := a.url.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[a.url.Scheme]
+	}
+	dialer := net.Dialer{Timeout: probeTimeout}
+	for logged := false; ; logged = true {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(a.url.Hostname(), port))
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		if ctx.Err() == nil && !logged {
+			slog.Info("waiting for the application to accept connections", "pkg", "sidecar", "application", a.server(), "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(probePause):
+		}
+	}
+}
 
 // Post sends a callout to the application and returns the frame that ends the
 // try: its answer, not_delivered if no connection to it could be made, so that
