@@ -32,6 +32,7 @@ var allowlist = map[site]string{
 	{"endpoint_failure_test.go", "selfSigned", "httptest.NewTLSServer"}:                                 "started for its self-signed certificate and closed at once; serves nothing",
 	{"endpoint_harness_test.go", "startSidecar", "httptest.NewServer"}:                                  "the application behind a sidecar: it answers callouts; the REST callbacks go through validatedCallbacks",
 	{"endpoint_harness_test.go", "listenLoopback", "net.Listen"}:                                        "the ports of sidecars, compute nodes and faulty peers; what serves the API on one puts it through validated (validatedCallbacks, serveHTTPPort)",
+	{"endpoint_harness_test.go", "validatedCallbacks", "httptest.NewServer"}:                            "passes callbacks on to a sidecar: the API answers go through validated, the sidecar's own refusals are not in the API spec",
 	{"grpc_on_http_port_test.go", "serveHTTPPort", "http.Server{}"}:                                     "serves gRPC, to which the HTTP validator does not apply, beside the API, which its handler puts through validated",
 }
 

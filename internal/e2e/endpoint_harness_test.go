@@ -1,17 +1,20 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -117,7 +120,7 @@ func (l *flakyListener) Accept() (net.Conn, error) {
 type runningSidecar struct {
 	application *httptest.Server
 	// callbackBase and callbackGRPC are where the application sends its
-	// callbacks. The REST answers pass the OpenAPI validator on their way back.
+	// callbacks. cyoda's REST answers pass the OpenAPI validator on their way back.
 	// callbackPort is the sidecar's own address, for a test that must have nothing
 	// between it and the sidecar.
 	callbackBase string
@@ -190,29 +193,72 @@ func startSidecar(t *testing.T, h *callbackHarness, callouts net.Listener, app h
 	return s
 }
 
-// validatedCallbacks serves the REST callbacks of the sidecar at address behind
-// the OpenAPI validator and returns where. cyoda answers a callback with a pass on
-// the callout's stream, so that answer passes no other validated server.
+// validatedCallbacks passes the REST callbacks on to the sidecar at address and
+// cyoda's answers through the OpenAPI validator, and returns where. cyoda answers a
+// callback with a pass on the callout's stream, so that answer passes no other
+// validated server. What the sidecar itself answers is not of cyoda's API, and
+// goes round the validator.
 func validatedCallbacks(t *testing.T, address string) string {
 	t.Helper()
 	target, err := url.Parse(address)
 	if err != nil {
 		t.Fatalf("the callback port's address: %v", err)
 	}
-	srv := httptest.NewServer(validated(&httputil.ReverseProxy{
-		Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(target) },
-		// A connection for each callback: one kept for later could be closed by the
-		// sidecar just when it is used again.
-		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true},
-		FlushInterval: -1,
-		// The application sees a lost connection as one, not as an answer.
-		ErrorHandler: func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
+	// A connection for each callback: one kept for later could be closed by the
+	// sidecar just when it is used again.
+	transport := &http.Transport{DisableKeepAlives: true, DisableCompression: true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		out := r.Clone(r.Context())
+		out.URL.Scheme, out.URL.Host, out.Host = target.Scheme, target.Host, ""
+		resp, err := transport.RoundTrip(out)
+		if err != nil {
+			panic(http.ErrAbortHandler) // the application sees a lost connection as one
+		}
+		defer resp.Body.Close()
+		var pass http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			resp.Header.Del("Connection") // is about the one to the sidecar
+			maps.Copy(w.Header(), resp.Header)
+			w.WriteHeader(resp.StatusCode)
+			if _, err := io.Copy(w, resp.Body); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+		})
+		if !refusedBySidecar(resp) {
+			pass = validated(pass)
+		}
+		pass.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
 		srv.CloseClientConnections() // Close waits for open requests
 		srv.Close()
 	})
 	return srv.URL
+}
+
+// sidecarRefusals are the error codes of the sidecar's own refusals, by status.
+var sidecarRefusals = map[int]string{
+	http.StatusBadRequest: "BAD_REQUEST",
+	http.StatusForbidden:  "FORBIDDEN",
+	http.StatusGone:       "CALLOUT_SUPERSEDED",
+	http.StatusBadGateway: "CALLBACK_FORWARD_FAILED",
+}
+
+// refusedBySidecar reports whether resp is a refusal of the sidecar and not an
+// answer of cyoda. cyoda can answer the same codes, but its CORS layer puts
+// "Vary: Origin" on every answer of the API, which the sidecar never does. An
+// answer without it counts as the sidecar's only if it is one the sidecar gives.
+func refusedBySidecar(resp *http.Response) bool {
+	code, known := sidecarRefusals[resp.StatusCode]
+	if !known || slices.Contains(resp.Header.Values("Vary"), "Origin") {
+		return false
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	var problem problemDoc
+	return json.Unmarshal(body, &problem) == nil && problem.Properties["errorCode"] == code
 }
 
 // callbacksOf is a harness whose callbacks go through s, without an
