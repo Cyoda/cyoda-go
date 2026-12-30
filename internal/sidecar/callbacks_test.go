@@ -27,11 +27,13 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/internal/calloutstream"
 	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
+	"github.com/cyoda/cyoda-go/internal/iam/mock"
 )
 
 // rpcs is a cyoda's gRPC service. It answers with the id of the request.
@@ -59,7 +61,7 @@ func node(t *testing.T, h http.HandlerFunc) http.HandlerFunc {
 	t.Helper()
 	gs := grpc.NewServer()
 	cyodapb.RegisterCloudEventsServiceServer(gs, rpcs{})
-	overHTTP, end := internalgrpc.GRPCOverHTTP(gs)
+	overHTTP, end := internalgrpc.GRPCOverHTTP(gs, mock.NewAuthenticationService(&spi.UserContext{UserID: "u"}))
 	t.Cleanup(func() {
 		gs.Stop()
 		end()

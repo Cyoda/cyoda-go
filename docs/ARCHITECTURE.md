@@ -2373,11 +2373,19 @@ refused. The contract is in `cyoda help callout-endpoints`, the settings in
 
 With `CYODA_HTTP_SERVE_GRPC=true` the HTTP port also answers `CloudEventsService`
 and the health check, for platforms that expose one port. The listener then takes
-HTTP/2 without TLS (prior knowledge), and requests with a gRPC content type go to
-the same `grpc.Server` that serves the gRPC port, through its HTTP handler, so the
-interceptors are the same. The gRPC port stays open. A gRPC request is free of the
-HTTP server's read and write timeouts. The HTTP server's shutdown deadline is 12 s
-instead of 10 s, because the gRPC streams on it end when the gRPC server does.
+HTTP/2 without TLS (prior knowledge) and at most 64 KiB of headers a request. A
+request with a gRPC content type is authenticated from its header, as the gRPC
+server's interceptors do it; without a valid token it is answered
+`Unauthenticated` and goes no further. The others are forwarded to the
+`grpc.Server` that serves the gRPC port, each over an in-memory connection of its
+own, so the interceptors are the same, the authentication included, and a graceful
+stop drains them. The callbacks on a callout's stream take the same way. The gRPC
+port stays open.
+
+An authenticated gRPC request is free of the HTTP server's read and write
+timeouts. The health `Check`, which needs no token, is not. The HTTP server's
+shutdown deadline is 12 s instead of 10 s, because the gRPC streams on it end when
+the gRPC server does.
 
 ---
 
@@ -2680,7 +2688,7 @@ credentials from Secrets into the process without exposing them in
 | `CYODA_HTTP_READ_TIMEOUT` | `5m` | Time allowed to receive a whole request, body included. Does not limit handler execution. 0 disables. |
 | `CYODA_HTTP_WRITE_TIMEOUT` | `0s` | Time from the end of the request headers to the end of the response. Limits handler execution, so it ships disabled; set only if you want the server to cut off long-running requests. |
 | `CYODA_HTTP_IDLE_TIMEOUT` | `2m` | How long an idle keep-alive connection is held open between requests. 0 falls back to `CYODA_HTTP_READ_TIMEOUT`. |
-| `CYODA_HTTP_SERVE_GRPC` | `false` | The HTTP port answers gRPC requests as well (§6.9). The read and write timeouts above do not apply to them. |
+| `CYODA_HTTP_SERVE_GRPC` | `false` | The HTTP port answers gRPC requests as well (§6.9). The read and write timeouts above do not apply to them, except to the health `Check`. |
 | `CYODA_CONTEXT_PATH` | `/api` | URL prefix for all API routes |
 | `CYODA_ERROR_RESPONSE_MODE` | `sanitized` | `sanitized` or `verbose` (dev only) |
 | `CYODA_MAX_STATE_VISITS` | `10` | Per-state visit limit for cascade loop protection |

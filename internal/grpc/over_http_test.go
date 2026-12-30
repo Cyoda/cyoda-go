@@ -31,6 +31,9 @@ import (
 	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
 )
 
+// anyCaller authenticates every request.
+var anyCaller = &fixedAuthService{uc: m2mUser()}
+
 // echoCount is how many messages echoServer's server stream answers.
 const echoCount = 50
 
@@ -75,7 +78,7 @@ func (echoServer) StartStreaming(s googlegrpc.BidiStreamingServer[cepb.CloudEven
 // returns a client of it.
 func overHTTP(t *testing.T, s *googlegrpc.Server, limit time.Duration) (client cyodapb.CloudEventsServiceClient, closeBridge func()) {
 	t.Helper()
-	h, closeBridge := GRPCOverHTTP(s)
+	h, closeBridge := GRPCOverHTTP(s, anyCaller)
 	return cyodapb.NewCloudEventsServiceClient(grpcClientOf(t, h, limit)), closeBridge
 }
 
@@ -291,7 +294,7 @@ func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := googlegrpc.NewServer()
 				cyodapb.RegisterCloudEventsServiceServer(s, echoServer{})
-				h, closeBridge := GRPCOverHTTP(s)
+				h, closeBridge := GRPCOverHTTP(s, anyCaller)
 				client := cyodapb.NewCloudEventsServiceClient(callbackClient(t, NewCallbackDoor(http.NotFoundHandler(), h), thisPass))
 				ctx := metadata.AppendToOutgoingContext(t.Context(), "tx-token", thisPass)
 				if _, err := client.EntityManage(ctx, &cepb.CloudEvent{}); err != nil {
@@ -313,7 +316,7 @@ func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 // a request that has ended must be small.
 func TestGRPCOverHTTP_EndedRequestsHoldLittleMemory(t *testing.T) {
 	const requests = 500
-	h, closeBridge := GRPCOverHTTP(newEchoServer(t))
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
 	t.Cleanup(closeBridge)
 	heap := func() int64 {
 		runtime.GC()
@@ -336,10 +339,47 @@ func TestGRPCOverHTTP_EndedRequestsHoldLittleMemory(t *testing.T) {
 	t.Errorf("%d bytes held for each ended request", each)
 }
 
+// The first token decides, as it does for the interceptors. The body is never
+// read, and a client's path is not repeated in full in the log.
+func TestGRPCOverHTTP_AuthenticatesFirst(t *testing.T) {
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t), healthTestAuth{})
+	t.Cleanup(closeBridge)
+	for name, tc := range map[string]struct {
+		path   string
+		tokens []string
+		want   string
+	}{
+		"no token":           {cyodapb.CloudEventsService_EntityManage_FullMethodName, nil, "16"},
+		"a bad token first":  {cyodapb.CloudEventsService_EntityManage_FullMethodName, []string{"Bearer bad", "Bearer m2m"}, "16"},
+		"a good token first": {cyodapb.CloudEventsService_EntityManage_FullMethodName, []string{"Bearer m2m", "Bearer bad"}, "0"},
+		"a long path":        {"/" + strings.Repeat("a", 100_000), nil, "16"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			var body io.Reader = strings.NewReader("\x00\x00\x00\x00\x00")
+			if tc.want == "16" {
+				body = iotest.ErrReader(errors.New("the body was read"))
+			}
+			r := newGRPCRequest(t.Context(), http.MethodPost, body)
+			r.URL.Path = tc.path
+			r.Header["Authorization"] = tc.tokens
+			w := httptest.NewRecorder()
+			h.ServeHTTP(limitedRecorder{w}, r)
+			if got := w.Result().Trailer.Get("Grpc-Status"); got != tc.want {
+				t.Errorf("status %q, want %s", got, tc.want)
+			}
+			refusals := logs.lines("WARN")
+			if (len(refusals) == 1) != (tc.want == "16") || len(strings.Join(refusals, "")) > 1000 {
+				t.Errorf("logged %.2000q", refusals)
+			}
+		})
+	}
+}
+
 // A stream whose time limits cannot be lifted would be cut later, so it is
 // refused at once. A ResponseRecorder has no limits to lift.
 func TestGRPCOverHTTP_RefusesWhenTheLimitsStay(t *testing.T) {
-	h, closeBridge := GRPCOverHTTP(newEchoServer(t))
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
 	t.Cleanup(closeBridge)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, cyodapb.CloudEventsService_EntityManage_FullMethodName, nil))
@@ -423,7 +463,7 @@ func TestGRPCOverHTTP_RequestNotForwarded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
 			s := newEchoServer(t)
-			h, closeBridge := GRPCOverHTTP(s)
+			h, closeBridge := GRPCOverHTTP(s, anyCaller)
 			t.Cleanup(closeBridge)
 			tc.prepare(s)
 			w := limitedRecorder{httptest.NewRecorder()}
@@ -517,7 +557,7 @@ func TestGRPCOverHTTP_ClientCannotBreakAnothersCall(t *testing.T) {
 			s := googlegrpc.NewServer(googlegrpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}))
 			cyodapb.RegisterCloudEventsServiceServer(s, g)
 			t.Cleanup(s.Stop)
-			h, closeBridge := GRPCOverHTTP(s)
+			h, closeBridge := GRPCOverHTTP(s, anyCaller)
 			t.Cleanup(closeBridge)
 			client := cyodapb.NewCloudEventsServiceClient(grpcClientOf(t, h, 0))
 			ctx := callbackContext(t)
@@ -546,7 +586,7 @@ func TestGRPCOverHTTP_ClientCannotBreakAnothersCall(t *testing.T) {
 func TestGRPCOverHTTP_StoppedServerIsLoggedOnce(t *testing.T) {
 	logs := captureLogs(t)
 	s := newEchoServer(t)
-	h, closeBridge := GRPCOverHTTP(s)
+	h, closeBridge := GRPCOverHTTP(s, anyCaller)
 	t.Cleanup(closeBridge)
 	s.Stop()
 	for range 3 {
@@ -632,7 +672,7 @@ func TestGRPCOverHTTP_ServerStopsDuringAStream(t *testing.T) {
 // time is up: on the HTTP port and on a callout's stream.
 func TestGRPCOverHTTP_Finish(t *testing.T) {
 	const size = 20 << 10
-	h, closeBridge := GRPCOverHTTP(newEchoServer(t))
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
 	closeBridge()
 	h.Finish(t.Context()) // returns when there is nothing to wait for
 
@@ -658,7 +698,7 @@ func TestGRPCOverHTTP_Finish(t *testing.T) {
 		for name, reads := range map[string]bool{"a client that reads on": true, "a client that does not": false} {
 			t.Run(door+", "+name, func(t *testing.T) {
 				s := newEchoServer(t)
-				h, closeBridge := GRPCOverHTTP(s)
+				h, closeBridge := GRPCOverHTTP(s, anyCaller)
 				tr := serve(t, h)
 				tr.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}
 				t.Cleanup(tr.CloseIdleConnections)
@@ -755,7 +795,7 @@ func TestGRPCOverHTTP_UnreadAnswerIsNotCollected(t *testing.T) {
 	s := googlegrpc.NewServer()
 	cyodapb.RegisterCloudEventsServiceServer(s, floodServer{sent: &sent})
 	t.Cleanup(s.Stop)
-	h, closeBridge := GRPCOverHTTP(s)
+	h, closeBridge := GRPCOverHTTP(s, anyCaller)
 	t.Cleanup(closeBridge)
 	r := newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00"))
 	r.URL.Path = cyodapb.CloudEventsService_EntitySearchCollection_FullMethodName

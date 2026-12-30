@@ -816,13 +816,14 @@ func New(cfg Config) *App {
 	a.grpcServer = internalgrpc.NewServer(a.authService, accountM2MStore, a.memberRegistry, a.transactionManager, entityHandler, modelHandler, a.searchService, a.tokenSigner, a.joiner, a.nodeRegistry, a.selfNodeID, cfg.OTelEnabled, cfg.GRPC.Port, cfg.Cluster.DispatchAllowLoopback, cfg.Cluster.ProxyTimeout, a.healthLatch, internalgrpc.KeepAliveConfig{Interval: time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second, Timeout: time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second}, a.consistency, clockState, a.ReadinessCheck)
 
 	// gRPC over HTTP, for the HTTP port and for the callbacks on a callout's
-	// stream. It goes round every HTTP middleware: the gRPC server's own
-	// interceptors and stats handler do for a gRPC request what recovery, tracing,
-	// cluster routing and auth do for a REST one, and CORS is for browsers, which
+	// stream. It goes round every HTTP middleware: the bridge authenticates a gRPC
+	// request before it takes anything in, the gRPC server's own interceptors and
+	// stats handler do for it what recovery, tracing, cluster routing and auth do
+	// for a REST one, and CORS is for browsers, which
 	// cannot speak gRPC.
 	restHandler := a.handler
 	if cfg.HTTP.ServeGRPC || endpoints != nil {
-		a.grpcOverHTTP, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer())
+		a.grpcOverHTTP, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer(), a.authService)
 	}
 	if cfg.HTTP.ServeGRPC {
 		a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

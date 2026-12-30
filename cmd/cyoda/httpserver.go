@@ -14,20 +14,25 @@ const (
 	http2ConnectionWindow = 4<<20 - 1 // the most net/http takes
 )
 
+// grpcHTTPMaxHeader is the most bytes of header a request can have on the HTTP
+// port when it serves gRPC. An HTTP/2 connection carries many requests at a time,
+// a few bytes on the wire can stand for a large header, and it is held before the
+// caller is known.
+const grpcHTTPMaxHeader = 64 << 10
+
 // newAPIServer builds the server of the public HTTP port. When that port serves
 // gRPC it takes HTTP/2 without TLS as well as HTTP/1.1, for any request.
 //
-// The time limits do not apply to gRPC requests, so a client that has gone is
-// found as on the gRPC port, by a ping and with the same settings. A load
-// balancer sends the requests of many clients over one connection, and a body
-// that goes unread takes from the window they share. The window of one request is
-// small enough that it takes about 16 of them to hold up the others, and large
-// enough for a body to arrive fast from far away. MaxHeaderBytes stays at net/http's default of
-// 1 MiB, because it must stay well below the 16 MiB of header the gRPC server
-// takes.
+// The time limits do not apply to gRPC requests of an authenticated client, so
+// one that has gone is found as on the gRPC port, by a ping and with the same
+// settings. A load balancer sends the requests of many clients over one
+// connection, and a body that goes unread takes from the window they share. The
+// window of one request is small enough that it takes about 16 of them to hold
+// up the others, and large enough for a body to arrive fast from far away.
 func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {
 	srv := newHTTPServer(handler, cfg.HTTP)
 	if cfg.HTTP.ServeGRPC {
+		srv.MaxHeaderBytes = grpcHTTPMaxHeader
 		srv.Protocols = new(http.Protocols)
 		srv.Protocols.SetHTTP1(true)
 		srv.Protocols.SetUnencryptedHTTP2(true)

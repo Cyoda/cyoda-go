@@ -20,7 +20,11 @@ import (
 
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/cyoda/cyoda-go/internal/common"
+	"github.com/cyoda/cyoda-go/internal/contract"
 )
 
 const (
@@ -52,16 +56,21 @@ func IsGRPC(r *http.Request) bool {
 // those of its own port: with its interceptors, and a graceful stop waits for
 // the ones in progress. (With the ServeHTTP of s a graceful stop ends them.)
 //
-// The HTTP server's read and write timeouts do not apply to the forwarded
-// requests.
+// Each request is authenticated by authSvc before it is forwarded, and refused as
+// the interceptors of s refuse it. They would do so later: the gRPC server reads
+// the whole message of a unary call first, and a client need not send it.
+//
+// The HTTP server's read and write timeouts do not apply to an authenticated
+// request. They do to the one method that needs no token, the health Check.
 //
 // Every service must be registered on s before the call. close ends the bridge
 // and leaves s as it is: new requests are answered Unavailable, and those in
 // progress run on, for a stop of s to drain or end. Close the bridge before s is
 // stopped. A stop that finds it open is logged at ERROR when a request meets it.
 // After the stop, Finish ends what is left of the requests.
-func GRPCOverHTTP(s *googlegrpc.Server) (h *GRPCBridge, close func()) {
+func GRPCOverHTTP(s *googlegrpc.Server, authSvc contract.AuthenticationService) (h *GRPCBridge, close func()) {
 	b := &GRPCBridge{
+		authSvc:  authSvc,
 		listener: &bridgeListener{Listener: bufconn.Listen(bridgeBuffer)},
 		open:     make(map[*bridgeRequest]struct{}),
 	}
@@ -96,6 +105,7 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h *GRPCBridge, close func()) {
 
 // GRPCBridge is the handler of GRPCOverHTTP.
 type GRPCBridge struct {
+	authSvc   contract.AuthenticationService
 	listener  *bridgeListener
 	transport *http.Transport
 	proxyLog  *log.Logger
@@ -151,7 +161,7 @@ func (b *GRPCBridge) cutOff() {
 	defer b.mu.Unlock()
 	until := time.Now().Add(lastWrite) // realtime: a limit on a write to the network
 	for r := range b.open {
-		// Lifting the limit worked for this request, so setting it does.
+		// It fails only on a handler without limits, never on net/http's.
 		_ = r.client.SetWriteDeadline(until)
 	}
 }
@@ -202,10 +212,17 @@ func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := http.NewResponseController(w)
-	if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
-		slog.Error("failed to lift the time limits of a gRPC request", "pkg", "grpc", "err", err)
-		writeGRPCStatus(w, codes.Internal, "internal error")
-		return
+	if !isUnauthenticatedMethod(r.URL.Path) {
+		if err := b.authenticate(r); err != nil {
+			slog.Warn("gRPC auth failed", "pkg", "grpc", "method", common.ShortenPath(r.URL.Path), "err", err)
+			writeGRPCStatus(w, codes.Unauthenticated, "authentication failed")
+			return
+		}
+		if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
+			slog.Error("failed to lift the time limits of a gRPC request", "pkg", "grpc", "err", err)
+			writeGRPCStatus(w, codes.Internal, "internal error")
+			return
+		}
 	}
 	defer b.begin(rc)()
 	deadline, limited := clientDeadline(r)
@@ -241,6 +258,14 @@ func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ErrorLog:     b.proxyLog,
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// authenticate checks the token as the interceptors do, who check it again and
+// give the call its principal.
+func (b *GRPCBridge) authenticate(r *http.Request) error {
+	md := metadata.MD{"authorization": r.Header.Values("Authorization")}
+	_, err := authenticateFromMetadata(metadata.NewIncomingContext(r.Context(), md), b.authSvc)
+	return err
 }
 
 // bridgeAnswer is the body of an answer. One that the server's stop breaks off

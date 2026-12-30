@@ -282,7 +282,7 @@ func TestCallbackDoor_REST(t *testing.T) {
 func TestCallbackDoor_GRPCUnaryAndStream(t *testing.T) {
 	s := googlegrpc.NewServer()
 	cyodapb.RegisterCloudEventsServiceServer(s, echoServer{})
-	h, closeBridge := GRPCOverHTTP(s)
+	h, closeBridge := GRPCOverHTTP(s, anyCaller)
 	t.Cleanup(closeBridge)
 	t.Cleanup(s.Stop)
 	rest := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a gRPC callback reached the REST handler") })

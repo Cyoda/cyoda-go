@@ -152,8 +152,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 - **`CYODA_HTTP_SERVE_GRPC` (default `false`) serves gRPC on the HTTP port as
   well,** over HTTP/2 without TLS, for a platform that exposes one port. The gRPC
-  port stays open. With it the HTTP server drains for up to 12 seconds at shutdown
-  instead of 10. See `cyoda help config`.
+  port stays open. With it the headers of a request on the HTTP port may be 64 KiB
+  in all instead of 1 MiB, and the HTTP server drains for up to 12 seconds at
+  shutdown instead of 10. See `cyoda help config`.
 
 - **Helm: `extraVolumes` and `extraVolumeMounts`** add volumes to the cyoda pods,
   for example for the list of callout endpoints. Both are empty by default.

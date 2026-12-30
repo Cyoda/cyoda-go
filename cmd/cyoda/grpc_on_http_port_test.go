@@ -265,6 +265,69 @@ func TestHTTPServer_ServesGRPC(t *testing.T) {
 	})
 }
 
+// openCall sends the header of a gRPC request whose body never ends, and returns
+// the answer's status and message.
+func openCall(t *testing.T, addr, method, authorization string) (code, message string) {
+	t.Helper()
+	body, end := io.Pipe()
+	t.Cleanup(func() { _ = end.Close() })
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+method, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/grpc")
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+	resp, err := h2cClient(t).Do(req)
+	if err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("%s: read the answer: %v", method, err)
+	}
+	status := resp.Trailer
+	if status.Get("Grpc-Status") == "" {
+		status = resp.Header // an answer of nothing but its status
+	}
+	return status.Get("Grpc-Status"), status.Get("Grpc-Message")
+}
+
+// The gRPC server reads the whole message of a unary call before its
+// interceptors run. A caller without a valid token must not be waited for.
+func TestHTTPServer_RefusesAnOpenGRPCRequestAtOnce(t *testing.T) {
+	addr, _ := startServers(t, serveGRPC, withJWT(t))
+	for _, method := range []string{
+		cyodapb.CloudEventsService_EntityManage_FullMethodName,
+		cyodapb.CloudEventsService_StartStreaming_FullMethodName,
+		grpc_health_v1.Health_Watch_FullMethodName,
+	} {
+		for name, authorization := range map[string]string{
+			"no token":       "",
+			"an empty token": "Bearer ",
+			"a bad token":    "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln",
+		} {
+			t.Run(method+" with "+name, func(t *testing.T) {
+				code, message := openCall(t, addr, method, authorization)
+				if code != "16" || message != "authentication%20failed" {
+					t.Errorf("answered %s %q, want Unauthenticated as on the gRPC port", code, message)
+				}
+			})
+		}
+	}
+}
+
+// Check needs no token, so the server's read timeout still applies to it.
+func TestHTTPServer_OpenHealthCheckEndsWithTheReadTimeout(t *testing.T) {
+	addr, _ := startServers(t, serveGRPC, withJWT(t), func(cfg *app.Config) {
+		cfg.HTTP.ReadTimeout = 200 * time.Millisecond
+	})
+	if code, _ := openCall(t, addr, grpc_health_v1.Health_Check_FullMethodName, ""); code == "0" || code == "" {
+		t.Errorf("answered status %q, want a failure", code)
+	}
+}
+
 func withJWT(t *testing.T) func(*app.Config) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -502,6 +565,48 @@ func TestAPIServer_SilentHTTP2PeerIsClosed(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := io.Copy(io.Discard, conn); err != nil {
 		t.Errorf("the connection is open after 10s: %v", err)
+	}
+}
+
+// The HTTP port that serves gRPC takes many requests over one connection, and
+// their headers before it knows the caller.
+func TestAPIServer_HeaderLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		serveGRPC bool
+		fields    int // of 10 KiB each
+		want      int
+	}{
+		"gRPC, below": {true, 6, http.StatusOK},
+		"gRPC, above": {true, 7, http.StatusRequestHeaderFieldsTooLarge},
+		"no gRPC":     {false, 50, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := app.DefaultConfig()
+			cfg.HTTP.ServeGRPC = tc.serveGRPC
+			addr := serveOn(t, newAPIServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), cfg))
+			clients := []*http.Client{{Timeout: 10 * time.Second}}
+			if tc.serveGRPC {
+				clients = append(clients, h2cClient(t))
+			}
+			for i, client := range clients {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for range tc.fields {
+					req.Header.Add("X-Field", strings.Repeat("a", 10<<10))
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Errorf("HTTP/%d: %v", i+1, err)
+					continue
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Errorf("HTTP/%d answered %d, want %d", i+1, resp.StatusCode, tc.want)
+				}
+			}
+		})
 	}
 }
 
