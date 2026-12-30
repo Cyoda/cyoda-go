@@ -326,6 +326,7 @@ Run `cyoda help config all` for the complete env-var reference (add `--format=js
 | Error reference               | [docs.cyoda.net/help/errors](https://docs.cyoda.net/help/errors)       |
 | Deploy with Helm              | [docs.cyoda.net/help/helm](https://docs.cyoda.net/help/helm)           |
 | Deploy with Docker Compose    | [examples/compose-with-observability/](examples/compose-with-observability/) |
+| Deploy on Google Cloud Run    | [docs/google-cloud-run.md](docs/google-cloud-run.md) |
 | Architecture                  | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)      |
 | Transactions and consistency  | [docs/CONSISTENCY.md](docs/CONSISTENCY.md); timing per storage backend: [docs/submit-times-snapshots-consistency-time.html](docs/submit-times-snapshots-consistency-time.html) |
 | Application examples          | [docs/PRD.md#target-applications](docs/PRD.md#target-applications) |
