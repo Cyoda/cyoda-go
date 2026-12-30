@@ -69,6 +69,7 @@ type App struct {
 	memberRegistry     *internalgrpc.MemberRegistry
 	grpcServer         *internalgrpc.Server
 	handler            http.Handler
+	closeGRPCOverHTTP  func() // nil unless the HTTP port serves gRPC
 	tokenSigner        *token.Signer
 	selfNodeID         string
 	nodeRegistry       contract.NodeRegistry
@@ -822,6 +823,23 @@ func New(cfg Config) *App {
 	// client store is nil in mock IAM mode, so no member stream is re-checked.
 	a.grpcServer = internalgrpc.NewServer(a.authService, accountM2MStore, a.memberRegistry, a.transactionManager, entityHandler, modelHandler, a.searchService, a.tokenSigner, a.joiner, a.nodeRegistry, a.selfNodeID, cfg.OTelEnabled, cfg.GRPC.Port, cfg.Cluster.DispatchAllowLoopback, cfg.Cluster.ProxyTimeout, a.healthLatch, internalgrpc.KeepAliveConfig{Interval: time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second, Timeout: time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second}, a.consistency, clockState, a.ReadinessCheck)
 
+	// gRPC on the HTTP port. It goes round every HTTP middleware: the gRPC
+	// server's own interceptors and stats handler do for a gRPC request what
+	// recovery, tracing, cluster routing and auth do for a REST one, and CORS is
+	// for browsers, which cannot speak gRPC.
+	if cfg.HTTP.ServeGRPC {
+		var grpcHandler http.Handler
+		grpcHandler, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer())
+		restHandler := a.handler
+		a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if internalgrpc.IsGRPC(r) {
+				grpcHandler.ServeHTTP(w, r)
+				return
+			}
+			restHandler.ServeHTTP(w, r)
+		})
+	}
+
 	a.lifecycle.MarkStarted()
 	return a
 }
@@ -1080,6 +1098,12 @@ func (a *App) StopGRPC() {
 	a.grpcStopOnce.Do(func() {
 		if a.grpcServer == nil {
 			return
+		}
+		// First the way in from the HTTP port, so that a request which comes
+		// there from now on is refused as one that is expected. Those in
+		// progress drain with the rest.
+		if a.closeGRPCOverHTTP != nil {
+			a.closeGRPCOverHTTP()
 		}
 		done := make(chan struct{})
 		go func() {

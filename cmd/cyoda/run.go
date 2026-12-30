@@ -18,8 +18,15 @@ import (
 
 // shutdownDrainBudget bounds graceful HTTP/admin server drain. Matches the
 // gRPC graceful-stop budget in app.App.Close so total stop time is
-// predictable as ~max(http, admin, grpc) drain.
+// predictable as ~max(http, admin, grpc) drain, plus at most grpcWindDown when
+// the HTTP port serves gRPC.
 const shutdownDrainBudget = 10 * time.Second
+
+// grpcWindDown is what the HTTP server gets on top of shutdownDrainBudget when it
+// serves gRPC. A member's stream never ends by itself: App.StopGRPC cuts it off
+// when its own budget, the same one, is spent, and Shutdown looks only every half
+// second whether the requests have ended.
+const grpcWindDown = 2 * time.Second
 
 // serverListeners are the bound sockets runServers serves on. The caller
 // binds all three before any server starts, so a port that cannot be bound
@@ -166,7 +173,8 @@ func runServers(
 		//   1. rootCtx.Done fires (signal.NotifyContext); the scheduler
 		//      drains (a.DrainScheduler); stopCtx is cancelled
 		//   2. http.Shutdown / admin.Shutdown drain in their own goroutines
-		//   3. this watcher graceful-stops gRPC so Serve returns
+		//   3. this watcher graceful-stops gRPC so Serve returns; that ends
+		//      the gRPC requests on the HTTP port too, which 2. waits for
 		//   4. errgroup.Wait returns
 		//   5. caller invokes a.Shutdown() then a.Close()
 		//   6. a.Close()'s StopGRPC short-circuits via the once.
@@ -175,7 +183,7 @@ func runServers(
 	})
 
 	// HTTP server (the application surface).
-	httpServer := newHTTPServer(a.Handler(), cfg.HTTP)
+	httpServer := newAPIServer(a.Handler(), cfg)
 	g.Go(func() error {
 		slog.Info("HTTP server starting", "addr", ls.http.Addr().String())
 		if err := httpServer.Serve(ls.http); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -183,9 +191,13 @@ func runServers(
 		}
 		return nil
 	})
+	httpDrainBudget := shutdownDrainBudget
+	if cfg.HTTP.ServeGRPC {
+		httpDrainBudget += grpcWindDown
+	}
 	g.Go(func() error {
 		<-stopCtx.Done()
-		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownDrainBudget)
+		drainCtx, cancel := context.WithTimeout(context.Background(), httpDrainBudget)
 		defer cancel()
 		if err := httpServer.Shutdown(drainCtx); err != nil {
 			slog.Error("HTTP server shutdown failed", "error", err)

@@ -2,9 +2,43 @@ package main
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/cyoda/cyoda-go/app"
 )
+
+// What an HTTP/2 connection to the API server holds of request bodies that no
+// handler has read yet, for one request and for all of them.
+const (
+	http2RequestWindow    = 256 << 10
+	http2ConnectionWindow = 4<<20 - 1 // the most net/http takes
+)
+
+// newAPIServer builds the server of the public HTTP port. When that port serves
+// gRPC it takes HTTP/2 without TLS as well as HTTP/1.1, for any request.
+//
+// The time limits do not apply to gRPC requests, so a client that has gone is
+// found as on the gRPC port, by a ping and with the same settings. A load
+// balancer sends the requests of many clients over one connection: a request
+// whose body goes unread has a small share of the connection's window, so that it
+// does not hold up the others. MaxHeaderBytes stays at net/http's default of
+// 1 MiB, because it must stay well below the 16 MiB of header the gRPC server
+// takes.
+func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {
+	srv := newHTTPServer(handler, cfg.HTTP)
+	if cfg.HTTP.ServeGRPC {
+		srv.Protocols = new(http.Protocols)
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
+		srv.HTTP2 = &http.HTTP2Config{
+			MaxReceiveBufferPerStream:     http2RequestWindow,
+			MaxReceiveBufferPerConnection: http2ConnectionWindow,
+			SendPingTimeout:               time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second,
+			PingTimeout:                   time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second,
+		}
+	}
+	return srv
+}
 
 // newHTTPServer is the one place an http.Server is built for this binary, so
 // the API server and the admin server carry the same receive-side timeouts.

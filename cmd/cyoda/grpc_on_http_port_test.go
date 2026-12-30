@@ -1,0 +1,437 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+
+	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
+	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
+	"github.com/cyoda/cyoda-go/app"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
+)
+
+func serveGRPC(cfg *app.Config) { cfg.HTTP.ServeGRPC = true }
+
+// startServers runs the binary's servers and returns the address of the HTTP
+// port. stop starts the shutdown and returns when it is complete; the test's
+// end calls it as well.
+func startServers(t *testing.T, configure ...func(*app.Config)) (httpAddr string, stop func()) {
+	t.Helper()
+	a, cfg, ls := newRunServersFixture(t, configure...)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runServers(ctx, a, cfg, ls, a.DrainScheduler) }()
+	stop = sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("runServers: %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Error("the servers did not stop within 30s")
+		}
+	})
+	t.Cleanup(stop)
+	return ls.http.Addr().String(), stop
+}
+
+func dialGRPC(t *testing.T, addr string) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc client: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func event(t *testing.T, eventType string, payload map[string]any) *cepb.CloudEvent {
+	t.Helper()
+	ce, err := internalgrpc.NewCloudEvent(eventType, payload)
+	if err != nil {
+		t.Fatalf("build %s: %v", eventType, err)
+	}
+	return ce
+}
+
+// member is a compute node joined on conn.
+type member struct {
+	stream   grpc.BidiStreamingClient[cepb.CloudEvent, cepb.CloudEvent]
+	callouts chan string // the request id of each processor callout
+	ended    chan error
+}
+
+func joinMember(t *testing.T, conn *grpc.ClientConn) *member {
+	t.Helper()
+	stream, err := cyodapb.NewCloudEventsServiceClient(conn).StartStreaming(t.Context())
+	if err != nil {
+		t.Fatalf("startStreaming: %v", err)
+	}
+	if err := stream.Send(event(t, internalgrpc.CalculationMemberJoinEvent, map[string]any{"id": "join", "tags": []string{"t"}})); err != nil {
+		t.Fatalf("send the join: %v", err)
+	}
+	if greet, err := stream.Recv(); err != nil || greet.Type != internalgrpc.CalculationMemberGreetEvent {
+		t.Fatalf("the greet: %v, %v", greet, err)
+	}
+	m := &member{stream: stream, callouts: make(chan string, 1), ended: make(chan error, 1)}
+	go func() {
+		for {
+			ce, err := stream.Recv()
+			if err != nil {
+				m.ended <- err
+				return
+			}
+			if ce.Type != internalgrpc.EntityProcessorCalculationRequest {
+				continue
+			}
+			var request struct{ RequestID string }
+			_ = json.Unmarshal([]byte(ce.GetTextData()), &request)
+			m.callouts <- request.RequestID
+		}
+	}()
+	return m
+}
+
+// answer waits for a callout and answers it.
+func (m *member) answer(t *testing.T) {
+	t.Helper()
+	select {
+	case id := <-m.callouts:
+		if err := m.stream.Send(event(t, internalgrpc.EntityProcessorCalculationResponse, map[string]any{"requestId": id, "success": true})); err != nil {
+			t.Errorf("send the answer: %v", err)
+		}
+	case err := <-m.ended:
+		t.Errorf("the member's stream ended: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Error("no callout within 20s")
+	}
+}
+
+// rest sends a REST request over HTTP/1.1 and returns the body of its 200.
+func rest(t *testing.T, method, url, body string) string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(testContext(t), method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || resp.ProtoMajor != 1 {
+		t.Fatalf("%s %s: %s %s %s, %v", method, url, resp.Proto, resp.Status, answer, err)
+	}
+	return string(answer)
+}
+
+// setUpModel makes model "order", whose entities run a processor of the member
+// when they are created.
+func setUpModel(t *testing.T, httpAddr string) {
+	t.Helper()
+	base := "http://" + httpAddr + "/model"
+	rest(t, http.MethodPost, base+"/import/JSON/SAMPLE_DATA/order/1", `{"n":1}`)
+	rest(t, http.MethodPut, base+"/order/1/lock", "")
+	rest(t, http.MethodPost, base+"/order/1/workflow/import", `{"importMode":"REPLACE","workflows":[{
+		"version":"1.1","name":"wf","initialState":"NONE","active":true,"states":{
+			"NONE":{"transitions":[{"name":"init","next":"DONE","manual":false,"processors":[
+				{"type":"externalized","name":"p","executionMode":"SYNC","config":{"attachEntity":true,"calculationNodesTags":"t"}}]}]},
+			"DONE":{}}}]}`)
+}
+
+// createOrder creates an entity with entityManage and returns its id.
+func createOrder(ctx context.Context, conn *grpc.ClientConn, request *cepb.CloudEvent) (id string, err error) {
+	ce, err := cyodapb.NewCloudEventsServiceClient(conn).EntityManage(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Success         bool
+		TransactionInfo struct{ EntityIDs []string }
+	}
+	if err := json.Unmarshal([]byte(ce.GetTextData()), &answer); err != nil {
+		return "", err
+	}
+	if !answer.Success || len(answer.TransactionInfo.EntityIDs) != 1 {
+		return "", status.Errorf(codes.Unknown, "answered %s", ce.GetTextData())
+	}
+	return answer.TransactionInfo.EntityIDs[0], nil
+}
+
+func orderRequest(t *testing.T) *cepb.CloudEvent {
+	return event(t, internalgrpc.EntityCreateRequest, map[string]any{
+		"id": "create", "dataFormat": "JSON",
+		"payload": map[string]any{"model": map[string]any{"name": "order", "version": 1}, "data": map[string]any{"n": 1}},
+	})
+}
+
+func TestHTTPServer_ServesGRPC(t *testing.T) {
+	t.Run("off", func(t *testing.T) {
+		addr, _ := startServers(t)
+		_, err := grpc_health_v1.NewHealthClient(dialGRPC(t, addr)).Check(testContext(t), &grpc_health_v1.HealthCheckRequest{})
+		if status.Code(err) != codes.Unavailable {
+			t.Errorf("Check: %v, want Unavailable", err)
+		}
+		rest(t, http.MethodGet, "http://"+addr+"/health", "")
+	})
+
+	t.Run("on", func(t *testing.T) {
+		addr, _ := startServers(t, serveGRPC)
+		conn := dialGRPC(t, addr)
+		health, err := grpc_health_v1.NewHealthClient(conn).Check(testContext(t), &grpc_health_v1.HealthCheckRequest{})
+		if err != nil || health.Status != grpc_health_v1.HealthCheckResponse_SERVING {
+			t.Errorf("Check: %v, %v, want SERVING", health, err)
+		}
+		setUpModel(t, addr)
+		compute := dialGRPC(t, addr)
+		m := joinMember(t, compute)
+		answered := make(chan struct{})
+		go func() {
+			defer close(answered)
+			m.answer(t)
+		}()
+		id, err := createOrder(testContext(t), conn, orderRequest(t))
+		if err != nil {
+			t.Fatalf("entityManage: %v", err)
+		}
+		<-answered
+		if entity := rest(t, http.MethodGet, "http://"+addr+"/entity/"+id, ""); !strings.Contains(entity, `"DONE"`) {
+			t.Errorf("the entity is %s, want state DONE", entity)
+		}
+		_ = compute.Close() // a member that stays holds up the shutdown
+	})
+
+	t.Run("on, REST over HTTP/2", func(t *testing.T) {
+		addr, _ := startServers(t, serveGRPC)
+		resp, err := h2cClient(t).Get("http://" + addr + "/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+			t.Errorf("answered %s %s, want 200 over HTTP/2", resp.Proto, resp.Status)
+		}
+	})
+
+	t.Run("on, without a token", func(t *testing.T) {
+		addr, _ := startServers(t, serveGRPC, withJWT(t))
+		conn := dialGRPC(t, addr)
+		if _, err := grpc_health_v1.NewHealthClient(conn).Check(testContext(t), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+			t.Errorf("Check: %v, want it to need no token", err)
+		}
+		client := cyodapb.NewCloudEventsServiceClient(conn)
+		if _, err := client.EntityManage(testContext(t), &cepb.CloudEvent{}); status.Code(err) != codes.Unauthenticated {
+			t.Errorf("entityManage: %v, want Unauthenticated", err)
+		}
+		stream, err := client.StartStreaming(testContext(t))
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.Unauthenticated {
+			t.Errorf("startStreaming: %v, want Unauthenticated", err)
+		}
+	})
+}
+
+func withJWT(t *testing.T) func(*app.Config) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(cfg *app.Config) {
+		cfg.IAM.Mode = "jwt"
+		cfg.IAM.JWTSigningKey = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+		cfg.IAM.JWTIssuer = "cyoda"
+		cfg.IAM.JWTExpiry = 3600
+	}
+}
+
+// h2cClient sends every request over one cleartext HTTP/2 connection, as a load
+// balancer does.
+func h2cClient(t *testing.T) *http.Client {
+	t.Helper()
+	tr := &http.Transport{Protocols: new(http.Protocols)}
+	tr.Protocols.SetUnencryptedHTTP2(true)
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr, Timeout: 10 * time.Second}
+}
+
+// The server's read and write timeouts would cut a member's stream.
+func TestHTTPServer_StreamOutlivesTheReadTimeout(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	addr, _ := startServers(t, serveGRPC, func(cfg *app.Config) {
+		cfg.HTTP.ReadTimeout, cfg.HTTP.WriteTimeout = limit, limit
+	})
+	setUpModel(t, addr)
+	compute := dialGRPC(t, addr)
+	m := joinMember(t, compute)
+	time.Sleep(5 * limit)
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		m.answer(t)
+	}()
+	if _, err := createOrder(testContext(t), dialGRPC(t, addr), orderRequest(t)); err != nil {
+		t.Errorf("a create after 1s: %v", err)
+	}
+	<-answered
+	_ = compute.Close()
+}
+
+// A routine restart: a call in progress on the HTTP port ends well, a member
+// that does not leave is cut off when the drain's time is up, clients that keep
+// calling are refused, and none of it is an error in the log.
+func TestRunServers_DrainsGRPCOnTheHTTPPort(t *testing.T) {
+	records := captureLog(t, slog.LevelDebug, func() {
+		addr, stop := startServers(t, serveGRPC)
+		setUpModel(t, addr)
+		m := joinMember(t, dialGRPC(t, addr))
+		created := make(chan error, 1)
+		creator, request := dialGRPC(t, addr), orderRequest(t)
+		go func() {
+			_, err := createOrder(t.Context(), creator, request)
+			created <- err
+		}()
+		callout := <-m.callouts
+
+		probe := grpc_health_v1.NewHealthClient(dialGRPC(t, addr))
+		if _, err := probe.Check(testContext(t), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		start := time.Now()
+		stopped, refused := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			stop()
+		}()
+		var calls sync.WaitGroup
+		calls.Go(func() {
+			signal := sync.OnceFunc(func() { close(refused) })
+			for {
+				select {
+				case <-stopped:
+					return
+				case <-time.After(time.Millisecond):
+				}
+				_, err := probe.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+				if err == nil {
+					continue
+				}
+				if status.Code(err) != codes.Unavailable {
+					t.Errorf("a call during the shutdown: %v, want Unavailable", err)
+				}
+				signal()
+			}
+		})
+
+		<-refused
+		m.callouts <- callout
+		m.answer(t)
+		if err := <-created; err != nil {
+			t.Errorf("the call in progress: %v", err)
+		}
+		if err := <-m.ended; status.Code(err) != codes.Unavailable {
+			t.Errorf("the member's stream ended with %v, want Unavailable", err)
+		}
+		<-stopped
+		if took := time.Since(start); took > shutdownDrainBudget+3*time.Second {
+			t.Errorf("the shutdown took %v", took)
+		}
+		calls.Wait()
+	})
+	for _, r := range records {
+		if r["level"] == "ERROR" {
+			t.Errorf("logged at ERROR: %v", r)
+		}
+	}
+}
+
+// A client that is gone does not end its requests, whose time limits are
+// lifted. The gRPC port finds out by a ping, and so does this one.
+func TestAPIServer_SilentHTTP2PeerIsClosed(t *testing.T) {
+	cfg := app.DefaultConfig()
+	cfg.HTTP.ServeGRPC = true
+	cfg.GRPC.KeepAliveInterval, cfg.GRPC.KeepAliveTimeout = 1, 1
+	conn, err := net.Dial("tcp", serveOn(t, newAPIServer(http.NotFoundHandler(), cfg)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// The preface and an empty SETTINGS frame; no ping is answered.
+	if _, err := io.WriteString(conn, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Errorf("the connection is open after 10s: %v", err)
+	}
+}
+
+// A load balancer sends the requests of many clients over one connection.
+func TestAPIServer_UnreadRequestsDoNotHoldUpOthers(t *testing.T) {
+	cfg := app.DefaultConfig()
+	cfg.HTTP.ServeGRPC = true
+	release, waiting := make(chan struct{}), make(chan struct{})
+	client := h2cClient(t)
+	url := "http://" + serveOn(t, newAPIServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unread" {
+			waiting <- struct{}{}
+			<-release
+			return
+		}
+		_, _ = io.Copy(w, r.Body)
+	}), cfg))
+	post := func(path string) (int, error) {
+		resp, err := client.Post(url+path, "text/plain", strings.NewReader(strings.Repeat("x", 2<<20)))
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		n, err := io.Copy(io.Discard, resp.Body)
+		return int(n), err
+	}
+	var unread sync.WaitGroup
+	for range 8 {
+		unread.Go(func() { _, _ = post("/unread") })
+		<-waiting
+	}
+	time.Sleep(200 * time.Millisecond) // for their bodies to fill what they may
+	if n, err := post("/read"); err != nil || n != 2<<20 {
+		t.Errorf("another request: %d bytes answered, %v, want all 2 MiB", n, err)
+	}
+	close(release)
+	unread.Wait()
+}
