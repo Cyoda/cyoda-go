@@ -172,6 +172,24 @@ func TestApp_RequestHeaders(t *testing.T) {
 	}
 }
 
+// A callout without data is posted with an empty body of known length, not as a
+// chunked one, which not every server takes.
+func TestApp_NoData(t *testing.T) {
+	var got *http.Request
+	app := application(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		answerJSON(w, answerBody)
+	})
+	ce := callout("")
+	ce.Data = nil
+	if f := app.Post(t.Context(), ce); f.GetAnswer() == nil {
+		t.Fatalf("frame = %v, want an answer", f)
+	}
+	if got.ContentLength != 0 || got.Header.Get("Content-Length") != "0" || len(got.TransferEncoding) != 0 {
+		t.Errorf("Content-Length %q, Transfer-Encoding %v; want 0 and none", got.Header.Get("Content-Length"), got.TransferEncoding)
+	}
+}
+
 func TestNewApplication_Refuses(t *testing.T) {
 	for _, url := range []string{
 		"",
@@ -181,6 +199,8 @@ func TestNewApplication_Refuses(t *testing.T) {
 		"http://",
 		"http://:8080",
 		"http://127.0.0.1:port",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:65536",
 		"http://user:s3cret@127.0.0.1",
 		"http://user:s3cret/@127.0.0.1",
 	} {

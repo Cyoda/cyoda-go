@@ -76,6 +76,11 @@ func NewApplication(address string) (*Application, error) {
 	if u.Hostname() == "" {
 		return nil, errors.New("the application's URL names no host")
 	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("the port in the application's URL is not between 1 and 65535")
+		}
+	}
 	if u.User != nil {
 		return nil, errors.New("the application's URL must not name a user")
 	}
@@ -161,11 +166,15 @@ func (a *Application) send(ctx context.Context, ce *cepb.CloudEvent) (*http.Resp
 	if b := ce.GetBinaryData(); b != nil {
 		data = string(b)
 	}
+	body := io.NopCloser(strings.NewReader(data))
+	if data == "" {
+		body = http.NoBody // any other body of length 0 counts as one of unknown length
+	}
 	req := (&http.Request{
 		Method:        http.MethodPost,
 		URL:           a.url,
 		Header:        http.Header{},
-		Body:          io.NopCloser(strings.NewReader(data)),
+		Body:          body,
 		ContentLength: int64(len(data)),
 	}).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
