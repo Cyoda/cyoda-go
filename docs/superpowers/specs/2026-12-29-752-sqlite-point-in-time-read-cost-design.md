@@ -76,6 +76,8 @@ page's end.
 
 - The condition is applied inside each part. Both parts expose the same column names, `deleted` included
   (0 for a version), so a condition is rendered once, in the form the current state uses. Its arguments are numbered and bound once.
+- An OR of two terms gets a third that matches no row: SQLite combines the conditions of an OR of exactly two
+  terms pairwise, and nested or side by side these exhaust its memory at 20 levels.
 - A part projects the document, or a value of it, only when the read uses it.
 - Of a condition that would push more than 800 leaves, only the conditions of its outer AND that fit are pushed,
   and the Go re-check decides, now and at T: SQLite

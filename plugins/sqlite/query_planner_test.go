@@ -57,9 +57,9 @@ func stepsFrom(x float64, n int) float64 {
 // JSON text of the addressed field.
 func TestLeafSQL(t *testing.T) {
 	const (
-		atLeast = "{T} IN ('integer','real') AND (CAST({J} AS REAL) >= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0)"
-		atMost  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) <= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0)"
-		within  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0)"
+		atLeast = "{T} IN ('integer','real') AND (CAST({J} AS REAL) >= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
+		atMost  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) <= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
+		within  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
 	)
 	num := func(s string) json.Number { return json.Number(s) }
 	inf := math.Inf(1)
@@ -327,9 +327,9 @@ func TestPlanFor_Groups(t *testing.T) {
 		{"empty OR", group(spi.FilterOr), "", nil, true},
 		{"one leaf", state, "state = ?", []any{"S"}, false},
 		{"AND", group(spi.FilterAnd, state, id), "(state = ?) AND (entity_id = ?)", []any{"S", uuidText}, false},
-		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) AND deleted = 0 OR (state = ?) AND deleted = 0", []any{uuidText, "S"}, false},
+		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) AND deleted = 0 OR (state = ?) AND deleted = 0 OR state = NULL AND deleted = 0", []any{uuidText, "S"}, false},
 		{"OR inside AND", group(spi.FilterAnd, group(spi.FilterOr, id, creation), state),
-			"((entity_id = ?) AND deleted = 0 OR (created_at >= ? AND created_at <= ?) AND deleted = 0) AND (state = ?)", []any{uuidText, int64(0), int64(1000), "S"}, false},
+			"((entity_id = ?) AND deleted = 0 OR (created_at >= ? AND created_at <= ?) AND deleted = 0 OR state = NULL AND deleted = 0) AND (state = ?)", []any{uuidText, int64(0), int64(1000), "S"}, false},
 		{"superset leaf", group(spi.FilterAnd, number, state), "(json_type(data, '$.n') IN ('integer','real')) AND (state = ?)", []any{"S"}, true},
 		{"unpushable leaf beside a pushed one", group(spi.FilterAnd, regex, state), "state = ?", []any{"S"}, true},
 		{"unpushable leaf", regex, "", nil, true},
@@ -609,9 +609,9 @@ func TestPlanFor_LiveRowTermInEveryOrTerm(t *testing.T) {
 		want   string
 	}{
 		{"numeric condition", number,
-			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0)"},
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"},
 		{"OR of conditions", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{text, compareOn("t", spi.FilterEq, "w", spi.String)}},
-			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0"},
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0 OR state = NULL AND deleted = 0"},
 		{"no OR", text,
 			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?"},
 	} {

@@ -30,6 +30,15 @@ type sqlPlan struct {
 // rows of entities.
 const liveRowTerm = "deleted = 0"
 
+// noRow is a term that matches no row, for an OR of two terms to have a third.
+// SQLite plans an OR of exactly two terms by also combining each condition of
+// one with each of the other. Its work then doubles with every such OR inside
+// another and grows as fast with several side by side, until it finds no plan
+// or runs out of memory; the driver answers that with a panic, which loses the
+// connection. An index serves the term, as each term of an OR needs one for
+// the OR to be read through indexes.
+const noRow = "state = NULL AND " + liveRowTerm
+
 // maxPushedLeaves is the most leaves a filter may push. A chain of conditions
 // is as deep an expression as it is long, and SQLite refuses one more than
 // 1,000 operators deep. The time it takes to plan a statement grows with the
@@ -170,7 +179,11 @@ func joinOr(parts []string) string {
 	if len(parts) == 1 {
 		return parts[0]
 	}
-	return "(" + strings.Join(parts, ") AND "+liveRowTerm+" OR (") + ") AND " + liveRowTerm
+	or := "(" + strings.Join(parts, ") AND "+liveRowTerm+" OR (") + ") AND " + liveRowTerm
+	if len(parts) == 2 {
+		or += " OR " + noRow
+	}
+	return or
 }
 
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
@@ -375,10 +388,11 @@ func (f storedField) number(c spi.NumericSubCondition) (string, []any) {
 // (longLiteralLength). The stored number is cast because SQLite compares an
 // INTEGER with a REAL exactly: as REAL on both sides, every stored number is
 // rounded once, which is what numericMarginSteps is derived for. The two
-// terms are an OR, so each repeats the live-row term (joinOr).
+// terms are an OR, so each repeats the live-row term, and noRow is a third
+// (joinOr).
 func (f storedField) numberWithin(bounds string) string {
-	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s AND %s OR length(%s) > %d AND %s)",
-		f.kind, f.value, bounds, liveRowTerm, f.raw, longLiteralLength, liveRowTerm)
+	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s AND %s OR length(%s) > %d AND %s OR %s)",
+		f.kind, f.value, bounds, liveRowTerm, f.raw, longLiteralLength, liveRowTerm, noRow)
 }
 
 // numericMarginSteps is how many binary64 steps a numeric bound lies outside

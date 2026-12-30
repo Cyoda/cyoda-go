@@ -139,7 +139,9 @@ of the unchanged entities; they serve no sort of such a read. Of a
 condition with more than 800 entries SQL applies only those members of its
 outer AND that fit within 800, and none of an outer OR: SQLite refuses an
 expression more than 1,000 operators deep, and its planning time grows with the
-square of the entries. The rest is tested in Go. A data sort renders the
+square of the entries. The rest is tested in Go. An OR of two terms is rendered with a third that
+matches no row (`state = NULL`): SQLite's work to plan nested ORs of exactly two
+terms doubles with each, until it runs out of memory. A data sort renders the
 class's key, then one `cyoda_sort_tail` term (the kind of a value of another
 kind, the value, and the entity id), so that SQLite reads the order from the
 key's index and sorts only within equal keys. A Boolean `EQUALS` renders

@@ -9,8 +9,8 @@ import (
 )
 
 // RunSearchLargeCondition: a condition with 10,000 entries, the most a request
-// may have, is answered on every backend, whatever its database can take in
-// one statement.
+// may have, and one nested 48 deep, of the 50 a request may be, are answered on
+// every backend, whatever its database can take in one statement.
 func RunSearchLargeCondition(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -30,10 +30,20 @@ func RunSearchLargeCondition(t *testing.T, fixture BackendFixture) {
 		}
 		return `{"type":"group","operator":"` + op + `","conditions":[` + strings.Join(entries, ",") + `]}`
 	}
-	// The first entity matches both, the second neither.
+	const isFirst = `{"type":"simple","jsonPath":"$.n","operatorType":"EQUALS","value":9999}`
+	nested := func(operators ...string) string {
+		condition := isFirst
+		for i := range 48 {
+			condition = `{"type":"group","operator":"` + operators[i%len(operators)] + `","conditions":[` + condition + `,` + isFirst + `]}`
+		}
+		return condition
+	}
+	// The first entity matches each, the second none.
 	for op, condition := range map[string]string{
-		"OR":  group("OR", `{"type":"simple","jsonPath":"$.n","operatorType":"EQUALS","value":%d}`, 0),
-		"AND": group("AND", `{"type":"simple","jsonPath":"$.n","operatorType":"LESS_THAN","value":%d}`, 10_000),
+		"nested OR":         nested("OR"),
+		"nested OR and AND": nested("OR", "AND"),
+		"OR":                group("OR", `{"type":"simple","jsonPath":"$.n","operatorType":"EQUALS","value":%d}`, 0),
+		"AND":               group("AND", `{"type":"simple","jsonPath":"$.n","operatorType":"LESS_THAN","value":%d}`, 10_000),
 	} {
 		results, err := c.SyncSearch(t, modelName, modelVersion, condition)
 		if err != nil {

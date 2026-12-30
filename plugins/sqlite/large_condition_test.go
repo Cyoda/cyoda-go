@@ -15,7 +15,7 @@ import (
 
 // TestLargeCondition: a condition selects the entities it matches, now and at
 // an instant, joined by OR or by AND, with the most entries SQL is given and
-// with the 10,000 a request may have.
+// with the 10,000 a request may have, nested as deep as a request may.
 func TestLargeCondition(t *testing.T) {
 	factory := newSqliteTxFactory(t)
 	ctx := testCtx("large-condition")
@@ -54,6 +54,25 @@ func TestLargeCondition(t *testing.T) {
 	if err != nil || len(candidates) != 1 {
 		t.Errorf("SQL selects %v (%v), want one entity", candidates, err)
 	}
+	// Nested conditions, each group of two entries.
+	in := leaf(spi.FilterEq, 9_999)
+	pair := func(op spi.FilterOp, a, b spi.Filter) spi.Filter {
+		return spi.Filter{Op: op, Children: []spi.Filter{a, b}}
+	}
+	ors, alternating, long := in, in, entries(400, spi.FilterOr, func(i int) spi.Filter { return leaf(spi.FilterEq, 9_999-i) })
+	for i := range 48 {
+		ors, long = pair(spi.FilterOr, ors, in), pair(spi.FilterOr, long, in)
+		alternating = pair([]spi.FilterOp{spi.FilterOr, spi.FilterAnd}[i%2], alternating, in)
+	}
+	filters["48 nested ORs"], filters["48 alternating ORs and ANDs"], filters["48 ORs around 400"] = ors, alternating, long
+	var tree func(depth, i int) spi.Filter
+	tree = func(depth, i int) spi.Filter {
+		if depth == 0 {
+			return leaf(spi.FilterEq, 9_999-i)
+		}
+		return pair(spi.FilterOr, tree(depth-1, 2*i), tree(depth-1, 2*i+1))
+	}
+	filters["tree of ORs"] = tree(8, 0)
 	for name, filter := range filters {
 		for when, pit := range map[string]*time.Time{"now": nil, "at an instant": &at} {
 			t.Run(name+", "+when, func(t *testing.T) {
