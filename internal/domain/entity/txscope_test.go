@@ -567,6 +567,7 @@ func TestClassifyCommitErr(t *testing.T) {
 	}{
 		{"lost race", fmt.Errorf("the transaction lost a write race: %w", spi.ErrTxAborted), http.StatusConflict, common.ErrCodeConflict, true},
 		{"commit conflict", fmt.Errorf("commit: %w", spi.ErrConflict), http.StatusConflict, common.ErrCodeConflict, true},
+		{"entity of another model", fmt.Errorf("commit: %w", spi.ErrEntityModelMismatch), http.StatusBadRequest, common.ErrCodeEntityModelMismatch, false},
 		{"broken by a dead session", fmt.Errorf("the transaction is unusable: %w", suMarked{}), http.StatusServiceUnavailable, common.ErrCodeStorageUnavailable, true},
 		{"anything else", errors.New("disk on fire"), http.StatusInternalServerError, common.ErrCodeServerError, false},
 	} {

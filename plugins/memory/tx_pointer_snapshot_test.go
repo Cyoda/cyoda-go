@@ -75,10 +75,8 @@ func TestTx_Count_BufferedOtherModelDoesNotHideCommittedRow(t *testing.T) {
 	}
 }
 
-// The pointer snapshot is the memory plugin's real scan path for in-tx
-// reads, so it observes cancellation the way the copying variant does — an
-// already-cancelled context aborts the scan rather than walking the whole
-// tenant first.
+// A page in a transaction observes cancellation: an already-cancelled context
+// is an error, not a page.
 func TestTx_GetPage_CancelledContextAbortsPointerSnapshot(t *testing.T) {
 	f, tm := newTxManager(t)
 	lockModels(t, f, ctxWithTenant("tenant-ptr-cancel"), spi.ModelRef{EntityName: "m-ptr-cancel", ModelVersion: "1"})

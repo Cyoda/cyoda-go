@@ -14,24 +14,21 @@ var _ spi.EntityStore = (*EntityStore)(nil)
 // Search implements spi.EntityStore.Search for the in-memory entity store. It produces
 // the same result set that GetPage + spi.Prepare(filter).Match would for the
 // same transaction state, but filters/orders/bounds with the canonical SPI
-// helpers (spi.Prepare/PreparedFilter.Match, spi.LessByOrder,
-// spi.MergeBounded) so every backend agrees. Search is bounded-or-fail:
+// helpers (spi.Prepare/PreparedFilter.Match, spi.LessByOrder) so every backend agrees. Search is bounded-or-fail:
 // opts.Limit >= 1 is REQUIRED and caps the matched set; a matched set larger
 // than the limit is spi.ErrSearchResultLimitExceeded, never a truncated
 // prefix. opts.Limit <= 0 is a contract violation, rejected up front.
 //
-// Three branches:
-//   - non-tx: iterate the current committed model, or the holders of a
-//     unique key's claims when the filter covers one (committedRows), or the
-//     PIT snapshot when opts.PointInTime is set; filter, sort, bound. No
-//     read-set.
-//   - in-tx with PointInTime: committed-only snapshot at the PIT — no buffer
-//     overlay, no read-set (mirrors GetPage's committed-only PIT branch).
-//   - in-tx, PointInTime==nil: read-your-own-writes overlay — a k-way merge of
-//     the committed snapshot (suppressing tx.Deletes and buffered ids) with the
-//     matching buffer entries, bounded by spi.MergeBounded. Returned committed
-//     ids enter tx.ReadSet ONLY when opts.TrackingRead is set (unlike GetPage,
-//     which records every read unconditionally).
+// Two branches:
+//   - outside a transaction, or with PointInTime set, which ignores an
+//     ambient transaction as GetPage does: the committed entities
+//     (committedRows). No read-set.
+//   - in a transaction without PointInTime: the transaction's view
+//     (liveInTx), its own writes included. Returned committed ids enter
+//     tx.ReadSet ONLY when opts.TrackingRead is set (unlike GetPage, which
+//     records every read unconditionally).
+//
+// Both filter, sort and bound in matchSortBounded.
 func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	if opts.Limit <= 0 {
 		return nil, fmt.Errorf("search: limit must be >= 1")
@@ -50,9 +47,7 @@ func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 	modelRef := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
 	tx := spi.GetTransaction(ctx)
 
-	// Prepare once per query. Every branch below evaluates the same filter, so
-	// a single prepared value serves the non-tx scan, the PIT scan, and both
-	// loops of the read-your-own-writes overlay. A leaf spi.Prepare genuinely
+	// Prepare once per query. A leaf spi.Prepare genuinely
 	// cannot evaluate (a malformed pattern, an unrecognized meta path, ...)
 	// fails the search outright rather than degrading to an empty page — see
 	// .claude/rules/correctness-over-availability.md.
@@ -61,9 +56,10 @@ func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 		return nil, fmt.Errorf("Search: %w", err)
 	}
 
-	if tx == nil {
-		// Non-transaction: the committed candidates (committedRows), then
-		// filter/sort/page outside the store's lock.
+	if tx == nil || opts.PointInTime != nil {
+		// Committed only; an instant ignores any ambient transaction, as on
+		// GetPage. The candidates (committedRows), then filter/sort/bound
+		// outside the store's lock.
 		committed, err := s.committedRows(ctx, modelRef, filter, opts)
 		if err != nil {
 			return nil, fmt.Errorf("Search: %w", err)
@@ -84,119 +80,19 @@ func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 		return nil, fmt.Errorf("Search: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
 
-	if opts.PointInTime != nil {
-		// In-tx point-in-time: committed-only, no buffer overlay, no read-set
-		// (mirrors GetPage's committed-only PIT branch). Snapshot under entityMu via IIFE.
-		var committed []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			committed, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, *opts.PointInTime)
-		}()
-		if snapErr != nil {
-			return nil, fmt.Errorf("Search: %w", snapErr)
-		}
-		return matchSortBounded(ctx, pf, committed, opts.OrderBy, opts.Limit)
-	}
-
-	// In-tx read-your-own-writes overlay. Snapshot the committed model at the
-	// tx snapshot time, filter it, and sort it — this is the lazy `next`
-	// source for the merge. The snapshot is pointers; survivors are copied
-	// before they are returned, so no raw store pointer escapes the lock.
-	var committed []*spi.Entity
-	var snapErr error
-	func() {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		committed, snapErr = s.getAllSnapshotPointersUnlocked(ctx, modelRef, tx.SnapshotTime)
-	}()
-	if snapErr != nil {
-		return nil, fmt.Errorf("Search: %w", snapErr)
-	}
-	filteredCommitted := make([]*spi.Entity, 0, len(committed))
-	for i, e := range committed {
-		// Amortized cancellation check (spec D5): the memory plugin IS
-		// spi.EntityStore.Search, so this loop (and its siblings below) is the real
-		// search-scan path for this backend, not a fallback. Check every
-		// 1024 rows (i&1023==0, true at i==0 too) so a pre-expired or
-		// since-expired ctx aborts promptly without paying a per-row cost.
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, fmt.Errorf("Search: %w", err)
-			}
-		}
-		if pf.Match(e.Data, e.Meta) {
-			filteredCommitted = append(filteredCommitted, e)
-		}
-	}
-	if err := sortByOrder(ctx, filteredCommitted, opts.OrderBy); err != nil {
+	// The transaction's own writes are in the view already, so its matches
+	// are filtered, sorted and bounded like committed ones.
+	live, err := s.liveInTx(ctx, tx, modelRef)
+	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
-
-	// adds = matching buffered writes for this model (own-writes), excluding
-	// anything staged for delete. Buffer entries are copied so store-internal
-	// pointers never escape.
-	adds := make([]*spi.Entity, 0, len(tx.Buffer))
-	addI := 0
-	for id, e := range tx.Buffer {
-		if addI&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, fmt.Errorf("Search: %w", err)
-			}
-		}
-		addI++
-		if tx.Deletes[id] {
-			continue
-		}
-		if e.Meta.ModelRef != modelRef {
-			continue
-		}
-		if pf.Match(e.Data, e.Meta) {
-			adds = append(adds, copyEntity(e))
-		}
-	}
-	if err := sortByOrder(ctx, adds, opts.OrderBy); err != nil {
+	rows, err := live.rows(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
-
-	// A committed row is suppressed if it is staged for delete OR shadowed by a
-	// buffered own-write (the buffered version, if it matches, comes in via adds).
-	deleted := func(id string) bool {
-		if tx.Deletes[id] {
-			return true
-		}
-		_, buffered := tx.Buffer[id]
-		return buffered
-	}
-
-	i := 0
-	next := func() (*spi.Entity, bool, error) {
-		if i >= len(filteredCommitted) {
-			return nil, false, nil
-		}
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, false, fmt.Errorf("Search: %w", err)
-			}
-		}
-		e := filteredCommitted[i]
-		i++
-		return e, true, nil
-	}
-
-	page, err := spi.MergeBounded(next, adds, deleted, opts.OrderBy, opts.Limit)
+	page, err := matchSortBounded(ctx, pf, rows, opts.OrderBy, opts.Limit)
 	if err != nil {
 		return nil, err
-	}
-
-	// page holds pointers for the committed survivors (filteredCommitted was
-	// never copied) and copies for the buffered adds (already copied above).
-	// Copy the committed survivors now so no raw store pointer escapes.
-	for i, e := range page {
-		if _, buffered := tx.Buffer[e.Meta.ID]; !buffered {
-			page[i] = copyEntity(e)
-		}
 	}
 
 	// Read-set recording is CONDITIONAL on TrackingRead (GetPage records
@@ -218,9 +114,7 @@ func (s *EntityStore) Search(ctx context.Context, filter spi.Filter, opts spi.Se
 // matchSortBounded filters rows with a prepared filter, orders with
 // spi.LessByOrder, and enforces the bounded-or-fail cap: the whole matched
 // set must fit within limit (>= 1, validated by the caller), or the result
-// is spi.ErrSearchResultLimitExceeded rather than a truncated prefix. Used
-// by the non-tx and in-tx PIT branches; the RYW overlay branch gets the same
-// bound from spi.MergeBounded.
+// is spi.ErrSearchResultLimitExceeded rather than a truncated prefix.
 //
 // It takes an already-prepared filter so the caller pays the operand parse,
 // type bucketing and regex compilation once per query rather than once per row.

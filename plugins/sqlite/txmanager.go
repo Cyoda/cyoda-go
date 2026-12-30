@@ -876,9 +876,10 @@ func (m *transactionManager) Commit(ctx context.Context, txID string) error {
 			tx.RolledBack = true
 			m.forgetLocked(txID)
 		}()
-		// ErrUniqueViolation and ErrPartialUniqueKey from
-		// commitClaims must not be re-classified — classifyError passes
-		// through non-sqlite errors unchanged.
+		// ErrEntityModelMismatch from storedBeforeCommit and
+		// ErrUniqueViolation and ErrPartialUniqueKey from commitClaims must
+		// not be re-classified — classifyError passes through non-sqlite
+		// errors unchanged.
 		return fmt.Errorf("flush to sqlite: %w", classifyError(err))
 	}
 
@@ -920,6 +921,54 @@ func (m *transactionManager) Commit(ctx context.Context, txID string) error {
 // its commit instant; every commit runs it (see flushToSQLite).
 const stampAuditEventsSQL = "UPDATE sm_audit_events SET timestamp = ? WHERE tenant_id = ? AND transaction_id = ?"
 
+// storedEntity is what a commit continues from: the entities row as it was
+// before the commit.
+type storedEntity struct {
+	version, createdAt int64
+}
+
+// storedBeforeCommit returns the stored row of each entity the transaction
+// saves, for those that have one. It refuses the commit with
+// spi.ErrEntityModelMismatch when an entity the transaction wrote exists under
+// another model: an entity's model is fixed at creation, and a write outside a
+// transaction is not in the committed log, so it can have created one since
+// the transaction buffered it. A write it buffered and then deleted counts
+// too: the delete was of that write, not of the other model's entity.
+func (m *transactionManager) storedBeforeCommit(ctx context.Context, sqlTx *sql.Tx, tx *spi.TransactionState) (map[string]storedEntity, error) {
+	stored := make(map[string]storedEntity, len(tx.Buffer))
+	read := func(id string, written *spi.Entity) error {
+		var row storedEntity
+		var model spi.ModelRef
+		err := sqlTx.QueryRowContext(ctx,
+			"SELECT version, created_at, model_name, model_version FROM entities WHERE tenant_id = ? AND entity_id = ?",
+			string(tx.TenantID), id).Scan(&row.version, &row.createdAt, &model.EntityName, &model.ModelVersion)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check entity %s: %w", id, err)
+		}
+		if model != written.Meta.ModelRef {
+			return modelMismatchErr(id)
+		}
+		stored[id] = row
+		return nil
+	}
+	for id, entity := range tx.Buffer {
+		if err := read(id, entity); err != nil {
+			return nil, err
+		}
+	}
+	for id := range tx.Deletes {
+		if written, ok := m.deletedBufferedEntityFor(tx.ID, id); ok {
+			if err := read(id, written); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return stored, nil
+}
+
 // flushToSQLite performs the atomic write of the transaction's buffered
 // entities and deletes to SQLite within a single SQLite transaction.
 func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.TransactionState, submitTime time.Time, scheduledOps []scheduledTaskOp, auditEvents []stagedAuditEvent) error {
@@ -931,6 +980,11 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 
 	submitMicro := timeToMicro(submitTime)
 	tid := string(tx.TenantID)
+
+	stored, err := m.storedBeforeCommit(ctx, sqlTx, tx)
+	if err != nil {
+		return err
+	}
 
 	// Unique keys, checked on the transaction's final entities before
 	// anything is written: see commitClaims. tx.Buffer holds
@@ -948,23 +1002,16 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 
 	// Flush buffered entities.
 	for entityID, entity := range tx.Buffer {
-		var existingVersion sql.NullInt64
-		var existingCreatedAt sql.NullInt64
-		err := sqlTx.QueryRowContext(ctx,
-			"SELECT version, created_at FROM entities WHERE tenant_id = ? AND entity_id = ?",
-			tid, entityID).Scan(&existingVersion, &existingCreatedAt)
-		isNew := err == sql.ErrNoRows
-		if err != nil && !isNew {
-			return fmt.Errorf("check entity %s: %w", entityID, err)
-		}
+		existing, exists := stored[entityID]
+		isNew := !exists
 
 		// Version numbering starts at 1 — see saveDirectly's matching comment
 		// in entity_store.go.
 		baseVersion := int64(0)
 		createdAtMicro := submitMicro
 		if !isNew {
-			baseVersion = existingVersion.Int64
-			createdAtMicro = existingCreatedAt.Int64
+			baseVersion = existing.version
+			createdAtMicro = existing.createdAt
 		}
 
 		// One version per entity per transaction: tx.Buffer holds the

@@ -273,7 +273,7 @@ func Internal(message string, err error) *AppError {
 	if appErr := EpochMismatch(err); appErr != nil {
 		return appErr
 	}
-	// The three sentinel answers below keep the store's text as Detail, which
+	// The four sentinel answers below keep the store's text as Detail, which
 	// is logged and never answered. It is not attached as a cause: a cause
 	// would put the sentinel in the answer's unwrap chain, where a caller
 	// classifying an unwrapped conflict would read it again.
@@ -282,6 +282,11 @@ func Internal(message string, err error) *AppError {
 	}
 	if err != nil && errors.Is(err, spi.ErrPartialUniqueKey) {
 		return withDetail(Operational(http.StatusUnprocessableEntity, ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid"), err)
+	}
+	if err != nil && errors.Is(err, spi.ErrEntityModelMismatch) {
+		// No client request can cause it, so it is logged as the defect it is.
+		return withDetail(Operational(http.StatusBadRequest, ErrCodeEntityModelMismatch,
+			"entity's model is fixed at creation; this save specified a different model").WithLogLevel(slog.LevelError), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrConflict) {
 		return withDetail(Operational(http.StatusConflict, ErrCodeConflict, "transaction conflict — retry").AsRetryable(), err)
@@ -307,7 +312,7 @@ func Internal(message string, err error) *AppError {
 // a result the engine could not interpret) — the code needs a matching
 // errors/<CODE>.md topic (TestErrCode_Parity enforces the pairing). Unlike
 // Internal, this does not remap known sentinel errors (unique-violation,
-// partial-key, tx-conflict) to their dedicated 4xx codes; callers with a
+// partial-key, model-mismatch, tx-conflict) to their dedicated 4xx codes; callers with a
 // custom code are not passing those sentinels.
 func InternalWithCode(code, message string, err error) *AppError {
 	detail := ""

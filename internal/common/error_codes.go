@@ -7,8 +7,8 @@ const (
 	ErrCodeModelAlreadyUnlocked = "MODEL_ALREADY_UNLOCKED"
 	ErrCodeModelHasEntities     = "MODEL_HAS_ENTITIES"
 	ErrCodeEntityModified       = "ENTITY_MODIFIED"
-	// ErrCodeEntityModelMismatch is returned when a Save/CompareAndSave
-	// targets an existing entity under a model different from the one it
+	// ErrCodeEntityModelMismatch is returned when a Save/CompareAndSave,
+	// or the commit of one, targets an existing entity under a model different from the one it
 	// was created under. An entity's model reference is fixed at creation
 	// (spi.ErrEntityModelMismatch). See classifySaveErr in
 	// internal/domain/entity/service.go for the current reachability claim

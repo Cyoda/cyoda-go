@@ -2713,13 +2713,11 @@ func classifySaveErr(internalMsg, entityID string, err error) *common.AppError {
 	if appErr := common.TxAbortedConflict(err); appErr != nil {
 		return appErr
 	}
-	if errors.Is(err, spi.ErrEntityModelMismatch) {
-		appErr := common.Operational(http.StatusBadRequest, common.ErrCodeEntityModelMismatch,
-			"entity's model is fixed at creation; this save specified a different model")
+	appErr := common.Internal(internalMsg, err)
+	if appErr.Code == common.ErrCodeEntityModelMismatch {
 		appErr.Props = map[string]any{"entityId": entityID}
-		return appErr
 	}
-	return common.Internal(internalMsg, err)
+	return appErr
 }
 
 // classifyEngineError maps an error from the engine run of one entity's write

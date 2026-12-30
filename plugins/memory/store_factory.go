@@ -86,6 +86,10 @@ type StoreFactory struct {
 	wfMu       sync.RWMutex
 	smAuditMu  sync.RWMutex
 	entityData map[spi.TenantID]map[string][]entityVersion
+	// modelHistories holds each model's live entities at every instant, which
+	// the model-wide reads use. Derived from entityData; only appendVersion
+	// writes either. Guarded by entityMu.
+	modelHistories map[spi.TenantID]map[spi.ModelRef]*modelHistory
 	// txIndex maps (tenant, entityID, txID) to the NON-DELETED version
 	// that transaction txID wrote for that entity — the index
 	// GetVersionByTransaction reads. A transaction writes one version per
@@ -178,6 +182,7 @@ func NewStoreFactory(opts ...Option) *StoreFactory {
 	f := &StoreFactory{
 		clock:           wallClock{},
 		entityData:      make(map[spi.TenantID]map[string][]entityVersion),
+		modelHistories:  make(map[spi.TenantID]map[spi.ModelRef]*modelHistory),
 		txIndex:         make(map[spi.TenantID]map[string]map[string]int64),
 		modelData:       make(map[spi.TenantID]map[spi.ModelRef]*spi.ModelDescriptor),
 		kvData:          make(map[spi.TenantID]map[string]map[string][]byte),

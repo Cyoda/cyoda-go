@@ -457,6 +457,22 @@ func TestErrCodeSearchResultLimit(t *testing.T) {
 	}
 }
 
+// A write or commit refused because the entity exists under another model is
+// a 400 on every route, with the store's text, which names
+// the entity, kept for the log only.
+func TestInternal_EntityModelMismatch(t *testing.T) {
+	e := common.Internal("commit", fmt.Errorf("entity e-1: %w", spi.ErrEntityModelMismatch))
+	if e.Status != http.StatusBadRequest || e.Code != common.ErrCodeEntityModelMismatch || e.Retryable {
+		t.Fatalf("Internal = %d %s retryable=%t, want 400 %s, not retryable", e.Status, e.Code, e.Retryable, common.ErrCodeEntityModelMismatch)
+	}
+	if e.OperationalLogLevel() != slog.LevelError {
+		t.Fatalf("log level = %v, want ERROR: no request can cause this, so it is a defect", e.OperationalLogLevel())
+	}
+	if !strings.Contains(e.Detail, "e-1") || strings.Contains(e.Message, "e-1") {
+		t.Fatalf("detail = %q, message = %q, want the entity named in the detail only", e.Detail, e.Message)
+	}
+}
+
 // TestInternal_UniqueViolation verifies that an error wrapping spi.ErrUniqueViolation
 // is routed to a non-retryable 409 UNIQUE_VIOLATION — not a 500 SERVER_ERROR.
 func TestInternal_UniqueViolation(t *testing.T) {
