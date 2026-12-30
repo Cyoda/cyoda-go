@@ -28,6 +28,7 @@ import (
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/internal/calloutstream"
+	"github.com/cyoda/cyoda-go/internal/common"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
@@ -166,7 +167,7 @@ func (a *Application) Post(ctx context.Context, ce *cepb.CloudEvent) *cyodapb.Ca
 		GotConn: func(httptrace.GotConnInfo) { connected = true },
 	}), ce)
 	if err != nil && !connected {
-		if errors.Is(err, errRefused) {
+		if errors.Is(err, common.ConnRefused) {
 			a.refusedOnce.Do(func() { close(a.refused) })
 		}
 		if ctx.Err() == nil {
