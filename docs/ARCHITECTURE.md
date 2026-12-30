@@ -1301,6 +1301,9 @@ POST /internal/dispatch/status
 
 The bullets below describe the callout route. The clock route carries a platform clock setting, and the status route a node's own status, under the same peer seal (§4.1, Platform clock and Cluster status).
 
+- All three routes take HTTP/1.1 only and answer `505` over HTTP/2 before they
+  read the body: the envelope is the whole body, so it is read before the sender
+  is known, and one HTTP/2 connection could have many read at a time
 - Single route for every callout kind (processor, criteria, function); `Kind` in
   the request body discriminates
 - Authenticated and encrypted with the AES-256-GCM AEAD envelope described in §4.2 — the answer too
@@ -2365,8 +2368,7 @@ one with any other token is answered `410 CALLOUT_SUPERSEDED`; one without a tok
 goes to cyoda's public address as a request of its own. It adds the access token of
 the compute node's M2M client when the request has no `Authorization`. Because
 anything on the machine can reach the callback port, a request whose host is not
-`localhost` or a loopback address, or that a browser marks as sent by a web page, is
-refused. The contract is in `cyoda help callout-endpoints`, the settings in
+`localhost` or a loopback address, or that a browser sent, is refused. The contract is in `cyoda help callout-endpoints`, the settings in
 `cyoda help cli sidecar`.
 
 ### 6.9 gRPC on the HTTP Port

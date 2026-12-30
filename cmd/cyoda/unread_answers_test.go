@@ -187,6 +187,19 @@ func TestHTTPServer_EndsUnreadAnswersToUnverifiedCallers(t *testing.T) {
 	}
 }
 
+// Nothing checks the token of a request for a public document, so a valid one
+// makes no difference.
+func TestHTTPServer_EndsUnreadPublicDocumentsWithAToken(t *testing.T) {
+	t.Parallel()
+	addr, _ := startServers(t, serveGRPC) // mock IAM: every token is valid
+	c := newUnreadingClient(t, addr, 0)
+	go c.read()
+	id := c.request(nil, 1, getFields("/help", "authorization", "Bearer x")...)
+	if end := c.ended([]uint32{id}, time.Minute)[id]; end != "reset" {
+		t.Errorf("the unread document: %q, want reset", end)
+	}
+}
+
 // A verified client reads as slowly as it likes.
 func TestHTTPServer_KeepsUnreadAnswersToVerifiedCallers(t *testing.T) {
 	t.Parallel()

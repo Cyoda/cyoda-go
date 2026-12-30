@@ -83,6 +83,8 @@ type HTTPForwarder struct {
 // rejected by default; see AllowLoopbackForTesting.
 func NewHTTPForwarder(auth PeerAuth, connectTimeout time.Duration) *HTTPForwarder {
 	dialer := &net.Dialer{Timeout: connectTimeout}
+	var http1 http.Protocols
+	http1.SetHTTP1(true)
 	return &HTTPForwarder{
 		auth:           auth,
 		connectTimeout: connectTimeout,
@@ -97,6 +99,8 @@ func NewHTTPForwarder(auth PeerAuth, connectTimeout time.Duration) *HTTPForwarde
 				// connect" is proof that nothing left this pnode.
 				DisableKeepAlives: true,
 				DialContext:       dialer.DialContext,
+				// The peer refuses HTTP/2 (handlePeerRoute).
+				Protocols: &http1,
 				// A failed handshake is not a dial error; it is at least
 				// bounded like one.
 				TLSHandshakeTimeout: connectTimeout,
