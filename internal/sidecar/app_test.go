@@ -315,6 +315,33 @@ func TestApp_Outcomes(t *testing.T) {
 	})
 }
 
+// An application that cannot be reached must not use up the time that another
+// try needs, and has not seen the callout.
+func TestApp_ConnectingHasALimit(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0") // takes connections and never says a word
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	for name, address := range map[string]string{
+		"a host that drops packets": "http://192.0.2.1", // reserved, belongs to nobody
+		"no TLS handshake":          "https://" + silent.Addr().String(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, err := NewApplication(address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			if got := app.Post(ctx, callout("")); got.GetNotDelivered() == nil || ctx.Err() != nil {
+				t.Errorf("frame = %v, %v, want not_delivered before the callout's time is up", got, ctx.Err())
+			}
+		})
+	}
+}
+
 func TestApp_Answer(t *testing.T) {
 	for request, response := range map[string]string{
 		"EntityProcessorCalculationRequest": "EntityProcessorCalculationResponse",

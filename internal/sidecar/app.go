@@ -73,6 +73,7 @@ func NewApplication(address string) (*Application, error) {
 	}
 	var http1 http.Protocols
 	http1.SetHTTP1(true)
+	dialer := net.Dialer{Timeout: probeTimeout}
 	return &Application{
 		url: u,
 		transport: &http.Transport{
@@ -83,6 +84,10 @@ func NewApplication(address string) (*Application, error) {
 			// whatever DisableKeepAlives says.
 			DisableKeepAlives: true,
 			Protocols:         &http1,
+			// An application that cannot be reached has not seen the callout.
+			// Another try may still have the time.
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: probeTimeout,
 			// The answer is passed on as the application wrote it.
 			DisableCompression: true,
 		},
@@ -125,7 +130,8 @@ func (a *Application) server() string { return a.url.Scheme + "://" + a.url.Host
 
 const (
 	// probePause is the time between two attempts to connect to an application
-	// that does not listen yet, and probeTimeout bounds one attempt.
+	// that does not listen yet. probeTimeout bounds one attempt, and connecting
+	// for a callout.
 	probePause   = 100 * time.Millisecond
 	probeTimeout = 5 * time.Second
 )
