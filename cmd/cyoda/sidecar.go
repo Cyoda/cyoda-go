@@ -41,9 +41,8 @@ func runSidecar() int {
 		slog.Error("listen failed", "error", err)
 		return 1
 	}
-	if err := s.Run(ctx, callouts, callbacks); err != nil {
-		slog.Error("sidecar failed", "error", err)
-		return 1
+	if s.Run(ctx, callouts, callbacks) != nil {
+		return 1 // Run has logged the error
 	}
 	return 0
 }

@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -148,12 +147,7 @@ func (c *callbacks) refuse(r *http.Request) *refusal {
 // loopback address.
 func isLoopback(host string) bool {
 	u := url.URL{Host: host}
-	name := u.Hostname()
-	if strings.EqualFold(name, "localhost") {
-		return true
-	}
-	ip, err := netip.ParseAddr(name)
-	return err == nil && ip.IsLoopback()
+	return common.IsLoopbackHost(u.Hostname())
 }
 
 func forbidden(message string) *refusal {

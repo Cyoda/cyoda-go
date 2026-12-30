@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net"
 	"net/url"
 	"os"
 	"slices"
@@ -76,7 +75,7 @@ func parseList(data []byte) ([]Entry, error) {
 		}
 		seen[identity{e.Tenant, e.Name}] = true
 		entries = append(entries, e)
-		if sendsInClear(u) {
+		if SendsInClear(u) {
 			slog.Warn("callout endpoint is reached without TLS: entity data travels in clear",
 				"pkg", "callout", "tenantId", string(e.Tenant), "endpoint", e.Name)
 		}
@@ -328,11 +327,7 @@ func ParseURL(s string) (*url.URL, error) {
 	return u, nil
 }
 
-// sendsInClear reports whether what is sent to u crosses a network unencrypted.
-func sendsInClear(u *url.URL) bool {
-	if u.Scheme != "http" || u.Hostname() == "localhost" {
-		return false
-	}
-	ip := net.ParseIP(u.Hostname())
-	return ip == nil || !ip.IsLoopback()
+// SendsInClear reports whether what is sent to u crosses a network unencrypted.
+func SendsInClear(u *url.URL) bool {
+	return u.Scheme == "http" && !common.IsLoopbackHost(u.Hostname())
 }

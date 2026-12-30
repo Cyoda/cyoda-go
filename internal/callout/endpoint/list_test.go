@@ -3,6 +3,7 @@ package endpoint_test
 import (
 	"bytes"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -269,6 +270,28 @@ func TestParseURL(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "svcuser") || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("ParseURL(%q) error repeats the user part: %v", s, err)
+		}
+	}
+}
+
+func TestSendsInClear(t *testing.T) {
+	for address, want := range map[string]bool{
+		"http://node.example":       true,
+		"http://10.0.0.1:8090":      true,
+		"http://[fd00::1]:8090":     true,
+		"https://node.example":      false,
+		"http://localhost:8090":     false,
+		"http://LOCALHOST:8090":     false,
+		"http://127.0.0.1:8090":     false,
+		"http://[::1]:8090":         false,
+		"http://127.0.0.1.evil.com": true,
+	} {
+		u, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := endpoint.SendsInClear(u); got != want {
+			t.Errorf("SendsInClear(%s) = %v, want %v", address, got, want)
 		}
 	}
 }

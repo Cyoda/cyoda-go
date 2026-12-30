@@ -450,13 +450,23 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 	}
 }
 
+// wantOneError checks that log has one line at ERROR and that it holds err.
+func wantOneError(t *testing.T, log *logBuffer, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("Run = nil, want an error")
+	}
+	if n := strings.Count(log.String(), "level=ERROR"); n != 1 || !strings.Contains(log.String(), err.Error()) {
+		t.Errorf("%d lines at ERROR, want one with %q; log:\n%s", n, err, log)
+	}
+}
+
 func TestRun_CallbacksOnLoopbackOnly(t *testing.T) {
+	log := captureLog(t)
 	err := runBriefly(t, testConfig(echoApplication(t), publicCyoda(t)), func(_, callbacks *net.Listener) {
 		*callbacks = at{*callbacks, everywhere}
 	})
-	if err == nil {
-		t.Error("Run took a callback listener that is not on loopback")
-	}
+	wantOneError(t, log, err)
 }
 
 func TestListen(t *testing.T) {
@@ -473,6 +483,21 @@ func TestListen(t *testing.T) {
 	}
 	if ip := callbacks.Addr().(*net.TCPAddr).IP; !ip.IsLoopback() {
 		t.Errorf("callbacks are taken on %v, want loopback", ip)
+	}
+}
+
+// An empty host would mean every address.
+func TestListen_NoBindAddress(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:1")
+	cfg.BindAddress = ""
+	callouts, callbacks, err := newSidecar(t, cfg).Listen()
+	if err == nil {
+		callouts.Close()
+		callbacks.Close()
+		t.Fatal("Listen opened a port without a bind address")
+	}
+	if !strings.Contains(err.Error(), "CYODA_SIDECAR_BIND_ADDRESS") {
+		t.Errorf("error = %q, want it to name the setting", err)
 	}
 }
 
@@ -507,11 +532,10 @@ func TestRun_ServerFails(t *testing.T) {
 				t.Fatalf("Listen: %v", err)
 			}
 			choose(callouts, callbacks).Close()
+			log := captureLog(t)
 			ctx, cancel := context.WithTimeout(t.Context(), patience)
 			defer cancel()
-			if err := s.Run(ctx, callouts, callbacks); err == nil {
-				t.Error("Run = nil, want an error")
-			}
+			wantOneError(t, log, s.Run(ctx, callouts, callbacks))
 		})
 	}
 }

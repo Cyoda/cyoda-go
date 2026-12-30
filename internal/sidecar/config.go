@@ -58,7 +58,8 @@ type Config struct {
 	// CallerCheck is CallerCheckToken or CallerCheckNone.
 	CallerCheck string
 	// BindAddress is the host on which Listen opens the port for callouts, an
-	// IPv6 address without brackets.
+	// IPv6 address without brackets. Listen refuses an empty one, which would
+	// mean every address.
 	BindAddress string
 	// Port and CallbackPort are the ports that Listen opens. For 0 the system
 	// chooses one.

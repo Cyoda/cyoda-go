@@ -174,6 +174,9 @@ func TestSidecar_ApplicationGone_Exits1(t *testing.T) {
 	if code := child.wait(t, 20*time.Second); code != 1 {
 		t.Errorf("exit code = %d; want 1", code)
 	}
+	if n := strings.Count(child.out.String(), "the application no longer accepts connections"); n != 1 {
+		t.Errorf("the cause is logged %d times; want once", n)
+	}
 }
 
 // TestSidecar_MissingSetting_Exits1: the log names the setting that is missing,

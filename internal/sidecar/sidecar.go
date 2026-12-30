@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/internal/auth"
+	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
 	"github.com/cyoda/cyoda-go/internal/calloutstream"
 )
 
@@ -24,16 +24,15 @@ const (
 	// of Run. Open callouts and callbacks have it to finish.
 	drainLimit = 10 * time.Second
 	// handshakeTimeout bounds the start of HTTP/2 on a new connection to the
-	// callout port. It is less than drainLimit, because stopping that server
-	// waits for such a connection.
-	handshakeTimeout = 5 * time.Second
+	// callout port, whose other end speaks first and at once. Stopping that
+	// server waits for such a connection, and after it up to 5 s for a peer that
+	// does not acknowledge the stop. Both must fit in drainLimit.
+	handshakeTimeout = 2 * time.Second
 	// maxCalloutHeader bounds the metadata of a callout, which is read before the
 	// caller is checked. It is two tokens and what proxies on the way add.
 	maxCalloutHeader = 64 << 10
 	// maxCallbackHeader is what a cyoda node takes on its HTTP port.
 	maxCallbackHeader = http.DefaultMaxHeaderBytes
-	// keysTimeout bounds a request for cyoda's keys.
-	keysTimeout = 10 * time.Second
 )
 
 var errApplicationGone = errors.New("the application no longer accepts connections")
@@ -56,9 +55,8 @@ func New(cfg Config) (*Sidecar, error) {
 	}
 	check := AnyCaller
 	if cfg.CallerCheck == CallerCheckToken {
-		keys := auth.NewRemoteKeySource(a.cyoda.JoinPath(".well-known", "jwks.json").String(), &http.Client{
+		keys := auth.NewRemoteKeySource(a.cyoda.JoinPath(".well-known", "jwks.json").String(), &http.Client{ // the key source limits the time
 			Transport: newRESTConns(),
-			Timeout:   keysTimeout,
 			// Only cyoda says which keys are its own.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		})
@@ -82,6 +80,9 @@ func New(cfg Config) (*Sidecar, error) {
 // Listen opens the ports for callouts and callbacks. The one for callbacks is on
 // loopback whatever the configuration says.
 func (s *Sidecar) Listen() (callouts, callbacks net.Listener, err error) {
+	if s.config.BindAddress == "" {
+		return nil, nil, fmt.Errorf("%s: required, but not set", envBindAddress)
+	}
 	callouts, err = net.Listen("tcp", net.JoinHostPort(s.config.BindAddress, strconv.Itoa(s.config.Port)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open the callout port (%s, %s): %w", envBindAddress, envPort, err)
@@ -100,13 +101,17 @@ func (s *Sidecar) Listen() (callouts, callbacks net.Listener, err error) {
 //
 // At the end no new callout is taken, and the open ones have drainLimit to
 // finish. Run then returns nil if ctx ended, and an error if the application is
-// gone or a server failed. It is called once. It refuses a callback listener
-// that is not on loopback, because whoever reaches it acts as this compute node.
+// gone or a server failed. It logs the error it returns.
+//
+// Run is called once. It refuses a callback listener that is not on loopback,
+// because whoever reaches it acts as this compute node.
 func (s *Sidecar) Run(ctx context.Context, callouts, callbacks net.Listener) error {
 	defer callouts.Close()
 	defer callbacks.Close()
 	if !onLoopback(callbacks) {
-		return errors.New("the callback listener is not on loopback")
+		err := errors.New("the callback listener is not on loopback")
+		slog.Error("sidecar not started", "pkg", "sidecar", "err", err)
+		return err
 	}
 	if s.config.CallerCheck == CallerCheckNone && !onLoopback(callouts) {
 		slog.Warn("callouts are taken from every caller on a listener that is not on loopback: whoever reaches it can give the application work",
@@ -172,7 +177,7 @@ func (s *Sidecar) drain(callouts *grpc.Server, callbacks *http.Server) {
 	select {
 	case <-finished:
 	case <-limit.Done():
-		slog.Warn("open callouts are cut off", "pkg", "sidecar", "after", drainLimit)
+		slog.Warn("connections to the callout port are still open and are cut off", "pkg", "sidecar", "after", drainLimit)
 		callouts.Stop()
 	}
 	if callbacks.Shutdown(limit) != nil {
@@ -219,12 +224,11 @@ func credentialsInClear(cfg Config, a addresses) []string {
 	if cfg.ClientID == "" {
 		return nil
 	}
-	exposed := func(u *url.URL) bool { return u.Scheme == "http" && !isLoopback(u.Host) }
 	var settings []string
-	if exposed(a.cyoda) {
+	if endpoint.SendsInClear(a.cyoda) {
 		settings = append(settings, envCyodaURL)
 	}
-	if cfg.CyodaGRPCURL != "" && exposed(a.grpc) {
+	if cfg.CyodaGRPCURL != "" && endpoint.SendsInClear(a.grpc) {
 		settings = append(settings, envCyodaGRPCURL)
 	}
 	return settings
