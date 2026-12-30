@@ -115,3 +115,14 @@ func TestSchedulerCalloutDeadlineMax_AtTheDefaults(t *testing.T) {
 		t.Errorf("schedulerCalloutDeadlineMax = %s, want 275s", got)
 	}
 }
+
+func TestSchedulerCalloutDeadlineMax_WithEndpoints(t *testing.T) {
+	unsetEnv(t, "CYODA_RETRY_FIXED_NUM_RETRIES", "CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS",
+		"CYODA_DISPATCH_WAIT_TIMEOUT", "CYODA_CALLOUT_HANDOVER_ALLOWANCE", "CYODA_CALLOUT_READY_TIMEOUT_MS")
+	c := DefaultConfig()
+	c.Callout.EndpointsFile = "/etc/cyoda/endpoints.yaml"
+	// 275s + 20s + the pauses of 250ms, 500ms and 1s
+	if got, want := schedulerCalloutDeadlineMax(c), 296*time.Second+750*time.Millisecond; got != want {
+		t.Errorf("schedulerCalloutDeadlineMax = %s, want %s", got, want)
+	}
+}

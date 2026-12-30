@@ -544,6 +544,7 @@ func New(cfg Config) *App {
 			FixedNumRetries:   cfg.Callout.FixedNumRetries,
 			Patience:          cfg.Cluster.DispatchWaitTimeout,
 			HandoverAllowance: cfg.Callout.HandoverAllowance,
+			ReadyTimeout:      cfg.Callout.ReadyTimeout,
 		})
 	}
 	if cfg.OTelEnabled {
@@ -981,10 +982,11 @@ func (a *App) DrainScheduler(ctx context.Context) {
 }
 
 // schedulerCalloutDeadlineMax is the longest one callout can take: every try
-// at the largest answer limit, the patience and the hand-over allowance.
+// at the largest answer limit, the patience and the hand-over allowance, and
+// with endpoints configured the ready budget and the pauses between passes.
 func schedulerCalloutDeadlineMax(c Config) time.Duration {
-	return time.Duration(1+c.Callout.FixedNumRetries)*c.Callout.ResponseTimeoutMax +
-		c.Cluster.DispatchWaitTimeout + c.Callout.HandoverAllowance
+	return callout.MaxDuration(1+c.Callout.FixedNumRetries, c.Callout.ResponseTimeoutMax,
+		c.Cluster.DispatchWaitTimeout, c.Callout.HandoverAllowance, c.Callout.ReadyTimeout, c.Callout.EndpointsFile != "")
 }
 
 func (a *App) StoreFactory() spi.StoreFactory             { return a.storeFactory }
