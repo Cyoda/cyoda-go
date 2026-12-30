@@ -82,7 +82,14 @@ func TestLoad_Refuses(t *testing.T) {
 		{"unknown top-level key", entryYAML() + "extra: 1\n", []string{"extra"}},
 		{"second document", entryYAML() + "---\n" + entryYAML(), []string{"document"}},
 		{"unknown key", entryYAML() + "    weight: 2\n", []string{"endpoints[0] (orders)", "weight"}},
-		{"duplicate key", entryYAML() + "    login: none\n", []string{"login"}},
+		{"duplicate key", entryYAML() + "    login: none\n", []string{"endpoints[0] (orders)", "login: given twice"}},
+		{"entry not a mapping", entryYAML() + "  - orders\n", []string{"endpoints[1]:", "mapping"}},
+		{"null entry", entryYAML() + "  - ~\n", []string{"endpoints[1]:", "mapping"}},
+		{"key not a name", entryYAML() + "    [a]: 1\n", []string{"endpoints[0] (orders)", "key"}},
+		{"file not a mapping", "- a\n", []string{"mapping", "endpoints"}},
+		{"endpoints not a list", "endpoints: 1\n", []string{"endpoints: must be a list"}},
+		{"duplicate top-level key", entryYAML() + "endpoints: []\n", []string{"endpoints: given twice"}},
+		{"null tag", entryYAML("[orders, billing]", "[orders, ~]"), []string{"endpoints[0] (orders)", "tags"}},
 		{"wrong type", entryYAML("tags: [orders, billing]", "tags: orders"), []string{"endpoints[0] (orders)", "tags"}},
 		{"unknown login", entryYAML("login: google", "login: basic"), []string{"endpoints[0] (orders)", "login"}},
 		{"missing name", entryYAML("name: orders", "name:"), []string{"endpoints[0]", "name"}},
@@ -104,10 +111,44 @@ func TestLoad_Refuses(t *testing.T) {
 			if err == nil {
 				t.Fatalf("accepted: %+v", got)
 			}
+			// The decoder's own messages name types of this program.
+			for _, leak := range []string{"!!", "map[", "struct", "yaml.Node"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("error %q holds %q", err, leak)
+				}
+			}
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("error %q does not name %q", err, w)
 				}
+			}
+		})
+	}
+}
+
+// A URL can be written where a key, a name or a tag belongs, so none of those
+// is quoted when it could hold a URL's user part.
+func TestLoad_RefusalQuotesNoUserPart(t *testing.T) {
+	const secret = "https://svcuser:hunter2@a.example.com"
+	for name, content := range map[string]string{
+		"top-level key":     entryYAML() + `"` + secret + `": 1` + "\n",
+		"entry key":         entryYAML() + `    "` + secret + `": 1` + "\n",
+		"duplicated key":    entryYAML() + `    "` + secret + `": 1` + "\n" + `    "` + secret + `": 2` + "\n",
+		"no space in flow":  "endpoints:\n  - {url:" + secret + "}\n",
+		"name":              entryYAML("name: orders", "name: "+secret) + "    weight: 2\n",
+		"duplicated tag":    entryYAML("[orders, billing]", "["+secret+", "+secret+"]"),
+		"entry is a scalar": "endpoints:\n  - " + secret + "\n",
+		"file is a scalar":  secret + "\n",
+		"endpoints scalar":  "endpoints: " + secret + "\n",
+		"wrong type":        entryYAML("tags: [orders, billing]", "tags: "+secret),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := endpoint.Load(writeList(t, content))
+			if err == nil {
+				t.Fatalf("accepted: %+v", got)
+			}
+			if strings.Contains(err.Error(), "svcuser") || strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("error repeats the user part: %v", err)
 			}
 		})
 	}
@@ -163,6 +204,8 @@ func TestParseURL(t *testing.T) {
 		"https://a.example.com:8443",
 		"https://a.example.com:80",
 		"http://a.example.com:443",
+		"https://a.example.com:1",
+		"https://a.example.com:65535",
 		"http://127.0.0.1:8090",
 		"http://[::1]:8090",
 	} {
@@ -187,6 +230,11 @@ func TestParseURL(t *testing.T) {
 		"http://a.example.com:80",
 		"https://a.example.com:",
 		"https://a.example.com:port",
+		"https://a.example.com:0",
+		"https://a.example.com:65536",
+		"https://a.example.com:99999999999999999999",
+		"HTTPS://a.example.com",
+		"Http://a.example.com",
 		"https://u:p@a.example.com",
 		"https://@a.example.com",
 		"https://A.example.com",

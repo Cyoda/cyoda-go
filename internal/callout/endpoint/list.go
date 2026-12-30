@@ -55,36 +55,24 @@ func Load(path string) ([]Entry, error) {
 }
 
 func parseList(data []byte) ([]Entry, error) {
-	// An entry is decoded key by key, so that a fault names its entry and key.
-	var doc struct {
-		Endpoints []map[string]yaml.Node `yaml:"endpoints"`
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	// An empty file is io.EOF here and has no endpoints.
-	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+	items, err := listItems(data)
+	if err != nil {
 		return nil, err
-	}
-	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
-		return nil, errors.New("the file must hold one YAML document")
-	}
-	if len(doc.Endpoints) == 0 {
-		return nil, errors.New("endpoints: must list at least one endpoint")
 	}
 
 	type identity struct {
 		tenant spi.TenantID
 		name   string
 	}
-	seen := make(map[identity]bool, len(doc.Endpoints))
-	entries := make([]Entry, 0, len(doc.Endpoints))
-	for i, fields := range doc.Endpoints {
-		e, u, err := parseEntry(fields)
+	seen := make(map[identity]bool, len(items))
+	entries := make([]Entry, 0, len(items))
+	for i, item := range items {
+		e, u, err := parseEntry(item)
 		if err == nil && seen[identity{e.Tenant, e.Name}] {
 			err = errors.New("name: another entry of this tenant has it")
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", entryLabel(i, fields), err)
+			return nil, fmt.Errorf("%s: %w", entryLabel(i, item), err)
 		}
 		seen[identity{e.Tenant, e.Name}] = true
 		entries = append(entries, e)
@@ -96,17 +84,123 @@ func parseList(data []byte) ([]Entry, error) {
 	return entries, nil
 }
 
+// listItems returns the items of the file's list, not yet read as entries.
+// The file is walked node by node because the decoder's own errors name types
+// of this program and quote what the file holds.
+func listItems(data []byte) ([]*yaml.Node, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	// An empty file is io.EOF here and has no endpoints.
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the file must hold one YAML document")
+	}
+
+	var list *yaml.Node
+	if len(doc.Content) == 1 {
+		if root := resolve(doc.Content[0]); !isNull(root) {
+			if root.Kind != yaml.MappingNode {
+				return nil, errors.New("the file must be a mapping with the key endpoints")
+			}
+			for i := 0; i+1 < len(root.Content); i += 2 {
+				switch key := root.Content[i]; {
+				case key.Value != "endpoints":
+					return nil, unknownKey(key.Value)
+				case list != nil:
+					return nil, errors.New("endpoints: given twice")
+				}
+				list = resolve(root.Content[i+1])
+			}
+		}
+	}
+	if list != nil && !isNull(list) && list.Kind != yaml.SequenceNode {
+		return nil, errors.New("endpoints: must be a list")
+	}
+	if list == nil || len(list.Content) == 0 {
+		return nil, errors.New("endpoints: must list at least one endpoint")
+	}
+	return list.Content, nil
+}
+
+// resolve follows an alias to the node it stands for.
+func resolve(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.AliasNode {
+		return n.Alias
+	}
+	return n
+}
+
+func isNull(n *yaml.Node) bool {
+	n = resolve(n)
+	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null"
+}
+
+// quotable reports whether an error may quote s. A URL can be written where a
+// key, a name or a tag belongs, and its user part, which ends in @, may hold a
+// password.
+func quotable(s string) bool {
+	return !strings.Contains(s, "@")
+}
+
+func unknownKey(key string) error {
+	if !quotable(key) {
+		return errors.New("unknown key")
+	}
+	return fmt.Errorf("%s: unknown key", key)
+}
+
 // entryLabel names an entry by its place in the list and, when it has one, its
 // name.
-func entryLabel(i int, fields map[string]yaml.Node) string {
+func entryLabel(i int, item *yaml.Node) string {
 	label := fmt.Sprintf("endpoints[%d]", i)
-	if n, ok := fields["name"]; ok && n.Kind == yaml.ScalarNode && n.Value != "" {
-		label += " (" + n.Value + ")"
+	n := resolve(item)
+	if n.Kind != yaml.MappingNode {
+		return label
+	}
+	for j := 0; j+1 < len(n.Content); j += 2 {
+		name := resolve(n.Content[j+1])
+		if n.Content[j].Value == "name" && name.Kind == yaml.ScalarNode && !isNull(name) &&
+			name.Value != "" && quotable(name.Value) {
+			return label + " (" + name.Value + ")"
+		}
 	}
 	return label
 }
 
-func parseEntry(fields map[string]yaml.Node) (Entry, *url.URL, error) {
+// entryFields returns the values of an item of the list by their keys.
+func entryFields(item *yaml.Node) (map[string]yaml.Node, error) {
+	n := resolve(item)
+	if n.Kind != yaml.MappingNode {
+		return nil, errors.New("must be a mapping of keys to values")
+	}
+	seen := make(map[string]bool, len(n.Content)/2)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key := n.Content[i]
+		switch {
+		case key.Kind != yaml.ScalarNode:
+			return nil, errors.New("a key is not a name")
+		case seen[key.Value] && quotable(key.Value):
+			return nil, fmt.Errorf("%s: given twice", key.Value)
+		case seen[key.Value]:
+			return nil, errors.New("a key is given twice")
+		}
+		seen[key.Value] = true
+	}
+	var fields map[string]yaml.Node
+	// The decoder's error quotes the file, so it is not passed on.
+	if n.Decode(&fields) != nil {
+		return nil, errors.New("not a readable mapping")
+	}
+	return fields, nil
+}
+
+func parseEntry(item *yaml.Node) (Entry, *url.URL, error) {
+	fields, err := entryFields(item)
+	if err != nil {
+		return Entry{}, nil, err
+	}
 	var e Entry
 	targets := map[string]any{
 		"name":   &e.Name,
@@ -119,13 +213,18 @@ func parseEntry(fields map[string]yaml.Node) (Entry, *url.URL, error) {
 	for _, key := range slices.Sorted(maps.Keys(fields)) {
 		target, ok := targets[key]
 		if !ok {
-			return Entry{}, nil, fmt.Errorf("%s: unknown key", key)
+			return Entry{}, nil, unknownKey(key)
 		}
 		node := fields[key]
 		// The decoder's error quotes the value, so it is not passed on.
 		if node.Decode(target) != nil {
 			return Entry{}, nil, fmt.Errorf("%s: wrong type of value", key)
 		}
+	}
+
+	// The decoder leaves a null item out of a list.
+	if tags, ok := fields["tags"]; ok && slices.ContainsFunc(resolve(&tags).Content, isNull) {
+		return Entry{}, nil, errors.New("tags: a tag is empty")
 	}
 
 	for _, f := range []struct {
@@ -151,6 +250,9 @@ func parseEntry(fields map[string]yaml.Node) (Entry, *url.URL, error) {
 			return Entry{}, nil, errors.New("tags: a tag is empty")
 		}
 		if slices.Contains(e.Tags[:i], tag) {
+			if !quotable(tag) {
+				return Entry{}, nil, errors.New("tags: a tag is listed twice")
+			}
 			return Entry{}, nil, fmt.Errorf("tags: %q is listed twice", tag)
 		}
 	}
@@ -164,8 +266,9 @@ func parseEntry(fields map[string]yaml.Node) (Entry, *url.URL, error) {
 	return e, u, nil
 }
 
-// ParseURL parses an endpoint's URL: http or https, a lower-case host and an
-// optional port that is not the scheme's default, and nothing else. No error
+// ParseURL parses an endpoint's URL: a lower-case http or https, a lower-case
+// host and an optional port from 1 to 65535 that is not the scheme's default,
+// and nothing else. No error
 // quotes any part of s, which may hold a password.
 func ParseURL(s string) (*url.URL, error) {
 	u, err := url.Parse(s)
@@ -183,6 +286,9 @@ func ParseURL(s string) (*url.URL, error) {
 		return nil, errors.New("the scheme must be http or https")
 	}
 	switch {
+	// The parser lower-cases the scheme, so look at what was written.
+	case !strings.HasPrefix(s, u.Scheme+":"):
+		return nil, errors.New("the scheme must be in lower case")
 	case u.User != nil:
 		return nil, errors.New("a user is not allowed")
 	case u.Hostname() == "":
@@ -201,8 +307,14 @@ func ParseURL(s string) (*url.URL, error) {
 	case strings.HasSuffix(u.Host, ":"):
 		return nil, errors.New("the port is empty")
 	}
-	if port, err := strconv.Atoi(u.Port()); err == nil && port == defaultPort {
-		return nil, fmt.Errorf("remove the port %d, the default of %s", defaultPort, u.Scheme)
+	if u.Port() != "" {
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("the port must be from 1 to 65535")
+		}
+		if port == defaultPort {
+			return nil, fmt.Errorf("remove the port %d, the default of %s", defaultPort, u.Scheme)
+		}
 	}
 	return u, nil
 }
