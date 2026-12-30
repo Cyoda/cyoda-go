@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +41,11 @@ const (
 	// still write to its client, such as the status that says why it ended.
 	lastWrite = 500 * time.Millisecond
 
+	// openCallTime is how long the message of a call that needs no token has to
+	// arrive, and maxOpenCall how many bytes the call may send.
+	openCallTime = 5 * time.Second
+	maxOpenCall  = 4 << 10
+
 	serverStopped = "the gRPC server has stopped"
 )
 
@@ -61,7 +68,8 @@ func IsGRPC(r *http.Request) bool {
 // the whole message of a unary call first, and a client need not send it.
 //
 // The HTTP server's read and write timeouts do not apply to an authenticated
-// request. They do to the one method that needs no token, the health Check.
+// request. The one method that needs no token, the health Check, keeps the write
+// timeout, and its message has openCallTime to arrive.
 //
 // Every service must be registered on s before the call. close ends the bridge
 // and leaves s as it is: new requests are answered Unavailable, and those in
@@ -206,7 +214,50 @@ func (c *bridgeConn) SetDeadline(t time.Time) error      { return (*c.conn.Load(
 func (c *bridgeConn) SetReadDeadline(t time.Time) error  { return (*c.conn.Load()).SetReadDeadline(t) }
 func (c *bridgeConn) SetWriteDeadline(t time.Time) error { return (*c.conn.Load()).SetWriteDeadline(t) }
 
+// ServeHTTP serves the requests of any client. Until a client is known, the
+// bridge holds nothing for its call but the HTTP server's own part of it.
 func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if isUnauthenticatedMethod(r.URL.Path) {
+		if r = receiveOpenCall(w, r); r == nil {
+			return
+		}
+	}
+	b.ServeCallback(w, r)
+}
+
+// receiveOpenCall reads the whole of a call that needs no token and returns the
+// request with it. If that is not to be had it answers the call and returns nil.
+func receiveOpenCall(w http.ResponseWriter, r *http.Request) *http.Request {
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(openCallTime)); err != nil { // realtime: I/O deadline
+		refuseWithoutLimits(w, err)
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxOpenCall+1))
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		writeGRPCStatus(w, codes.DeadlineExceeded, "the message did not arrive in time")
+		return nil
+	case err != nil:
+		writeGRPCStatus(w, codes.Canceled, "the call was cancelled")
+		return nil
+	case len(body) > maxOpenCall:
+		writeGRPCStatus(w, codes.ResourceExhausted, "the message is too large")
+		return nil
+	}
+	r = r.WithContext(r.Context()) // a copy
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return r
+}
+
+// refuseWithoutLimits answers a request whose time limits cannot be set.
+func refuseWithoutLimits(w http.ResponseWriter, err error) {
+	slog.Error("failed to set the time limits of a gRPC request", "pkg", "grpc", "err", err)
+	writeGRPCStatus(w, codes.Internal, "internal error")
+}
+
+// ServeCallback serves the requests of a compute node that has shown the pass of
+// a callout. It is ServeHTTP without the limits of a call that needs no token.
+func (b *GRPCBridge) ServeCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeGRPCStatus(w, codes.InvalidArgument, "a gRPC request is a POST")
 		return
@@ -219,8 +270,7 @@ func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
-			slog.Error("failed to lift the time limits of a gRPC request", "pkg", "grpc", "err", err)
-			writeGRPCStatus(w, codes.Internal, "internal error")
+			refuseWithoutLimits(w, err)
 			return
 		}
 	}

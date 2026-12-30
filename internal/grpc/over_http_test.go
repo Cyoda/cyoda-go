@@ -295,7 +295,7 @@ func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 				s := googlegrpc.NewServer()
 				cyodapb.RegisterCloudEventsServiceServer(s, echoServer{})
 				h, closeBridge := GRPCOverHTTP(s, anyCaller)
-				client := cyodapb.NewCloudEventsServiceClient(callbackClient(t, NewCallbackDoor(http.NotFoundHandler(), h), thisPass))
+				client := cyodapb.NewCloudEventsServiceClient(callbackClient(t, NewCallbackDoor(http.NotFoundHandler(), http.HandlerFunc(h.ServeCallback)), thisPass))
 				ctx := metadata.AppendToOutgoingContext(t.Context(), "tx-token", thisPass)
 				if _, err := client.EntityManage(ctx, &cepb.CloudEvent{}); err != nil {
 					t.Errorf("entityManage: %v", err)

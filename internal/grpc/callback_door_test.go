@@ -16,6 +16,8 @@ import (
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	grpchealth "google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -286,7 +288,7 @@ func TestCallbackDoor_GRPCUnaryAndStream(t *testing.T) {
 	t.Cleanup(closeBridge)
 	t.Cleanup(s.Stop)
 	rest := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a gRPC callback reached the REST handler") })
-	client := cyodapb.NewCloudEventsServiceClient(callbackClient(t, NewCallbackDoor(rest, h), thisPass))
+	client := cyodapb.NewCloudEventsServiceClient(callbackClient(t, NewCallbackDoor(rest, http.HandlerFunc(h.ServeCallback)), thisPass))
 	ctx := metadata.AppendToOutgoingContext(callbackContext(t), "tx-token", thisPass)
 
 	ce, err := client.EntityManage(ctx, &cepb.CloudEvent{Id: "one"})
@@ -431,6 +433,39 @@ func TestCallbackDoor_StopWithoutACallback(t *testing.T) {
 		if err := pnode.Feed([]byte("x")); err != net.ErrClosed {
 			t.Errorf("Feed after stop: %v, want net.ErrClosed", err)
 		}
+	})
+}
+
+// A Check on the HTTP port must bring its message within seconds. A callback has
+// shown its pass and may take its time.
+func TestCallbackDoor_SlowHealthCheckIsAnswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := googlegrpc.NewServer()
+		grpc_health_v1.RegisterHealthServer(s, grpchealth.NewServer())
+		bridge, closeBridge := GRPCOverHTTP(s, anyCaller)
+		pnode, cnode := callbackConn(t)
+		stop := NewCallbackDoor(http.NotFoundHandler(), http.HandlerFunc(bridge.ServeCallback)).Serve(pnode, thisPass)
+		body, message := io.Pipe()
+		go func() {
+			time.Sleep(time.Minute)
+			_, _ = message.Write(make([]byte, 5))
+			_ = message.Close()
+		}()
+		req, _ := http.NewRequest(http.MethodPost, "http://pnode"+grpc_health_v1.Health_Check_FullMethodName, body)
+		req.Header.Set("Content-Type", "application/grpc")
+		req.Header.Set("Tx-Token", thisPass)
+		resp, err := h2cTransport(cnode).RoundTrip(req)
+		if err != nil {
+			t.Fatalf("callback: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if got := resp.Trailer.Get("Grpc-Status"); got != "0" {
+			t.Errorf("status %q, want 0", got)
+		}
+		closeBridge()
+		s.Stop()
+		stop()
+		_ = cnode.Close()
 	})
 }
 

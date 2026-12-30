@@ -30,7 +30,7 @@ type CallbackDoor struct {
 }
 
 // NewCallbackDoor returns a door to rest, the public HTTP handler, and to grpc,
-// the public gRPC server as GRPCOverHTTP gives it.
+// the public gRPC server as GRPCBridge.ServeCallback gives it.
 func NewCallbackDoor(rest, grpc http.Handler) *CallbackDoor {
 	return &CallbackDoor{rest: rest, grpc: grpc}
 }

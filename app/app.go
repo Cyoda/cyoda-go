@@ -835,7 +835,7 @@ func New(cfg Config) *App {
 		})
 	}
 	if endpoints != nil {
-		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, a.grpcOverHTTP))
+		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, http.HandlerFunc(a.grpcOverHTTP.ServeCallback)))
 		localDispatcher.UseEndpoints(endpoints, a.endpoints)
 	}
 

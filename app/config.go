@@ -120,7 +120,8 @@ type HTTPConfig struct {
 	IdleTimeout       time.Duration
 	// ServeGRPC (CYODA_HTTP_SERVE_GRPC, default false) makes the API listener
 	// serve gRPC as well as HTTP. ReadTimeout and WriteTimeout do not apply to
-	// gRPC requests, except the health Check, which needs no token.
+	// gRPC requests. The health Check, which needs no token, keeps WriteTimeout
+	// and has a short read limit of its own.
 	ServeGRPC bool
 }
 

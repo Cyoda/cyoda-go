@@ -318,13 +318,36 @@ func TestHTTPServer_RefusesAnOpenGRPCRequestAtOnce(t *testing.T) {
 	}
 }
 
-// Check needs no token, so the server's read timeout still applies to it.
-func TestHTTPServer_OpenHealthCheckEndsWithTheReadTimeout(t *testing.T) {
-	addr, _ := startServers(t, serveGRPC, withJWT(t), func(cfg *app.Config) {
-		cfg.HTTP.ReadTimeout = 200 * time.Millisecond
-	})
-	if code, _ := openCall(t, addr, grpc_health_v1.Health_Check_FullMethodName, ""); code == "0" || code == "" {
-		t.Errorf("answered status %q, want a failure", code)
+// Check needs no token, so its message has a short time to arrive and may not be
+// large. The server's own read timeout is five minutes.
+func TestHTTPServer_LimitsAnOpenHealthCheck(t *testing.T) {
+	t.Parallel() // it takes the five seconds a message has
+	addr, _ := startServers(t, serveGRPC, withJWT(t))
+	start := time.Now()
+	code, _ := openCall(t, addr, grpc_health_v1.Health_Check_FullMethodName, "")
+	if took := time.Since(start); code != "4" || took < 4*time.Second || took > 8*time.Second {
+		t.Errorf("a message that never comes: status %q after %v, want DeadlineExceeded after 5s", code, took)
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+grpc_health_v1.Health_Check_FullMethodName,
+		io.MultiReader(strings.NewReader("\x00\x00\x10\x00\x00"), strings.NewReader(strings.Repeat("a", 1<<20))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/grpc")
+	resp, err := h2cClient(t).Do(req)
+	if err != nil {
+		t.Fatalf("Check with a large message: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if code := resp.Trailer.Get("Grpc-Status"); code != "8" {
+		t.Errorf("a message of 1 MiB: status %q, want ResourceExhausted", code)
+	}
+
+	health, err := grpc_health_v1.NewHealthClient(dialGRPC(t, addr)).Check(testContext(t), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil || health.Status != grpc_health_v1.HealthCheckResponse_SERVING {
+		t.Errorf("Check: %v, %v, want SERVING", health, err)
 	}
 }
 
