@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -394,6 +395,18 @@ func isClientGoneCancellation(appErr *AppError) bool {
 	return errors.Is(appErr.Err, ErrClientGone)
 }
 
+// maxLoggedText is the most bytes of a request's path that go to the log.
+const maxLoggedText = 256
+
+// ShortenForLog cuts a request's path, or a part of it, to a length fit for a
+// log line. A client can send one of about 1 MiB, before it is authenticated.
+func ShortenForLog(s string) string {
+	if len(s) <= maxLoggedText {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxLoggedText], "") + "..."
+}
+
 // WriteError writes an AppError as an RFC 9457 Problem Details JSON response.
 // For INTERNAL and FATAL errors, a ticket UUID is generated for correlation —
 // except when an INTERNAL error's cause is the client having gone away
@@ -410,7 +423,7 @@ func isClientGoneCancellation(appErr *AppError) bool {
 // password.
 func WriteError(w http.ResponseWriter, r *http.Request, appErr *AppError) {
 	RecordOutcome(r.Context(), appErr)
-	ticket := LogAnswer(r.Context(), appErr, "path", r.URL.Path)
+	ticket := LogAnswer(r.Context(), appErr, "path", ShortenForLog(r.URL.Path))
 	writeProblem(w, r, appErr, ticket)
 }
 

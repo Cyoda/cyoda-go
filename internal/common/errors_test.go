@@ -909,3 +909,33 @@ var uuidText = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 // withoutUUIDs removes every UUID from s. A leak check removes them first: a
 // random ticket can contain a short marker such as a port number by chance.
 func withoutUUIDs(s string) string { return uuidText.ReplaceAllString(s, "") }
+
+// A client can ask for a path of any length, before it is authenticated.
+func TestShortenForLog(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                             "",
+		"/api/entity/1":                "/api/entity/1",
+		strings.Repeat("a", 256):       strings.Repeat("a", 256),
+		strings.Repeat("a", 257):       strings.Repeat("a", 256) + "...",
+		strings.Repeat("a", 255) + "é": strings.Repeat("a", 255) + "...",
+	} {
+		if got := common.ShortenForLog(in); got != want {
+			t.Errorf("ShortenForLog(%.300q) = %.300q, want %.300q", in, got, want)
+		}
+	}
+}
+
+func TestWriteError_CutsALongPathInTheLogOnly(t *testing.T) {
+	buf := captureSlog(t)
+	path := "/" + strings.Repeat("x", 700<<10)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/", nil)
+	r.URL.Path = path
+	common.WriteError(w, r, common.Operational(http.StatusNotFound, common.ErrCodeBadRequest, "none"))
+	if buf.Len() == 0 || buf.Len() > 1<<10 {
+		t.Errorf("logged %d bytes, want one short line", buf.Len())
+	}
+	if !strings.Contains(w.Body.String(), path) {
+		t.Error("the answer does not name the whole path")
+	}
+}

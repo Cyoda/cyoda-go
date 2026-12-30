@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
 )
 
@@ -96,7 +97,7 @@ func logAuthFailure(r *http.Request, reason string, detail error) {
 		"reason", reason,
 		"remote_addr", r.RemoteAddr,
 		"method", r.Method,
-		"path", r.URL.Path,
+		"path", common.ShortenForLog(r.URL.Path),
 	}
 	if detail != nil {
 		attrs = append(attrs, "detail", detail.Error())

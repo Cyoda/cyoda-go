@@ -133,7 +133,7 @@ func RegisterHelpRoutes(mux *http.ServeMux, tree *help.Tree, contextPath, versio
 			common.WriteError(w, r, common.Operational(
 				http.StatusNotFound,
 				common.ErrCodeHelpTopicNotFound,
-				"no such help topic: "+topic,
+				"no such help topic: "+common.ShortenForLog(topic),
 			))
 			return
 		}

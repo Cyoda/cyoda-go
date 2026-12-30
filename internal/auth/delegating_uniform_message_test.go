@@ -169,3 +169,19 @@ func TestDelegatingAuthenticator_LogsStructuredReason(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegatingAuthenticator_CutsALongPathInTheLog(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.URL.Path = "/" + strings.Repeat("x", 700<<10)
+	authn := auth.NewDelegatingAuthenticator(auth.NewValidatorFromSource(staticKeySource{}, "cyoda"))
+	if _, err := authn.Authenticate(context.Background(), r); err == nil {
+		t.Fatal("a request without a token was accepted")
+	}
+	if buf.Len() == 0 || buf.Len() > 1<<10 {
+		t.Errorf("logged %d bytes, want one short line", buf.Len())
+	}
+}
