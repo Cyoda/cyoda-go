@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -116,8 +117,11 @@ func (l *flakyListener) Accept() (net.Conn, error) {
 type runningSidecar struct {
 	application *httptest.Server
 	// callbackBase and callbackGRPC are where the application sends its
-	// callbacks.
+	// callbacks. The REST answers pass the OpenAPI validator on their way back.
+	// callbackPort is the sidecar's own address, for a test that must have nothing
+	// between it and the sidecar.
 	callbackBase string
+	callbackPort string
 	callbackGRPC *grpc.ClientConn
 	// stop asks the sidecar to end, as SIGTERM does; ended is closed when it
 	// has, with its error in runErr.
@@ -166,7 +170,6 @@ func startSidecar(t *testing.T, h *callbackHarness, callouts net.Listener, app h
 		t.Fatalf("sidecar: %v", err)
 	}
 	callbacks := listenLoopback(t)
-	s.callbackBase = "http://" + callbacks.Addr().String()
 	s.callbackGRPC, err = grpc.NewClient(callbacks.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial the callback port: %v", err)
@@ -182,7 +185,34 @@ func startSidecar(t *testing.T, h *callbackHarness, callouts net.Listener, app h
 		stop()
 		_ = s.awaitEnd(t)
 	})
+	s.callbackPort = "http://" + callbacks.Addr().String()
+	s.callbackBase = validatedCallbacks(t, s.callbackPort)
 	return s
+}
+
+// validatedCallbacks serves the REST callbacks of the sidecar at address behind
+// the OpenAPI validator and returns where. cyoda answers a callback with a pass on
+// the callout's stream, so that answer passes no other validated server.
+func validatedCallbacks(t *testing.T, address string) string {
+	t.Helper()
+	target, err := url.Parse(address)
+	if err != nil {
+		t.Fatalf("the callback port's address: %v", err)
+	}
+	srv := httptest.NewServer(validated(&httputil.ReverseProxy{
+		Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(target) },
+		// A connection for each callback: one kept for later could be closed by the
+		// sidecar just when it is used again.
+		Transport:     &http.Transport{DisableKeepAlives: true, DisableCompression: true},
+		FlushInterval: -1,
+		// The application sees a lost connection as one, not as an answer.
+		ErrorHandler: func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
+	}))
+	t.Cleanup(func() {
+		srv.CloseClientConnections() // Close waits for open requests
+		srv.Close()
+	})
+	return srv.URL
 }
 
 // callbacksOf is a harness whose callbacks go through s, without an

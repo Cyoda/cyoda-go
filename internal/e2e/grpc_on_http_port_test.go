@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"testing"
 
@@ -10,6 +9,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/cyoda/cyoda-go/app"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
 // TestGRPCOnHTTPPort: with CYODA_HTTP_SERVE_GRPC a compute node needs the HTTP
@@ -17,9 +17,10 @@ import (
 // callback there that joins the callout's transaction.
 func TestGRPCOnHTTPPort(t *testing.T) {
 	h := newCalloutHarness(t, func(cfg *app.Config) { cfg.HTTP.ServeGRPC = true })
-	// The harness's own HTTP server checks every answer against the OpenAPI
-	// document, which gRPC is not part of.
+	// The harness's own HTTP server puts every request through the OpenAPI
+	// validator, which knows no gRPC. From here on REST uses this port too.
 	h.grpcAddr = serveHTTPPort(t, h.app.Handler())
+	h.baseURL = "http://" + h.grpcAddr
 	conn, err := grpc.NewClient(h.grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("grpc client: %v", err)
@@ -67,14 +68,19 @@ func TestGRPCOnHTTPPort(t *testing.T) {
 
 // serveHTTPPort serves h on a port that takes the protocols of the binary's HTTP
 // port when it serves gRPC, and returns the address. The time limits, windows and
-// pings of the binary's server are not set.
+// pings of the binary's server are not set. All but gRPC passes the OpenAPI
+// validator.
 func serveHTTPPort(t *testing.T, h http.Handler) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := &http.Server{Handler: h, Protocols: new(http.Protocols)}
+	lis := listenLoopback(t)
+	rest := validated(h)
+	srv := &http.Server{Protocols: new(http.Protocols), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if internalgrpc.IsGRPC(r) {
+			h.ServeHTTP(w, r)
+			return
+		}
+		rest.ServeHTTP(w, r)
+	})}
 	srv.Protocols.SetHTTP1(true)
 	srv.Protocols.SetUnencryptedHTTP2(true)
 	go func() { _ = srv.Serve(lis) }()

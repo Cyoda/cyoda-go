@@ -381,7 +381,9 @@ func TestEndpointCallback_SlowReader(t *testing.T) {
 	h.RegisterProc("slow", func(rc *reqCtx) (map[string]any, error) {
 		ctx, giveUp := context.WithCancel(context.Background())
 		defer giveUp()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rc.h.baseURL+"/api/entity/"+large, nil)
+		// Straight to the sidecar: the validator's server would take a part of the
+		// answer in.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.callbackPort+"/api/entity/"+large, nil)
 		if err != nil {
 			return nil, err
 		}
