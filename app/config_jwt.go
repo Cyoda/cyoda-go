@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cyoda/cyoda-go/internal/auth"
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 // JWTSettings are the four variables a token signer needs. LoadJWTSettings
@@ -53,10 +54,10 @@ func LoadJWTSettings() (JWTSettings, error) {
 	}, nil
 }
 
-// resolvePEMSecretEnv is ResolveSecretEnv plus PEM normalisation: a value
+// resolvePEMSecretEnv is common.ResolveSecretEnv plus PEM normalisation: a value
 // that does not start with "-----BEGIN" is decoded as base64 when it decodes.
 func resolvePEMSecretEnv(name string) (string, error) {
-	v, err := ResolveSecretEnv(name)
+	v, err := common.ResolveSecretEnv(name)
 	if err != nil {
 		return "", err
 	}

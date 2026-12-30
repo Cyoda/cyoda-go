@@ -10,7 +10,6 @@ import (
 
 	spi "github.com/cyoda/cyoda-go-spi"
 
-	"github.com/cyoda/cyoda-go/app"
 	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
 	"github.com/cyoda/cyoda-go/internal/common"
 )
@@ -70,7 +69,7 @@ type Config struct {
 // that New refuses. An empty variable counts as one that is not set. No error
 // repeats the value of a setting that may hold a secret.
 func ConfigFromEnv() (Config, error) {
-	secret, err := app.ResolveSecretEnv(envClientSecret)
+	secret, err := common.ResolveSecretEnv(envClientSecret)
 	if err != nil {
 		return Config{}, fmt.Errorf("failed to read the client's secret: %w", err)
 	}

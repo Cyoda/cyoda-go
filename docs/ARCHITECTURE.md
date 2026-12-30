@@ -2537,12 +2537,13 @@ so multi-line PEM keys and DSN strings both round-trip cleanly. If
 fails at startup with the path and error.
 
 Applies to: `CYODA_POSTGRES_URL`, `CYODA_JWT_SIGNING_KEY`,
-`CYODA_HMAC_SECRET`, `CYODA_METRICS_BEARER`. Plugin-scoped credentials are documented in
+`CYODA_HMAC_SECRET`, `CYODA_METRICS_BEARER`, and
+`CYODA_SIDECAR_CLIENT_SECRET` of `cyoda sidecar`. Plugin-scoped credentials are documented in
 the per-plugin reference.
 
 This is the canonical Docker / Kubernetes pattern for wiring
 credentials from Secrets into the process without exposing them in
-`env` output. Reference implementation: `app/config_secret_env.go`
+`env` output. Reference implementation: `internal/common/secret_env.go`
 `ResolveSecretEnv`.
 
 ### Profiles
