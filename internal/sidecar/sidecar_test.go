@@ -382,6 +382,65 @@ func TestRun_WarnsWithoutCallerCheck(t *testing.T) {
 	}
 }
 
+func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
+	const (
+		cyoda = "CYODA_SIDECAR_CYODA_URL"
+		rpc   = "CYODA_SIDECAR_CYODA_GRPC_URL"
+	)
+	app := echoApplication(t)
+	for _, tc := range []struct {
+		name            string
+		cyodaURL, grpc  string
+		withoutClient   bool
+		warned, notSaid []string
+	}{
+		{"http", "http://cyoda.example/api", "", false, []string{cyoda}, []string{rpc}},
+		{"http for gRPC", "https://cyoda.example/api", "http://cyoda.example:9090", false, []string{rpc}, []string{cyoda}},
+		{"http for both", "http://cyoda.example/api", "http://cyoda.example:9090", false, []string{cyoda, rpc}, nil},
+		{"https", "https://cyoda.example/api", "https://grpc.example", false, nil, nil},
+		{"loopback", "http://localhost:8080/api", "http://[::1]:9090", false, nil, nil},
+		{"no client", "http://cyoda.example/api", "http://cyoda.example:9090", true, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			cfg := testConfig(app, tc.cyodaURL)
+			cfg.CyodaGRPCURL = tc.grpc
+			if !tc.withoutClient {
+				cfg.ClientID, cfg.ClientSecret = "c", "hidden"
+			}
+			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			var warnings []string
+			for line := range strings.Lines(log.String()) {
+				if strings.Contains(line, "level=WARN") {
+					warnings = append(warnings, line)
+				}
+			}
+			want := 0
+			if tc.warned != nil {
+				want = 1
+			}
+			if len(warnings) != want {
+				t.Fatalf("warnings = %q, want %d", warnings, want)
+			}
+			for _, setting := range tc.warned {
+				if !strings.Contains(warnings[0], setting) {
+					t.Errorf("warning = %q, want it to name %s", warnings[0], setting)
+				}
+			}
+			for _, setting := range tc.notSaid {
+				if strings.Contains(warnings[0], setting) {
+					t.Errorf("warning = %q names %s", warnings[0], setting)
+				}
+			}
+			if strings.Contains(log.String(), "hidden") {
+				t.Errorf("the log has the secret:\n%s", log)
+			}
+		})
+	}
+}
+
 func TestRun_CallbacksOnLoopbackOnly(t *testing.T) {
 	err := runBriefly(t, testConfig(echoApplication(t), publicCyoda(t)), func(_, callbacks *net.Listener) {
 		*callbacks = at{*callbacks, everywhere}

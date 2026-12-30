@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -44,6 +45,7 @@ type Sidecar struct {
 	app       *Application
 	callouts  *Callouts
 	callbacks http.Handler
+	inClear   []string // the settings whose URL takes the client's credentials without TLS
 }
 
 // New returns a sidecar for cfg. An error names the setting at fault.
@@ -73,6 +75,7 @@ func New(cfg Config) (*Sidecar, error) {
 		app:       a.app,
 		callouts:  NewCallouts(a.app, streams, check),
 		callbacks: NewCallbacks(options),
+		inClear:   credentialsInClear(cfg, a),
 	}, nil
 }
 
@@ -108,6 +111,9 @@ func (s *Sidecar) Run(ctx context.Context, callouts, callbacks net.Listener) err
 	if s.config.CallerCheck == CallerCheckNone && !onLoopback(callouts) {
 		slog.Warn("callouts are taken from every caller on a listener that is not on loopback: whoever reaches it can give the application work",
 			"pkg", "sidecar", "addr", callouts.Addr().String(), "setting", envCallerCheck)
+	}
+	if len(s.inClear) > 0 {
+		slog.Warn("the client's credentials are sent to cyoda without TLS; use https", "pkg", "sidecar", "settings", s.inClear)
 	}
 	slog.Info("sidecar starting", "pkg", "sidecar",
 		"callouts", callouts.Addr().String(), "callbacks", callbacks.Addr().String(),
@@ -205,6 +211,23 @@ func newCallbackServer(h http.Handler) *http.Server {
 	s.Protocols.SetHTTP1(true)
 	s.Protocols.SetUnencryptedHTTP2(true)
 	return s
+}
+
+// credentialsInClear returns the settings whose URL makes the client's secret or
+// tokens cross a network unencrypted.
+func credentialsInClear(cfg Config, a addresses) []string {
+	if cfg.ClientID == "" {
+		return nil
+	}
+	exposed := func(u *url.URL) bool { return u.Scheme == "http" && !isLoopback(u.Host) }
+	var settings []string
+	if exposed(a.cyoda) {
+		settings = append(settings, envCyodaURL)
+	}
+	if cfg.CyodaGRPCURL != "" && exposed(a.grpc) {
+		settings = append(settings, envCyodaGRPCURL)
+	}
+	return settings
 }
 
 func onLoopback(l net.Listener) bool {
