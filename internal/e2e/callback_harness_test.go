@@ -152,6 +152,8 @@ type callbackHarness struct {
 	// EntitySearch, …). It belongs to no cnode, so it works on a stack with no
 	// cnode attached and survives a cnode closing its stream.
 	apiConn *grpc.ClientConn
+	// client makes the HTTP callbacks; nil is http.DefaultClient.
+	client *http.Client
 	// member is the default cnode; nil on a harness built by newCalloutHarness.
 	member *computeMember
 
@@ -177,7 +179,8 @@ type callbackHarness struct {
 
 	// bearerVal caches the client-credentials JWT for this stack (ROLE_ADMIN,ROLE_M2M).
 	// atomic.Value synchronises the writer (test goroutine, bearerOnce.Do) and the
-	// reader (member goroutine, callback()), keeping go test -race clean.
+	// reader (member goroutine, callback()), keeping go test -race clean. While it
+	// is empty, callbacks carry no Authorization.
 	bearerOnce sync.Once
 	bearerVal  atomic.Value // stores string
 
@@ -465,13 +468,18 @@ func (h *callbackHarness) callback(method, path, body, txToken string) (callback
 	if err != nil {
 		return callbackResult{}, err
 	}
-	tok, _ := h.bearerVal.Load().(string)
-	req.Header.Set("Authorization", "Bearer "+tok)
+	if tok, _ := h.bearerVal.Load().(string); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if txToken != "" {
 		req.Header.Set("X-Tx-Token", txToken)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := h.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return callbackResult{}, err
 	}

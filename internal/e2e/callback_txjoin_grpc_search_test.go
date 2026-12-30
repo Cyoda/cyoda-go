@@ -53,8 +53,9 @@ type grpcSearchResult struct {
 // when joinTok is non-empty, the tx-token metadata that joins T.
 func (h *callbackHarness) grpcCtx(joinTok string) context.Context {
 	ctx := context.Background()
-	tok, _ := h.bearerVal.Load().(string)
-	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok)
+	if tok, _ := h.bearerVal.Load().(string); tok != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok)
+	}
 	if joinTok != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, internalgrpcTxTokenKey, joinTok)
 	}
