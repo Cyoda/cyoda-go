@@ -13,9 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +41,13 @@ type rpcs struct {
 
 func (rpcs) EntityManage(_ context.Context, ce *cepb.CloudEvent) (*cepb.CloudEvent, error) {
 	return &cepb.CloudEvent{Id: ce.Id, Data: &cepb.CloudEvent_TextData{TextData: `{"success":true}`}}, nil
+}
+
+func (rpcs) EntitySearch(_ context.Context, ce *cepb.CloudEvent) (*cepb.CloudEvent, error) {
+	if ce.Id == "unauthenticated" {
+		return nil, status.Error(codes.Unauthenticated, "authentication failed")
+	}
+	return nil, status.Error(codes.Unimplemented, "entitySearch is not implemented here")
 }
 
 func (rpcs) EntityModelManage(_ context.Context, ce *cepb.CloudEvent) (*cepb.CloudEvent, error) {
@@ -867,4 +878,453 @@ func TestCallbacks_BrokenAnswers(t *testing.T) {
 			t.Errorf("log = %q, want one ERROR line", s)
 		}
 	})
+}
+
+// unfinished sends a POST with a part of its body, then nothing. It returns the
+// answer and ends when the test does.
+func unfinished(t *testing.T, version int, addr string, h http.Header) (*http.Response, error) {
+	t.Helper()
+	if version == 2 {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { pw.Close() })
+		go io.WriteString(pw, "part")
+		ctx, cancel := context.WithTimeout(t.Context(), patience)
+		t.Cleanup(cancel)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/", pr)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header = h
+		return client(t, 2).Do(req)
+	}
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	_ = c.SetDeadline(time.Now().Add(patience))
+	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n", addr)
+	_ = h.Write(c)
+	io.WriteString(c, "\r\n4\r\npart\r\n")
+	in := bufio.NewReader(c)
+	resp, err := http.ReadResponse(in, nil)
+	if err == nil {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{resp.Body, closerFunc(func() error {
+			// The sidecar closes the connection, as the request will not end.
+			_, err := in.ReadByte()
+			if err != io.EOF {
+				return fmt.Errorf("the connection stays: %w", err)
+			}
+			return nil
+		})}
+	}
+	return resp, err
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
+// drop ends a request without an answer or in the middle of it. An HTTP/1.1
+// server that gives up a handler reads the request's body first, which here does
+// not end, so the connection is closed by hand.
+func drop(w http.ResponseWriter) {
+	if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+		c.Close()
+		return
+	}
+	panic(http.ErrAbortHandler)
+}
+
+// The application is told what became of a callback while it still sends it.
+func TestCallbacks_UnfinishedRequest(t *testing.T) {
+	openPass := http.Header{proxy.TxTokenHeader: {"the-pass"}}
+	for _, tc := range []struct {
+		name  string
+		cyoda http.HandlerFunc
+		want  int
+	}{
+		{"dropped", func(w http.ResponseWriter, _ *http.Request) { drop(w) }, 502},
+		{"answered early", func(w http.ResponseWriter, _ *http.Request) {
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			w.Header().Set("Content-Length", "2")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = io.WriteString(w, "{}")
+		}, 413},
+		{"answer broken off", func(w http.ResponseWriter, _ *http.Request) {
+			rc := http.NewResponseController(w)
+			_ = rc.EnableFullDuplex()
+			_, _ = io.WriteString(w, "part")
+			_ = rc.Flush()
+			drop(w)
+		}, 200},
+	} {
+		for name, route := range routes(t, tc.cyoda) {
+			for _, version := range []int{1, 2} {
+				t.Run(fmt.Sprintf("%s/%s/HTTP %d", tc.name, name, version), func(t *testing.T) {
+					resp, err := unfinished(t, version, route.addr, route.header.Clone())
+					if err != nil || resp.StatusCode != tc.want {
+						t.Fatalf("answer = %v, %v; want %d", resp, err, tc.want)
+					}
+					_, err = io.ReadAll(resp.Body)
+					if broken := tc.want == 200; (err != nil) != broken || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("the answer ended with %v", err)
+					}
+					if err := resp.Body.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		}
+	}
+
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("callout ends/HTTP %d", version), func(t *testing.T) {
+			streams := NewStreams()
+			app, called, _ := hangingApplication(t)
+			s, cancel := openReady(t, serve(t, NewCallouts(app, streams, AnyCaller)))
+			send(t, s, workFrame("the-pass"))
+			serveCallbacks(t, s, func(_ http.ResponseWriter, r *http.Request) {
+				cancel()
+				<-r.Context().Done()
+			})
+			wait(t, called, "the application is called")
+			o := unreachable(t)
+			o.Streams = streams
+			resp, err := unfinished(t, version, door(t, o), openPass.Clone())
+			if err != nil || resp.StatusCode != http.StatusGone {
+				t.Fatalf("answer = %v, %v; want 410", resp, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			if err := resp.Body.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Run(fmt.Sprintf("refused/HTTP %d", version), func(t *testing.T) {
+			resp, err := unfinished(t, version, door(t, unreachable(t)), openPass.Clone())
+			if err != nil || resp.StatusCode != http.StatusGone {
+				t.Fatalf("answer = %v, %v; want 410", resp, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			if err := resp.Body.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// A connection stays usable after an answer that cyoda gave without reading a
+// request which has come in full.
+func TestCallbacks_ConnectionKeptAfterEarlyAnswer(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	for name, route := range routes(t, h) {
+		c, err := net.Dial("tcp", route.addr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(patience))
+		in := bufio.NewReader(c)
+		body := strings.Repeat("x", 100<<10)
+		for i := range 5 {
+			fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n", route.addr, len(body))
+			_ = route.header.Write(c)
+			io.WriteString(c, "\r\n"+body)
+			resp, err := http.ReadResponse(in, nil)
+			if err != nil || resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s: answer %d = %v, %v", name, i, resp, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+		}
+	}
+}
+
+// raw sends a request as it is written and returns the status of the answer and
+// its error code.
+func raw(t *testing.T, addr, request string) (int, string) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(patience))
+	io.WriteString(c, request)
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("%q: %v", request, err)
+	}
+	var problem struct{ Properties struct{ ErrorCode string } }
+	_ = json.NewDecoder(resp.Body).Decode(&problem)
+	return resp.StatusCode, problem.Properties.ErrorCode
+}
+
+// A web page on the same machine can reach the door, but must not act as the
+// compute node.
+func TestCallbacks_OnlyFromApplications(t *testing.T) {
+	o := public(t, listen(t, node(t, ok), false))
+	fetched := false
+	o.Bearer = func(context.Context) (string, error) { fetched = true; return "tok", nil }
+	o.Forget = func(string) {}
+	addr := door(t, o)
+	port := addr[strings.LastIndex(addr, ":"):]
+	for _, tc := range []struct {
+		name, method, host, more string
+		want                     int
+	}{
+		{"localhost", "POST", "localhost" + port, "", 200},
+		{"localhost without a port", "POST", "LocalHost", "", 200},
+		{"IPv4", "POST", "127.0.0.2" + port, "", 200},
+		{"IPv6", "POST", "[::1]" + port, "", 200},
+		{"IPv6 without a port", "POST", "[::1]", "", 200},
+		{"another host", "POST", "rebound.example" + port, "", 403},
+		{"a host that begins like one", "POST", "127.0.0.1.example" + port, "", 403},
+		{"another address", "POST", "192.0.2.1" + port, "", 403},
+		{"no host", "POST", "", "", 403},
+		{"a page", "POST", addr, "Origin: https://evil.example\r\nContent-Type: text/plain\r\n", 403},
+		{"a page reads", "GET", addr, "Origin: https://evil.example\r\n", 403},
+		{"a page asks first", "OPTIONS", addr, "Origin: https://evil.example\r\n", 403},
+		{"a page embeds", "GET", addr, "Sec-Fetch-Site: cross-site\r\n", 403},
+		{"a page of another port", "GET", addr, "Sec-Fetch-Site: same-site\r\nOrigin: http://127.0.0.1:1\r\n", 403},
+		{"a person", "GET", addr, "Sec-Fetch-Site: none\r\n", 200},
+	} {
+		fetched = false
+		status, code := raw(t, addr, tc.method+" /api/ HTTP/1.1\r\nHost: "+tc.host+"\r\nContent-Length: 0\r\n"+tc.more+"\r\n")
+		if status != tc.want || (code == "FORBIDDEN") != (tc.want == 403) {
+			t.Errorf("%s: %d %s, want %d", tc.name, status, code, tc.want)
+		}
+		if tc.want == 403 && fetched {
+			t.Errorf("%s: a token was fetched", tc.name)
+		}
+	}
+	for target, want := range map[string]codes.Code{
+		"localhost" + port:               codes.OK,
+		addr:                             codes.OK,
+		"passthrough:///" + addr:         codes.OK,
+		"dns:///localhost" + port:        codes.OK,
+		"passthrough://x/rebound" + port: codes.PermissionDenied,
+	} {
+		cc, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			}))
+		if err != nil {
+			t.Fatalf("grpc client: %v", err)
+		}
+		_, err = cyodapb.NewCloudEventsServiceClient(cc).EntityModelManage(t.Context(), &cepb.CloudEvent{})
+		cc.Close()
+		if status.Code(err) != want {
+			t.Errorf("gRPC to %s: %v, want %v", target, err, want)
+		}
+	}
+}
+
+// A request that cannot be passed on is not one that was lost, nor does it say
+// anything about the callout.
+func TestCallbacks_NotForwardable(t *testing.T) {
+	for name, route := range routes(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("%s %s reached cyoda", r.Method, r.RequestURI)
+	})) {
+		pass := ""
+		if p := route.header.Get(proxy.TxTokenHeader); p != "" {
+			pass = "X-Tx-Token: " + p + "\r\n"
+		}
+		for what, head := range map[string]string{
+			"CONNECT":           "CONNECT localhost:80 HTTP/1.1\r\nHost: localhost:80\r\n",
+			"an opaque target":  "GET foo:bar HTTP/1.1\r\nHost: localhost\r\n",
+			"a strange upgrade": "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \xc3\xbc\r\n",
+		} {
+			if status, code := raw(t, route.addr, head+pass+"\r\n"); status != 400 || code != "BAD_REQUEST" {
+				t.Errorf("%s/%s: %d %s, want 400 BAD_REQUEST", name, what, status, code)
+			}
+		}
+	}
+}
+
+// The end of the callout is recognised at every moment, also while the callback
+// is being sent.
+func TestCallbacks_StreamBreaksWhileSending(t *testing.T) {
+	for i := range 40 {
+		streams := NewStreams()
+		app, called, _ := hangingApplication(t)
+		s, cancel := openReady(t, serve(t, NewCallouts(app, streams, AnyCaller)))
+		send(t, s, workFrame("the-pass"))
+		serveCallbacks(t, s, func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.CopyN(io.Discard, r.Body, int64(i)*50<<10)
+			cancel()
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		})
+		wait(t, called, "the application is called")
+		o := unreachable(t)
+		o.Streams = streams
+		resp := do(t, 2, http.MethodPost, "http://"+door(t, o)+"/", io.LimitReader(zeros{}, 20<<20), http.Header{proxy.TxTokenHeader: {"the-pass"}})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusGone {
+			t.Fatalf("callback %d: status = %d, want 410", i, resp.StatusCode)
+		}
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// A callback that cannot be sent leaves the connection with an error, so that
+// it is told from one that cyoda dropped, also before the callout's own code has
+// seen that the stream is gone.
+func TestCallbacks_FailedSendEndsTheConnection(t *testing.T) {
+	var gone atomic.Bool
+	conn := calloutstream.New(func([]byte) error {
+		if gone.Load() {
+			return errStreamEnded
+		}
+		return nil
+	})
+	defer conn.Close()
+	inner, err := newInnerClient(t.Context(), conn)
+	if err != nil {
+		t.Fatalf("inner client: %v", err)
+	}
+	defer inner.Close()
+	gone.Store(true)
+	if _, err := callback(t.Context(), inner, "/"); err == nil {
+		t.Fatal("the callback was answered")
+	}
+	if inner.Err() == nil {
+		t.Error("the connection has no error")
+	}
+}
+
+func TestCallbacks_BrokenOffOnTheStream(t *testing.T) {
+	partly := func(w http.ResponseWriter) {
+		_, _ = io.WriteString(w, "part")
+		_ = http.NewResponseController(w).Flush()
+	}
+	read := func(t *testing.T, o CallbackOptions, meanwhile func()) {
+		t.Helper()
+		resp := do(t, 1, http.MethodGet, "http://"+door(t, o)+"/", nil, http.Header{proxy.TxTokenHeader: {"the-pass"}})
+		defer resp.Body.Close()
+		if _, err := io.ReadFull(resp.Body, make([]byte, 4)); err != nil {
+			t.Fatalf("the first part: %v", err)
+		}
+		meanwhile()
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Error("the answer ended well")
+		}
+	}
+	t.Run("dropped by cyoda", func(t *testing.T) {
+		log := captureLog(t)
+		o := unreachable(t)
+		o.Streams = NewStreams()
+		proceed := make(chan struct{})
+		openCallout(t, o.Streams, "the-pass", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			partly(w)
+			<-proceed
+			panic(http.ErrAbortHandler)
+		}))
+		read(t, o, func() { close(proceed) })
+		if s := log.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, "level=ERROR") {
+			t.Errorf("log = %q, want one ERROR line", s)
+		}
+	})
+	t.Run("callout ended", func(t *testing.T) {
+		log := captureLog(t)
+		o := unreachable(t)
+		o.Streams = NewStreams()
+		app, called, _ := hangingApplication(t)
+		s, cancel := openReady(t, serve(t, NewCallouts(app, o.Streams, AnyCaller)))
+		send(t, s, workFrame("the-pass"))
+		serveCallbacks(t, s, func(w http.ResponseWriter, r *http.Request) {
+			partly(w)
+			<-r.Context().Done()
+		})
+		wait(t, called, "the application is called")
+		read(t, o, cancel)
+		if s := log.String(); strings.Count(s, "answer of cyoda broke off") != 1 || strings.Contains(s, "level=ERROR") {
+			t.Errorf("log = %q, want one INFO line", s)
+		}
+	})
+}
+
+// A token that cyoda refuses is not used again.
+func TestCallbacks_RefusedTokenForgotten(t *testing.T) {
+	unauthenticated := node(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	late := func(w http.ResponseWriter, _ *http.Request) { // the status in trailers after a header
+		w.Header().Set("Content-Type", "application/grpc")
+		_ = http.NewResponseController(w).Flush()
+		w.Header().Set(http.TrailerPrefix+"Grpc-Status", "16")
+	}
+	rest := func(t *testing.T, addr, authorization string) {
+		h := http.Header{}
+		if authorization != "" {
+			h.Set("Authorization", authorization)
+		}
+		do(t, 1, http.MethodGet, "http://"+addr+"/", nil, h).Body.Close()
+	}
+	rpc := func(t *testing.T, addr, authorization string) {
+		ctx := t.Context()
+		if authorization != "" {
+			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", authorization)
+		}
+		_, _ = rpcClient(t, addr).EntitySearch(ctx, &cepb.CloudEvent{Id: "unauthenticated"})
+	}
+	for _, tc := range []struct {
+		name          string
+		cyoda         http.HandlerFunc
+		call          func(t *testing.T, addr, authorization string)
+		authorization string
+		want          []string
+	}{
+		{"REST", unauthenticated, rest, "", []string{"tok"}},
+		{"gRPC", unauthenticated, rpc, "", []string{"tok"}},
+		{"gRPC, status after a header", late, rpc, "", []string{"tok"}},
+		{"REST, the application's own", unauthenticated, rest, "Bearer own", nil},
+		{"gRPC, the application's own", unauthenticated, rpc, "Bearer own", nil},
+		{"REST, accepted", ok, rest, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			var mu sync.Mutex
+			var forgotten []string
+			o := public(t, listen(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				tc.cyoda(w, r)
+			}), false))
+			o.Bearer = func(context.Context) (string, error) { return "tok", nil }
+			o.Forget = func(token string) {
+				mu.Lock()
+				defer mu.Unlock()
+				forgotten = append(forgotten, token)
+			}
+			tc.call(t, door(t, o), tc.authorization)
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(forgotten, tc.want) || requests.Load() != 1 {
+				t.Errorf("forgot %q after %d requests, want %q after one", forgotten, requests.Load(), tc.want)
+			}
+		})
+	}
+}
+
+func TestCallbacks_NoContentTypeAdded(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil // or this server guesses one itself
+		_, _ = io.WriteString(w, "<html>")
+	})
+	for name, route := range routes(t, h) {
+		for _, version := range []int{1, 2} {
+			resp := do(t, version, http.MethodGet, "http://"+route.addr+"/", nil, route.header.Clone())
+			resp.Body.Close()
+			if ct, there := resp.Header["Content-Type"]; there {
+				t.Errorf("%s/HTTP %d: Content-Type %q was added", name, version, ct)
+			}
+		}
+	}
 }

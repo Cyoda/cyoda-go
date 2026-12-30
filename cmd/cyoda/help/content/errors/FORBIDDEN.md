@@ -28,6 +28,8 @@ Another cause: the endpoint needs a platform operator: `ROLE_ADMIN` in the tenan
 
 An on-behalf-of token — one the token exchange issued for a user — never administers: the client, trusted-key, key-pair, `POST /platform/clock`, `GET /platform/cluster` and `/admin/*` operations refuse it with the detail "on-behalf-of tokens cannot administer", whatever its roles. It also joins only a transaction begun for its own user: a request that presents another user's transaction token gets the detail "an on-behalf-of request may join only its own user's transaction". Over gRPC that refusal comes in the RPC's error envelope (`Success: false`) with the same text.
 
+`cyoda sidecar` answers with this error itself when a request on its callback port does not come from the application: its `Host` (`:authority` over HTTP/2 and gRPC) is neither `localhost` nor a loopback address, or its `Origin` or `Sec-Fetch-Site` header says that a web page of another origin sent it. Call the sidecar by `localhost` or `127.0.0.1`, and do not pass on these two headers of the requests that the application itself receives.
+
 Not retryable with the same token. Access depends on the token's role claims and, for some endpoints, its tenant.
 
 ## SEE ALSO

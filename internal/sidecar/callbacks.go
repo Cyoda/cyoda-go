@@ -10,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
-	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 
 	"github.com/cyoda/cyoda-go/internal/cluster/proxy"
@@ -35,6 +38,9 @@ type CallbackOptions struct {
 	// nil, such a callback is passed on as it is. No error of it may hold a
 	// secret or a token.
 	Bearer func(context.Context) (string, error)
+	// Forget is told a token of Bearer that cyoda did not accept. It is set when
+	// Bearer is.
+	Forget func(token string)
 }
 
 // NewCallbacks returns the handler for the callbacks of an application, REST
@@ -43,12 +49,13 @@ type CallbackOptions struct {
 // read or write timeout: cyoda and the application decide how long a callback
 // may take.
 func NewCallbacks(o CallbackOptions) http.Handler {
-	return &callbacks{o, newRESTConns(), newGRPCConns()}
+	return &callbacks{o, newRESTConns(), newGRPCConns(), http.NewCrossOriginProtection()}
 }
 
 type callbacks struct {
 	CallbackOptions
-	rest, grpc conns
+	rest, grpc  conns
+	crossOrigin *http.CrossOriginProtection
 }
 
 // refusal is the answer to a callback that cyoda did not answer.
@@ -62,14 +69,29 @@ func (f refusal) write(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	// An HTTP/1.1 server otherwise reads what is left of the request itself when
+	// the answer begins: that part would never reach cyoda, and the answer would
+	// wait for it. HTTP/2 has no such mode and needs none.
+	_ = rc.EnableFullDuplex()
+	if r.ContentLength != 0 {
+		body := newCallbackBody(r.Body)
+		defer body.finish(rc)
+		r = r.WithContext(r.Context())
+		r.Body = body
+	}
+
+	if refused := c.refuse(r); refused != nil {
+		refused.write(w, r)
+		return
+	}
 	address, public := c.CyodaURL, c.rest
 	if internalgrpc.IsGRPC(r) {
 		address, public = c.GRPCURL, c.grpc
 	}
 	pass, valid := passOf(r.Header)
 	if !valid {
-		refusal{common.Operational(http.StatusBadRequest, common.ErrCodeBadRequest,
-			"a callback carries one transaction token, which is not empty, or none"), codes.InvalidArgument}.write(w, r)
+		badRequest("a callback carries one transaction token, which is not empty, or none").write(w, r)
 		return
 	}
 	if pass == "" {
@@ -82,14 +104,64 @@ func (c *callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.forward(w, r, address, stream, func(err error) refusal {
-		// cyoda can drop one callback while the callout goes on. Any other
-		// error is one of the stream.
-		var dropped http2.StreamError
-		if now, open := c.Streams.find(pass); open && now == stream && errors.As(err, &dropped) {
+		// A callout is taken out of Streams before its connection is closed, and
+		// a connection that breaks has an error before its callbacks fail. If
+		// neither is so, cyoda dropped this one callback.
+		if now, open := c.Streams.find(pass); open && now == stream && stream.Err() == nil {
 			return lost(err)
 		}
 		return superseded(err)
 	})
+}
+
+// refuse returns the answer to a request that is not one of an application or
+// cannot be passed on, nil for any other.
+//
+// A web page that is open on the same machine can send requests to this door
+// too, and must not act as the compute node. Its browser names the page in the
+// request. A page whose host name is made to lead here has that name in Host.
+func (c *callbacks) refuse(r *http.Request) *refusal {
+	if !isLoopback(r.Host) {
+		return forbidden("the Host of a callback must be localhost or a loopback address; call the sidecar by one of these")
+	}
+	// The protection lets reads pass, whose answers a page must not get either:
+	// cyoda's CORS headers can allow it.
+	probe := r.WithContext(r.Context())
+	probe.Method = http.MethodPost
+	if c.crossOrigin.Check(probe) != nil {
+		return forbidden("a callback must not come from a web page; an application that passes on the headers of its own requests must leave out Origin and Sec-Fetch-Site")
+	}
+	// The proxy and the HTTP clients refuse these with an error that reads like a
+	// lost connection.
+	if r.Method == http.MethodConnect || r.URL.Opaque != "" {
+		return badRequest("a callback names a path of cyoda, and its method is not CONNECT")
+	}
+	for _, v := range r.Header.Values("Upgrade") {
+		if strings.ContainsFunc(v, func(c rune) bool { return c < ' ' || c > '~' }) {
+			return badRequest("the Upgrade header has a character that is not printable ASCII")
+		}
+	}
+	return nil
+}
+
+// isLoopback reports whether host, with a port or without, is localhost or a
+// loopback address.
+func isLoopback(host string) bool {
+	u := url.URL{Host: host}
+	name := u.Hostname()
+	if strings.EqualFold(name, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(name)
+	return err == nil && ip.IsLoopback()
+}
+
+func forbidden(message string) *refusal {
+	return &refusal{common.Operational(http.StatusForbidden, common.ErrCodeForbidden, message), codes.PermissionDenied}
+}
+
+func badRequest(message string) *refusal {
+	return &refusal{common.Operational(http.StatusBadRequest, common.ErrCodeBadRequest, message), codes.InvalidArgument}
 }
 
 // passOf returns the pass in h, empty if there is none. REST and gRPC name it
@@ -112,20 +184,15 @@ func passOf(h http.Header) (pass string, valid bool) {
 // public address, whose host the request names. failure turns the error of a
 // callback that got no answer into the one the application gets.
 func (c *callbacks) forward(w http.ResponseWriter, r *http.Request, address *url.URL, to http.RoundTripper, failure func(error) refusal) {
-	var authorization string
+	var token string // empty if the request goes out with what it has
 	if _, sent := r.Header["Authorization"]; !sent && c.Bearer != nil {
-		token, err := c.Bearer(r.Context())
+		var err error
+		token, err = c.Bearer(r.Context())
 		if err != nil {
 			answerFailure(w, r, err, tokenFailure)
 			return
 		}
-		authorization = "Bearer " + token
 	}
-
-	// An HTTP/1.1 server otherwise reads what is left of the request itself when
-	// the answer begins, and that part would never reach cyoda. HTTP/2 has no
-	// such mode and needs none.
-	_ = http.NewResponseController(w).EnableFullDuplex()
 
 	p := &httputil.ReverseProxy{
 		Transport: to,
@@ -136,16 +203,29 @@ func (c *callbacks) forward(w http.ResponseWriter, r *http.Request, address *url
 			// The trailers are filled in at the end of the body, in the map of
 			// the request that came.
 			p.Out.Trailer = p.In.Trailer
-			if p.Out.Body != nil {
-				p.Out.Body = callbackBody{p.Out.Body}
-			}
 			// An offer to go on in another protocol is for this server, which
 			// does not take it. HTTP/2 does not allow it to be passed on.
 			p.Out.Header.Del("Connection")
 			p.Out.Header.Del("Upgrade")
-			if authorization != "" {
-				p.Out.Header.Set("Authorization", authorization)
+			if token != "" {
+				p.Out.Header.Set("Authorization", "Bearer "+token)
 			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if _, named := resp.Header["Content-Type"]; !named {
+				w.Header()["Content-Type"] = nil // or the server guesses one
+			}
+			answer := &cyodaAnswer{ReadCloser: resp.Body}
+			answer.ended = func(err error) {
+				if token != "" && unauthenticated(resp) {
+					c.Forget(token)
+				}
+				if err != io.EOF && !givenUp(r, err) {
+					logBrokenAnswer(r, failure(err).err)
+				}
+			}
+			resp.Body = answer
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) { answerFailure(w, r, err, failure) },
 		// Its text can hold what cyoda sent. The errors are logged here.
@@ -162,12 +242,50 @@ func (c *callbacks) forward(w http.ResponseWriter, r *http.Request, address *url
 
 // answerFailure answers a callback for which cyoda gave no answer.
 func answerFailure(w http.ResponseWriter, r *http.Request, err error, failure func(error) refusal) {
-	if r.Context().Err() != nil || errors.Is(err, errCallbackBody) {
-		// The application gave the callback up. Nobody waits for an answer, and
-		// the connection must not say that there was one.
+	if givenUp(r, err) {
+		// Nobody waits for an answer, and the connection must not say that there
+		// was one.
 		panic(http.ErrAbortHandler)
 	}
 	failure(err).write(w, r)
+}
+
+// givenUp reports whether the callback r failed with err because the
+// application gave it up.
+func givenUp(r *http.Request, err error) bool {
+	return r.Context().Err() != nil || errors.Is(err, errCallbackBody)
+}
+
+// unauthenticated reports whether resp says that cyoda did not accept the
+// request's token. The status of an RPC is a trailer, which is there once the
+// body has been read, or, if nothing else was sent, a header.
+func unauthenticated(resp *http.Response) bool {
+	const status = "Grpc-Status"
+	refused := strconv.Itoa(int(codes.Unauthenticated))
+	return resp.StatusCode == http.StatusUnauthorized || resp.Header.Get(status) == refused || resp.Trailer.Get(status) == refused
+}
+
+// cyodaAnswer is the body of cyoda's answer. It calls ended once, with the error
+// that ends it, which is io.EOF at its regular end.
+type cyodaAnswer struct {
+	io.ReadCloser
+	ended func(error)
+}
+
+func (b *cyodaAnswer) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.ended != nil {
+		b.ended(err)
+		b.ended = nil
+	}
+	return n, err
+}
+
+// logBrokenAnswer logs that the answer to r broke off after a part of it was
+// passed on. why is what the application would have been told before that.
+func logBrokenAnswer(r *http.Request, why *common.AppError) {
+	slog.Log(r.Context(), why.OperationalLogLevel(), "an answer of cyoda broke off",
+		"pkg", "sidecar", "path", r.URL.Path, "code", why.Code, "err", why.Err)
 }
 
 func superseded(cause error) refusal {
@@ -213,15 +331,55 @@ func forwardFailed(message string, cause error) *common.AppError {
 // application's doing.
 var errCallbackBody = errors.New("failed to read the callback")
 
-// callbackBody marks the errors of a body with errCallbackBody.
-type callbackBody struct{ io.ReadCloser }
+// bodyGrace is how long a callback that has its answer waits for the rest of its
+// body, which has mostly arrived by then. If it has, the application's
+// connection stays usable.
+const bodyGrace = 100 * time.Millisecond
 
-func (b callbackBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = fmt.Errorf("%w: %w", errCallbackBody, err)
-	}
-	return n, err
+// callbackBody is the body of a callback on its way to cyoda. A goroutine reads
+// it from the application, so that Close ends a Read at once: the body of an
+// HTTP/1.1 request cannot be closed while a read of it waits for the application,
+// and neither the proxy nor the client would return before that.
+type callbackBody struct {
+	from  io.Reader
+	in    *io.PipeWriter
+	out   *io.PipeReader
+	begin sync.Once
+	done  chan struct{} // closed when nothing reads from, now or later
+}
+
+func newCallbackBody(from io.Reader) *callbackBody {
+	b := &callbackBody{from: from, done: make(chan struct{})}
+	b.out, b.in = io.Pipe()
+	return b
+}
+
+// Read begins to read from the application when it is first called. The
+// request's trailers change when that reaches the end, so it must not begin
+// before the request has been copied.
+func (b *callbackBody) Read(p []byte) (int, error) {
+	b.begin.Do(func() {
+		go func() {
+			defer close(b.done)
+			_, err := io.Copy(b.in, b.from)
+			if err != nil {
+				err = fmt.Errorf("%w: %w", errCallbackBody, err)
+			}
+			_ = b.in.CloseWithError(err) // never fails
+		}()
+	})
+	return b.out.Read(p)
+}
+
+func (b *callbackBody) Close() error { return b.out.Close() }
+
+// finish ends the reading, which must be over when the handler returns. The
+// limit also holds for the server, which then looks for the end of the body.
+func (b *callbackBody) finish(rc *http.ResponseController) {
+	_ = b.Close()
+	b.begin.Do(func() { close(b.done) })
+	_ = rc.SetReadDeadline(time.Now().Add(bodyGrace)) // realtime: I/O deadline
+	<-b.done
 }
 
 // connectTimeout bounds the TCP connect and the TLS handshake with cyoda, each.
@@ -270,12 +428,21 @@ func (c conns) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errNotConnected, err)
 	}
+	if r.Body != nil {
+		// An HTTP/1.1 connection that fails while it waits for more of the body
+		// goes on waiting for it.
+		conn.SetStateHook(func(conn *http.ClientConn) {
+			if conn.Err() != nil {
+				_ = r.Body.Close()
+			}
+		})
+	}
 	resp, err := conn.RoundTrip(r)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	resp.Body = &connBody{resp.Body, conn, r}
+	resp.Body = &connBody{resp.Body, conn}
 	return resp, nil
 }
 
@@ -283,20 +450,10 @@ func (c conns) RoundTrip(r *http.Request) (*http.Response, error) {
 // which stands for that of its scheme.
 func hostPort(u *url.URL) string { return net.JoinHostPort(u.Hostname(), u.Port()) }
 
-// connBody is the body of the answer to request. Its Close closes the connection
-// it came on too.
+// connBody is a response body that closes the connection it came on.
 type connBody struct {
 	io.ReadCloser
-	conn    *http.ClientConn
-	request *http.Request
-}
-
-func (b *connBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF && b.request.Context().Err() == nil && !errors.Is(err, errCallbackBody) {
-		slog.Error("an answer of cyoda broke off", "pkg", "sidecar", "path", b.request.URL.Path, "err", withoutPeerText(err))
-	}
-	return n, err
+	conn *http.ClientConn
 }
 
 func (b *connBody) Close() error {
