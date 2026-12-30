@@ -106,6 +106,8 @@ func listItems(data []byte) ([]*yaml.Node, error) {
 			}
 			for i := 0; i+1 < len(root.Content); i += 2 {
 				switch key := root.Content[i]; {
+				case !isName(key):
+					return nil, errKeyNotName
 				case key.Value != "endpoints":
 					return nil, unknownKey(key.Value)
 				case list != nil:
@@ -135,6 +137,14 @@ func resolve(n *yaml.Node) *yaml.Node {
 func isNull(n *yaml.Node) bool {
 	n = resolve(n)
 	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null"
+}
+
+var errKeyNotName = errors.New("a key is not a name")
+
+// isName reports whether a mapping's key can be the name of something. The
+// decoder leaves a null key out.
+func isName(key *yaml.Node) bool {
+	return key.Kind == yaml.ScalarNode && !isNull(key)
 }
 
 // quotable reports whether an error may quote s. A URL can be written where a
@@ -179,8 +189,8 @@ func entryFields(item *yaml.Node) (map[string]yaml.Node, error) {
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key := n.Content[i]
 		switch {
-		case key.Kind != yaml.ScalarNode:
-			return nil, errors.New("a key is not a name")
+		case !isName(key):
+			return nil, errKeyNotName
 		case seen[key.Value] && quotable(key.Value):
 			return nil, fmt.Errorf("%s: given twice", key.Value)
 		case seen[key.Value]:
@@ -268,8 +278,7 @@ func parseEntry(item *yaml.Node) (Entry, *url.URL, error) {
 
 // ParseURL parses an endpoint's URL: a lower-case http or https, a lower-case
 // host and an optional port from 1 to 65535 that is not the scheme's default,
-// and nothing else. No error
-// quotes any part of s, which may hold a password.
+// and nothing else. No error quotes any part of s, which may hold a password.
 func ParseURL(s string) (*url.URL, error) {
 	u, err := url.Parse(s)
 	if err != nil {
