@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/cyoda/cyoda-go/cmd/cyoda/help"
@@ -15,28 +13,23 @@ import (
 	"github.com/cyoda/cyoda-go/internal/common"
 )
 
-// dispatchHelpAction buffers an action handler's output, then either
-// writes the complete body with Content-Length OR converts a non-zero
-// rc into a 500. Extracted from RegisterHelpRoutes so failure paths
-// can be unit-tested without registering a real failing action.
-func dispatchHelpAction(w http.ResponseWriter, r *http.Request, topic, actionName string, entry help.ActionEntry) {
-	var buf bytes.Buffer
-	if rc := entry.Handler(&buf); rc != 0 {
-		common.WriteError(w, r, common.Internal("help action handler failed",
-			fmt.Errorf("help topic %s action %s exited %d", topic, actionName, rc)))
-		return
-	}
-	w.Header().Set("Content-Type", entry.ContentType)
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		// Client disconnect after success — informational, not an
-		// error from our side.
-		slog.Debug("help: client disconnected during action write",
-			"pkg", "api",
-			"topic", topic,
-			"action", actionName,
-			"error", err)
-	}
+// dispatchHelpAction answers with the output of an action, or with 500 if the
+// action returns a non-zero code. Extracted from RegisterHelpRoutes so failure
+// paths can be unit-tested without registering a real failing action.
+func dispatchHelpAction(docs *documents, w http.ResponseWriter, r *http.Request, topic, actionName string, entry help.ActionEntry) {
+	docs.serve(w, r, "help action "+topic+" "+actionName, entry.ContentType, func() ([]byte, error) {
+		var buf bytes.Buffer
+		if rc := entry.Handler(&buf); rc != 0 {
+			return nil, fmt.Errorf("help topic %s action %s exited %d", topic, actionName, rc)
+		}
+		return buf.Bytes(), nil
+	})
+}
+
+// helpJSON returns v as it is served, with a newline at its end.
+func helpJSON(v any) ([]byte, error) {
+	body, err := json.Marshal(v)
+	return append(body, '\n'), err
 }
 
 // topicPathPattern accepts both . and / as topic-path separators.
@@ -55,6 +48,7 @@ var topicPathPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._/-]*[A-Za-z0
 // themselves.
 func RegisterHelpRoutes(mux *http.ServeMux, tree *help.Tree, contextPath, version string) {
 	prefix := strings.TrimRight(contextPath, "/") + "/help"
+	docs := &documents{}
 	mux.HandleFunc(prefix, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
@@ -73,15 +67,9 @@ func RegisterHelpRoutes(mux *http.ServeMux, tree *help.Tree, contextPath, versio
 			))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		enc := json.NewEncoder(w)
-		if err := enc.Encode(renderer.HelpPayload{
-			Schema:  1,
-			Version: version,
-			Topics:  tree.WalkDescriptors(),
-		}); err != nil {
-			slog.Error("help: failed to encode response", "error", err, "path", r.URL.Path)
-		}
+		docs.serve(w, r, "help", "application/json", func() ([]byte, error) {
+			return helpJSON(renderer.HelpPayload{Schema: 1, Version: version, Topics: tree.WalkDescriptors()})
+		})
 	})
 	mux.HandleFunc(prefix+"/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -124,7 +112,7 @@ func RegisterHelpRoutes(mux *http.ServeMux, tree *help.Tree, contextPath, versio
 			parent := tree.Find(parentSegs)
 			if parent != nil {
 				if entry, ok := help.LookupAction(parent.DottedPath(), actionName); ok {
-					dispatchHelpAction(w, r, parent.DottedPath(), actionName, entry)
+					dispatchHelpAction(docs, w, r, parent.DottedPath(), actionName, entry)
 					return
 				}
 			}
@@ -137,10 +125,8 @@ func RegisterHelpRoutes(mux *http.ServeMux, tree *help.Tree, contextPath, versio
 			))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		enc := json.NewEncoder(w)
-		if err := enc.Encode(node.Descriptor()); err != nil {
-			slog.Error("help: failed to encode response", "error", err, "path", r.URL.Path)
-		}
+		docs.serve(w, r, "help topic "+node.DottedPath(), "application/json", func() ([]byte, error) {
+			return helpJSON(node.Descriptor())
+		})
 	})
 }

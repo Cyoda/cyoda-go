@@ -97,6 +97,9 @@ func HTTPRouting(signer *token.Signer, registry contract.NodeRegistry, selfNodeI
 				return
 			}
 
+			// The owner checks the bearer token. The pass shows here that the
+			// caller works on a callout of this cluster.
+			common.MarkVerified(r.Context())
 			proxyTo(w, r, addr, transport, allowLoopback)
 		})
 	}

@@ -23,7 +23,7 @@ func TestDispatchHelpAction_HandlesFailure(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/help/test/topic/action", nil)
-	dispatchHelpAction(rec, req, "test.topic", "action", failing)
+	dispatchHelpAction(&documents{}, rec, req, "test.topic", "action", failing)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d; want 500; body: %s", rec.Code, rec.Body.String())
 	}
@@ -45,7 +45,7 @@ func TestDispatchHelpAction_WritesContentLength(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/help/test/topic/action", nil)
-	dispatchHelpAction(rec, req, "test.topic", "action", ok)
+	dispatchHelpAction(&documents{}, rec, req, "test.topic", "action", ok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200", rec.Code)
 	}

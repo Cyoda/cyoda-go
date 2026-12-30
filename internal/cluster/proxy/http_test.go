@@ -160,6 +160,44 @@ func TestHTTPProxy_TokenForOtherNode_Proxies(t *testing.T) {
 	}
 }
 
+// deadlineRecorder records how many write deadlines were set.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	limits int
+}
+
+func (r *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() {
+		r.limits++
+	}
+	return nil
+}
+
+// The caller has shown a pass of this cluster, so the owner's answer may be read
+// slowly. A bad pass shows nothing.
+func TestHTTPRouting_ForwardedCallerIsVerified(t *testing.T) {
+	remote := httptest.NewServer(localHandler())
+	defer remote.Close()
+	signer := mustNewSigner([]byte("test-secret-key-at-least-32-bytes!"))
+	reg := newFakeRegistry(contract.NodeInfo{NodeID: "node-2", Addr: remote.URL, Alive: true})
+	pass, err := signer.Issue(token.Claims{NodeID: "node-2", TxRef: "tx", ExpiresAt: time.Now().Add(5 * time.Minute).Unix(), Callout: "req-tx", Major: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: proxy.HTTPRouting(signer, reg, "node-1", 5*time.Second, true, "")(localHandler())}
+	common.LimitUnverified(srv)
+	for pass, want := range map[string]int{pass: 0, "bad": 1} {
+		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req.ProtoMajor = 2
+		req.Header.Set(proxy.TxTokenHeader, pass)
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.limits != want {
+			t.Errorf("status %d with %d time limits, want %d", rec.Code, rec.limits, want)
+		}
+	}
+}
+
 func TestHTTPProxy_TokenForDeadNode_Returns503(t *testing.T) {
 	signer := mustNewSigner([]byte("test-secret-key-at-least-32-bytes!"))
 	reg := newFakeRegistry(

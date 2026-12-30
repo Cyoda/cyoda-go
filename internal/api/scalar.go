@@ -35,24 +35,37 @@ func handleScalarUI(contextPath string) http.HandlerFunc {
 }
 
 func handleOpenAPISpec(contextPath string) http.HandlerFunc {
+	docs := &documents{}
 	return func(w http.ResponseWriter, r *http.Request) {
-		swagger, err := genapi.GetSwagger()
+		// The document without its servers.
+		doc, err := docs.get("openapi", func() ([]byte, error) {
+			swagger, err := genapi.GetSwagger()
+			if err != nil {
+				return nil, err
+			}
+			swagger.Servers = nil
+			return json.Marshal(swagger)
+		})
 		if err != nil {
 			http.Error(w, "failed to load spec", http.StatusInternalServerError)
 			return
 		}
 
-		// Override servers to match the actual runtime host and context path
-		// so Scalar sends test requests to the right address.
+		// The servers name the actual runtime host and context path, so that
+		// Scalar sends test requests to the right address.
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		swagger.Servers = openapi3.Servers{
-			{URL: scheme + "://" + r.Host + contextPath},
+		servers, err := json.Marshal(openapi3.Servers{{URL: scheme + "://" + r.Host + contextPath}})
+		if err != nil {
+			http.Error(w, "failed to load spec", http.StatusInternalServerError)
+			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(swagger)
+		// A write fails when the client has gone.
+		_, _ = fmt.Fprintf(w, `{"servers":%s,`, servers)
+		_, _ = w.Write(doc[len("{"):])
 	}
 }

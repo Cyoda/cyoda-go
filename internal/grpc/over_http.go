@@ -40,11 +40,8 @@ const (
 	// lastWrite is how long a request that Finish does not wait for any more can
 	// still write to its client, such as the status that says why it ended.
 	lastWrite = 500 * time.Millisecond
-
-	// openCallTime is how long the message of a call that needs no token has to
-	// arrive, and maxOpenCall how many bytes the call may send.
-	openCallTime = 5 * time.Second
-	maxOpenCall  = 4 << 10
+	// maxOpenCall is how many bytes a call that needs no token may send.
+	maxOpenCall = 4 << 10
 
 	serverStopped = "the gRPC server has stopped"
 )
@@ -69,7 +66,7 @@ func IsGRPC(r *http.Request) bool {
 //
 // The HTTP server's read and write timeouts do not apply to an authenticated
 // request. The one method that needs no token, the health Check, keeps the write
-// timeout, and its message has openCallTime to arrive.
+// timeout, and its message has common.UnverifiedTime to arrive.
 //
 // Every service must be registered on s before the call. close ends the bridge
 // and leaves s as it is: new requests are answered Unavailable, and those in
@@ -214,8 +211,14 @@ func (c *bridgeConn) SetDeadline(t time.Time) error      { return (*c.conn.Load(
 func (c *bridgeConn) SetReadDeadline(t time.Time) error  { return (*c.conn.Load()).SetReadDeadline(t) }
 func (c *bridgeConn) SetWriteDeadline(t time.Time) error { return (*c.conn.Load()).SetWriteDeadline(t) }
 
-// ServeHTTP serves the requests of any client. Until a client is known, the
-// bridge holds nothing for its call but the HTTP server's own part of it.
+// MaxHeader is the most bytes of header a request can have where gRPC comes over
+// HTTP/2 to net/http. A connection carries many requests at a time, a few bytes
+// on the wire can stand for a large header, and it is held before the caller is
+// known.
+const MaxHeader = 64 << 10
+
+// ServeHTTP serves the requests of any client. For one that is not known the
+// bridge holds nothing while the message or the answer is on its way.
 func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isUnauthenticatedMethod(r.URL.Path) {
 		if r = receiveOpenCall(w, r); r == nil {
@@ -228,7 +231,7 @@ func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // receiveOpenCall reads the whole of a call that needs no token and returns the
 // request with it. If that is not to be had it answers the call and returns nil.
 func receiveOpenCall(w http.ResponseWriter, r *http.Request) *http.Request {
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(openCallTime)); err != nil { // realtime: I/O deadline
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(common.UnverifiedTime)); err != nil { // realtime: I/O deadline
 		refuseWithoutLimits(w, err)
 		return nil
 	}
@@ -273,6 +276,7 @@ func (b *GRPCBridge) ServeCallback(w http.ResponseWriter, r *http.Request) {
 			refuseWithoutLimits(w, err)
 			return
 		}
+		common.MarkVerified(r.Context())
 	}
 	defer b.begin(rc)()
 	deadline, limited := clientDeadline(r)
@@ -288,12 +292,16 @@ func (b *GRPCBridge) ServeCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	var gRPC http.RoundTripper = conn
+	if isUnauthenticatedMethod(r.URL.Path) {
+		gRPC = wholeAnswer{conn}
+	}
 	// The proxy sends on each part of a streamed answer as it comes. FlushInterval
 	// stays unset: with it the proxy would do the same to an answer without a
 	// body, whose header carries the status, and a header sent before the
 	// answer's end is known loses it.
 	proxy := &httputil.ReverseProxy{
-		Transport: conn,
+		Transport: gRPC,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			// A host that is invalid, or trailers, which gRPC requests do not
 			// have, would fail the call. Nothing behind the bridge reads them.
@@ -308,6 +316,24 @@ func (b *GRPCBridge) ServeCallback(w http.ResponseWriter, r *http.Request) {
 		ErrorLog:     b.proxyLog,
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// wholeAnswer takes the whole of a small answer from the gRPC server and closes
+// the connection, so that a client which does not read the answer holds none.
+type wholeAnswer struct{ conn *http.ClientConn }
+
+func (t wholeAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer t.conn.Close()
+	resp, err := t.conn.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	return resp, nil
 }
 
 // authenticate checks the token as the interceptors do, who check it again and

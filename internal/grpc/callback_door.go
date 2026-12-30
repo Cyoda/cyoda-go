@@ -62,7 +62,8 @@ func (d *CallbackDoor) Serve(conn net.Conn, pass string) (stop func()) {
 			}
 			next.ServeHTTP(w, r)
 		}),
-		Protocols: &h2c,
+		Protocols:      &h2c,
+		MaxHeaderBytes: MaxHeader, // held before the pass is checked
 		HTTP2: &http.HTTP2Config{
 			MaxReceiveBufferPerStream:     callbackRequestWindow,
 			MaxReceiveBufferPerConnection: callbackConnectionWindow,

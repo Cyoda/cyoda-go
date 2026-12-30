@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/cyoda/cyoda-go/app"
+	"github.com/cyoda/cyoda-go/internal/common"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
 // What an HTTP/2 connection to the API server holds of request bodies that no
@@ -13,12 +15,6 @@ const (
 	http2RequestWindow    = 256 << 10
 	http2ConnectionWindow = 4<<20 - 1 // the most net/http takes
 )
-
-// grpcHTTPMaxHeader is the most bytes of header a request can have on the HTTP
-// port when it serves gRPC. An HTTP/2 connection carries many requests at a time,
-// a few bytes on the wire can stand for a large header, and it is held before the
-// caller is known.
-const grpcHTTPMaxHeader = 64 << 10
 
 // newAPIServer builds the server of the public HTTP port. When that port serves
 // gRPC it takes HTTP/2 without TLS as well as HTTP/1.1, for any request.
@@ -32,7 +28,7 @@ const grpcHTTPMaxHeader = 64 << 10
 func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {
 	srv := newHTTPServer(handler, cfg.HTTP)
 	if cfg.HTTP.ServeGRPC {
-		srv.MaxHeaderBytes = grpcHTTPMaxHeader
+		srv.MaxHeaderBytes = internalgrpc.MaxHeader
 		srv.Protocols = new(http.Protocols)
 		srv.Protocols.SetHTTP1(true)
 		srv.Protocols.SetUnencryptedHTTP2(true)
@@ -41,7 +37,11 @@ func newAPIServer(handler http.Handler, cfg app.Config) *http.Server {
 			MaxReceiveBufferPerConnection: http2ConnectionWindow,
 			SendPingTimeout:               time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second,
 			PingTimeout:                   time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second,
+			// A client that keeps sending gets no ping. It is given up when it has
+			// not taken a byte for as long as a silent one may be silent.
+			WriteByteTimeout: time.Duration(cfg.GRPC.KeepAliveInterval+cfg.GRPC.KeepAliveTimeout) * time.Second,
 		}
+		common.LimitUnverified(srv)
 	}
 	return srv
 }

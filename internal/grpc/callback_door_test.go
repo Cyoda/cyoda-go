@@ -469,6 +469,32 @@ func TestCallbackDoor_SlowHealthCheckIsAnswered(t *testing.T) {
 	})
 }
 
+// The headers are held before the pass is checked.
+func TestCallbackDoor_LimitsHeaders(t *testing.T) {
+	for fields, want := range map[int]string{6: "404", 7: "431 or refused by the client"} { // of 10 KiB each
+		var ran atomic.Bool
+		h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ran.Store(true)
+			w.WriteHeader(http.StatusNotFound)
+		})
+		req, err := http.NewRequestWithContext(callbackContext(t), http.MethodGet, "http://pnode/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Tx-Token", thisPass)
+		for range fields {
+			req.Header.Add("X-Field", strings.Repeat("a", 10<<10))
+		}
+		resp, err := callbackHTTP(t, NewCallbackDoor(h, h), thisPass).Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		if ran.Load() != (fields == 6) {
+			t.Errorf("%d KiB of headers: %v, %v; want %s", fields*10, resp, err, want)
+		}
+	}
+}
+
 // Nothing but the try bounds the connection: neither the wait for the first
 // callback nor a callback itself.
 func TestCallbackDoor_NoTimeLimit(t *testing.T) {

@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,5 +45,16 @@ func TestOpenAPISpecEndpoint(t *testing.T) {
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
 		t.Errorf("expected application/json, got %s", ct)
+	}
+	var doc struct {
+		OpenAPI string
+		Servers []struct{ URL string }
+		Paths   map[string]any
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("decode the document: %v", err)
+	}
+	if len(doc.Servers) != 1 || doc.Servers[0].URL != srv.URL || doc.OpenAPI == "" || len(doc.Paths) == 0 {
+		t.Errorf("servers %v, version %q, %d paths; want the document with this server's address", doc.Servers, doc.OpenAPI, len(doc.Paths))
 	}
 }

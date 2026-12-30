@@ -2386,8 +2386,18 @@ An authenticated gRPC request is free of the HTTP server's read and write
 timeouts. The health `Check` needs no token, so its message must arrive within
 5 s and be at most 4 KiB before the call is forwarded, and the write timeout
 applies to it; a `Check` among a callout's callbacks has no such limits. `Watch`
-needs a token as any other method does. The HTTP server's
-shutdown deadline is 12 s instead of 10 s, because the gRPC streams on it end when
+needs a token as any other method does.
+
+A client can leave the answers to all its requests on an HTTP/2 connection unread,
+and each holds what its request brought. `common.LimitUnverified` wraps the port's
+handler: over HTTP/2 an answer must be taken within 5 s of its start, or the
+request is reset, unless the caller was verified. The authentication middleware
+and the gRPC bridge mark that, and so does cluster routing when it forwards a
+request with a valid transaction token. The answer to a `Check` is taken whole from
+the gRPC server before it is written to the client. The help and OpenAPI documents
+are built once and shared by the requests for them.
+
+The HTTP server's shutdown deadline is 12 s instead of 10 s, because the gRPC streams on it end when
 the gRPC server does.
 
 ---

@@ -17,6 +17,7 @@ import (
 	"github.com/cyoda/cyoda-go/internal/auth"
 	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
 	"github.com/cyoda/cyoda-go/internal/calloutstream"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
 const (
@@ -31,8 +32,8 @@ const (
 	// maxCalloutHeader bounds the metadata of a callout, which is read before the
 	// caller is checked. It is two tokens and what proxies on the way add.
 	maxCalloutHeader = 64 << 10
-	// maxCallbackHeader is what a cyoda node takes on its HTTP port.
-	maxCallbackHeader = http.DefaultMaxHeaderBytes
+	// maxCallbackHeader is what a cyoda node takes on a callout's stream.
+	maxCallbackHeader = internalgrpc.MaxHeader
 )
 
 var errApplicationGone = errors.New("the application no longer accepts connections")
