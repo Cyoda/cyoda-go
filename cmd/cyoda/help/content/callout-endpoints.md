@@ -171,7 +171,7 @@ A **callback** is a request to cyoda that the application makes while it works o
 
 - **Write `127.0.0.1`, not `localhost`.** The port is open on IPv4 only, and `localhost` can mean `::1`.
 - **The host must be `localhost` or a loopback address.** A request with another `Host` gets `403 FORBIDDEN`.
-- **Do not copy a browser's headers.** If your application passes on headers of the requests it receives, leave out `Origin` and `Sec-Fetch-Site`. With them a callback can be refused with `403 FORBIDDEN`, as a request from a web page.
+- **Do not copy a browser's headers.** If your application passes on headers of the requests it receives, leave out `Origin` and `Sec-Fetch-Site`. With them a callback can be refused with `403 FORBIDDEN`, as a request from a browser.
 
 **In the transaction of the callout.** Send the value of `ce-cyodatxtoken` as the header `X-Tx-Token` (REST) or the metadata `tx-token` (gRPC). The callback then sees what the operation has written, and its own writes are kept or undone with the operation. The sidecar sends it to cyoda on the stream of the callout, so it reaches the right cyoda node. The rules of such requests are in `cyoda help grpc` (*What a compute member must do*): one at a time, no change of models or workflows, and no write to the entity the callout is for.
 

@@ -1094,7 +1094,10 @@ func TestCallbacks_OnlyFromApplications(t *testing.T) {
 		{"a page asks first", "OPTIONS", addr, "Origin: https://evil.example\r\n", 403},
 		{"a page embeds", "GET", addr, "Sec-Fetch-Site: cross-site\r\n", 403},
 		{"a page of another port", "GET", addr, "Sec-Fetch-Site: same-site\r\nOrigin: http://127.0.0.1:1\r\n", 403},
-		{"a person", "GET", addr, "Sec-Fetch-Site: none\r\n", 200},
+		{"a page of this port", "GET", addr, "Sec-Fetch-Site: same-origin\r\n", 403},
+		{"a person", "GET", addr, "Sec-Fetch-Site: none\r\n", 403},
+		{"an empty mark", "GET", addr, "Sec-Fetch-Site:\r\n", 403},
+		{"fetch of Node", "GET", addr, "Accept-Language: *\r\nSec-Fetch-Mode: cors\r\n", 200},
 	} {
 		fetched = false
 		status, code := raw(t, addr, tc.method+" /api/ HTTP/1.1\r\nHost: "+tc.host+"\r\nContent-Length: 0\r\n"+tc.more+"\r\n")

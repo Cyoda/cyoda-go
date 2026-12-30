@@ -225,7 +225,7 @@ only changes the host it calls. The sidecar treats the pass as an opaque key:
 | pass of an open stream, but the pnode dropped this one callback while the callout goes on | | 502 `CALLBACK_FORWARD_FAILED`, not retryable, or `Unknown` |
 | no `Authorization`, and the sidecar's client gets no token | refuses it | 502 `CALLBACK_FORWARD_FAILED`, retryable unless the pnode refused the client |
 | an empty pass, more than one, a `CONNECT` or a target that is not a path | refuses it | 400 `BAD_REQUEST`, or `InvalidArgument` |
-| `Host` is not `localhost` or a loopback address, or the request comes from a web page (`Origin`, `Sec-Fetch-Site`) | refuses it | 403 `FORBIDDEN`, or `PermissionDenied` |
+| `Host` is not `localhost` or a loopback address, or the request comes from a browser (any `Sec-Fetch-Site`, or a foreign `Origin`) | refuses it | 403 `FORBIDDEN`, or `PermissionDenied` |
 
 `CALLBACK_FORWARD_FAILED` is a new error code with its help topic. If a stream breaks under an open callback,
 the answer is the 410 of the second row. The sidecar adds its client's bearer token to a request without

@@ -120,8 +120,11 @@ func (c *callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // cannot be passed on, nil for any other.
 //
 // A web page that is open on the same machine can send requests to this door
-// too, and must not act as the compute node. Its browser names the page in the
-// request. A page whose host name is made to lead here has that name in Host.
+// too, and must not act as the compute node. Its browser marks them with
+// Sec-Fetch-Site, or Origin if it is an old one. An address that a person typed
+// is marked too: a page of cyoda opened through this door could act as the
+// compute node, with every script it loads. A page whose host name is made to
+// lead here has that name in Host.
 func (c *callbacks) refuse(r *http.Request) *refusal {
 	if !isLoopback(r.Host) {
 		return forbidden("the Host of a callback must be localhost or a loopback address; call the sidecar by one of these")
@@ -130,8 +133,9 @@ func (c *callbacks) refuse(r *http.Request) *refusal {
 	// cyoda's CORS headers can allow it.
 	probe := r.WithContext(r.Context())
 	probe.Method = http.MethodPost
-	if c.crossOrigin.Check(probe) != nil {
-		return forbidden("a callback must not come from a web page; an application that passes on the headers of its own requests must leave out Origin and Sec-Fetch-Site")
+	_, browser := r.Header["Sec-Fetch-Site"]
+	if browser || c.crossOrigin.Check(probe) != nil {
+		return forbidden("a callback must not come from a browser; an application that passes on the headers of its own requests must leave out Origin and Sec-Fetch-Site")
 	}
 	// The proxy and the HTTP clients refuse these with an error that reads like a
 	// lost connection.
