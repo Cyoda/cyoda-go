@@ -89,6 +89,7 @@ const latestVersionOfX = `(SELECT v.rowid FROM entity_versions v INDEXED BY idx_
 // in the second those changed since, from entity_versions.
 //
 //   - The indexes on live rows, an operator's included, serve the first part.
+//     Its date is spelled as idx_entities_state holds it.
 //   - The second part finds its entities through idx_entities_model_changed,
 //     which holds the two dates as the expressions written here. The index is
 //     named, for a tenant that has grown since an ANALYZE, unless the condition
@@ -107,7 +108,7 @@ func (s *entityStore) snapshotRows(opts spi.SearchOptions, snapshotMicro int64, 
 	return candidateRows{
 		parts: []candidatePart{{
 			from: `FROM entities
-	        WHERE tenant_id = ?1 AND model_name = ?2 AND model_version = ?3 AND ` + liveRowTerm + ` AND updated_at <= ?4` + where,
+	        WHERE tenant_id = ?1 AND model_name = ?2 AND model_version = ?3 AND ` + liveRowTerm + ` AND 0 + updated_at <= ?4` + where,
 			rowid: "rowid", table: "entities",
 		}, {
 			from: `FROM (

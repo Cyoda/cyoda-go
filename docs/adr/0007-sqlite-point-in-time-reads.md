@@ -22,7 +22,7 @@ version at T, and the entity's row says when it was created and last changed.
    through an index on the last change, with one index lookup in
    `entity_versions` for each. The filter is applied inside each part, so the
    state index and an operator's indexes serve it in the unchanged part. The
-   parts are sorted together, above both, so no index serves a sort.
+   result is sorted, and no index serves its sort.
 
 2. **A page walks the model in entity-id order** and stops at the page's end.
    Its index says which entities existed at T, so the walk reads no row of an

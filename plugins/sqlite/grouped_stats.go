@@ -49,19 +49,19 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // filter parts go into SQL WHERE; the residual is applied inside Next() via
 // the same evaluateFilter() used by Search.
 //
-// PointInTime (when non-nil) walks entity_versions at the requested snapshot
-// time (snapshotRowsQuery), matching getSnapshot and GetAsAt.
+// PointInTime (when non-nil) reads the entities as they were at that instant
+// (snapshotRowsQuery), matching getSnapshot and GetAsAt.
 //
 // In-tx semantics (D11 RYW): when a transaction is active and PointInTime
 // is NOT set, the iterator streams the same overlay
-// (entity_versions @ tx.SnapshotTime + tx.Buffer − tx.Deletes) through one
+// (the entities at tx.SnapshotTime + tx.Buffer − tx.Deletes) through one
 // cursor (tx_overlay.go). Without this branch, grouped-stats would query
 // the `entities` table directly and miss buffered writes / fail to mask
 // buffered deletes, violating read-your-writes promised by spec D11.
 //
 // A point-in-time read is committed-only: with PointInTime set, an ambient
 // transaction is ignored and its buffer is not overlaid. The read goes
-// through the plain PIT path over entity_versions, as do counts and
+// through the plain point-in-time path, as do counts and
 // grouped stats at an instant.
 //
 // OrderBy: empty means order is unspecified (a deterministic entity_id

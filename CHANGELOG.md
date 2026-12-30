@@ -293,8 +293,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 - **SQLite: a condition with more than about 1,000 entries is answered.** A
   request may have 10,000. SQLite refused the statement and the request failed
-  with `500`. A condition with more than 800 entries is now tested on every
-  entity of the model.
+  with `500`. No index serves an `OR` of more than 800 conditions.
 
 - **SQLite: writes and reads no longer slow down with the tenant's history.**
   Three kinds of statement read every row the tenant had ever written: the

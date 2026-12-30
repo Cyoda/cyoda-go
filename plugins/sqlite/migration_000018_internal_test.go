@@ -66,7 +66,7 @@ func TestMigration18_UpAndDown(t *testing.T) {
 	for _, want := range []string{
 		"(tenant_id, model_name, model_version, updated_at + 0, created_at + 0, entity_id)",
 		"(tenant_id, model_name, model_version, entity_id, deleted + 0, updated_at + 0, created_at + 0)",
-		"(tenant_id, model_name, model_version, state, updated_at) WHERE deleted = 0",
+		"(tenant_id, model_name, model_version, state, 0 + updated_at) WHERE deleted = 0",
 	} {
 		if !strings.Contains(after, want) {
 			t.Errorf("no index on %s at version 18:\n%s", want, after)
@@ -95,6 +95,8 @@ func TestMigration18_RefusesBrokenHistory(t *testing.T) {
 		{"the dates decrease", `UPDATE entity_versions SET submit_time = 30 - submit_time WHERE entity_id = 'kept'`},
 		{"created_at is not the first version's date", `UPDATE entities SET created_at = 9 WHERE entity_id = 'kept'`},
 		{"a deletion is not marked", `UPDATE entities SET deleted = 0 WHERE entity_id = 'gone'`},
+		{"a deletion is another change", `UPDATE entity_versions SET change_type = 'UPDATED' WHERE entity_id = 'gone' AND version = 2`},
+		{"another change is a deletion", `UPDATE entity_versions SET change_type = 'DELETED' WHERE entity_id = 'kept' AND version = 2`},
 		{"updated_at is not the current version's date", `UPDATE entities SET updated_at = 21 WHERE entity_id = 'gone'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

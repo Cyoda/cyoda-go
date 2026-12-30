@@ -10,7 +10,7 @@
 -- SQLite discards it when that connection closes, which the store does when a
 -- migration fails. golang-migrate has already recorded version 18 as dirty.
 --
--- idx_entities_state gains updated_at, so that it alone answers a count, or a
+-- idx_entities_state gains the last update time, so that it alone answers a count, or a
 -- count by state, of the entities unchanged since an instant.
 --
 -- idx_entities_model_id gains the three columns that say whether an entity
@@ -34,10 +34,12 @@ LEFT JOIN (
     SELECT tenant_id, entity_id,
            count(*) AS versions, min(version) AS first_version, max(version) AS last_version,
            max(submit_time <= previous) AS unordered,
-           min(submit_time) AS created, max(submit_time) AS modified
-    FROM (SELECT tenant_id, entity_id, version, submit_time,
-                 lag(submit_time) OVER (PARTITION BY tenant_id, entity_id ORDER BY version) AS previous
-          FROM entity_versions)
+           min(submit_time) AS created, max(submit_time) AS modified,
+           max(CASE WHEN next IS NULL THEN change_type = 'DELETED' END) AS deletion
+    FROM (SELECT tenant_id, entity_id, version, submit_time, change_type,
+                 lag(submit_time) OVER w AS previous, lead(version) OVER w AS next
+          FROM entity_versions
+          WINDOW w AS (PARTITION BY tenant_id, entity_id ORDER BY version))
     GROUP BY tenant_id, entity_id
 ) h ON h.tenant_id = e.tenant_id AND h.entity_id = e.entity_id
 WHERE h.versions IS NULL
@@ -47,7 +49,7 @@ WHERE h.versions IS NULL
    OR h.unordered
    OR h.created <> e.created_at
    OR h.modified <> e.updated_at
-   OR e.deleted <> (e.change_type = 'DELETED');
+   OR e.deleted <> h.deletion;
 
 INSERT INTO history_check (broken)
 SELECT count(*)
@@ -65,10 +67,14 @@ DROP TABLE history_check;
 CREATE INDEX idx_entities_model_changed
     ON entities (tenant_id, model_name, model_version, updated_at + 0, created_at + 0, entity_id);
 
--- The WHERE is spelled deleted = 0, as every statement on live entities spells it.
+-- The WHERE is spelled deleted = 0, as every statement on live entities spells
+-- it. The date is an expression here too, or a condition on the state and the
+-- last update time would search by it and lose the entity-id order. It is
+-- spelled unlike the one in idx_entities_model_changed, which the read of the
+-- unchanged entities would otherwise take.
 DROP INDEX idx_entities_state;
 CREATE INDEX idx_entities_state
-    ON entities (tenant_id, model_name, model_version, state, updated_at)
+    ON entities (tenant_id, model_name, model_version, state, 0 + updated_at)
     WHERE deleted = 0;
 
 -- The walk of a page passes over deleted entities, and at an instant over those

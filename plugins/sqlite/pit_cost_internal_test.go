@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ncruces/go-sqlite3"
@@ -259,5 +260,33 @@ func TestCurrentReads_IgnoreDeletedEntities(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestStateIndex_KeepsItsDateToItself: a condition on the state and the last
+// update time, in entity-id order, does not search the state index by the
+// date, for which SQLite would give up the order and read every match.
+func TestStateIndex_KeepsItsDateToItself(t *testing.T) {
+	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("NewStoreFactoryForTest: %v", err)
+	}
+	defer f.Close()
+	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
+	plan, err := planFor(spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{
+		{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s1"},
+		{Op: spi.FilterLt, Source: spi.SourceMeta, Path: "lastUpdateTime", Value: "2100-01-01T00:00:00Z", Declared: []spi.DataType{spi.ZonedDateTime}},
+	}})
+	if err != nil {
+		t.Fatalf("planFor: %v", err)
+	}
+	q, args, err := s.currentRowsQuery(spi.SearchOptions{ModelName: "m", ModelVersion: "1"}, plan, nil, 51)
+	if err != nil {
+		t.Fatalf("currentRowsQuery: %v", err)
+	}
+	for _, r := range queryPlan(t, f.db, q, args) {
+		if strings.Contains(r.detail, "updated_at") || strings.Contains(r.detail, "<expr>") {
+			t.Errorf("the plan searches by the date: %s", r.detail)
+		}
 	}
 }

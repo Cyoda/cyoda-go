@@ -12,8 +12,8 @@ import (
 )
 
 // entityStore implements spi.EntityStore backed by SQLite.
-// Transactional reads use snapshot isolation against entity_versions;
-// non-transactional reads query the entities table (current state).
+// A transaction reads the entities at its snapshot (pit_read.go) with its own
+// writes over them; other reads query the entities table (current state).
 type entityStore struct {
 	db       *sql.DB
 	readDB   *sql.DB

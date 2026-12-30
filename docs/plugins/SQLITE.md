@@ -76,7 +76,7 @@ user and executor, transaction id, creation and submit times). `data` holds the
 entity's domain data only and is the last column. A deleted version is
 `change_type = 'DELETED'` with a `NULL` `data`; `entities.deleted` marks a
 deleted entity. The state index is `idx_entities_state` on `entities (tenant_id,
-model_name, model_version, state, updated_at) WHERE deleted = 0`. `entities_readable` and
+model_name, model_version, state, 0 + updated_at) WHERE deleted = 0`. `entities_readable` and
 `entity_versions_readable` expose the columns and the decoded `data`.
 `entity_versions` is a rowid table whose primary key
 `(tenant_id, entity_id, version)` is a unique index. A statement that evaluates
@@ -91,7 +91,7 @@ latest version at or before T. For one entity,
 `idx_entity_versions_submit_time` finds it. A read of a model joins two parts
 in one statement:
 
-- The entities unchanged since T (`updated_at <= T`), from `entities`, live
+- The entities unchanged since T (last change at or before T), from `entities`, live
   rows only.
 - The entities changed since T that existed at T, through
   `idx_entities_model_changed`, with one lookup in
@@ -107,7 +107,8 @@ state, reads the unchanged part from `idx_entities_state` alone.
 too, and hold the dates (and the latter the deleted flag) as expressions, for
 example `updated_at + 0`. Only these statements spell them so, which keeps
 SQLite from choosing the two indexes for a condition or sort on the last
-update or creation time.
+update or creation time. `idx_entities_state` holds its date as `0 + updated_at`,
+so that none of these indexes serves the others' statements.
 
 The statements name the indexes they depend on (`INDEXED BY`) and fix the join
 order (`CROSS JOIN`), so the plans hold without planner statistics, which the
@@ -134,10 +135,11 @@ that term alone, so a condition repeats
 served by one of its two indexes, and the terms of an OR of conditions or of a
 field's declared types. A read at an instant or inside a transaction renders
 the same condition in both its parts, and these indexes serve it in the part
-of the unchanged entities; they serve no sort of such a read. A condition with
-more than 800 entries is not rendered in SQL: SQLite refuses an expression more
-than 1,000 operators deep, and its planning time grows with the square of the
-entries. Every entity of the model is then matched in Go. A data sort renders the
+of the unchanged entities; they serve no sort of such a read. Of a
+condition with more than 800 entries SQL applies only those members of its
+outer AND that fit within 800, and none of an outer OR: SQLite refuses an
+expression more than 1,000 operators deep, and its planning time grows with the
+square of the entries. The rest is tested in Go. A data sort renders the
 class's key, then one `cyoda_sort_tail` term (the kind of a value of another
 kind, the value, and the entity id), so that SQLite reads the order from the
 key's index and sorts only within equal keys. A Boolean `EQUALS` renders

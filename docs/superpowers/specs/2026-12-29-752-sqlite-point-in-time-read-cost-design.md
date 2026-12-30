@@ -45,7 +45,7 @@ PostgreSQL's migration 000028 does. It also checks that every version belongs to
   live entities for a client's condition or sort on the last update or creation time, and reads every deleted row.
 - `idx_entities_model` is created again unchanged, to be the newest: SQLite takes the newest of the indexes it
   rates alike.
-- `idx_entities_state` gains `updated_at` after `state` and keeps `WHERE deleted = 0`: alone, it answers a
+- `idx_entities_state` gains `0 + updated_at` after `state` and keeps `WHERE deleted = 0`: alone, it answers a
   count or count by state of the unchanged entities.
 - `idx_entity_versions_model` is dropped: no statement uses it any more.
 
@@ -56,7 +56,7 @@ version marked dirty, as after any refused migration. The down migration restore
 
 **Two parts**, disjoint, in one statement joined with `UNION ALL`:
 
-- *unchanged*: `entities` with `deleted = 0 AND updated_at <= T`. Operator indexes and the state index serve this
+- *unchanged*: `entities` with `deleted = 0 AND 0 + updated_at <= T`. Operator indexes and the state index serve this
   part's condition.
 - *changed*: `entities` through `idx_entities_model_changed` (named with `INDEXED BY`, unless the
   condition tests the entity id, which then finds the entity itself) with
@@ -77,11 +77,12 @@ page's end.
 - The condition is applied inside each part. Both parts expose the same column names, `deleted` included
   (0 for a version), so a condition is rendered once, in the form the current state uses. Its arguments are numbered and bound once.
 - A part projects the document, or a value of it, only when the read uses it.
-- A condition with more than 800 entries pushes nothing and is decided by the Go re-check, now and at T: SQLite
+- Of a condition that would push more than 800 leaves, only the conditions of its outer AND that fit are pushed,
+  and the Go re-check decides, now and at T: SQLite
   refuses an expression 1,000 deep and plans in time quadratic in the entries, and a request may have 10,000.
 - Where a search has a `LIMIT` in SQL, each part stops at it. It is one more than the search may return, so a
-  part that is cut means a refused search. The parts are sorted together, above; a part is never sorted alone.
-  A subquery with a `LIMIT` around each part (-1 for none) also keeps SQLite from pushing the order into the
+  part that is cut means a refused search. The order is asked for above the parts
+  (SQLite may sort each and merge). A subquery with a `LIMIT` around each part (-1 for none) also keeps SQLite from pushing the order into the
   part, where it would walk every deleted entity in entity-id order.
 - Documents are read once per row by a condition, sort key or group, and once more, after the sort, for output.
 

@@ -9,6 +9,8 @@ import (
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/spitest"
+
+	"github.com/cyoda/cyoda-go/plugins/sqlite"
 )
 
 // TestLargeCondition: a condition selects the entities it matches, now and at
@@ -44,6 +46,13 @@ func TestLargeCondition(t *testing.T) {
 		// The entity in the condition holds 9,999, the other one 10,000.
 		filters[fmt.Sprintf("OR of %d", n)] = entries(n, spi.FilterOr, func(i int) spi.Filter { return leaf(spi.FilterEq, 9_999-i) })
 		filters[fmt.Sprintf("AND of %d", n)] = entries(n, spi.FilterAnd, func(i int) spi.Filter { return leaf(spi.FilterLt, 10_000+i) })
+	}
+	// SQL still applies the condition beside an OR that is too large for it.
+	beside := spi.Filter{Op: spi.FilterAnd, Children: []spi.Filter{filters["OR of 801"], leaf(spi.FilterLte, 9_999)}}
+	filters["OR of 801 and another"] = beside
+	candidates, _, err := sqlite.SearchCandidateIDsForTest(factory, ctx, "large-condition", ref, beside, nil)
+	if err != nil || len(candidates) != 1 {
+		t.Errorf("SQL selects %v (%v), want one entity", candidates, err)
 	}
 	for name, filter := range filters {
 		for when, pit := range map[string]*time.Time{"now": nil, "at an instant": &at} {

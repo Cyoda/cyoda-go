@@ -184,7 +184,7 @@ func entityIDOrder(keys []orderKey) bool {
 // orders keys, not documents. A row whose data a filter or sort key also reads
 // has it read twice: once in k, once for output.
 //
-// Candidates of several parts are sorted together. limit (-1: no bound) also
+// Candidates of several parts are sorted into one order. limit (-1: no bound) also
 // bounds each part, before the sort, so a result that reaches it holds
 // unspecified rows; that of one part holds the first ones.
 //
