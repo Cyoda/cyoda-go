@@ -911,7 +911,7 @@ var uuidText = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 func withoutUUIDs(s string) string { return uuidText.ReplaceAllString(s, "") }
 
 // A client can ask for a path of any length, before it is authenticated.
-func TestShortenForLog(t *testing.T) {
+func TestShortenPath(t *testing.T) {
 	for in, want := range map[string]string{
 		"":                             "",
 		"/api/entity/1":                "/api/entity/1",
@@ -919,8 +919,8 @@ func TestShortenForLog(t *testing.T) {
 		strings.Repeat("a", 257):       strings.Repeat("a", 256) + "...",
 		strings.Repeat("a", 255) + "é": strings.Repeat("a", 255) + "...",
 	} {
-		if got := common.ShortenForLog(in); got != want {
-			t.Errorf("ShortenForLog(%.300q) = %.300q, want %.300q", in, got, want)
+		if got := common.ShortenPath(in); got != want {
+			t.Errorf("ShortenPath(%.300q) = %.300q, want %.300q", in, got, want)
 		}
 	}
 }

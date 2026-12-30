@@ -97,7 +97,7 @@ func logAuthFailure(r *http.Request, reason string, detail error) {
 		"reason", reason,
 		"remote_addr", r.RemoteAddr,
 		"method", r.Method,
-		"path", common.ShortenForLog(r.URL.Path),
+		"path", common.ShortenPath(r.URL.Path),
 	}
 	if detail != nil {
 		attrs = append(attrs, "detail", detail.Error())

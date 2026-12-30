@@ -999,7 +999,7 @@ func (h *Handler) UpdateCollection(w http.ResponseWriter, r *http.Request, forma
 				EntityIDs: make([]string, 0),
 				Error: &collectionChunkError{
 					Code:       appErr.Code,
-					Message:    common.ReportError(opCtx, appErr, "pkg", "entity", "path", common.ShortenForLog(r.URL.Path), "chunkIndex", chunkIdx),
+					Message:    common.ReportError(opCtx, appErr, "pkg", "entity", "path", common.ShortenPath(r.URL.Path), "chunkIndex", chunkIdx),
 					ChunkIndex: chunkIdx,
 				},
 			})
