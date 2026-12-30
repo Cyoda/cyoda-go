@@ -471,7 +471,7 @@ func TestGRPCOverHTTP_ExpiredCallsAreNotLogged(t *testing.T) {
 		})
 	}
 	calls.Wait()
-	// A call after them all: the connection to the server still stands.
+	// A call after them all: the server still answers.
 	if _, err := client.EntityManage(callbackContext(t), &cepb.CloudEvent{}); err != nil {
 		t.Errorf("a call after the expired ones: %v", err)
 	}

@@ -86,7 +86,8 @@ type grpcBridge struct {
 }
 
 // bridgeListener knows that it is closed. The gRPC server closes it when it
-// stops, before it ends any connection.
+// stops, before it ends the connections it serves. One it has just accepted it
+// may close a moment earlier.
 type bridgeListener struct {
 	*bufconn.Listener
 	closed atomic.Bool
