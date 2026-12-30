@@ -313,30 +313,29 @@ func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 }
 
 // net/http keeps a used connection reachable for some seconds. What it keeps of
-// a request that has ended must be small.
+// a request that has ended must be small. In the bubble those seconds do not
+// pass, however long the test takes.
 func TestGRPCOverHTTP_EndedRequestsHoldLittleMemory(t *testing.T) {
-	const requests = 500
-	h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
-	t.Cleanup(closeBridge)
-	heap := func() int64 {
-		runtime.GC()
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		return int64(m.HeapAlloc)
-	}
-	before := heap()
-	for range requests {
-		h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")))
-	}
-	// The gRPC server lets go of its ends in its own time.
-	var each int64
-	for range 1000 {
-		if each = (heap() - before) / requests; each < bridgeBuffer {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		const requests = 500
+		h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
+		t.Cleanup(closeBridge)
+		heap := func() int64 {
+			synctest.Wait() // the gRPC server has let go of its ends
+			runtime.GC()
+			runtime.GC() // what a sync.Pool holds outlives the first
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			return int64(m.HeapAlloc)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Errorf("%d bytes held for each ended request", each)
+		before := heap()
+		for range requests {
+			h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")))
+		}
+		if each := (heap() - before) / requests; each >= bridgeBuffer {
+			t.Errorf("%d bytes held for each ended request", each)
+		}
+	})
 }
 
 // The first token decides, as it does for the interceptors. The body is never

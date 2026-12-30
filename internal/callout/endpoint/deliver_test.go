@@ -1,6 +1,7 @@
 package endpoint_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -541,6 +542,31 @@ func TestDeliver_CallbackServedOnTheStream(t *testing.T) {
 	}
 }
 
+// openingStream reports when the callback connection on it has been opened: the
+// compute node has sent all that it sends without a request, the last of which
+// acknowledges cyoda's settings.
+type openingStream struct {
+	calloutServer
+	mu     sync.Mutex
+	sent   []byte
+	opened chan struct{}
+}
+
+func (s *openingStream) Send(f *cyodapb.CalloutFrame) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	const settingsAck = "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+	was := bytes.Contains(s.sent, []byte(settingsAck))
+	if err := s.calloutServer.Send(f); err != nil {
+		return err
+	}
+	s.sent = append(s.sent, f.GetTunnel()...)
+	if !was && bytes.Contains(s.sent, []byte(settingsAck)) {
+		close(s.opened)
+	}
+	return nil
+}
+
 // SawCallback proves that the application had the work, so the opening of the
 // callback connection alone, which the compute node does for every callout with
 // a pass, must not set it.
@@ -563,7 +589,8 @@ func TestDeliver_SawCallbackOnlyAfterARequest(t *testing.T) {
 			ctx, leave := context.WithTimeout(t.Context(), patience)
 			defer leave()
 			lis := startCnode(t, afterWork(func(s calloutServer) error {
-				cc, err := callbackClient(s)
+				opening := &openingStream{calloutServer: s, opened: make(chan struct{})}
+				cc, err := callbackClient(opening)
 				if err != nil {
 					return err
 				}
@@ -572,7 +599,12 @@ func TestDeliver_SawCallbackOnlyAfterARequest(t *testing.T) {
 						return err
 					}
 				} else {
-					time.Sleep(100 * time.Millisecond) // for the connection to open
+					// What follows on the stream arrives after the opening.
+					select {
+					case <-opening.opened:
+					case <-s.Context().Done():
+						return nil
+					}
 				}
 				if tc.end == nil {
 					leave()
