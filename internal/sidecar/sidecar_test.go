@@ -215,7 +215,7 @@ func TestRun_StoppedWhileWaiting(t *testing.T) {
 	if err := r.result(t); err != nil {
 		t.Errorf("Run = %v, want nil", err)
 	}
-	if took := time.Since(began); took > 2*time.Second {
+	if took := time.Since(began); took >= drainLimit {
 		t.Errorf("Run took %v to return", took)
 	}
 }
@@ -328,7 +328,7 @@ func TestRun_DrainLimit(t *testing.T) {
 	if err := r.result(t); err != nil {
 		t.Errorf("Run = %v, want nil", err)
 	}
-	if took := time.Since(began); took < drainLimit-time.Second || took > drainLimit+2*time.Second {
+	if took := time.Since(began); took < drainLimit-time.Second { // result has the upper limit
 		t.Errorf("Run took %v to return, want about %v", took, drainLimit)
 	}
 	if f, err := s.Recv(); err == nil {

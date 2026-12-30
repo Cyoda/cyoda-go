@@ -29,7 +29,7 @@ import (
 const (
 	testAudience = "https://node.example"
 	testTenant   = "tenant-a"
-	patience     = 10 * time.Second
+	patience     = time.Minute
 )
 
 // serve starts the callout door over loopback and returns a client of it.

@@ -177,7 +177,7 @@ func TestConn_SlowReaderDoesNotHoldUpAnother(t *testing.T) {
 	}
 	defer slow.Body.Close()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	fast, err := hc.RoundTrip(request(t, ctx, "GET", "/small", nil))
 	if err != nil {

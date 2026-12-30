@@ -174,23 +174,16 @@ func TestDeliver_StreamBrokenBeforeTheWork(t *testing.T) {
 		"too large":    func(s calloutServer) error { return s.Send(tunnel(make([]byte, calloutstream.MaxMessage+1))) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			received := make(chan struct{}, 2)
 			logs := captureLogs(t)
 			lis := startCnode(t, func(s calloutServer) error {
 				if err := sendReady(s); err != nil {
 					return err
 				}
-				defer func() { received <- struct{}{} }()
 				return end(s)
 			}, grpc.MaxSendMsgSize(2*calloutstream.MaxMessage))
 			c := newClient(t, endpoint.Options{})
 			s := open(t, c, lis.url())
-			if name == "too large" {
-				time.Sleep(200 * time.Millisecond) // the server cannot send all of it
-			} else {
-				await(t, received)
-			}
-			time.Sleep(200 * time.Millisecond) // for the end to arrive
+			await(t, endpoint.Ended(s))
 			want := internalgrpc.Delivery{NotDelivered: true}
 			if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
 				t.Errorf("Delivery = %+v, want %+v", del, want)
@@ -314,13 +307,13 @@ func TestDeliver_ConnectionIsKeptAfterAVerdict(t *testing.T) {
 // A compute node can vanish without a word. The next try must not spend the
 // callout's ready budget on the connection to it.
 func TestOpen_AfterTheCnodeVanished(t *testing.T) {
-	url, shut := valve(t, startCnode(t, readyThenWait).Addr().String())
+	url, shut, _ := valve(t, startCnode(t, readyThenWait).Addr().String())
 	c := newClient(t, endpoint.Options{})
 	s := open(t, c, url)
 	shut()
 	s.Deliver(within(t, 200*time.Millisecond), event("work"), "")
 	s.Close()
-	next, err := c.Open(within(t, 2*time.Second), at(url))
+	next, err := c.Open(within(t, patience), at(url))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -328,14 +321,17 @@ func TestOpen_AfterTheCnodeVanished(t *testing.T) {
 }
 
 func TestDeliver_CancelReachesTheCnode(t *testing.T) {
-	cancelled := make(chan struct{})
+	taken, cancelled := make(chan struct{}), make(chan struct{})
 	lis := startCnode(t, afterWork(func(s calloutServer) error {
+		close(taken)
 		<-s.Context().Done()
 		close(cancelled)
 		return nil
 	}))
 	s := open(t, newClient(t, endpoint.Options{}), lis.url())
-	if del := s.Deliver(within(t, 200*time.Millisecond), event("work"), ""); del != (internalgrpc.Delivery{}) {
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { <-taken; cancel() }()
+	if del := s.Deliver(ctx, event("work"), ""); del != (internalgrpc.Delivery{}) {
 		t.Errorf("Delivery = %+v, want none: the context ended first", del)
 	}
 	s.Close()
@@ -343,12 +339,13 @@ func TestDeliver_CancelReachesTheCnode(t *testing.T) {
 }
 
 // valve passes bytes between a client and a server. shut makes it take no more
-// from the client on the connections open by then; later ones work.
-func valve(t *testing.T, target string) (url string, shut func()) {
+// than the next 1 KiB from the client on the connections open by then, and drop
+// it; later ones work. dropped reports that this much has come.
+func valve(t *testing.T, target string) (url string, shut func(), dropped <-chan struct{}) {
 	t.Helper()
 	lis := listen(t, "127.0.0.1:0")
 	var mu sync.Mutex
-	current := make(chan struct{})
+	current, full := make(chan struct{}), make(chan struct{}, 10)
 	go func() {
 		for {
 			in, err := lis.Listener.Accept()
@@ -367,7 +364,7 @@ func valve(t *testing.T, target string) (url string, shut func()) {
 			go io.Copy(in, out)
 			go func() {
 				buf := make([]byte, 4<<10)
-				for {
+				for left := 1 << 10; left > 0; {
 					n, err := in.Read(buf)
 					if err != nil {
 						out.Close()
@@ -375,11 +372,12 @@ func valve(t *testing.T, target string) (url string, shut func()) {
 					}
 					select {
 					case <-closed:
-						return
+						left -= n
 					default:
 						out.Write(buf[:n])
 					}
 				}
+				full <- struct{}{}
 			}()
 		}
 	}()
@@ -388,7 +386,7 @@ func valve(t *testing.T, target string) (url string, shut func()) {
 		defer mu.Unlock()
 		close(current)
 		current = make(chan struct{})
-	}
+	}, full
 }
 
 // A compute node that hangs must not hold the callout, whose transaction is
@@ -410,14 +408,21 @@ func TestDeliver_HungCnodeDoesNotHoldTheCallout(t *testing.T) {
 			return startCnode(t, readyThenWait).url(), func() {}
 		},
 		"takes no bytes": func(t *testing.T) (string, func()) {
+			writing := make(chan (<-chan struct{}), 1)
 			lis := startCnode(t, func(s calloutServer) error {
 				if err := sendReady(s); err != nil {
 					return err
 				}
-				time.Sleep(100 * time.Millisecond) // the client is writing the work by then
+				select {
+				case <-<-writing: // the work, as the client has nothing else to send that is as long
+				case <-s.Context().Done():
+					return nil
+				}
 				return flood(s)
 			}, grpc.InitialWindowSize(window), grpc.InitialConnWindowSize(window))
-			return valve(t, lis.Addr().String())
+			url, shut, dropped := valve(t, lis.Addr().String())
+			writing <- dropped
+			return url, shut
 		},
 		"sends more than is read": func(t *testing.T) (string, func()) {
 			return startCnode(t, afterWork(flood)).url(), func() {}
@@ -429,7 +434,7 @@ func TestDeliver_HungCnodeDoesNotHoldTheCallout(t *testing.T) {
 			s := open(t, c, url)
 			shut()
 			begin := time.Now()
-			del := s.Deliver(within(t, 500*time.Millisecond), event(strings.Repeat("x", 12<<20)), "pass")
+			del := s.Deliver(within(t, 2*time.Second), event(strings.Repeat("x", 12<<20)), "pass")
 			s.Close()
 			if took := time.Since(begin); took > patience/2 {
 				t.Errorf("Deliver and Close took %v", took)
@@ -551,10 +556,12 @@ func TestDeliver_SawCallbackOnlyAfterARequest(t *testing.T) {
 			internalgrpc.Delivery{NotDelivered: true, SawCallback: true}},
 		"callback, lost": {true, func(calloutServer) error { return nil },
 			internalgrpc.Delivery{Lost: true, SawCallback: true}},
-		"callback, no answer": {true, func(s calloutServer) error { <-s.Context().Done(); return nil },
+		"callback, no answer": {true, nil, // the caller leaves
 			internalgrpc.Delivery{SawCallback: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			ctx, leave := context.WithTimeout(t.Context(), patience)
+			defer leave()
 			lis := startCnode(t, afterWork(func(s calloutServer) error {
 				cc, err := callbackClient(s)
 				if err != nil {
@@ -567,12 +574,17 @@ func TestDeliver_SawCallbackOnlyAfterARequest(t *testing.T) {
 				} else {
 					time.Sleep(100 * time.Millisecond) // for the connection to open
 				}
+				if tc.end == nil {
+					leave()
+					<-s.Context().Done()
+					return nil
+				}
 				return tc.end(s)
 			}))
 			c := newClient(t, endpoint.Options{Callbacks: serveHTTP(http.NotFoundHandler())})
 			s := open(t, c, lis.url())
 			defer s.Close()
-			if del := s.Deliver(within(t, time.Second), event("work"), "pass"); del != tc.want {
+			if del := s.Deliver(ctx, event("work"), "pass"); del != tc.want {
 				t.Errorf("Delivery = %+v, want %+v", del, tc.want)
 			}
 		})

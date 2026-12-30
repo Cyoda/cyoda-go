@@ -3,7 +3,12 @@ package endpoint
 import (
 	"time"
 	"unsafe"
+
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
+
+// Ended is closed once the end of s has arrived.
+func Ended(s internalgrpc.EndpointStream) <-chan struct{} { return s.(*stream).ended }
 
 // UseMetadataServer makes c ask the server at url for Google ID tokens.
 func (c *Client) UseMetadataServer(url string) { c.google = newGoogleLogin(url) }

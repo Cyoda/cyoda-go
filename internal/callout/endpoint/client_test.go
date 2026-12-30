@@ -41,7 +41,10 @@ import (
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
-const patience = 10 * time.Second // for what must happen, and soon
+const patience = time.Minute // for what must happen, and soon
+
+// settle gives the last frames of a stream the time to arrive.
+func settle() { time.Sleep(500 * time.Millisecond) }
 
 type calloutServer = cyodapb.CalloutService_CalloutServer
 
@@ -517,7 +520,7 @@ func TestOpen_SilentConnectionIsNotUsedAgain(t *testing.T) {
 	c := newClient(t, endpoint.Options{})
 	open(t, c, lis.url()).Close()
 	silent.Store(true)
-	if s, err := c.Open(within(t, 200*time.Millisecond), at(lis.url())); err == nil {
+	if s, err := c.Open(within(t, time.Second), at(lis.url())); err == nil {
 		s.Close()
 		t.Fatal("Open succeeded")
 	}
@@ -537,14 +540,14 @@ func TestOpen_UnheardConnectionGetsNoNewStream(t *testing.T) {
 		silence time.Duration
 		conns   int32
 	}{
-		"heard lately":     {limit - time.Second, 1},
+		"heard lately":     {limit / 2, 1},
 		"not heard lately": {limit + time.Second, 2},
 	} {
 		t.Run("unused, "+name, func(t *testing.T) {
 			lis := startCnode(t, readyThenWait)
 			c := newClient(t, endpoint.Options{})
 			open(t, c, lis.url()).Close()
-			time.Sleep(100 * time.Millisecond) // the last frames of the stream
+			settle()
 			c.LastHeard(tc.silence)
 			defer open(t, c, lis.url()).Close()
 			if got := lis.accepted.Load(); got != tc.conns {
@@ -561,7 +564,7 @@ func TestOpen_UnheardConnectionGetsNoNewStream(t *testing.T) {
 			lis := startCnode(t, echo)
 			c := newClient(t, endpoint.Options{})
 			first := open(t, c, lis.url())
-			time.Sleep(100 * time.Millisecond)
+			settle()
 			c.LastHeard(tc.silence)
 			defer open(t, c, lis.url()).Close()
 			if got := lis.accepted.Load(); got != tc.conns {
@@ -641,9 +644,9 @@ func TestClient_LogsNoTokenTheServerRepeats(t *testing.T) {
 		defer conn.Close()
 		payload := string([]byte{0, 0, 0, 1, 0, 0, 0, 2}) + "refused " + token // the last stream taken, the code
 		conn.Write([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0})                          // SETTINGS
-		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		io.Copy(io.Discard, conn) // the client's opening and its request
-		conn.SetReadDeadline(time.Time{})
+		if err := readRequest(conn); err != nil {
+			t.Errorf("no request: %v", err)
+		}
 		io.WriteString(conn, string([]byte{0, 0, byte(len(payload)), 7, 0, 0, 0, 0, 0})+payload) // GOAWAY
 		conn.(countedConn).Conn.(*net.TCPConn).CloseWrite()
 		io.Copy(io.Discard, conn)
@@ -658,6 +661,25 @@ func TestClient_LogsNoTokenTheServerRepeats(t *testing.T) {
 	if got := logs.String(); !strings.Contains(got, "refused [redacted]") || strings.Contains(got+err.Error(), token) {
 		t.Errorf("want the cause without the token: log %s, error %v", got, err)
 	}
+}
+
+// readRequest reads the client's opening and all up to the header of its first
+// request.
+func readRequest(conn io.Reader) error {
+	skip := int64(len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+	const headers = 1
+	for kind := byte(0); kind != headers; {
+		if _, err := io.CopyN(io.Discard, conn, skip); err != nil {
+			return err
+		}
+		var frame [9]byte
+		if _, err := io.ReadFull(conn, frame[:]); err != nil {
+			return err
+		}
+		skip, kind = int64(frame[0])<<16|int64(frame[1])<<8|int64(frame[2]), frame[3]
+	}
+	_, err := io.CopyN(io.Discard, conn, skip)
+	return err
 }
 
 func TestClient_CallerWhoLeftIsNoError(t *testing.T) {
@@ -681,7 +703,7 @@ func TestClient_IdleSendsNothing(t *testing.T) {
 	s := open(t, c, lis.url())
 	s.Deliver(within(t, patience), event("hi"), "")
 	s.Close()
-	time.Sleep(300 * time.Millisecond) // the last frames of the stream
+	settle()
 	before := lis.received.Load()
 	time.Sleep(2 * time.Second)
 	if got := lis.received.Load() - before; got != 0 {

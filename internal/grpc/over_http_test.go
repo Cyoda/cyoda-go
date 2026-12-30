@@ -265,7 +265,7 @@ func TestGRPCOverHTTP_DrainsOnGracefulStop(t *testing.T) {
 
 // The HTTP server's own read and write timeouts would cut a long stream.
 func TestGRPCOverHTTP_OutlivesTheServersTimeouts(t *testing.T) {
-	const limit = 100 * time.Millisecond
+	const limit = time.Second // the request itself has to arrive within it
 	client, closeBridge := overHTTP(t, newEchoServer(t), limit)
 	t.Cleanup(closeBridge)
 	stream, err := client.StartStreaming(callbackContext(t))
@@ -279,7 +279,7 @@ func TestGRPCOverHTTP_OutlivesTheServersTimeouts(t *testing.T) {
 		if _, err := stream.Recv(); err != nil {
 			t.Fatalf("receive %d: %v", i, err)
 		}
-		time.Sleep(3 * limit)
+		time.Sleep(limit + limit/2)
 	}
 }
 
@@ -330,7 +330,7 @@ func TestGRPCOverHTTP_EndedRequestsHoldLittleMemory(t *testing.T) {
 	}
 	// The gRPC server lets go of its ends in its own time.
 	var each int64
-	for range 100 {
+	for range 1000 {
 		if each = (heap() - before) / requests; each < bridgeBuffer {
 			return
 		}

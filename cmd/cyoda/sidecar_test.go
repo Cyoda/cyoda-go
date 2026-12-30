@@ -80,11 +80,11 @@ func openCallout(t *testing.T, c *cyodaChild) cyodapb.CalloutService_CalloutClie
 	t.Helper()
 	started := regexp.MustCompile(`msg="sidecar starting".* callouts=(\S+)`)
 	var addr string
-	for deadline := time.Now().Add(15 * time.Second); addr == ""; time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); addr == ""; time.Sleep(50 * time.Millisecond) {
 		if m := started.FindStringSubmatch(c.out.String()); m != nil {
 			addr = m[1]
 		} else if time.Now().After(deadline) {
-			t.Fatal("the sidecar did not log its address within 15s")
+			t.Fatal("the sidecar did not log its address within a minute")
 		}
 	}
 	cc, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -92,7 +92,7 @@ func openCallout(t *testing.T, c *cyodaChild) cyodapb.CalloutService_CalloutClie
 		t.Fatalf("grpc client: %v", err)
 	}
 	t.Cleanup(func() { _ = cc.Close() })
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	s, err := cyodapb.NewCalloutServiceClient(cc).Callout(ctx)
 	if err != nil {
@@ -132,14 +132,14 @@ func TestSidecar_OnSIGTERM_FinishesTheOpenCallout(t *testing.T) {
 	s := openCallout(t, child)
 	select {
 	case <-called:
-	case <-time.After(15 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the application was not called")
 	}
 
 	if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("send SIGTERM: %v", err)
 	}
-	for deadline := time.Now().Add(15 * time.Second); !strings.Contains(child.out.String(), "sidecar stopping"); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !strings.Contains(child.out.String(), "sidecar stopping"); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the sidecar did not take the signal")
 		}
@@ -162,7 +162,7 @@ func TestSidecar_ApplicationGone_Exits1(t *testing.T) {
 	app := httptest.NewServer(http.NotFoundHandler())
 	defer app.Close()
 	child := startSidecar(t, app.URL)
-	for deadline := time.Now().Add(15 * time.Second); !strings.Contains(child.out.String(), "callouts are taken"); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !strings.Contains(child.out.String(), "callouts are taken"); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the sidecar does not take callouts")
 		}

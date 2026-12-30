@@ -74,11 +74,11 @@ func endpointRPCEnv(t *testing.T, script fakeEndpoint) (*CloudEventsServiceImpl,
 	ep := endpointNamed("orders")
 	ep.TenantID = testTenant
 	svc, wfHandler, ctx := newTestEnvWithOwner(t, 30*time.Second, 60*time.Second, OwnerTestConfig{
-		ReadyTimeout: 50 * time.Millisecond,
+		ReadyTimeout: time.Second,
 		Endpoints:    []*Endpoint{ep},
 		Dialer:       &fakeDialer{scripts: map[*Endpoint]fakeEndpoint{ep: script}},
 	})
-	setupScheduledWorkflowRPCEnv(t, svc, wfHandler, ctx, model, processorRPCWorkflowJSON("wf", "p", tag, 50))
+	setupScheduledWorkflowRPCEnv(t, svc, wfHandler, ctx, model, processorRPCWorkflowJSON("wf", "p", tag, 1000))
 	return svc, model, ctx
 }
 

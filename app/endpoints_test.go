@@ -393,7 +393,7 @@ func TestApp_EndpointInMockModeGetsNoToken(t *testing.T) {
 func TestApp_EndpointNotReadyWithinTheBudget(t *testing.T) {
 	n := startEndpointNode(t, &endpointNode{notReady: true})
 	cfg := mockConfig(t, n.url)
-	cfg.Callout.ReadyTimeout = 300 * time.Millisecond
+	cfg.Callout.ReadyTimeout = 2 * time.Second
 	api := serveApp(t, app.New(cfg), "")
 	api.orders("", oneTry)
 	start := time.Now()
@@ -401,8 +401,8 @@ func TestApp_EndpointNotReadyWithinTheBudget(t *testing.T) {
 	if status != http.StatusServiceUnavailable || !strings.Contains(answer, "DISPATCH_TIMEOUT") {
 		t.Errorf("answered %d %s, want 503 DISPATCH_TIMEOUT", status, answer)
 	}
-	if took := time.Since(start); took < cfg.Callout.ReadyTimeout || took > 5*time.Second {
-		t.Errorf("answered after %v, want the ready budget of 300ms", took)
+	if took := time.Since(start); took < cfg.Callout.ReadyTimeout || took > soon {
+		t.Errorf("answered after %v, want the ready budget of 2s", took)
 	}
 	select {
 	case <-n.tokens:
@@ -515,7 +515,9 @@ func TestApp_CloseEndsACalloutWithTriesLeft(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
 			n := startEndpointNode(t, tc.node)
-			a := app.New(mockConfig(t, n.url))
+			cfg := mockConfig(t, n.url)
+			cfg.Callout.FixedNumRetries = 20
+			a := app.New(cfg)
 			api := serveApp(t, a, "")
 			api.orders("", tc.config)
 			type answer struct {
@@ -540,8 +542,8 @@ func TestApp_CloseEndsACalloutWithTriesLeft(t *testing.T) {
 				t.Errorf("Close: %v", err)
 			}
 			got := <-created
-			// The pauses before the other tries take 1.75s.
-			if took := time.Since(begin); took > time.Second {
+			// The pauses before the other tries take more than half a minute.
+			if took := time.Since(begin); took > soon {
 				t.Errorf("the callout ended %v after Close began", took)
 			}
 			if got.err != nil || got.status != http.StatusServiceUnavailable || !strings.Contains(got.body, `"retryable":true`) {

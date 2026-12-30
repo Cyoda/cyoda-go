@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -608,45 +610,67 @@ func TestAPIServer_SilentHTTP2PeerIsClosed(t *testing.T) {
 func TestAPIServer_HeaderLimit(t *testing.T) {
 	for name, tc := range map[string]struct {
 		serveGRPC bool
-		fields    int // of 10 KiB each
-		want      int
+		kib       int
+		served    bool
 	}{
-		"gRPC, below": {true, 6, http.StatusOK},
-		"gRPC, above": {true, 7, http.StatusRequestHeaderFieldsTooLarge},
-		"no gRPC":     {false, 50, http.StatusOK},
+		"gRPC, below": {true, 60, true},
+		"gRPC, above": {true, 70, false},
+		"no gRPC":     {false, 500, true},
 	} {
-		t.Run(name, func(t *testing.T) {
+		start := func(t *testing.T) (addr string, served *atomic.Bool) {
 			cfg := app.DefaultConfig()
 			cfg.HTTP.ServeGRPC = tc.serveGRPC
-			addr := serveOn(t, newAPIServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), cfg))
-			clients := []*http.Client{{Timeout: time.Minute}}
-			if tc.serveGRPC {
-				clients = append(clients, h2cClient(t))
+			served = new(atomic.Bool)
+			return serveOn(t, newAPIServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served.Store(true) }), cfg)), served
+		}
+		t.Run(name+", HTTP/1.1", func(t *testing.T) {
+			addr, served := start(t)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			for i, client := range clients {
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for range tc.fields {
-					req.Header.Add("X-Field", strings.Repeat("a", 10<<10))
-				}
-				resp, err := client.Do(req)
-				if i == 0 && tc.want != http.StatusOK && (errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
-					// Over HTTP/1.1 the server closes the connection half a second
-					// after its answer, with a part of the header unread. A client
-					// that is slower loses the answer.
-					continue
-				}
-				if err != nil {
-					t.Errorf("HTTP/%d: %v", i+1, err)
-					continue
-				}
+			for range tc.kib / 10 {
+				req.Header.Add("X-Field", strings.Repeat("a", 10<<10))
+			}
+			resp, err := (&http.Client{Timeout: time.Minute}).Do(req)
+			switch {
+			case err == nil:
 				_ = resp.Body.Close()
-				if resp.StatusCode != tc.want {
-					t.Errorf("HTTP/%d answered %d, want %d", i+1, resp.StatusCode, tc.want)
+				if refused := resp.StatusCode == http.StatusRequestHeaderFieldsTooLarge; refused == tc.served {
+					t.Errorf("answered %d", resp.StatusCode)
 				}
+			case !tc.served && (errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)):
+				// The server closes the connection half a second after its answer,
+				// with a part of the header unread. A slower client loses the answer.
+			default:
+				t.Error(err)
 			}
+			if served.Load() != tc.served {
+				t.Errorf("served = %v, want %v", served.Load(), tc.served)
+			}
+		})
+		if !tc.serveGRPC {
+			continue
+		}
+		// Go's client refuses such a header itself once it knows the server's limit.
+		t.Run(name+", HTTP/2", func(t *testing.T) {
+			addr, served := start(t)
+			c := newUnreadingClient(t, addr, 1<<20)
+			go c.read()
+			c.request(nil, tc.kib/4, getFields("/", "x-field", strings.Repeat("a", 4<<10-100))...)
+			for f := range c.frames {
+				if f.kind == frameReset {
+					t.Fatal("the request was reset")
+				}
+				if f.kind != frameHeaders {
+					continue
+				}
+				if refused := bytes.Contains(f.payload, []byte("431")); refused == tc.served || served.Load() != tc.served {
+					t.Errorf("answered 431 = %v, served = %v, want served = %v", refused, served.Load(), tc.served)
+				}
+				return
+			}
+			t.Error("the server closed the connection")
 		})
 	}
 }

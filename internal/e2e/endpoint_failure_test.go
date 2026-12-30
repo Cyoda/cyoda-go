@@ -447,7 +447,7 @@ func TestEndpointFailure_ReadyBudgetIsForAllTries(t *testing.T) {
 	t.Cleanup(func() { _ = mute.Close(); <-held })
 	h := newCalloutHarness(t, withEndpoints(t, func(cfg *app.Config) {
 		calloutTuning(3, 0)(cfg)
-		cfg.Callout.ReadyTimeout = 300 * time.Millisecond
+		cfg.Callout.ReadyTimeout = 2 * time.Second // the one attempt has to connect within it
 	}, endpointAt("http://"+mute.Addr().String())))
 	model := h.orderModel(t, endpointProc("p", map[string]any{"idempotent": true}))
 	_, status, body := h.CreateEntity(t, model, 1, workflowSampleModel)

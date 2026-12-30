@@ -188,52 +188,54 @@ func TestRunOwner_FailureTable(t *testing.T) {
 			kind: contract.MemberFailed, handedOff: true, retryable: &yes, message: "card declined"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			d, dialer := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
-			call := processorCall("x", false, 50*time.Millisecond)
-			if tc.entity > 0 {
-				call = callWithEntity(tc.entity)
-			}
-
-			res := d.RunOwner(testContext(), call, 4, NewReadyBudget(100*time.Millisecond))
-
-			f := res.Failure
-			if f == nil || res.CtxErr != nil {
-				t.Fatalf("res = %+v, want a failure", res)
-			}
-			if f.Kind != tc.kind || f.Code != tc.code {
-				t.Errorf("kind/code = %v/%q, want %v/%q", f.Kind, f.Code, tc.kind, tc.code)
-			}
-			var appErr *common.AppError
-			switch found := errors.As(res.Err(), &appErr); {
-			case found != (tc.code != ""):
-				t.Errorf("carries an AppError = %v, want %v", found, tc.code != "")
-			case found && (appErr.Status != http.StatusServiceUnavailable || !appErr.Retryable || appErr.Code != tc.code):
-				t.Errorf("AppError = %d %s retryable %v, want a retryable 503 %s", appErr.Status, appErr.Code, appErr.Retryable, tc.code)
-			}
-			if (f.Retryable == nil) != (tc.retryable == nil) || (f.Retryable != nil && *f.Retryable != *tc.retryable) {
-				t.Errorf("the member's verdict = %v, want %v", f.Retryable, tc.retryable)
-			}
-			if res.HandedOff != tc.handedOff {
-				t.Errorf("HandedOff = %v, want %v", res.HandedOff, tc.handedOff)
-			}
-			if !strings.Contains(f.Message, tc.message) {
-				t.Errorf("message = %q, want it to say %q", f.Message, tc.message)
-			}
-			if res.TriesUsed != 1 || !res.TriedEndpoint || len(res.Attempts) != 1 || call.Number.(*countingNumberer).major != 1 {
-				t.Fatalf("res = %+v, want one numbered try of an endpoint", res)
-			}
-			a := res.Attempts[0]
-			if a.MemberID != "orders" || a.Kind != tc.kind || a.Cause != f.Message {
-				t.Errorf("attempt = %+v", a)
-			}
-			for _, text := range []string{f.Message, a.Cause, res.Err().Error()} {
-				if strings.Contains(text, urlMarker) {
-					t.Errorf("%q names the URL", text)
+			synctest.Test(t, func(t *testing.T) {
+				d, dialer := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
+				call := processorCall("x", false, 50*time.Millisecond)
+				if tc.entity > 0 {
+					call = callWithEntity(tc.entity)
 				}
-			}
-			if want := len(dialer.opened); tc.endpoint.open == nil && dialer.closed != want {
-				t.Errorf("%d streams closed, want %d", dialer.closed, want)
-			}
+
+				res := d.RunOwner(testContext(), call, 4, NewReadyBudget(100*time.Millisecond))
+
+				f := res.Failure
+				if f == nil || res.CtxErr != nil {
+					t.Fatalf("res = %+v, want a failure", res)
+				}
+				if f.Kind != tc.kind || f.Code != tc.code {
+					t.Errorf("kind/code = %v/%q, want %v/%q", f.Kind, f.Code, tc.kind, tc.code)
+				}
+				var appErr *common.AppError
+				switch found := errors.As(res.Err(), &appErr); {
+				case found != (tc.code != ""):
+					t.Errorf("carries an AppError = %v, want %v", found, tc.code != "")
+				case found && (appErr.Status != http.StatusServiceUnavailable || !appErr.Retryable || appErr.Code != tc.code):
+					t.Errorf("AppError = %d %s retryable %v, want a retryable 503 %s", appErr.Status, appErr.Code, appErr.Retryable, tc.code)
+				}
+				if (f.Retryable == nil) != (tc.retryable == nil) || (f.Retryable != nil && *f.Retryable != *tc.retryable) {
+					t.Errorf("the member's verdict = %v, want %v", f.Retryable, tc.retryable)
+				}
+				if res.HandedOff != tc.handedOff {
+					t.Errorf("HandedOff = %v, want %v", res.HandedOff, tc.handedOff)
+				}
+				if !strings.Contains(f.Message, tc.message) {
+					t.Errorf("message = %q, want it to say %q", f.Message, tc.message)
+				}
+				if res.TriesUsed != 1 || !res.TriedEndpoint || len(res.Attempts) != 1 || call.Number.(*countingNumberer).major != 1 {
+					t.Fatalf("res = %+v, want one numbered try of an endpoint", res)
+				}
+				a := res.Attempts[0]
+				if a.MemberID != "orders" || a.Kind != tc.kind || a.Cause != f.Message {
+					t.Errorf("attempt = %+v", a)
+				}
+				for _, text := range []string{f.Message, a.Cause, res.Err().Error()} {
+					if strings.Contains(text, urlMarker) {
+						t.Errorf("%q names the URL", text)
+					}
+				}
+				if want := len(dialer.opened); tc.endpoint.open == nil && dialer.closed != want {
+					t.Errorf("%d streams closed, want %d", dialer.closed, want)
+				}
+			})
 		})
 	}
 }
@@ -489,62 +491,66 @@ func TestRunOwner_CriterionAndFunctionAnswers(t *testing.T) {
 // Waiting for ready uses neither the pass's lifetime nor the answer limit. A
 // pass's expiry is in whole seconds, so ready also waits for the next one.
 func TestRunOwner_PassMintedAfterReady(t *testing.T) {
-	const limit = 60 * time.Millisecond
-	var readyAt, answerBy time.Time
-	var pass string
-	ep := repliesAs(t, "orders")
-	answer := ep.deliver
-	ep.open = func(context.Context) error {
-		opened := time.Now()
-		for time.Since(opened) < 80*time.Millisecond || time.Now().Unix() == opened.Unix() {
-			time.Sleep(5 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 60 * time.Millisecond
+		var readyAt, answerBy time.Time
+		var pass string
+		ep := repliesAs(t, "orders")
+		answer := ep.deliver
+		ep.open = func(context.Context) error {
+			opened := time.Now()
+			for time.Since(opened) < 80*time.Millisecond || time.Now().Unix() == opened.Unix() {
+				time.Sleep(5 * time.Millisecond)
+			}
+			readyAt = time.Now()
+			return nil
 		}
-		readyAt = time.Now()
-		return nil
-	}
-	ep.deliver = func(ctx context.Context, ce *cepb.CloudEvent, p string) Delivery {
-		pass = p
-		answerBy, _ = ctx.Deadline()
-		return answer(ctx, ce, p)
-	}
-	d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, ep) // pass allowance 3s
+		ep.deliver = func(ctx context.Context, ce *cepb.CloudEvent, p string) Delivery {
+			pass = p
+			answerBy, _ = ctx.Deadline()
+			return answer(ctx, ce, p)
+		}
+		d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, ep) // pass allowance 3s
 
-	res := d.RunOwner(testContext(), processorCall("x", false, limit), 1, budget())
-	after := time.Now()
+		res := d.RunOwner(testContext(), processorCall("x", false, limit), 1, budget())
+		after := time.Now()
 
-	if !res.OK() {
-		t.Fatalf("res = %+v", res)
-	}
-	if answerBy.Before(readyAt.Add(limit)) || answerBy.After(after.Add(limit)) {
-		t.Errorf("the answer is due %v after ready, want %v", answerBy.Sub(readyAt), limit)
-	}
-	expiry, allowance := verifyPass(t, pass).ExpiresAt, limit+3*time.Second
-	if expiry < readyAt.Add(allowance).Unix() || expiry > after.Add(allowance).Unix() {
-		t.Errorf("the pass expires at %d, want %d: counted from the hand-off", expiry, readyAt.Add(allowance).Unix())
-	}
+		if !res.OK() {
+			t.Fatalf("res = %+v", res)
+		}
+		if answerBy.Before(readyAt.Add(limit)) || answerBy.After(after.Add(limit)) {
+			t.Errorf("the answer is due %v after ready, want %v", answerBy.Sub(readyAt), limit)
+		}
+		expiry, allowance := verifyPass(t, pass).ExpiresAt, limit+3*time.Second
+		if expiry < readyAt.Add(allowance).Unix() || expiry > after.Add(allowance).Unix() {
+			t.Errorf("the pass expires at %d, want %d: counted from the hand-off", expiry, readyAt.Add(allowance).Unix())
+		}
+	})
 }
 
 func TestRunOwner_ReadyBudgetIsShared(t *testing.T) {
-	reg := NewMemberRegistry()
-	eps := []*Endpoint{endpointNamed("a"), endpointNamed("b")}
-	d, dialer := endpointDispatcher(t, reg, eps, neverReady(), repliesAs(t, "b"))
-	ready := NewReadyBudget(100 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewMemberRegistry()
+		eps := []*Endpoint{endpointNamed("a"), endpointNamed("b")}
+		d, dialer := endpointDispatcher(t, reg, eps, neverReady(), repliesAs(t, "b"))
+		ready := NewReadyBudget(100 * time.Millisecond)
 
-	res := d.RunOwner(testContext(), processorCall("x", true, time.Second), 4, ready)
+		res := d.RunOwner(testContext(), processorCall("x", true, time.Second), 4, ready)
 
-	if res.Failure == nil || res.Failure.Kind != contract.NoHandOff || res.Failure.Code != common.ErrCodeDispatchTimeout || res.TriesUsed != 1 {
-		t.Errorf("res = %+v, want one try, NoHandOff DISPATCH_TIMEOUT", res)
-	}
-	if got := dialer.openedNames(); !slices.Equal(got, []string{"a"}) || ready.Left() != 0 {
-		t.Errorf("opened %v with %v left, want only a and nothing left", got, ready.Left())
-	}
+		if res.Failure == nil || res.Failure.Kind != contract.NoHandOff || res.Failure.Code != common.ErrCodeDispatchTimeout || res.TriesUsed != 1 {
+			t.Errorf("res = %+v, want one try, NoHandOff DISPATCH_TIMEOUT", res)
+		}
+		if got := dialer.openedNames(); !slices.Equal(got, []string{"a"}) || ready.Left() != 0 {
+			t.Errorf("opened %v with %v left, want only a and nothing left", got, ready.Left())
+		}
 
-	// The next pass has the same, empty budget. It still has the members.
-	attach(t, reg, "m-1", testTenantID, "x", answersAs("m-1"))
-	res = d.RunOwner(testContext(), processorCall("x", true, time.Second), 4, ready)
-	if by := answeredBy(t, res); by != "m-1" || res.TriedEndpoint || len(dialer.openedNames()) != 1 {
-		t.Errorf("answered by %s, opened %v; want the member and no endpoint", by, dialer.openedNames())
-	}
+		// The next pass has the same, empty budget. It still has the members.
+		attach(t, reg, "m-1", testTenantID, "x", answersAs("m-1"))
+		res = d.RunOwner(testContext(), processorCall("x", true, time.Second), 4, ready)
+		if by := answeredBy(t, res); by != "m-1" || res.TriedEndpoint || len(dialer.openedNames()) != 1 {
+			t.Errorf("answered by %s, opened %v; want the member and no endpoint", by, dialer.openedNames())
+		}
+	})
 }
 
 // What one wait uses is missing from the next; the answer's time is not.
@@ -627,18 +633,20 @@ func TestRunOwner_ErrorLinesNameTheTenant(t *testing.T) {
 		"answer unreadable":      {replies(t, EntityProcessorCalculationResponse, `{"requestId":"req-fixed","success":null}`), none, "compute member response could not be read"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			records := captureSlog(t)
-			d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
-			limit := 5 * time.Second
-			if tc.message == "dispatch timeout" {
-				limit = 50 * time.Millisecond
-			}
-			ctx, cancel := tc.ctx()
-			defer cancel()
-			d.RunOwner(ctx, processorCall("x", true, limit), 1, budget())
-			if rec := findRecord(t, records, tc.message); fmt.Sprint(rec.attrs["tenantId"]) != string(testTenantID) {
-				t.Errorf("tenantId = %v, want %s", rec.attrs["tenantId"], testTenantID)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				records := captureSlog(t)
+				d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
+				limit := 5 * time.Second
+				if tc.message == "dispatch timeout" {
+					limit = 50 * time.Millisecond
+				}
+				ctx, cancel := tc.ctx()
+				defer cancel()
+				d.RunOwner(ctx, processorCall("x", true, limit), 1, budget())
+				if rec := findRecord(t, records, tc.message); fmt.Sprint(rec.attrs["tenantId"]) != string(testTenantID) {
+					t.Errorf("tenantId = %v, want %s", rec.attrs["tenantId"], testTenantID)
+				}
+			})
 		})
 	}
 }
@@ -655,26 +663,30 @@ func TestRunOwner_ContextEndsDuringATry(t *testing.T) {
 		"while waiting for answers": {silent(), true, contract.NoAnswer},
 	} {
 		t.Run(name+"/caller gone", func(t *testing.T) {
-			d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
-			ctx, cancel := context.WithCancel(testContext())
-			defer cancel()
-			time.AfterFunc(50*time.Millisecond, cancel)
-			res := d.RunOwner(ctx, processorCall("x", true, 5*time.Second), 4, budget())
-			if res.CtxErr != context.Canceled || res.Failure != nil || res.HandedOff != tc.handedOff || res.TriesUsed != 1 || len(res.Attempts) != 0 {
-				t.Errorf("res = %+v, want context.Canceled, HandedOff %v, one try, no attempt", res, tc.handedOff)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
+				ctx, cancel := context.WithCancel(testContext())
+				defer cancel()
+				time.AfterFunc(50*time.Millisecond, cancel)
+				res := d.RunOwner(ctx, processorCall("x", true, 5*time.Second), 4, budget())
+				if res.CtxErr != context.Canceled || res.Failure != nil || res.HandedOff != tc.handedOff || res.TriesUsed != 1 || len(res.Attempts) != 0 {
+					t.Errorf("res = %+v, want context.Canceled, HandedOff %v, one try, no attempt", res, tc.handedOff)
+				}
+			})
 		})
 		t.Run(name+"/callout deadline", func(t *testing.T) {
-			d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
-			ctx, cancel := context.WithDeadlineCause(testContext(), time.Now().Add(50*time.Millisecond), contract.ErrCalloutDeadline)
-			defer cancel()
-			res := d.RunOwner(ctx, processorCall("x", true, 5*time.Second), 4, budget())
-			if res.CtxErr != nil || res.Failure == nil || res.Failure.Kind != tc.kind || res.Failure.Code != common.ErrCodeDispatchTimeout || res.HandedOff != tc.handedOff {
-				t.Fatalf("res = %+v, want %v DISPATCH_TIMEOUT", res, tc.kind)
-			}
-			if !strings.Contains(res.Failure.Message, "callout deadline") {
-				t.Errorf("message = %q, should say what cut the try off", res.Failure.Message)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
+				ctx, cancel := context.WithDeadlineCause(testContext(), time.Now().Add(50*time.Millisecond), contract.ErrCalloutDeadline)
+				defer cancel()
+				res := d.RunOwner(ctx, processorCall("x", true, 5*time.Second), 4, budget())
+				if res.CtxErr != nil || res.Failure == nil || res.Failure.Kind != tc.kind || res.Failure.Code != common.ErrCodeDispatchTimeout || res.HandedOff != tc.handedOff {
+					t.Fatalf("res = %+v, want %v DISPATCH_TIMEOUT", res, tc.kind)
+				}
+				if !strings.Contains(res.Failure.Message, "callout deadline") {
+					t.Errorf("message = %q, should say what cut the try off", res.Failure.Message)
+				}
+			})
 		})
 	}
 }
