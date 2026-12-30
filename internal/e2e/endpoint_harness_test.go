@@ -89,6 +89,29 @@ func listenLoopback(t *testing.T) net.Listener {
 	return lis
 }
 
+// flakyListener closes the connections it accepts for as long as down is set, or
+// while failures are left. accepted counts them all.
+type flakyListener struct {
+	net.Listener
+	down     atomic.Bool
+	failures atomic.Int32
+	accepted atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		l.accepted.Add(1)
+		if !l.down.Load() && l.failures.Add(-1) < 0 {
+			return conn, nil
+		}
+		_ = conn.Close()
+	}
+}
+
 // runningSidecar is a sidecar of this process and the application behind it.
 type runningSidecar struct {
 	application *httptest.Server
@@ -291,7 +314,7 @@ func writeJSON(w http.ResponseWriter, body string) {
 // says; the stream ends when script returns.
 type handWrittenCnode struct {
 	cyodapb.UnimplementedCalloutServiceServer
-	url    string
+	url    string // the node's, as in the operator's list
 	script func(*cnodeStream) error
 	opened atomic.Int32
 	h      *callbackHarness
@@ -302,14 +325,19 @@ type handWrittenCnode struct {
 func newHandWrittenHarness(t *testing.T, configure func(*app.Config), script func(*cnodeStream) error) (*callbackHarness, *handWrittenCnode) {
 	t.Helper()
 	lis := listenLoopback(t)
-	n := &handWrittenCnode{url: "http://" + lis.Addr().String(), script: script}
-	n.h = newCalloutHarness(t, withEndpoints(t, configure, endpointAt(n.url)))
-	n.h.computeBearer(t)
+	h := newCalloutHarness(t, withEndpoints(t, configure, endpointAt("http://"+lis.Addr().String())))
+	return h, serveHandWritten(t, h, lis, script)
+}
+
+// serveHandWritten runs a hand-written compute node of h on lis.
+func serveHandWritten(t *testing.T, h *callbackHarness, lis net.Listener, script func(*cnodeStream) error) *handWrittenCnode {
+	t.Helper()
+	n := &handWrittenCnode{url: "http://" + lis.Addr().String(), script: script, h: h}
 	gs := grpc.NewServer(grpc.MaxRecvMsgSize(calloutstream.MaxMessage))
 	cyodapb.RegisterCalloutServiceServer(gs, n)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
-	return n.h, n
+	return n
 }
 
 func (n *handWrittenCnode) Callout(s cyodapb.CalloutService_CalloutServer) error {
@@ -382,6 +410,15 @@ func (s *cnodeStream) take() error {
 		}
 	}()
 	return nil
+}
+
+// createChild creates an entity of model through the stream and in the callout's
+// transaction.
+func (s *cnodeStream) createChild(bearer, model string) error {
+	rc := *s.req.rc
+	rc.h = s.overREST(bearer)
+	_, err := createChild(&rc, model)
+	return err
 }
 
 // overREST is a harness whose HTTP callbacks go through the stream. The callback

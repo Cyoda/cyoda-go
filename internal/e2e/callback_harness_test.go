@@ -743,6 +743,9 @@ type cnodeReply struct {
 	nullData bool // replyOK, processor
 	// warnings is the answer's `warnings` array; nil leaves it off the wire.
 	warnings []string // replyOK
+	// asKind sends the reply as the answer to a callout of another kind; ""
+	// means the kind of the callout.
+	asKind string
 }
 
 // answerOK answers success: a processor leaves the entity unchanged, a
@@ -802,6 +805,9 @@ func answerMalformedPayload() cnodeReply { return cnodeReply{kind: replyMalforme
 func (r cnodeReply) cloudEvent(req calcRequest) (*cepb.CloudEvent, error) {
 	if r.kind == replySilent || r.kind == replyCloseStream {
 		return nil, nil
+	}
+	if r.asKind != "" {
+		req.kind = r.asKind
 	}
 	respType := internalgrpc.EntityProcessorCalculationResponse
 	switch req.kind {
