@@ -70,6 +70,8 @@ const (
 	unreadableNullSuccess = "success was null"
 	unreadableUndecodable = "the answer did not decode"
 	unreadableOtherType   = "the answer was of another type"
+	unreadableNoRequestID = "requestId was missing"
+	unreadableRequestID   = "requestId was not the callout's"
 )
 
 // unreadableReason is the reason a decoded answer still cannot be read, or "".

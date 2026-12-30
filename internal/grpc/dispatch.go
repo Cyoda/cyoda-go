@@ -22,10 +22,10 @@ import (
 )
 
 // ProcessorDispatcher is the local procedure: it tries a callout on this node's
-// own calculation members, one after another, for as many tries as the owner's
-// loop gives it. The pnode that holds the transaction runs it through
-// internal/callout.Coordinator; a pnode that received a hand-over runs it
-// through the dispatch handler.
+// own calculation members — and, for the owner, on the operator's endpoints —
+// one after another, for as many tries as the owner's loop gives it. The pnode
+// that holds the transaction runs it through internal/callout.Coordinator; a
+// pnode that received a hand-over runs it through the dispatch handler.
 type ProcessorDispatcher struct {
 	registry           *MemberRegistry
 	selector           MemberSelector
@@ -37,6 +37,9 @@ type ProcessorDispatcher struct {
 	// transactions itself, so that any pnode serves a transaction's
 	// callbacks: the passes this dispatcher mints then name no owner.
 	locationIndependent bool
+	// endpoints and dialer are set by UseEndpoints; RunOwner reads them.
+	endpoints []*Endpoint
+	dialer    EndpointDialer
 }
 
 // NewProcessorDispatcher creates a new ProcessorDispatcher. It holds no node

@@ -56,10 +56,13 @@ type LocalResult struct {
 	TriesUsed int
 	// Attempts is one entry per failed try, in order.
 	Attempts []contract.CalloutAttempt
-	// HandedOff is true when any try of this run had Member.Send return nil:
-	// the work may have reached a cnode, whatever the run then produced. It is
-	// never cleared by a later try.
+	// HandedOff is true when any try of this run may have given a cnode the
+	// work, whatever the run then produced: Member.Send returned nil, or an
+	// endpoint was sent the work and did not prove that its application never
+	// got it. It is never cleared by a later try.
 	HandedOff bool
+	// TriedEndpoint is true when any try of this run was given to an endpoint.
+	TriedEndpoint bool
 }
 
 // OK reports whether a cnode answered.
@@ -85,10 +88,20 @@ func (r LocalResult) Err() error {
 // cnodes are looked up afresh before every try, so one that attaches during the
 // run is seen. Every try sends call.RequestID. RunLocal never waits for a cnode
 // to appear: when none is left it returns at once, and waiting is the owner's.
+//
+// It never uses this pnode's endpoints: it is what a peer runs for an owner, and
+// the owner has the same endpoints and calls them itself (RunOwner).
 func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTries int) LocalResult {
+	return d.runPass(ctx, call, maxTries, nil, nil)
+}
+
+// runPass is RunLocal with the matching ones of endpoints as further
+// candidates, for as long as ready has time left. ready is not read when there
+// are no endpoints.
+func (d *ProcessorDispatcher) runPass(ctx context.Context, call Callout, maxTries int, endpoints []*Endpoint, ready *ReadyBudget) LocalResult {
 	var res LocalResult
 	var last *contract.CalloutFailure
-	// Keyed by the Member, not its id: a cnode that re-registered under the
+	// Keyed by the candidate, not its id: a cnode that re-registered under the
 	// same id is a new connection and may be tried.
 	tried := make(map[Candidate]struct{})
 
@@ -104,6 +117,11 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 		for _, m := range d.registry.Candidates(call.TenantID, call.Tags) {
 			if _, done := tried[m]; !done {
 				untried = append(untried, m)
+			}
+		}
+		for _, ep := range endpoints {
+			if _, done := tried[ep]; !done && ready.Left() > 0 && ep.serves(call.TenantID, call.Tags) {
+				untried = append(untried, ep)
 			}
 		}
 		if len(untried) == 0 {
@@ -131,7 +149,14 @@ func (d *ProcessorDispatcher) RunLocal(ctx context.Context, call Callout, maxTri
 			"memberId", id, "entityId", call.EntityID, "requestId", call.RequestID,
 			"try", res.TriesUsed, "major", major, "minor", minor)
 
-		out := d.tryMember(ctx, candidate.(*Member), call, major, minor)
+		var out tryOutcome
+		switch c := candidate.(type) {
+		case *Member:
+			out = d.tryMember(ctx, c, call, major, minor)
+		case *Endpoint:
+			res.TriedEndpoint = true
+			out = d.tryEndpoint(ctx, c, call, major, minor, ready)
+		}
 		if out.handedOff {
 			res.HandedOff = true
 		}
