@@ -21,9 +21,14 @@ type EndpointDialer interface {
 	// Open returns once the endpoint has said that it can take the work.
 	// Nothing of the callout is sent before that, so every error means that the
 	// work did not leave this pnode. ctx is bounded by the callout's ready
-	// budget; Open returns promptly when it ends. The dialer logs its failures:
-	// its error, which may name the URL, is neither logged nor shown to a
-	// client by the caller.
+	// budget; Open returns promptly when it ends.
+	//
+	// ctx ends as soon as Open has returned, so the stream must not depend on
+	// it: a gRPC stream lives no longer than the context it was created with.
+	// The stream lives until Close.
+	//
+	// The dialer logs its failures: its error, which may name the URL, is
+	// neither logged nor shown to a client by the caller.
 	Open(ctx context.Context, ep *Endpoint) (EndpointStream, error)
 }
 
@@ -105,20 +110,21 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 
 	start := time.Now() // realtime: ready budget
 	openCtx, cancelOpen := context.WithTimeout(ctx, ready.Left())
-	defer cancelOpen()
 	stream, err := d.dialer.Open(openCtx, ep)
 	ready.spend(time.Since(start)) // realtime: ready budget
+	openErr := openCtx.Err()
+	cancelOpen()
 	if err == nil {
 		defer stream.Close()
 	}
 	switch {
 	case calloutDeadlinePassed(ctx):
-		slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "ready", "memberId", ep.Name, "label", label, "name", call.Name, "requestId", call.RequestID)
+		slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "ready", "memberId", ep.Name, "tenantId", string(ep.TenantID), "label", label, "name", call.Name, "requestId", call.RequestID)
 		return failedTry(appFailure(contract.NoHandOff, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
 			fmt.Sprintf("%s dispatch cut off at the callout deadline: member not ready", label)).AsRetryable()), false)
 	case ctx.Err() != nil:
 		return tryOutcome{ctxErr: ctx.Err()}
-	case err != nil && openCtx.Err() != nil:
+	case err != nil && openErr != nil:
 		return failedTry(appFailure(contract.NoHandOff, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
 			fmt.Sprintf("%s dispatch timed out: member not ready", label)).AsRetryable()), false)
 	case err != nil:
@@ -176,7 +182,7 @@ func endpointAnswer(call Callout, ce *cepb.CloudEvent, id string) *ProcessingRes
 	eventType, payload, err := ParseCloudEvent(ce)
 	if err != nil {
 		warnUndecodable(ce.Type, id, call.RequestID, err)
-		return &ProcessingResponse{Unreadable: unreadableUndecodable}
+		return &ProcessingResponse{EventType: ce.Type, Unreadable: unreadableUndecodable}
 	}
 	requestID, resp := parseAnswer(eventType, payload)
 	if resp.decodeErr != nil {

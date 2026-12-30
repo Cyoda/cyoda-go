@@ -305,6 +305,7 @@ func TestRPC_ScheduledFunction_MalformedResult_Envelope(t *testing.T) {
 		}
 		member := svc.registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
+			EventType:  EntityFunctionCalculationResponse,
 			Success:    true,
 			ResultKind: "Schedule",
 			// Both fireAt and fireAfterMs set — resolveSchedule requires exactly one.
@@ -356,6 +357,7 @@ func TestRPC_ScheduledFunction_ExplicitFire_ReturnsTransitionNotFound(t *testing
 		}
 		member := svc.registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
+			EventType:  EntityFunctionCalculationResponse,
 			Success:    true,
 			ResultKind: "Schedule",
 			// Far future — never fires mid-test.

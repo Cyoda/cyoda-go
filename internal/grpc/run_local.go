@@ -10,13 +10,13 @@ import (
 	"github.com/cyoda/cyoda-go/internal/contract"
 )
 
-// TryNumberer gives the fencing number for the next try. RunLocal calls it
-// once before each try, before it mints that try's pass.
+// TryNumberer gives the fencing number for the next try. RunLocal and RunOwner
+// call it once before each try, before the try's pass is minted.
 //
 // On the owner, Next raises the callout's major — which shuts the earlier
 // cnode out and waits for its write in progress — and returns (major, 0). On a
 // pnode that received a hand-over it counts minor = 1, 2, … under the major the
-// hand-over carried. That is what lets one RunLocal make several tries while
+// hand-over carried. That is what lets one run make several tries while
 // the number still rises before each.
 type TryNumberer interface {
 	Next() (major, minor uint32)

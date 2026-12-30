@@ -160,7 +160,8 @@ func attachedCnode(t *testing.T, tenantID spi.TenantID, tag string) (*internalgr
 		}()
 		if m := reg.Get(id); m != nil {
 			m.CompleteRequest(body.RequestID, &internalgrpc.ProcessingResponse{
-				Success: true, Payload: json.RawMessage(`{"data":{"by":"` + id + `"}}`)})
+				EventType: internalgrpc.EntityProcessorCalculationResponse,
+				Success:   true, Payload: json.RawMessage(`{"data":{"by":"` + id + `"}}`)})
 		}
 		return nil
 	}, nil)

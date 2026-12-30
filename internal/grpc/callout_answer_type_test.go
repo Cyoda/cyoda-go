@@ -87,3 +87,30 @@ func TestDispatch_AnswerOfAnotherKindNamingNoPendingRequestIsIgnored(t *testing.
 		t.Errorf("%d requests pending, want r-1 still waiting", got)
 	}
 }
+
+// A response that does not say what it is, is not of the callout's kind.
+func TestReadAnswer_NoEventTypeIsRefused(t *testing.T) {
+	d := newTestDispatcher(t, NewMemberRegistry())
+	_, failure := d.readAnswer(testContext(), processorCall("x", true, time.Second), &ProcessingResponse{Success: true}, "m-1")
+	if failure == nil || failure.Kind != contract.Terminal || failure.Message != wantUnreadableMessage+": the answer was of another type" {
+		t.Errorf("failure = %+v, want Terminal", failure)
+	}
+}
+
+// An answer that does not decode and names no request leaves its callout
+// waiting, and the log line says so.
+func TestCompleteAnswer_UndecodableLogSaysWhetherARequestWasNamed(t *testing.T) {
+	const line = "a compute member's answer did not decode"
+	registry := NewMemberRegistry()
+	member := registry.Register("m-1", testTenantID, []string{"python"}, func(*cepb.CloudEvent) error { return nil }, nil)
+	t.Cleanup(func() { registry.Unregister(member) })
+	for payload, want := range map[string]string{
+		`{"requestId":"r-1","sucess":true}`: line,
+		`{"sucess":true}`:                   line + ", and it names no request",
+		`not json`:                          line + ", and it names no request",
+	} {
+		records := captureSlog(t)
+		handleProcessorResponse(member, json.RawMessage(payload))
+		findRecord(t, records, want)
+	}
+}

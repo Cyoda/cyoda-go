@@ -141,7 +141,7 @@ type functionAnswer struct {
 // request id recovered on its own where the payload still gives one.
 func parseAnswer(eventType string, payload json.RawMessage) (requestID string, resp *ProcessingResponse) {
 	requestID, resp = decodeByType(eventType, payload)
-	resp.eventType = eventType
+	resp.EventType = eventType
 	return requestID, resp
 }
 
@@ -211,10 +211,16 @@ func undecodable(payload json.RawMessage, cause error) (string, *ProcessingRespo
 }
 
 // warnUndecodable logs why an answer did not decode, by the error's shape only:
-// its text can quote a byte of the answer.
+// its text can quote a byte of the answer. eventType and requestID may be the
+// cnode's own text and are bounded. An empty requestID means that nothing says
+// which callout the answer was for.
 func warnUndecodable(eventType, id, requestID string, cause error) {
-	slog.Warn("a compute member's answer did not decode", "pkg", "grpc", "type", eventType,
-		"memberId", id, "requestId", requestID, "error", common.JSONErrorShape(cause))
+	msg := "a compute member's answer did not decode"
+	if requestID == "" {
+		msg += ", and it names no request"
+	}
+	slog.Warn(msg, "pkg", "grpc", "type", boundMemberText(eventType),
+		"memberId", id, "requestId", boundMemberText(requestID), "error", common.JSONErrorShape(cause))
 }
 
 // readAnswer decides what an answer that arrived means for its try: the mapped
@@ -237,7 +243,7 @@ func (d *ProcessorDispatcher) readAnswer(ctx context.Context, call Callout, resp
 	// The type comes first. An answer of another kind can decode and report
 	// success, and carries nothing this callout asked for: read on, it would be
 	// a success without data.
-	if resp.eventType != "" && resp.eventType != call.answerType {
+	if resp.EventType != call.answerType {
 		resp = &ProcessingResponse{Unreadable: unreadableOtherType}
 	}
 	if resp.Unreadable != "" {

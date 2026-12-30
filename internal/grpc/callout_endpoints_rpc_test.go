@@ -93,7 +93,7 @@ func rpcCalloutCases() []rpcCalloutCase {
 		{
 			name: "member-failed-retryable", members: 1,
 			answer: func() *ProcessingResponse {
-				return &ProcessingResponse{Success: false, Error: "boom", Retryable: &yes}
+				return &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "boom", Retryable: &yes}
 			},
 			wantCode: "WORKFLOW_FAILED", wantRetryable: true,
 			wantItemPrefix: true, wantAsked: 1, wantMessage: wrapped("boom"),
@@ -101,7 +101,7 @@ func rpcCalloutCases() []rpcCalloutCase {
 		{
 			name: "member-failed", members: 1,
 			answer: func() *ProcessingResponse {
-				return &ProcessingResponse{Success: false, Error: "boom", Retryable: &no}
+				return &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "boom", Retryable: &no}
 			},
 			wantCode: "WORKFLOW_FAILED", wantItemPrefix: true, wantAsked: 1,
 			wantMessage: wrapped("boom"),
@@ -111,7 +111,7 @@ func rpcCalloutCases() []rpcCalloutCase {
 			answer: func() *ProcessingResponse {
 				// Success, with a payload that is a JSON string rather than an
 				// object: an answer no other member would read any better.
-				return &ProcessingResponse{Success: true, Payload: json.RawMessage(`"not-an-object"`)}
+				return &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`"not-an-object"`)}
 			},
 			wantCode: "WORKFLOW_FAILED", wantItemPrefix: true, wantAsked: 1,
 			wantMessage: wrapped("the compute member's response could not be read: the payload did not decode"),

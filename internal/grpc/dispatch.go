@@ -290,13 +290,13 @@ func noAnswerInTime(ctx context.Context, call Callout, id string) (*contract.Cal
 	label := call.Kind.String()
 	if ctx.Err() != nil {
 		if calloutDeadlinePassed(ctx) {
-			slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "response", "memberId", id, "label", label, "name", call.Name, "requestId", call.RequestID)
+			slog.Error("dispatch cut off by the callout deadline", "pkg", "grpc", "phase", "response", "memberId", id, "tenantId", string(call.TenantID), "label", label, "name", call.Name, "requestId", call.RequestID)
 			return appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
 				fmt.Sprintf("%s dispatch cut off at the callout deadline: no response", label)).AsRetryable()), nil
 		}
 		return nil, ctx.Err()
 	}
-	slog.Error("dispatch timeout", "pkg", "grpc", "phase", "response", "memberId", id, "label", label, "name", call.Name, "requestId", call.RequestID, "timeout", call.AnswerLimit)
+	slog.Error("dispatch timeout", "pkg", "grpc", "phase", "response", "memberId", id, "tenantId", string(call.TenantID), "label", label, "name", call.Name, "requestId", call.RequestID, "timeout", call.AnswerLimit)
 	return appFailure(contract.NoAnswer, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
 		fmt.Sprintf("%s dispatch timed out after %dms: no response", label, call.AnswerLimit.Milliseconds())).AsRetryable()), nil
 }

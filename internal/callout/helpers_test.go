@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -167,16 +168,17 @@ func (n *cnode) seen() (requestIDs, passes []string) {
 	return append([]string(nil), n.requestIDs...), append([]string(nil), n.passes...)
 }
 
-// script is what a scripted cnode does with a request. A nil script takes the
-// work and never answers.
-type script func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string)
+// script is what a scripted cnode does with a request; answerType is the event
+// type that answers it. A nil script takes the work and never answers.
+type script func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string)
 
-// answers completes the request the way a cnode of any kind would: a processor
-// result, a criterion result and a function result in one response.
+// answers completes the request, whatever its kind, with a processor result, a
+// criterion result and a function result in one response.
 func answers(by string) script {
-	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string) {
+	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string) {
 		yes := true
 		m.CompleteRequest(requestID, &internalgrpc.ProcessingResponse{
+			EventType:  answerType,
 			Success:    true,
 			Payload:    json.RawMessage(`{"data":{"by":"` + by + `"}}`),
 			Matches:    &yes,
@@ -189,15 +191,15 @@ func answers(by string) script {
 
 // fails answers "I failed", with the cnode's own message and verdict.
 func fails(message string, verdict *bool) script {
-	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string) {
-		m.CompleteRequest(requestID, &internalgrpc.ProcessingResponse{Success: false, Error: message, Retryable: verdict})
+	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string) {
+		m.CompleteRequest(requestID, &internalgrpc.ProcessingResponse{EventType: answerType, Success: false, Error: message, Retryable: verdict})
 	}
 }
 
 // detaches takes the work and goes away, as a cnode that crashed does: its
 // stream handler unregisters it, which fails the request as disconnected.
 func detaches() script {
-	return func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, _ string) { reg.Unregister(m) }
+	return func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, _, _ string) { reg.Unregister(m) }
 }
 
 // attach registers a scripted cnode. On a fresh registry cnodes are tried in
@@ -234,7 +236,7 @@ func (e *env) attach(t *testing.T, id string, tenant spi.TenantID, tag string, s
 		}()
 		if s != nil {
 			if m := e.reg.Get(id); m != nil {
-				s(e.reg, m, body.RequestID)
+				s(e.reg, m, body.RequestID, strings.Replace(ce.Type, "Request", "Response", 1))
 			}
 		}
 		return nil

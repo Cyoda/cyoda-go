@@ -103,7 +103,7 @@ func TestDispatchProcessor_RoundRobinAcrossTwoMembers(t *testing.T) {
 				defer mu.Unlock()
 				got[id]++
 			}()
-			registry.Get(id).CompleteRequest(reqID, &ProcessingResponse{Success: true})
+			registry.Get(id).CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true})
 			return nil
 		}, nil)
 		t.Cleanup(func() { registry.Unregister(m) })

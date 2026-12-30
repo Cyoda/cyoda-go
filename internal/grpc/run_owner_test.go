@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -390,7 +392,7 @@ func TestRunOwner_EndpointGetsTheEventAMemberGets(t *testing.T) {
 	var toMember *cepb.CloudEvent
 	m := reg.Register("m-1", testTenantID, []string{"x"}, func(ce *cepb.CloudEvent) error {
 		toMember = ce
-		reg.Get("m-1").CompleteRequest("req-fixed", &ProcessingResponse{Success: true})
+		reg.Get("m-1").CompleteRequest("req-fixed", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true})
 		return nil
 	}, nil)
 	t.Cleanup(func() { reg.Unregister(m) })
@@ -497,29 +499,96 @@ func TestRunOwner_ReadyBudgetIsShared(t *testing.T) {
 
 // What one wait uses is missing from the next; the answer's time is not.
 func TestRunOwner_ReadyBudgetCountsOnlyTheWait(t *testing.T) {
-	wait := func(ctx context.Context) error { time.Sleep(30 * time.Millisecond); return nil }
-	slowAnswer := fakeEndpoint{open: wait, deliver: func(context.Context, *cepb.CloudEvent, string) Delivery {
-		time.Sleep(200 * time.Millisecond)
-		return Delivery{NotDelivered: true}
-	}}
-	var due time.Duration
-	second := repliesAs(t, "b")
-	second.open = func(ctx context.Context) error {
-		by, _ := ctx.Deadline()
-		due = time.Until(by)
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		const whole, wait, answer = 10 * time.Second, time.Second, 3 * time.Second
+		slowAnswer := fakeEndpoint{
+			open: func(context.Context) error { time.Sleep(wait); return nil },
+			deliver: func(context.Context, *cepb.CloudEvent, string) Delivery {
+				time.Sleep(answer)
+				return Delivery{NotDelivered: true}
+			},
+		}
+		var due time.Duration
+		second := repliesAs(t, "b")
+		second.open = func(ctx context.Context) error {
+			by, _ := ctx.Deadline()
+			due = time.Until(by)
+			return nil
+		}
+		d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("a"), endpointNamed("b")}, slowAnswer, second)
+		ready := NewReadyBudget(whole)
+		if res := d.RunOwner(testContext(), processorCall("x", false, 5*time.Second), 4, ready); !res.OK() {
+			t.Fatalf("res = %+v", res)
+		}
+		if due != whole-wait || ready.Left() != whole-wait {
+			t.Errorf("the second wait may last %v and %v is left, want %v for both", due, ready.Left(), whole-wait)
+		}
+	})
+}
+
+// Open's context has ended by the time the work is handed over, so a dialer
+// that ties its stream to it fails on every try, not only on the long ones.
+func TestRunOwner_OpenContextEndsWithOpen(t *testing.T) {
+	var openCtx context.Context
+	ep := repliesAs(t, "orders")
+	answer := ep.deliver
+	ep.open = func(ctx context.Context) error { openCtx = ctx; return nil }
+	ep.deliver = func(ctx context.Context, ce *cepb.CloudEvent, pass string) Delivery {
+		if openCtx.Err() == nil {
+			t.Error("Open's context still runs during Deliver")
+		}
+		if ctx.Err() != nil {
+			t.Errorf("Deliver's own context has ended: %v", ctx.Err())
+		}
+		return answer(ctx, ce, pass)
 	}
-	const whole = 10 * time.Second
-	d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("a"), endpointNamed("b")}, slowAnswer, second)
-	ready := NewReadyBudget(whole)
-	if res := d.RunOwner(testContext(), processorCall("x", false, 5*time.Second), 4, ready); !res.OK() {
-		t.Fatalf("res = %+v", res)
+	d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, ep)
+	if res := d.RunOwner(testContext(), processorCall("x", false, time.Second), 1, budget()); !res.OK() {
+		t.Errorf("res = %+v", res)
 	}
-	if due > whole-30*time.Millisecond || due < whole-200*time.Millisecond {
-		t.Errorf("the second wait may last %v, want what the first left of %v", due, whole)
+}
+
+// The event type is the cnode's own text, and so is what a log line holds of it.
+func TestRunOwner_AnswerWithoutDataLogsABoundedType(t *testing.T) {
+	records := captureSlog(t)
+	d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")},
+		ends(Delivery{Answer: &cepb.CloudEvent{Type: strings.Repeat("x", 1<<20)}}))
+	d.RunOwner(testContext(), processorCall("x", true, time.Second), 1, budget())
+	rec := findRecord(t, records, "a compute member's answer did not decode")
+	if got := len(fmt.Sprint(rec.attrs["type"])); got == 0 || got > 4*maxMemberMessageRunes {
+		t.Errorf("the line holds %d bytes of the type", got)
 	}
-	if left := ready.Left(); left > whole-30*time.Millisecond || left < whole-200*time.Millisecond {
-		t.Errorf("%v left of %v, want the 30ms wait gone and the 200ms answer not", left, whole)
+}
+
+// An endpoint's name is unique only within its tenant.
+func TestRunOwner_ErrorLinesNameTheTenant(t *testing.T) {
+	deadline := func() (context.Context, context.CancelFunc) {
+		return context.WithDeadlineCause(testContext(), time.Now().Add(50*time.Millisecond), contract.ErrCalloutDeadline)
+	}
+	none := func() (context.Context, context.CancelFunc) { return testContext(), func() {} }
+	for name, tc := range map[string]struct {
+		endpoint fakeEndpoint
+		ctx      func() (context.Context, context.CancelFunc)
+		message  string
+	}{
+		"deadline before ready":  {neverReady(), deadline, "dispatch cut off by the callout deadline"},
+		"deadline before answer": {silent(), deadline, "dispatch cut off by the callout deadline"},
+		"no answer in time":      {silent(), none, "dispatch timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			records := captureSlog(t)
+			d, _ := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("orders")}, tc.endpoint)
+			limit := 5 * time.Second
+			if tc.message == "dispatch timeout" {
+				limit = 50 * time.Millisecond
+			}
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			d.RunOwner(ctx, processorCall("x", true, limit), 1, budget())
+			if rec := findRecord(t, records, tc.message); fmt.Sprint(rec.attrs["tenantId"]) != string(testTenantID) {
+				t.Errorf("tenantId = %v, want %s", rec.attrs["tenantId"], testTenantID)
+			}
+		})
 	}
 }
 

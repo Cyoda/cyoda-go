@@ -115,8 +115,8 @@ type Callout struct {
 	// are routed there, except on a location-independent backend, whose passes
 	// name no owner.
 	OwnerNodeID string
-	// Number gives the fencing number of each try. RunLocal calls Next once
-	// before every try, before it mints that try's pass.
+	// Number gives the fencing number of each try. RunLocal and RunOwner
+	// call Next once before every try, before the try's pass is minted.
 	Number TryNumberer
 	// Outer names every enclosing callout, for a callout made from inside a
 	// callback; it is copied into every pass.
