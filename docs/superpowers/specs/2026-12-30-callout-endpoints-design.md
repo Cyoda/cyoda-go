@@ -60,13 +60,15 @@ a WARN, because entity data then travels in clear.
 `x-serverless-authorization`; a private Cloud Run service checks it. The token is cached until shortly before it
 expires.
 
-An endpoint is a candidate for its tenant and tags at all times, by the tag rule of dial-in members. It is not
+An endpoint is a candidate for its tenant and tags at all times, by the tag rule of dial-in members. No callout,
+a scheduled one included, may start before the doors that serve its callbacks exist, so the scheduler starts after
+them. It is not
 advertised to peers: every node has the same list, so handing work to a peer to reach an endpoint gains nothing.
 A node that runs a hand-over for a peer uses its dial-in members only. Endpoints are therefore always called by
 the node that owns the callout.
 
-Endpoints are the operator's word. Deleting the cnode's M2M client stops its callbacks but not the callouts to
-it; removing the entry and restarting does. The help topic says so.
+Endpoints are the operator's word. Deleting the cnode's M2M client stops its callbacks once the
+tokens already issued expire, but not the callouts to it; removing the entry and restarting does. The help topic says so.
 
 ## 3. One try
 
@@ -110,7 +112,9 @@ is used up, no further try of an endpoint starts.
 | `answer` that cannot be read, or whose `requestId` is missing or not the callout's | Terminal | 400 `WORKFLOW_FAILED` |
 | `answer` with `success: false` | MemberFailed | 400 `WORKFLOW_FAILED`, the member's `retryable` |
 
-When more than one try failed the code is `CALLOUT_FAILED`, as today. `not_delivered` counted as NoHandOff
+After several tries the existing rule decides: a last failure that forbids another try is answered with its own
+code, and `CALLOUT_FAILED` is the answer when more than one try failed and the tries or the time ran out.
+`not_delivered` counted as NoHandOff
 leaves the try's "handed off" flag false, so `contract.NoHandOffProof` holds and a scheduled run is not treated
 as possibly run. Client text names the endpoint by `name`, never by URL.
 
@@ -162,8 +166,9 @@ callout's end waits for a joined request in progress, which ends discarded.
 ## 5. Another try
 
 The owner's loop stays: this node's candidates, then peers, then a wait, then a new pass. An endpoint is one
-candidate, tried at most once per pass, in the same round robin as dial-in members. So an endpoint that is down
-cannot use up the tries a peer's dial-in member could have served.
+candidate, tried at most once per pass, in the same round robin as dial-in members. So one
+endpoint that is down does not use up a callout's tries by itself: peers are asked before it is tried again. As
+with a dial-in member, a failed try costs a try, so with `retryPolicy: NONE` no peer is asked after it.
 
 An endpoint stands for many instances, so a further pass may help. After a pass that tried an endpoint, when the
 failure allows another try, tries are left and the `ready` budget is not used up, the loop pauses and makes a new
@@ -272,7 +277,8 @@ e2e runs on PostgreSQL with a real sidecar and a small HTTP application; "gRPC" 
 | `NoHandOffProof` for `not_delivered`; a scheduled run that never ran | x | x | | |
 | a processor that is not `idempotent`: retried before the hand-off, not after | | x | x | |
 | ready budget apart from the answer limit; deadline formula | x | x | | |
-| endpoint down, dial-in member on a peer answers | x | x (cluster) | | |
+| endpoint down, dial-in member on a peer answers, with tries to spare; `NONE` asks no peer | x | x (cluster) | | |
+| at startup, a due scheduled run waits for the doors | x | | | |
 | peer running a hand-over does not use its endpoints | x | | | |
 | pauses; endpoint recovers; more streams than one connection takes | x | | | |
 | tenant A's endpoint never gets tenant B's work | x | x | | |
