@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
+	"github.com/cyoda/cyoda-go/internal/sidecar"
 )
 
 // endpoint_callback_test.go covers the callbacks an application makes through
@@ -262,6 +264,69 @@ func TestEndpointCallback_OutsideTheTransaction(t *testing.T) {
 		h.requireCount(t, "children", child, 0)
 		h.requireCount(t, "orders", model, 0)
 	})
+}
+
+// TestEndpointCallback_PublicAddressFails: a callback without the pass finds the
+// server's public address closed, or loses it after the request was sent. The
+// answer says which, by whether to send it again; a callback with the pass needs
+// no public address.
+func TestEndpointCallback_PublicAddressFails(t *testing.T) {
+	const wantCode = "CALLBACK_FORWARD_FAILED"
+	closed := listenLoopback(t)
+	_ = closed.Close()
+	breaks := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	t.Cleanup(breaks.Close)
+
+	callouts := listenLoopback(t)
+	h := newCalloutHarness(t, withEndpoints(t, nil, endpointAt("http://"+callouts.Addr().String())))
+	// The callout token is checked with the server's keys, which such a sidecar
+	// could not read, and it has no server to get a token of its own from.
+	at := func(address string) func(*sidecar.Config) {
+		return func(cfg *sidecar.Config) {
+			cfg.CyodaURL, cfg.CyodaGRPCURL = address, address
+			cfg.ClientID, cfg.ClientSecret = "", ""
+			cfg.CallerCheck = sidecar.CallerCheckNone
+		}
+	}
+	application := scriptedApp(h.registeredScript)
+	s := startSidecar(t, h, callouts, application, at("http://"+closed.Addr().String()))
+	through := s.callbacksOf(t)
+	application.attach(h, through)
+	bearer, child := h.computeBearer(t), h.childModel(t)
+	joined := make(chan error, len(callbackDoors()))
+	h.RegisterProc("p", func(rc *reqCtx) (map[string]any, error) {
+		for _, door := range callbackDoors() {
+			_, err := door.create(rc.h, bearer, rc.token, child, childPayload)
+			joined <- err
+		}
+		return nil, nil
+	})
+	path := "/api/entity/JSON/" + child + "/1"
+
+	res, err := through.callbackBearer(http.MethodPost, path, childPayload, "", bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProblem(t, res.StatusCode, res.Body, http.StatusBadGateway, wantCode, true)
+	assertNoLeak(t, "the answer", res.Body, []string{closed.Addr().String()})
+	if err := manageModels(through, ""); status.Code(err) != codes.Unavailable {
+		t.Errorf("gRPC: %v; want Unavailable", err)
+	}
+
+	lost := startSidecar(t, h, listenLoopback(t), application, at(breaks.URL)).callbacksOf(t)
+	res, err = lost.callbackBearer(http.MethodPost, path, childPayload, "", bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProblem(t, res.StatusCode, res.Body, http.StatusBadGateway, wantCode, false)
+
+	createOpen(t, h, h.orderModel(t, endpointProc("p", nil)), workflowSampleModel)
+	for _, door := range callbackDoors() {
+		if err := awaitSignal(t, "the callback", joined); err != nil {
+			t.Errorf("%s with the pass: %v", door.name, err)
+		}
+	}
+	h.requireCount(t, "children", child, len(callbackDoors()))
 }
 
 // TestEndpointCallback_TenMiB: entities near the limit of each door cross the

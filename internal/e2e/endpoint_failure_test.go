@@ -206,7 +206,7 @@ func TestEndpointFailure_Table(t *testing.T) {
 			}
 			config := map[string]any{"calculationNodesTags": tc.endpoint, "retryPolicy": "NONE", "attachEntity": true}
 			if tc.name == "silent" {
-				config["responseTimeoutMs"] = 300
+				config["responseTimeoutMs"] = 1000 // room for the callback before
 			}
 			payload := tc.payload
 			if payload == "" {
