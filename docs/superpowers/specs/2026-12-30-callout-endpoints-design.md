@@ -264,7 +264,8 @@ HTTP/2, by the same gRPC server and interceptors. The gRPC port stays as it is. 
 timeouts do not apply to gRPC requests, which would otherwise cut a member's stream after five minutes. At
 shutdown gRPC requests drain as they do on the gRPC port, and the HTTP server's own drain limit is 12 s instead
 of 10 s, so that it does not end before them. A new gRPC request is refused `Unavailable` from the start of the
-drain, a callback on a callout's stream included; REST callbacks of a running callout are served.
+drain, a callback on a callout's stream included. REST callbacks on a callout's stream are served; the HTTP port
+itself takes no new connection.
 
 ## 9. Documents and chart
 

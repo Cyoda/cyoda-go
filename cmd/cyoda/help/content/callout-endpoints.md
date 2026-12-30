@@ -146,7 +146,12 @@ Always answer a failure of your own logic with `200` and `success: false`. The m
 
 **When cyoda gives up.** When a callout ends without your answer, because its time is over or its client has gone, the sidecar closes the connection to the application. Stop the work then: its callbacks are refused, and an answer reaches nobody.
 
-**More than once.** Every try of one callout has the same `requestId`. Another instance may still be working on an earlier try. Use `requestId` to recognise a repeat, in cyoda and in other systems.
+**More than once.** The same work can reach you again in two ways:
+
+- **Another try of the same callout.** It has the same `requestId`. Another instance may still be working on the earlier try, and what its callbacks have written can still be there (`cyoda help workflows`, *Repeating a processor*).
+- **A new callout for the same work,** with a new `requestId`. This happens when the client repeats an operation that failed, or when cyoda runs a scheduled transition again. What callbacks with the transaction token wrote was undone with the failed operation. What you did in other systems, or without the token, was not.
+
+So `requestId` alone does not protect an effect outside cyoda. Before you charge a card or send a message, take a key from your own data that is the same for every repeat, for example the order's number with the name of the step, and give it to the other system as its idempotency key.
 
 Each callout comes on a connection of its own, and many can come at the same time. The sidecar does not limit their number. Limit it on the platform, or in the application.
 
@@ -164,10 +169,19 @@ A **callback** is a request to cyoda that the application makes while it works o
 
 **Who the callback is from.** The sidecar adds the token of its M2M client to a request that has no `Authorization` header. Any other `Authorization` goes on unchanged. The client must be a plain client with `ROLE_M2M` in the tenant of the endpoint (`cyoda help auth clients`). In mock IAM mode no client is needed.
 
+**When a callback fails.** An error over REST is a JSON object with `detail` (the text) and `properties`, in which `errorCode` is the code. `properties.retryable` is `true` when you may repeat the request, and otherwise absent. In a gRPC error envelope these are `error.message`, which begins with the code, and `error.retryable`. For a callback with the transaction token:
+
+- **`retryable` is `true`** — none of the callback's writes were kept. Wait a little and send it again with the same transaction token. An example is `503 TRANSACTION_BUSY`. Limit the number of repeats, and stay within the answer limit of the callout.
+- **You cannot tell whether a write was kept** — answer the callout with `success: false`. This is so when you got no answer at all, and with a `502 CALLBACK_FORWARD_FAILED` without `retryable` whose text says that cyoda may have carried the callback out.
+- **`410 CALLOUT_SUPERSEDED`** — stop. Nobody waits for your answer to this callout.
+- **Any other error** — do not repeat the callback. Decide whether your work can go on without it. If not, answer the callout with `success: false`.
+
+When you answer `success: false` because a retryable error did not go away, set `retryable` to `true` in your answer: the client then knows that it may repeat the operation. A request without the transaction token is not part of the callout: treat its errors as any client does (`cyoda help auth integration`, *ERRORS AND RETRIES*).
+
 **Answers of the sidecar itself.** All others are cyoda's own.
 
 - `410 CALLOUT_SUPERSEDED` — the callout of this transaction token has ended, or its stream broke. Stop working on it.
-- `502 CALLBACK_FORWARD_FAILED` — cyoda gave no answer. Send the request again only if `retryable` is `true`; else a write may have been carried out.
+- `502 CALLBACK_FORWARD_FAILED` — cyoda gave no answer. The text says which of three cases it is. The sidecar could not connect, or could not get a token at the moment: nothing was sent, and `retryable` is `true`. Cyoda refused the sidecar's client: nothing was sent, and a repeat fails too until the settings are corrected. The connection was lost: cyoda may have carried the request out.
 - `403 FORBIDDEN` — the host or the origin of the request, as above.
 - `400 BAD_REQUEST` — the transaction token is empty, or there is more than one, or the request is of a kind the sidecar does not pass on, such as `CONNECT`.
 
@@ -177,9 +191,13 @@ Finish every callback before you answer the callout. The answer ends the try: a 
 
 ## STARTS AND STOPS
 
-**Compute node.** The sidecar says that it is ready only when the application accepts connections. Its callout port is open before that, so a TCP probe on this port does not show that the application is ready: probe the application itself. On SIGTERM it takes no new callout and gives the open ones up to 10 seconds. Let the application run until the sidecar has ended. If the application stops first, its open callouts are lost. When the application stops accepting connections, the sidecar lets the open callouts finish and exits with status 1, so that the platform can start a new instance.
+**Compute node, start.** When the sidecar starts, it takes no callout until the application has accepted a connection. It looks only this once.
 
-**Cyoda.** While a node shuts down, requests in progress get time to finish, and so do their callouts. REST callbacks of these callouts work during that time. A new gRPC callback is refused with `Unavailable`; a callout that needs it fails, and its operation is rolled back and can be sent again. See `cyoda help run` (SHUTDOWN TIMING).
+**Compute node, running.** After that the sidecar says ready for every callout and does not watch the application. Only when the application refuses the connection for a callout does it take the application to be gone: it takes no new callout, lets the open ones finish, and exits with status `1`. An application that hangs, or that cannot be reached in another way, does not end it. So let the platform probe the application itself. A TCP probe on the callout port shows nothing, because this port is open from the start.
+
+**Compute node, stop.** On SIGTERM the sidecar takes no new callout and gives the open ones up to 10 seconds. The application must go on serving during that time, also when it gets SIGTERM at the same moment. If it stops first, its open callouts are lost.
+
+**Cyoda.** While a node shuts down, requests in progress get up to 10 seconds to finish, and so do their callouts; with `CYODA_HTTP_SERVE_GRPC=true` it is 12 seconds for REST requests. A callout to an endpoint that is still open then is broken off. During that time REST callbacks with the transaction token work, because they go over the stream of the callout. A new gRPC callback is refused with `Unavailable`, and a request without the token can fail, because the node takes no new connections. See `cyoda help run` (SHUTDOWN TIMING).
 
 ## WITHOUT THE SIDECAR
 
@@ -221,7 +239,7 @@ A stream that ends without step 4 counts as a lost connection. So does a frame t
 **Callbacks.** A callback with the transaction token goes back on the stream. The `tunnel` frames of both directions, put together, are the bytes of one HTTP/2 connection without TLS. The compute node is its client and cyoda its server.
 
 - It exists only when `work` has a `cyodatxtoken`. Else `tunnel` frames end the try.
-- Send `tunnel` frames only after you have received `work`. Cyoda sends some as soon as the work is sent, also when you make no callbacks: read and drop them.
+- Send `tunnel` frames only after you have received `work`. Open the HTTP/2 connection as its client, with the connection preface; cyoda answers on it. Read every `tunnel` frame until the try ends. If you make no callbacks, send none.
 - Paths and answers are those of cyoda's public API: REST with the context path, gRPC without it. Any host name will do.
 - Each request must carry the transaction token of this very stream, `X-Tx-Token` for REST or `tx-token` for gRPC, and nothing else will do: another or none gets `403 FORBIDDEN` (gRPC: `PermissionDenied`, or the error envelope of the four entity and search methods).
 - Each request needs the `Authorization` of your M2M client.
@@ -231,24 +249,30 @@ A request without a transaction token goes to cyoda's public address, as from an
 
 ## EXAMPLES
 
-**A complete application in Node.js, without libraries.** It serves a processor, a criterion and a schedule function. The processor reads another entity in the transaction of the callout. In JavaScript, `JSON.parse` rounds a number that a double cannot hold, such as an integer above 9007199254740991: an application with such numbers needs a JSON library that keeps them.
+**A complete application in Node.js, without libraries.** It serves a processor, a criterion and a schedule function. The processor reads another entity in the transaction of the callout. An error that it throws becomes a `success: false` answer. In JavaScript, `JSON.parse` rounds a number that a double cannot hold, such as an integer above 9007199254740991: an application with such numbers needs a JSON library that keeps them.
 
 ```js
 // app.mjs, for Node.js 18 or later. Start it with: node app.mjs
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const CYODA = process.env.CYODA ?? 'http://127.0.0.1:8091/api'; // the sidecar's callback port
 
 // A callback. With the callout's token it joins the callout's transaction.
+// One that is refused with a retryable error is sent again, up to four times.
 async function callback(callout, method, path, body) {
   const headers = {};
   if (callout.token) headers['X-Tx-Token'] = callout.token;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(CYODA + path, { method, headers, body: JSON.stringify(body), signal: callout.signal });
-  const answer = await res.json();
-  if (!res.ok) throw new Error(answer.detail);
-  return answer;
+  for (let wait = 100; ; wait *= 2) {
+    const res = await fetch(CYODA + path, { method, headers, body: JSON.stringify(body), signal: callout.signal });
+    const answer = await res.json();
+    if (res.ok) return answer;
+    const retryable = answer.properties?.retryable === true;
+    if (!retryable || wait > 800) throw Object.assign(new Error(answer.detail), { retryable });
+    await sleep(wait, undefined, { signal: callout.signal });
+  }
 }
 
 const processors = {
@@ -301,15 +325,16 @@ async function serve(req, res) {
     }));
   } catch (err) {
     answer.success = false;
-    answer.error = { code: 'FAILED', message: err.message, retryable: false };
+    answer.error = { code: 'FAILED', message: err.message, retryable: err.retryable === true };
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(answer));
 }
 
-const server = http.createServer((req, res) => serve(req, res).catch(() => res.destroy()));
-server.listen(Number(process.env.PORT ?? 8080), '127.0.0.1');
-process.on('SIGTERM', () => server.close()); // takes nothing new, finishes what is open
+http.createServer((req, res) => serve(req, res).catch(() => res.destroy()))
+  .listen(Number(process.env.PORT ?? 8080), '127.0.0.1');
+// The sidecar may need the application for 10 more seconds, so it goes on serving.
+process.on('SIGTERM', () => setTimeout(() => process.exit(0), 11_000));
 ```
 
 **The transition that uses the processor:**

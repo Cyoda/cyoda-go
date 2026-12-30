@@ -27,8 +27,8 @@ The compute member chosen for a callout could not be reached, or was lost — be
 
 For a compute member that holds a stream to cyoda, this means that its stream ended. For an endpoint, a compute node that cyoda calls (`callout-endpoints`), the message says what happened:
 
-- **compute member could not be reached** — cyoda could not connect, or the compute node refused the stream or lost it before it was sent the work.
-- **the compute member's application could not be reached** — the compute node was there, but its application did not accept the connection. The work was not delivered.
+- **compute member could not be reached** — cyoda could not connect, or the compute node refused the stream or ended it before it said that it was ready.
+- **the compute member's application could not be reached** — the compute node was ready, but could not connect to its application, or the stream was lost before any of the work was sent. The application did not get the work, unless it had already made a callback for this try.
 - **the compute member's application answered with HTTP status 5xx**, or **closed the connection without an answer** — the application had the work and may have carried it out.
 - **compute member disconnected during … dispatch** — the stream was lost after the work was sent.
 - **… dispatch was broken off: the server is stopping** — the cyoda node shut down. No other compute member is tried.
