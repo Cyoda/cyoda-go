@@ -14,8 +14,7 @@ var _ spi.EntityStore = (*EntityStore)(nil)
 // Search implements spi.EntityStore.Search for the in-memory entity store. It produces
 // the same result set that GetPage + spi.Prepare(filter).Match would for the
 // same transaction state, but filters/orders/bounds with the canonical SPI
-// helpers (spi.Prepare/PreparedFilter.Match, spi.LessByOrder,
-// spi.MergeBounded) so every backend agrees. Search is bounded-or-fail:
+// helpers (spi.Prepare/PreparedFilter.Match, spi.LessByOrder) so every backend agrees. Search is bounded-or-fail:
 // opts.Limit >= 1 is REQUIRED and caps the matched set; a matched set larger
 // than the limit is spi.ErrSearchResultLimitExceeded, never a truncated
 // prefix. opts.Limit <= 0 is a contract violation, rejected up front.

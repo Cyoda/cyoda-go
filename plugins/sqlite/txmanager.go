@@ -950,12 +950,19 @@ func (m *transactionManager) flushToSQLite(ctx context.Context, tx *spi.Transact
 	for entityID, entity := range tx.Buffer {
 		var existingVersion sql.NullInt64
 		var existingCreatedAt sql.NullInt64
+		var existingModel spi.ModelRef
 		err := sqlTx.QueryRowContext(ctx,
-			"SELECT version, created_at FROM entities WHERE tenant_id = ? AND entity_id = ?",
-			tid, entityID).Scan(&existingVersion, &existingCreatedAt)
+			"SELECT version, created_at, model_name, model_version FROM entities WHERE tenant_id = ? AND entity_id = ?",
+			tid, entityID).Scan(&existingVersion, &existingCreatedAt, &existingModel.EntityName, &existingModel.ModelVersion)
 		isNew := err == sql.ErrNoRows
 		if err != nil && !isNew {
 			return fmt.Errorf("check entity %s: %w", entityID, err)
+		}
+		// An entity's model is fixed at creation. A write outside a
+		// transaction is not in the committed log, so it can have created an
+		// entity under another model since this transaction buffered it.
+		if !isNew && existingModel != entity.Meta.ModelRef {
+			return modelMismatchErr(entityID)
 		}
 
 		// Version numbering starts at 1 — see saveDirectly's matching comment

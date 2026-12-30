@@ -208,7 +208,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   Results are unchanged. Measured with 2,000 entities of 100 versions each: a
   count at an instant went from 0.9 ms to 0.8 µs and a page of a list from
   1.1 ms to 4 µs. A save takes about 1 µs more, and each version keeps some
-  400 to 650 bytes more memory.
+  400 to 700 bytes more memory. In a transaction that has itself written many
+  entities, a page or a count can cost more than before: with 10,000 written, a
+  page went from about 3 ms to 5 ms.
 
 - **SQLite: reads of a model at a `pointInTime` or inside a transaction cost
   less.** A list, search, count, statistics read, delete by condition and async
@@ -299,6 +301,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   It answered `400 no such transaction` for a transaction that did commit. In
   the same way, a compute node's callback whose separate read connection is
   lost no longer ends the transaction it joined.
+
+- **Memory and SQLite: a commit never changes an entity's model.** When a write
+  outside a transaction created an entity under one model after an open
+  transaction had saved it under another, the commit was accepted and the
+  entity had versions of both models. The commit is now refused with
+  `ErrEntityModelMismatch`. PostgreSQL never accepted both writes.
 
 - **SQLite: a condition with more than about 1,000 entries is answered.** A
   request may have 10,000. SQLite refused the statement and the request failed

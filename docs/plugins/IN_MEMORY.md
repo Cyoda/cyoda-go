@@ -76,7 +76,8 @@ type TransactionState struct {
 5. Check the staged scheduled-task ops: they must not leave two
    RUNNING tasks on one entity (checkOneRunning; a breach is a
    defect and panics, before anything is written)
-6. Read the unique-key definitions of the stored model of every
+6. Refuse the commit (ABORT -> ErrEntityModelMismatch) when a buffered
+   entity exists under another model by now. Read the unique-key definitions of the stored model of every
    buffered entity (modelKeys; no state check, a missing model has no
    definitions). Compute each buffered entity's claims from its buffered
    bytes with that model's definitions:
@@ -178,11 +179,12 @@ costs the logarithm of the model's size plus the page, and a count or count by
 state costs a lookup per state. Neither the length of the history nor the
 tenant's other models add to it. Inside a transaction, the transaction's own
 writes are applied to the tree of its snapshot for each read, so a read
-costs more, the more the transaction has written.
+costs more, the more the transaction has written: with 10,000 entities written,
+a count takes about 2 ms and a page about 5 ms.
 
 The price is paid on writes. Measured, a save outside a transaction takes about
 1.3 µs in a model of 1,000 entities and 2 µs in one of 100,000 (0.8 µs without
-the tree), and a version keeps some 400 to 650 bytes more.
+the tree), and a version keeps some 400 to 700 bytes more.
 
 ## Canonical entity-ID order
 

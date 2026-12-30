@@ -130,7 +130,8 @@ func (f *StoreFactory) appendVersion(tid spi.TenantID, id string, v entityVersio
 	// invariant: appended versions are immutable post-publish; see entityVersion godoc.
 	f.entityData[tid][id] = append(versions, v)
 
-	// An entity's model never changes, so prev and v are of one model.
+	// Every write path refuses to change an entity's model (see
+	// modelRefOfLocked), so prev and v are of one model.
 	var ref spi.ModelRef
 	switch {
 	case v.entity != nil:

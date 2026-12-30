@@ -892,6 +892,15 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 		}
 		sort.Strings(ids)
 
+		// An entity's model is fixed at creation. A write outside a
+		// transaction is not in the committed log, so it can have created an
+		// entity under another model since this transaction buffered it.
+		for _, id := range ids {
+			if ref, ok := m.factory.modelRefOfLocked(tid, id); ok && ref != tx.Buffer[id].Meta.ModelRef {
+				return abort(modelMismatchErr(id))
+			}
+		}
+
 		modelKeys := m.factory.modelKeys(tid, refs)
 
 		toRelease := make(map[string]bool, len(tx.Buffer)+len(tx.Deletes))

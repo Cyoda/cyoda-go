@@ -213,9 +213,9 @@ func (s *EntityStore) getSnapshotVersion(entityID string, snapshotTime time.Time
 // with a zero modelRef reports "unknown" (false) rather than a false
 // positive/negative on an empty ModelRef.
 //
-// Caller must hold s.factory.entityMu (read or write).
-func (s *EntityStore) modelRefOfLocked(tid spi.TenantID, id string) (spi.ModelRef, bool) {
-	versions := s.factory.entityData[tid][id]
+// Caller must hold f.entityMu (read or write).
+func (f *StoreFactory) modelRefOfLocked(tid spi.TenantID, id string) (spi.ModelRef, bool) {
+	versions := f.entityData[tid][id]
 	if e, ok := firstNonTombstone(versions); ok {
 		return e.Meta.ModelRef, true
 	}
@@ -266,7 +266,7 @@ func (s *EntityStore) checkModelImmutable(tx *spi.TransactionState, entity *spi.
 	}
 	s.factory.entityMu.RLock()
 	defer s.factory.entityMu.RUnlock()
-	if ref, ok := s.modelRefOfLocked(s.tenant, id); ok && ref != entity.Meta.ModelRef {
+	if ref, ok := s.factory.modelRefOfLocked(s.tenant, id); ok && ref != entity.Meta.ModelRef {
 		return pendingBase{}, modelMismatchErr(id)
 	}
 	versions := s.factory.entityData[s.tenant][id]
@@ -447,7 +447,7 @@ func (s *EntityStore) saveUnlocked(entity *spi.Entity) (int64, error) {
 	// An entity's model is fixed at creation: a write under another model is
 	// refused before its unique keys are computed or checked, as on postgres
 	// and sqlite.
-	if ref, ok := s.modelRefOfLocked(tid, eid); ok && ref != entity.Meta.ModelRef {
+	if ref, ok := s.factory.modelRefOfLocked(tid, eid); ok && ref != entity.Meta.ModelRef {
 		return 0, modelMismatchErr(eid)
 	}
 
