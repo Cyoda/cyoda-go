@@ -342,7 +342,7 @@ The worst case from signal to exit is `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, 
 
 The 100 seconds are the 30-second commit budget; 15 seconds after the commit budget, the last 10 of them for outcome writes under way; 30 seconds for step 5's three store calls (giving back claims, the heartbeat still in flight, and retiring the owner); and the 25 seconds above.
 
-In Kubernetes, the pod `terminationGracePeriodSeconds` must cover the worst case, or the kubelet sends `SIGKILL` before the node has recorded its runs' outcomes; another node then takes those tasks over after `CYODA_SCHEDULER_STALE_AFTER`, as lost owners. The Helm chart sets `390`, which does not cover a node with endpoints: set `400` there. Raise it too when you raise the drain, the tries, the answer limit, the wait, the hand-over allowance or the ready time (see `cyoda help helm`).
+In Kubernetes, the pod `terminationGracePeriodSeconds` must cover the worst case, or the kubelet sends `SIGKILL` before the node has recorded its runs' outcomes; another node then takes those tasks over after `CYODA_SCHEDULER_STALE_AFTER`, as lost owners. The Helm chart sets `400`, which covers every case above. Raise it when you raise the drain, the tries, the answer limit, the wait, the hand-over allowance or the ready time (see `cyoda help helm`).
 
 ## PORT LAYOUT
 

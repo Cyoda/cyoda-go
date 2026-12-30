@@ -179,7 +179,7 @@ jobs:
 
       - name: helm template — pods get the shutdown grace period
         run: |
-          grep -qE '^\s+terminationGracePeriodSeconds: 390$' /tmp/default.yaml
+          grep -qE '^\s+terminationGracePeriodSeconds: 400$' /tmp/default.yaml
 
       - name: helm template — extra volumes reach the cyoda container
         run: |

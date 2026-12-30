@@ -208,15 +208,15 @@ affinity: {}
 #                      + CYODA_DISPATCH_WAIT_TIMEOUT
 #                      + CYODA_CALLOUT_HANDOVER_ALLOWANCE
 # At the binary's defaults: max(30s, 4 × 60s + 5s + 30s) + 100s = 375s.
-# Raise this when you raise CYODA_SCHEDULER_SHUTDOWN_DRAIN, the tries, the
-# answer limit, the wait or the hand-over allowance. See `cyoda help run`.
-#
 # With callout endpoints (CYODA_CALLOUT_ENDPOINTS_FILE) the callout deadline
 # also holds CYODA_CALLOUT_READY_TIMEOUT_MS and the pauses between the tries,
 # 1.75s at the defaults: 396.75s in all. With CYODA_HTTP_SERVE_GRPC=true the
-# worst case is 2s longer. The default of 390 covers neither together with the
-# other defaults: set 400 when you list callout endpoints.
-terminationGracePeriodSeconds: 390
+# worst case is 2s longer. The default of 400 covers all of these.
+#
+# Raise this when you raise CYODA_SCHEDULER_SHUTDOWN_DRAIN, the tries, the
+# answer limit, the wait, the hand-over allowance or the ready time. See
+# `cyoda help run`.
+terminationGracePeriodSeconds: 400
 
 nameOverride: ""
 fullnameOverride: ""

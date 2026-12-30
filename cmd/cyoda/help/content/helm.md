@@ -262,8 +262,8 @@ Tolerations for the StatefulSet pod spec.
 **`affinity`** — map — default `{}`
 Affinity rules for the StatefulSet pod spec.
 
-**`terminationGracePeriodSeconds`** — integer — default `390`
-Seconds Kubernetes waits after `SIGTERM` before it kills a pod. It must cover the node's worst-case shutdown, `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds, which is 375 s at the binary's defaults. Raise it when you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`, `CYODA_RETRY_FIXED_NUM_RETRIES`, `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`, `CYODA_DISPATCH_WAIT_TIMEOUT` or `CYODA_CALLOUT_HANDOVER_ALLOWANCE`. Set `400` when you list callout endpoints (`CYODA_CALLOUT_ENDPOINTS_FILE`): the worst case is then 396.75 s, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. Must be `>= 1`. See `cyoda help run` (SHUTDOWN TIMING).
+**`terminationGracePeriodSeconds`** — integer — default `400`
+Seconds Kubernetes waits after `SIGTERM` before it kills a pod. It must cover the node's worst-case shutdown, `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds, which is 375 s at the binary's defaults, 396.75 s with a list of callout endpoints (`CYODA_CALLOUT_ENDPOINTS_FILE`), and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. The default covers all of these. Raise it when you raise `CYODA_SCHEDULER_SHUTDOWN_DRAIN`, `CYODA_RETRY_FIXED_NUM_RETRIES`, `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`, `CYODA_DISPATCH_WAIT_TIMEOUT`, `CYODA_CALLOUT_HANDOVER_ALLOWANCE` or `CYODA_CALLOUT_READY_TIMEOUT_MS`. Must be `>= 1`. See `cyoda help run` (SHUTDOWN TIMING).
 
 **`nameOverride`** — string — default `""`
 Override the chart name component of generated resource names.
@@ -277,7 +277,7 @@ The chart renders the following Kubernetes objects. Conditional objects note the
 
 **Always rendered:**
 
-- `StatefulSet` (`apps/v1`) — the cyoda workload. `podManagementPolicy: Parallel`. `updateStrategy: RollingUpdate`. `terminationGracePeriodSeconds` from values (default `390`). No `volumeClaimTemplates` (cyoda is stateless vs. PostgreSQL). Mounts a projected Secret volume at `/etc/cyoda/secrets` (mode `0400`), an `emptyDir` at `/tmp`, and the `extraVolumeMounts`. Runs as UID/GID 65532, non-root, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`.
+- `StatefulSet` (`apps/v1`) — the cyoda workload. `podManagementPolicy: Parallel`. `updateStrategy: RollingUpdate`. `terminationGracePeriodSeconds` from values (default `400`). No `volumeClaimTemplates` (cyoda is stateless vs. PostgreSQL). Mounts a projected Secret volume at `/etc/cyoda/secrets` (mode `0400`), an `emptyDir` at `/tmp`, and the `extraVolumeMounts`. Runs as UID/GID 65532, non-root, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`.
 - `Service` (`v1`) — ClusterIP Service exposing ports `8080` (http), `9090` (grpc), `9091` (metrics).
 - `Service` (headless, `v1`) — `clusterIP: None`, `publishNotReadyAddresses: true`. Exposes port `7946` TCP and UDP for gossip (memberlist). Used as the `serviceName` for the StatefulSet.
 - `ConfigMap` (`v1`) — non-sensitive env vars loaded via `envFrom`. Contains: `CYODA_HTTP_PORT`, `CYODA_GRPC_PORT`, `CYODA_ADMIN_PORT`, `CYODA_HTTP_BIND_ADDRESS`, `CYODA_GRPC_BIND_ADDRESS`, `CYODA_ADMIN_BIND_ADDRESS`, `CYODA_METRICS_REQUIRE_AUTH`, `CYODA_IAM_MODE`, `CYODA_REQUIRE_JWT`, `CYODA_STORAGE_BACKEND`, `CYODA_POSTGRES_AUTO_MIGRATE`, `CYODA_POSTGRES_ENTITY_PERIODS`, `CYODA_CLUSTER_ENABLED`, `CYODA_SEED_NODES`, `CYODA_LOG_LEVEL`, `CYODA_JWT_ISSUER`, and `CYODA_JWT_EXPIRY_SECONDS`. Is a Helm pre-install/pre-upgrade hook with weight `-10`.
@@ -479,8 +479,7 @@ kubectl create configmap callout-endpoints --namespace cyoda \
 helm upgrade cyoda cyoda/cyoda --namespace cyoda --reset-then-reuse-values \
   --set-json 'extraVolumes=[{"name":"callout-endpoints","configMap":{"name":"callout-endpoints"}}]' \
   --set-json 'extraVolumeMounts=[{"name":"callout-endpoints","mountPath":"/etc/cyoda/callouts","readOnly":true}]' \
-  --set-json 'extraEnv=[{"name":"CYODA_CALLOUT_ENDPOINTS_FILE","value":"/etc/cyoda/callouts/endpoints.yaml"}]' \
-  --set terminationGracePeriodSeconds=400
+  --set-json 'extraEnv=[{"name":"CYODA_CALLOUT_ENDPOINTS_FILE","value":"/etc/cyoda/callouts/endpoints.yaml"}]'
 ```
 
 Each of these lists replaces the release's whole list: name every entry you keep. cyoda reads the file at startup only. After a change of the ConfigMap, restart the pods: `kubectl rollout restart statefulset/cyoda --namespace cyoda`. For the file's format see `cyoda help callout-endpoints`.

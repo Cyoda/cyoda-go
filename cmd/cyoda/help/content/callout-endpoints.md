@@ -177,7 +177,7 @@ Finish every callback before you answer the callout. The answer ends the try: a 
 
 ## STARTS AND STOPS
 
-**Compute node.** The sidecar says that it is ready only when the application accepts connections. On SIGTERM it takes no new callout and gives the open ones up to 10 seconds. Let the application run until the sidecar has ended. If the application stops first, its open callouts are lost. When the application stops accepting connections, the sidecar lets the open callouts finish and exits with status 1, so that the platform can start a new instance.
+**Compute node.** The sidecar says that it is ready only when the application accepts connections. Its callout port is open before that, so a TCP probe on this port does not show that the application is ready: probe the application itself. On SIGTERM it takes no new callout and gives the open ones up to 10 seconds. Let the application run until the sidecar has ended. If the application stops first, its open callouts are lost. When the application stops accepting connections, the sidecar lets the open callouts finish and exits with status 1, so that the platform can start a new instance.
 
 **Cyoda.** While a node shuts down, requests in progress get time to finish, and so do their callouts. REST callbacks of these callouts work during that time. A new gRPC callback is refused with `Unavailable`; a callout that needs it fails, and its operation is rolled back and can be sent again. See `cyoda help run` (SHUTDOWN TIMING).
 

@@ -156,8 +156,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   instead of 10. See `cyoda help config`.
 
 - **Helm: `extraVolumes` and `extraVolumeMounts`** add volumes to the cyoda pods,
-  for example for the list of callout endpoints. Both are empty by default. With
-  such a list set `terminationGracePeriodSeconds: 400`. See `cyoda help helm`.
+  for example for the list of callout endpoints. Both are empty by default.
+  See `cyoda help helm`.
 
 - **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
   or without the period table.** The table makes counts and statistics by state
@@ -207,6 +207,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   postgres and memory it exits `1`. See `cyoda help cli index`.
 
 ### Changed
+
+- **Helm: `terminationGracePeriodSeconds` defaults to `400`, up from `390`.** The
+  longest shutdown at the defaults is 375 s, 396.75 s with a list of callout
+  endpoints, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. The new default
+  covers all of these. See `cyoda help run` (SHUTDOWN TIMING).
 
 - **A write that would add a date or time type to a unique-key field is
   refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its

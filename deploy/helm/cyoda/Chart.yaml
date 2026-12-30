@@ -22,4 +22,5 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - `extraVolumes` and `extraVolumeMounts` add volumes to the cyoda pods, for example a ConfigMap with the list of callout endpoints
+    - `terminationGracePeriodSeconds` defaults to `400`, up from `390`, which covers the longest shutdown with callout endpoints
     - `postgres.entityPeriods` (default `true`) installs the database with the period table

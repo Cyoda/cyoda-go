@@ -2097,8 +2097,8 @@ unsafe callout is in flight, waits for outcomes, gives back what ended without
 one, stops the heartbeat and, when no run still holds a claim, retires the
 owner. From the signal on, no run starts a new unsafe dispatch. When a server
 fails, the same sequence runs after the servers stop. The chart's
-`terminationGracePeriodSeconds` (390) covers the worst case at the defaults
-without endpoints; with a list of endpoints the operator raises it to 400. See
+`terminationGracePeriodSeconds` (400) covers the worst case at the defaults,
+with a list of endpoints and with gRPC on the HTTP port. See
 SHUTDOWN TIMING in `cmd/cyoda/help/content/run.md` for the bound.
 
 **Storage clauses** every backend meets: C1 first-committer-wins on task rows;
