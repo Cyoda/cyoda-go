@@ -786,7 +786,8 @@ func deleteWriteError(msg string, err error) *common.AppError {
 // it: an answer found there was given to another request, not the owner. A
 // storage outage (a dead PostgreSQL session) is the retryable 503; a lost
 // write race (spi.ErrTxAborted) or a first-committer-wins refusal the
-// retryable 409; anything else common.Internal.
+// retryable 409; a write of an entity that exists under another model by now
+// the 400 classifySaveErr gives it; anything else common.Internal.
 func classifyCommitErr(err error) *common.AppError {
 	if appErr := common.StorageUnavailable(err); appErr != nil {
 		return appErr
@@ -794,7 +795,17 @@ func classifyCommitErr(err error) *common.AppError {
 	if errors.Is(err, spi.ErrConflict) {
 		return conflictError(err)
 	}
+	if errors.Is(err, spi.ErrEntityModelMismatch) {
+		return modelMismatchError()
+	}
 	return common.Internal("failed to commit transaction", err)
+}
+
+// modelMismatchError is the answer to a write that would change an entity's
+// model.
+func modelMismatchError() *common.AppError {
+	return common.Operational(http.StatusBadRequest, common.ErrCodeEntityModelMismatch,
+		"entity's model is fixed at creation; this save specified a different model")
 }
 
 // deleteEntityTasks removes the scheduled tasks of ids inside the
@@ -2714,8 +2725,7 @@ func classifySaveErr(internalMsg, entityID string, err error) *common.AppError {
 		return appErr
 	}
 	if errors.Is(err, spi.ErrEntityModelMismatch) {
-		appErr := common.Operational(http.StatusBadRequest, common.ErrCodeEntityModelMismatch,
-			"entity's model is fixed at creation; this save specified a different model")
+		appErr := modelMismatchError()
 		appErr.Props = map[string]any{"entityId": entityID}
 		return appErr
 	}

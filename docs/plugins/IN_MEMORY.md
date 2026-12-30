@@ -76,8 +76,9 @@ type TransactionState struct {
 5. Check the staged scheduled-task ops: they must not leave two
    RUNNING tasks on one entity (checkOneRunning; a breach is a
    defect and panics, before anything is written)
-6. Refuse the commit (ABORT -> ErrEntityModelMismatch) when a buffered
-   entity exists under another model by now. Read the unique-key definitions of the stored model of every
+6. Refuse the commit when an entity the transaction wrote exists under
+   another model by now -> ABORT -> ErrEntityModelMismatch
+   Read the unique-key definitions of the stored model of every
    buffered entity (modelKeys; no state check, a missing model has no
    definitions). Compute each buffered entity's claims from its buffered
    bytes with that model's definitions:

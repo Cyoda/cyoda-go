@@ -753,7 +753,8 @@ func (m *TransactionManager) Join(ctx context.Context, txID string) (context.Con
 // the transaction's final entities and the keys of their stored models; a
 // save inside the transaction does none of that work.
 //
-// A commit that aborts — on a conflict or on a unique-key violation — applies
+// A commit that aborts — on a conflict, on a unique-key violation or on an
+// entity that exists under another model by now — applies
 // nothing and leaves the transaction rolled back as well as closed, so a
 // later call with its ctx answers spi.ErrTxRolledBack, never
 // spi.ErrTxAlreadyCommitted. Its state is discarded as Rollback discards it,
@@ -895,8 +896,19 @@ func (m *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// An entity's model is fixed at creation. A write outside a
 		// transaction is not in the committed log, so it can have created an
 		// entity under another model since this transaction buffered it.
+		// A write it buffered and then deleted counts too: the delete was of
+		// that write, not of the other model's entity.
+		otherModel := func(id string, written *spi.Entity) bool {
+			ref, ok := m.factory.modelRefOfLocked(tid, id)
+			return ok && ref != written.Meta.ModelRef
+		}
 		for _, id := range ids {
-			if ref, ok := m.factory.modelRefOfLocked(tid, id); ok && ref != tx.Buffer[id].Meta.ModelRef {
+			if otherModel(id, tx.Buffer[id]) {
+				return abort(modelMismatchErr(id))
+			}
+		}
+		for id := range tx.Deletes {
+			if written, ok := capturedDeletedBufferEntities[id]; ok && otherModel(id, written) {
 				return abort(modelMismatchErr(id))
 			}
 		}
