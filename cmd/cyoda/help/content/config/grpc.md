@@ -61,6 +61,8 @@ member. These settings apply on a single node and in a cluster alike.
   a bound lowered after it was imported is not clamped: its callout fails,
   naming this setting. Must be `>= 1`; startup fails otherwise
   (default: `60000`)
+- `CYODA_CALLOUT_ENDPOINTS_FILE` (string, default: unset) — path of the YAML file that lists the compute-node endpoints. Unset: no endpoints.
+- `CYODA_CALLOUT_READY_TIMEOUT_MS` (int, default: `20000`) — how long one callout waits, over all its tries of configured endpoints, for an endpoint to say it is ready. Must be `>= 1`; startup fails otherwise.
 - `CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES` — ceiling on the answer to a
   callback, a request a compute member makes under its transaction token. Such
   an answer is built in memory and sent only once the transaction has been let
