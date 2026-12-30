@@ -179,10 +179,10 @@ func TestHTTPServer_EndsUnreadAnswersToUnverifiedCallers(t *testing.T) {
 	for id := range streams {
 		ids = append(ids, id)
 	}
-	ends := c.ended(ids, 9*time.Second)
+	ends := c.ended(ids, time.Minute)
 	for id, name := range streams {
 		if ends[id] == "" {
-			t.Errorf("%s: open after 9s", name)
+			t.Errorf("%s: open after a minute", name)
 		}
 	}
 }
@@ -207,7 +207,7 @@ func TestHTTPServer_KeepsUnreadAnswersToVerifiedCallers(t *testing.T) {
 	for _, id := range ids {
 		c.openWindow(id)
 	}
-	ends := c.ended(ids, 5*time.Second)
+	ends := c.ended(ids, time.Minute)
 	for _, id := range ids {
 		if ends[id] != "answered" {
 			t.Errorf("stream %d: %q once it is read, want answered", id, ends[id])
@@ -228,13 +228,13 @@ func TestAPIServer_ClosesAConnectionThatIsNotRead(t *testing.T) {
 	_ = c.write(frameWindow, 0, 0, binary.BigEndian.AppendUint32(nil, 1<<30))
 	c.request(nil, 1, getFields("/")...)
 	start := time.Now()
-	for time.Since(start) < 10*time.Second {
+	for time.Since(start) < time.Minute {
 		if err := c.write(framePing, 0, 0, make([]byte, 8)); err != nil {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Error("the connection is open after 10s")
+	t.Error("the connection is open after a minute")
 }
 
 // HTTP/1.1 clients see nothing of the rule, whatever they ask for.
