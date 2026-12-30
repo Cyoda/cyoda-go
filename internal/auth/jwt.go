@@ -16,7 +16,12 @@ import (
 
 // Sign creates a signed RS256 JWT with signer.
 func Sign(ctx context.Context, claims map[string]any, signer Signer, kid string) (string, error) {
-	header := map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid}
+	return sign(ctx, "JWT", claims, signer, kid)
+}
+
+// sign is Sign with the header's typ as a parameter.
+func sign(ctx context.Context, typ string, claims map[string]any, signer Signer, kid string) (string, error) {
+	header := map[string]string{"alg": "RS256", "typ": typ, "kid": kid}
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal header: %w", err)
@@ -99,13 +104,15 @@ func Verify(signingInput string, signature []byte, publicKey *rsa.PublicKey) err
 // so the attacks do not succeed today; this guard fails fast with a clear
 // message and prevents future refactors from accidentally introducing
 // alg-driven dispatch.
+//
+// The error does not repeat the alg: it is attacker-chosen and reaches the log.
 func EnsureAlgRS256(header map[string]any) error {
 	alg, ok := header["alg"].(string)
 	if !ok {
 		return fmt.Errorf("missing alg in token header")
 	}
 	if alg != "RS256" {
-		return fmt.Errorf("unsupported alg %q: only RS256 is accepted", alg)
+		return fmt.Errorf("unsupported alg: only RS256 is accepted")
 	}
 	return nil
 }
