@@ -181,6 +181,12 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 |
   gcloud secrets create cyoda-signing-key --data-file=-
 ```
 
+If step 6 says that this secret has no version, the connection broke before the key was stored. Store a new key, then run step 6 again. Do not do this while the secret has a key.
+
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | store cyoda-signing-key
+```
+
 **The database user and the database address.** Each run of the block sets a new password and keeps it only in the secret. **If the pnode runs already, run `restart_pnode` directly afterwards:** it cannot open new connections with the old password.
 
 ```bash
@@ -220,7 +226,9 @@ done
 
 ### 6. Deploy the pnode
 
-For a pnode that sleeps when idle, write `--min-instances=0`. On a running pnode the block sets all environment variables back to those shown; to change one setting, see [A new setting of the pnode](#a-new-setting-of-the-pnode).
+For a pnode that sleeps when idle, write `--min-instances=0`.
+
+**If the pnode runs already,** the block sets everything back to the values shown: the environment variables, the minimum of instances (one that slept is then always on and costs up to $46 a month more), CPU, memory and timeout. So put your own values into the block first. If you use gRPC, run the command of [gRPC clients](#grpc-clients-of-the-pnode) again directly afterwards; until then the pnode answers nothing. To change one setting only, see [A new setting of the pnode](#a-new-setting-of-the-pnode).
 
 ```bash
 gcloud run deploy cyoda --image="$CYODA_IMAGE" --service-account="$PNODE_SA" \
@@ -626,7 +634,7 @@ A pnode has 30 s to connect and change the database (`CYODA_STARTUP_TIMEOUT`). F
 gcloud sql backups list --instance=cyoda-db --format='table(id,enqueuedTime,type,status,description)'
 ```
 
-Take the one that says `before` and the new version. If there are several, take the last one made before the new version first started. Restore it once, while the pnode is stopped:
+Take the one that says `before` and the new version. If this upgrade was tried more than once, take the one made in the latest attempt, before the new version was started. Restore it once, while the pnode is stopped:
 
 ```bash
 BACKUP_ID=the-id-from-the-list
@@ -708,7 +716,7 @@ Cyoda writes the level into the text, as `level=ERROR`. The severity that Cloud 
 | Symptom | Cause | Remedy |
 |---|---|---|
 | The deployment of `cyoda` fails: the container did not listen on its port | The pnode stopped at its start, or listens on `127.0.0.1` | Read its first `level=ERROR` line; it names the setting. Check `CYODA_HTTP_BIND_ADDRESS`. |
-| Pnode log: cannot connect to the database | The role `roles/cloudsql.client`, `--add-cloudsql-instances`, or the address in `cyoda-db-url` is missing or wrong | Repeat steps 4 to 6. |
+| Pnode log: cannot connect to the database | The role `roles/cloudsql.client`, `--add-cloudsql-instances`, or the address in `cyoda-db-url` is missing or wrong | Repeat steps 4 to 6. Read the notes on a running pnode in steps 5 and 6 first. |
 | Pnode log: `endpoint could not be reached` with `HTTP status 403` | Google refused the pnode at the compute node's service | Repeat the `run.invoker` command of [step 9](#9-deploy-the-compute-node). Check `login: google`. A new permission can need some minutes. |
 | The same with `HTTP status 401` or `404` | `url` in the list is not the address of the service | Compare it with `echo "$CNODE_URL"`. |
 | Greeter log: `caller of a callout refused` | The callout token is not meant for this compute node | `CYODA_SIDECAR_AUDIENCE` must be exactly the `url` in the list, `CYODA_SIDECAR_TENANT_ID` its `tenant`, and `CYODA_SIDECAR_CYODA_URL` the pnode that calls. |
