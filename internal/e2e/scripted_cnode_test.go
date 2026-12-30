@@ -121,15 +121,19 @@ func (h *callbackHarness) AttachCnode(t *testing.T, spec cnodeSpec) *scriptedCno
 	return c
 }
 
+// receivedOf is the record of req at the compute node called cnode.
+func receivedOf(cnode string, req calcRequest) receivedCallout {
+	return receivedCallout{Cnode: cnode, Kind: req.kind, Name: req.name, RequestID: req.requestID,
+		EventID: req.eventID, EntityID: req.rc.entityID, pass: req.rc.token}
+}
+
 // handle records the callout, runs the script and carries out its reply. It
 // takes the member from its argument, not from c.m: work can arrive before
 // AttachCnode has returned.
 func (c *scriptedCnode) handle(m *computeMember, send func(*cepb.CloudEvent) error, req calcRequest) {
-	call := c.h.callouts.add(receivedCallout{
-		Cnode: c.name, MemberID: m.id, Kind: req.kind, Name: req.name,
-		RequestID: req.requestID, EventID: req.eventID, EntityID: req.rc.entityID,
-		pass: req.rc.token,
-	})
+	received := receivedOf(c.name, req)
+	received.MemberID = m.id
+	call := c.h.callouts.add(received)
 	reply := c.script(m.ctx, call, req.rc)
 	if reply.kind == replyCloseStream {
 		m.closeStream()

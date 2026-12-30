@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -71,44 +70,33 @@ func TestEndpointCallout_ProcessorCriterionFunction(t *testing.T) {
 	requireState(t, h.callbackHarness, id, "NONE") // the criterion said no
 }
 
-// TestEndpointCallout_NoRequestID: an answer that does not name the callout, or
-// names another, is not taken for it. The operation fails and nothing is kept.
+// TestEndpointCallout_NoRequestID: an answer with an empty request id is not
+// taken for one, and ends the callout although it is repeat-safe and has tries
+// left. TestEndpointFailure_Table has a missing id and another callout's.
 func TestEndpointCallout_NoRequestID(t *testing.T) {
-	answers := map[string]struct{ body, detail string }{
-		"none":    {`{"success":true}`, "requestId was missing"},
-		"empty":   {`{"requestId":"","success":true}`, "requestId was missing"},
-		"another": {`{"requestId":"11111111-1111-1111-1111-111111111111","success":true}`, "requestId was not the callout's"},
-	}
 	var asked atomic.Int32
-	h := newEndpointHarness(t, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := newEndpointHarness(t, calloutTuning(2, 0), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		asked.Add(1)
-		var callout struct{ ProcessorName string }
-		if err := json.NewDecoder(r.Body).Decode(&callout); err != nil {
-			t.Errorf("the callout: %v", err)
-		}
-		writeJSON(w, answers[callout.ProcessorName].body)
+		writeJSON(w, `{"requestId":"","success":true}`)
 	}))
-	for name, want := range answers {
-		t.Run(name, func(t *testing.T) {
-			asked.Store(0)
-			model := h.orderModel(t, endpointProc(name, map[string]any{"idempotent": true}))
-			_, status, body := h.CreateEntity(t, model, 1, workflowSampleModel)
-			pd := assertProblem(t, status, body, http.StatusBadRequest, "WORKFLOW_FAILED", false)
-			if !strings.Contains(pd.Detail, want.detail) {
-				t.Errorf("detail = %q; want it to say %q", pd.Detail, want.detail)
-			}
-			if n := asked.Load(); n != 1 {
-				t.Errorf("the application was asked %d times; want 1", n)
-			}
-			h.requireCount(t, "orders", model, 0)
-		})
+	model := h.orderModel(t, endpointProc("p", map[string]any{"idempotent": true}))
+	_, status, body := h.CreateEntity(t, model, 1, workflowSampleModel)
+	pd := assertProblem(t, status, body, http.StatusBadRequest, "WORKFLOW_FAILED", false)
+	if !strings.Contains(pd.Detail, "requestId was missing") {
+		t.Errorf("detail = %q; want it to say that the requestId was missing", pd.Detail)
 	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("the application was asked %d times; want 1", n)
+	}
+	h.requireCount(t, "orders", model, 0)
 }
 
 // TestEndpointCallout_AnswerBeforeCallbackEnds: the application answers while a
 // joined callback of its own is still in the database. The transaction is
 // decided only when that callback has ended, and its write is not in it: the
-// callout was over. Nothing lands afterwards either.
+// callout was over. Nothing lands afterwards either. When the answer is a failure
+// the rollback waits for open callbacks as well, so that case shows only that
+// one of the two waits; success shows the wait at the end of the callout.
 func TestEndpointCallout_AnswerBeforeCallbackEnds(t *testing.T) {
 	for name, tc := range map[string]struct {
 		answer cnodeReply
@@ -270,29 +258,25 @@ func (h *callbackHarness) awaitTransactionEnd(t *testing.T, pass string) {
 // more slowly than the application may answer serves the callout. The sidecar
 // begins to run when the callout is under way.
 func TestEndpointCallout_ReadyTimeIsNotTheAnswerLimit(t *testing.T) {
-	const answerLimit = 500 * time.Millisecond
+	const answerLimit = 2 * time.Second
 	callouts := listenLoopback(t)
 	h := newCalloutHarness(t, withEndpoints(t, nil, endpointAt("http://"+callouts.Addr().String())))
 	h.RegisterProc("p", func(*reqCtx) (map[string]any, error) { return nil, nil })
 	model := h.orderModel(t, endpointProc("p", map[string]any{
 		"responseTimeoutMs": answerLimit.Milliseconds(), "retryPolicy": "NONE"}))
 
-	start := time.Now()
 	done := h.createOrder(model)
 	// The connection waits at the port until the sidecar accepts it.
 	select {
 	case res := <-done:
 		t.Fatalf("answered %d %s before the endpoint was ready", res.status, res.body)
-	case <-time.After(2 * answerLimit):
+	case <-time.After(answerLimit + 500*time.Millisecond):
 	}
 	application := scriptedApp(h.registeredScript)
 	s := startSidecar(t, h, callouts, application, nil)
 	application.attach(h, s.callbacksOf(t))
 	if res := awaitCreate(t, done, endpointSoon); res.status != http.StatusOK {
 		t.Fatalf("create: %d %s; want 200", res.status, res.body)
-	}
-	if took := time.Since(start); took < 2*answerLimit {
-		t.Errorf("answered after %v; the endpoint was not ready before %v", took, 2*answerLimit)
 	}
 	if n := len(h.ReceivedCallouts()); n != 1 {
 		t.Errorf("%d callouts; want 1", n)

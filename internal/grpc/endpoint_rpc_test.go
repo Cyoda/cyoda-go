@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/internal/auth"
+	"github.com/cyoda/cyoda-go/internal/calloutstream"
 )
 
 // endpoint_rpc_test.go covers what an entityManage client gets when the one try
@@ -24,6 +26,7 @@ type endpointRPCCase struct {
 	code      string // the message begins with it
 	retryable bool
 	message   string // is in the message
+	entity    string // is in the entity
 }
 
 // answering is an endpoint that answers with payload, in which $ID stands for
@@ -45,9 +48,9 @@ func assertEndpointEnvelopes(t *testing.T, cases map[string]endpointRPCCase) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			svc, model, ctx := endpointRPCEnv(t, tc.endpoint)
-			typed := createScheduledEntity(t, svc, ctx, model)
+			typed := createNamedEntity(t, svc, ctx, model, "order"+tc.entity)
 			assertClientErrorEnvelope(t, typed, tc.code)
-			if !strings.HasPrefix(typed.Error.Message, tc.code+": ") || !strings.Contains(typed.Error.Message, tc.message) {
+			if tc.message == "" || !strings.HasPrefix(typed.Error.Message, tc.code+": ") || !strings.Contains(typed.Error.Message, tc.message) {
 				t.Errorf("message = %q; want %q first, and %q", typed.Error.Message, tc.code, tc.message)
 			}
 			if got := typed.Error.Retryable != nil && *typed.Error.Retryable; got != tc.retryable {
@@ -104,36 +107,38 @@ func TestRPC_Endpoint_Success(t *testing.T) {
 // TestRPC_Endpoint_NoHandOff: nobody had the work.
 func TestRPC_Endpoint_NoHandOff(t *testing.T) {
 	assertEndpointEnvelopes(t, map[string]endpointRPCCase{
-		"no connection": {unreachable(), "COMPUTE_MEMBER_DISCONNECTED", true, "could not be reached"},
-		"not ready":     {neverReady(), "DISPATCH_TIMEOUT", true, "not ready"},
-		"not delivered": {ends(Delivery{NotDelivered: true}), "COMPUTE_MEMBER_DISCONNECTED", true, "application could not be reached"},
+		"no connection": {unreachable(), "COMPUTE_MEMBER_DISCONNECTED", true, "could not be reached", ""},
+		"not ready":     {neverReady(), "DISPATCH_TIMEOUT", true, "not ready", ""},
+		"not delivered": {ends(Delivery{NotDelivered: true}), "COMPUTE_MEMBER_DISCONNECTED", true, "application could not be reached", ""},
 	})
 }
 
 // TestRPC_Endpoint_NoAnswer: somebody may have had the work.
 func TestRPC_Endpoint_NoAnswer(t *testing.T) {
 	assertEndpointEnvelopes(t, map[string]endpointRPCCase{
-		"not delivered after a callback": {ends(Delivery{NotDelivered: true, SawCallback: true}), "COMPUTE_MEMBER_DISCONNECTED", true, ""},
-		"stream lost":                    {ends(Delivery{Lost: true}), "COMPUTE_MEMBER_DISCONNECTED", true, ""},
-		"no answer in time":              {silent(), "DISPATCH_TIMEOUT", true, "no response"},
-		"status 500":                     {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 500}), "COMPUTE_MEMBER_DISCONNECTED", true, "status 500"},
+		"not delivered after a callback": {ends(Delivery{NotDelivered: true, SawCallback: true}), "COMPUTE_MEMBER_DISCONNECTED", true, "application could not be reached", ""},
+		"stream lost":                    {ends(Delivery{Lost: true}), "COMPUTE_MEMBER_DISCONNECTED", true, "disconnected during", ""},
+		"no answer in time":              {silent(), "DISPATCH_TIMEOUT", true, "no response", ""},
+		"status 500":                     {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 500}), "COMPUTE_MEMBER_DISCONNECTED", true, "status 500", ""},
 		"connection to the application lost": {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_CONNECTION_LOST}),
-			"COMPUTE_MEMBER_DISCONNECTED", true, "closed the connection"},
+			"COMPUTE_MEMBER_DISCONNECTED", true, "closed the connection", ""},
 	})
 }
 
 // TestRPC_Endpoint_Terminal: another compute node would do no better.
 func TestRPC_Endpoint_Terminal(t *testing.T) {
 	const processor = EntityProcessorCalculationResponse
+	notAsked := fakeEndpoint{open: func(context.Context) error { t.Error("the endpoint was asked"); return errors.New("asked") }}
 	assertEndpointEnvelopes(t, map[string]endpointRPCCase{
-		"status 404":             {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 404}), "WORKFLOW_FAILED", false, "status 404"},
-		"redirect":               {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 302}), "WORKFLOW_FAILED", false, "status 302"},
-		"not JSON":               {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_NOT_JSON}), "WORKFLOW_FAILED", false, "not JSON"},
-		"too large":              {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}), "WORKFLOW_FAILED", false, "too large"},
-		"unreadable":             {answering(t, processor, `{"requestId":"$ID","success":null}`), "WORKFLOW_FAILED", false, "success was null"},
-		"no request id":          {answering(t, processor, `{"success":true}`), "WORKFLOW_FAILED", false, "requestId was missing"},
-		"another request id":     {answering(t, processor, `{"requestId":"another","success":true}`), "WORKFLOW_FAILED", false, "requestId was not the callout's"},
-		"answer of another kind": {answering(t, EntityCriteriaCalculationResponse, `{"requestId":"$ID","success":true,"matches":true}`), "WORKFLOW_FAILED", false, ""},
+		"work too large":         {endpoint: notAsked, code: "WORKFLOW_FAILED", message: "larger than the limit of 16 MiB", entity: strings.Repeat("x", calloutstream.MaxMessage)},
+		"status 404":             {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 404}), "WORKFLOW_FAILED", false, "status 404", ""},
+		"redirect":               {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_STATUS, Status: 302}), "WORKFLOW_FAILED", false, "status 302", ""},
+		"not JSON":               {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_NOT_JSON}), "WORKFLOW_FAILED", false, "not JSON", ""},
+		"too large":              {ends(Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}), "WORKFLOW_FAILED", false, "too large", ""},
+		"unreadable":             {answering(t, processor, `{"requestId":"$ID","success":null}`), "WORKFLOW_FAILED", false, "success was null", ""},
+		"no request id":          {answering(t, processor, `{"success":true}`), "WORKFLOW_FAILED", false, "requestId was missing", ""},
+		"another request id":     {answering(t, processor, `{"requestId":"another","success":true}`), "WORKFLOW_FAILED", false, "requestId was not the callout's", ""},
+		"answer of another kind": {answering(t, EntityCriteriaCalculationResponse, `{"requestId":"$ID","success":true,"matches":true}`), "WORKFLOW_FAILED", false, "the answer was of another type", ""},
 	})
 }
 
@@ -142,9 +147,9 @@ func TestRPC_Endpoint_Terminal(t *testing.T) {
 func TestRPC_Endpoint_MemberFailed(t *testing.T) {
 	const processor = EntityProcessorCalculationResponse
 	assertEndpointEnvelopes(t, map[string]endpointRPCCase{
-		"no word":       {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined"}}`), "WORKFLOW_FAILED", false, "card declined"},
-		"retryable":     {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined","retryable":true}}`), "WORKFLOW_FAILED", true, "card declined"},
-		"not retryable": {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined","retryable":false}}`), "WORKFLOW_FAILED", false, "card declined"},
+		"no word":       {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined"}}`), "WORKFLOW_FAILED", false, "card declined", ""},
+		"retryable":     {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined","retryable":true}}`), "WORKFLOW_FAILED", true, "card declined", ""},
+		"not retryable": {answering(t, processor, `{"requestId":"$ID","success":false,"error":{"code":"E","message":"card declined","retryable":false}}`), "WORKFLOW_FAILED", false, "card declined", ""},
 	})
 }
 

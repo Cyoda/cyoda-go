@@ -1,6 +1,7 @@
 package sidecar
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -467,10 +469,11 @@ func (k keySource) GetKey(string) (*rsa.PublicKey, error) { return k.key, k.err 
 type signingKeys struct {
 	auth.KeyStore
 	key *rsa.PrivateKey
+	kid string // "" is "k", the one publishedKeys gives a key
 }
 
 func (k signingKeys) Signer() (*auth.KeyPair, auth.Signer, error) {
-	return &auth.KeyPair{KID: "k"}, auth.NewRSASigner(k.key), nil
+	return &auth.KeyPair{KID: cmp.Or(k.kid, "k")}, auth.NewRSASigner(k.key), nil
 }
 
 func TestCallouts_CallerCheck(t *testing.T) {
@@ -478,8 +481,8 @@ func TestCallouts_CallerCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	mint := func(audience string, tenant spi.TenantID) string {
-		tok, err := auth.MintCalloutToken(t.Context(), signingKeys{key: key}, auth.CalloutTokenRequest{
+	mint := func(kid, audience string, tenant spi.TenantID) string {
+		tok, err := auth.MintCalloutToken(t.Context(), signingKeys{key: key, kid: kid}, auth.CalloutTokenRequest{
 			Issuer: "https://cyoda.example", Audience: audience, Tenant: tenant, TTL: time.Minute,
 		})
 		if err != nil {
@@ -487,10 +490,14 @@ func TestCallouts_CallerCheck(t *testing.T) {
 		}
 		return tok
 	}
-	good := mint(testAudience, testTenant)
-	otherAudience := mint("https://other.example", testTenant)
-	otherTenant := mint(testAudience, "tenant-b")
+	good := mint("k", testAudience, testTenant)
+	otherAudience := mint("k", "https://other.example", testTenant)
+	otherTenant := mint("k", testAudience, "tenant-b")
+	otherKey := mint("another", testAudience, testTenant)
 	published := keySource{key: &key.PublicKey}
+	document := httptest.NewServer(publishedKeys(&key.PublicKey))
+	t.Cleanup(document.Close)
+	fetched := func() auth.KeySource { return auth.NewRemoteKeySource(document.URL, document.Client()) }
 	unavailable := keySource{err: fmt.Errorf("%w: https://secret.example/jwks", auth.ErrKeysUnavailable)}
 	token := func(keys auth.KeySource) CallerCheck { return TokenCheck(keys, testAudience, testTenant) }
 
@@ -507,6 +514,9 @@ func TestCallouts_CallerCheck(t *testing.T) {
 		{"not a token", token(published), []string{"garbage"}, codes.Unauthenticated, "WARN"},
 		{"another audience", token(published), []string{otherAudience}, codes.Unauthenticated, "WARN"},
 		{"another tenant", token(published), []string{otherTenant}, codes.Unauthenticated, "WARN"},
+		{"good token, keys fetched", token(fetched()), []string{good}, codes.OK, ""},
+		// The right key signed it, under an id that cyoda does not publish.
+		{"unknown key id", token(fetched()), []string{otherKey}, codes.Unauthenticated, "WARN"},
 		{"keys unavailable", token(unavailable), []string{good}, codes.Unavailable, "ERROR"},
 		{"none, no token", AnyCaller, nil, codes.OK, ""},
 		{"none, any token", AnyCaller, []string{"garbage"}, codes.OK, ""},

@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -11,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	cyodapb "github.com/cyoda/cyoda-go/api/grpc/cyoda"
 	"github.com/cyoda/cyoda-go/app"
 	"github.com/cyoda/cyoda-go/internal/calloutstream"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 	"github.com/cyoda/cyoda-go/internal/sidecar"
 )
 
@@ -94,17 +99,14 @@ func TestEndpointFailure_Table(t *testing.T) {
 			return s.reply(r)
 		},
 		"answer without data": func(s *cnodeStream) error {
-			return s.send(&cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Answer{Answer: &cepb.CloudEvent{Type: internalText}}})
+			return s.send(&cyodapb.CalloutFrame{Frame: &cyodapb.CalloutFrame_Answer{Answer: &cepb.CloudEvent{Id: internalText, Type: internalgrpc.EntityProcessorCalculationResponse}}})
 		},
 	}
 
 	// One stack with an endpoint of its own tag for each kind of peer.
 	served, otherAudience := listenLoopback(t), listenLoopback(t)
 	byHand, never := listenLoopback(t), listenLoopback(t)
-	closed := listenLoopback(t)
-	_ = closed.Close()
-	untrusted := httptest.NewTLSServer(http.NotFoundHandler())
-	t.Cleanup(untrusted.Close)
+	closed, untrusted := listenLoopback(t), listenLoopback(t)
 	at := func(name, url string) listedEndpoint { return listedEndpoint{name, harnessTenant, name, url, "none"} }
 	list := []listedEndpoint{
 		at("sidecar", "http://"+served.Addr().String()),
@@ -112,7 +114,7 @@ func TestEndpointFailure_Table(t *testing.T) {
 		at("closed", "http://"+closed.Addr().String()),
 		// Longer than a label of a name may be, so no name server is asked.
 		at("unresolved", "http://"+strings.Repeat("a", 64)+".invalid"),
-		at("untrusted", untrusted.URL),
+		at("untrusted", "https://"+untrusted.Addr().String()),
 		at("token-refused", "http://"+otherAudience.Addr().String()),
 		at("ends-at-once", "http://"+never.Addr().String()),
 	}
@@ -139,6 +141,14 @@ func TestEndpointFailure_Table(t *testing.T) {
 		return streams[s.req.name](s)
 	})
 	serveHandWritten(t, h, never, func(*cnodeStream) error { return errors.New(internalText) })
+	// It would do the work: only its certificate, which nobody vouches for, is
+	// wrong.
+	serveHandWritten(t, h, untrusted, func(s *cnodeStream) error {
+		if err := s.take(); err != nil {
+			return err
+		}
+		return s.reply(answerOK())
+	}, grpc.Creds(credentials.NewServerTLSFromCert(selfSigned(t))))
 	child, bearer = h.childModel(t), h.computeBearer(t)
 
 	// A stack of its own keeps the ready budget of the others long.
@@ -147,6 +157,7 @@ func TestEndpointFailure_Table(t *testing.T) {
 	impatient := newCalloutHarness(t, withEndpoints(t, func(cfg *app.Config) {
 		cfg.Callout.ReadyTimeout = 300 * time.Millisecond
 	}, list...))
+	_ = closed.Close() // last, or the system could give the port to another listener
 
 	forbidden := []string{"http://", "https://", "127.0.0.1", ".invalid", "another.example", "eyJ", internalText, "Callout/", "dial", "lookup", "x509"}
 	for _, l := range list {
@@ -172,7 +183,7 @@ func TestEndpointFailure_Table(t *testing.T) {
 		{"untrusted", "TLS refused", 503, disconnected, retryable, "could not be reached", 0, ""},
 		{"token-refused", "callout token refused", 503, disconnected, retryable, "could not be reached", 0, ""},
 		{"ends-at-once", "stream lost before the work", 503, disconnected, retryable, "could not be reached", 0, ""},
-		{"mute", "not ready", 503, timedOut, retryable, "not ready", 0, ""},
+		{"mute", "not ready", 503, timedOut, retryable, "member not ready", 0, ""},
 		{"sidecar", "work too large", 400, failed, final, "larger than the limit of 16 MiB", 0,
 			// Within the limit of a request, and past the limit once escaped.
 			`{"name":"` + strings.Repeat("<", 3<<20) + `","amount":1,"status":"new"}`},
@@ -181,20 +192,22 @@ func TestEndpointFailure_Table(t *testing.T) {
 		{"cnode", "not delivered after a callback", 503, disconnected, retryable, "application could not be reached", 1, ""},
 		{"cnode", "stream lost", 503, disconnected, retryable, "disconnected", 1, ""},
 		{"cnode", "frame out of order", 503, disconnected, retryable, "disconnected", 1, ""},
-		{"sidecar", "silent", 503, timedOut, retryable, "", 1, ""},
+		{"sidecar", "silent", 503, timedOut, retryable, "no response", 1, ""},
 		{"sidecar", "status 500", 503, disconnected, retryable, "HTTP status 500", 1, ""},
 		{"sidecar", "connection lost", 503, disconnected, retryable, "closed the connection", 1, ""},
 		// No other compute node would do better.
 		{"sidecar", "status 404", 400, failed, final, "HTTP status 404", 1, ""},
 		{"sidecar", "redirect", 400, failed, final, "HTTP status 307", 1, ""},
-		{"sidecar", "not said to be JSON", 400, failed, final, "not JSON", 1, ""},
-		{"sidecar", "not JSON", 400, failed, final, "not JSON", 1, ""},
-		{"sidecar", "too large", 400, failed, final, "too large", 1, ""},
+		{"sidecar", "not said to be JSON", 400, failed, final, "gave an answer that was not JSON", 1, ""},
+		{"sidecar", "not JSON", 400, failed, final, "gave an answer that was not JSON", 1, ""},
+		// The sidecar's check. The server has its own, for a compute node that sends
+		// too much: TestDeliver_AnswerOverTheLimit in internal/callout/endpoint.
+		{"sidecar", "too large", 400, failed, final, "gave an answer that was too large", 1, ""},
 		{"sidecar", "unreadable", 400, failed, final, "success was null", 1, ""},
 		{"sidecar", "no request id", 400, failed, final, "requestId was missing", 1, ""},
 		{"sidecar", "another request id", 400, failed, final, "requestId was not the callout's", 1, ""},
-		{"cnode", "answer of another kind", 400, failed, final, "", 1, ""},
-		{"cnode", "answer without data", 400, failed, final, "", 1, ""},
+		{"cnode", "answer of another kind", 400, failed, final, "the answer was of another type", 1, ""},
+		{"cnode", "answer without data", 400, failed, final, "the answer did not decode", 1, ""},
 		// The application's own verdict.
 		{"sidecar", "no success", 400, failed, final, "declined on purpose", 1, ""},
 		{"sidecar", "no success, retryable", 400, failed, retryable, "declined on purpose", 1, ""},
@@ -216,7 +229,8 @@ func TestEndpointFailure_Table(t *testing.T) {
 			model := h.orderModel(t, procSpec{tc.name, "SYNC", config})
 			_, status, body := h.CreateEntity(t, model, 1, payload)
 			pd := assertProblem(t, status, body, tc.status, tc.code, tc.retryable)
-			if !strings.Contains(pd.Detail, tc.detail) {
+			// The detail can hold the processor's name, which must not satisfy this.
+			if tc.detail == "" || strings.Contains(tc.name, tc.detail) || !strings.Contains(pd.Detail, tc.detail) {
 				t.Errorf("detail = %q; want it to say %q", pd.Detail, tc.detail)
 			}
 			assertNoLeak(t, "the answer", body, forbidden)
@@ -232,6 +246,14 @@ func TestEndpointFailure_Table(t *testing.T) {
 	}
 }
 
+// selfSigned is a certificate for 127.0.0.1 that no authority has signed.
+func selfSigned(t *testing.T) *tls.Certificate {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	return &srv.TLS.Certificates[0]
+}
+
 // TestEndpointFailure_AnswerOfAnotherKindFromDialInMember: a member that dialled
 // in and answers a processor callout as if it were a criterion ends the
 // operation, as an endpoint does.
@@ -242,7 +264,10 @@ func TestEndpointFailure_AnswerOfAnotherKindFromDialInMember(t *testing.T) {
 	cn := h.AttachCnode(t, cnodeSpec{name: "confused", tags: []string{endpointTag}, script: scriptAlways(reply)})
 	model := h.orderModel(t, endpointProc("p", map[string]any{"idempotent": true}))
 	_, status, body := h.CreateEntity(t, model, 1, workflowSampleModel)
-	assertProblem(t, status, body, http.StatusBadRequest, "WORKFLOW_FAILED", false)
+	pd := assertProblem(t, status, body, http.StatusBadRequest, "WORKFLOW_FAILED", false)
+	if !strings.Contains(pd.Detail, "the answer was of another type") {
+		t.Errorf("detail = %q; want it to say that the answer was of another type", pd.Detail)
+	}
 	if n := len(cn.Received()); n != 1 {
 		t.Errorf("%d callouts; want 1: another member would do no better", n)
 	}
@@ -308,8 +333,9 @@ func TestEndpointFailure_RetriedOnlyBeforeHandOff(t *testing.T) {
 
 // TestEndpointFailure_RepeatSafeWritesOnce: the first try of a repeat-safe
 // callout writes through a callback and loses its compute node. The second try
-// sees that write in the transaction and does not repeat it. The pass of the
-// first is refused by then. One set of writes is left.
+// writes only what it does not find in the transaction, and finds the first
+// one's write. The pass of the first is refused by then. One set of writes is
+// left.
 func TestEndpointFailure_RepeatSafeWritesOnce(t *testing.T) {
 	var child, bearer string
 	passes := make(chan string, 1)
@@ -328,11 +354,19 @@ func TestEndpointFailure_RepeatSafeWritesOnce(t *testing.T) {
 		if res, err := s.h.ReplayCreateHTTP(<-passes, child, 1, childPayload); err != nil || res.StatusCode != http.StatusGone {
 			t.Errorf("a callback with the first try's pass: %d %s, %v; want 410", res.StatusCode, res.Body, err)
 		}
-		res, err := s.overREST(bearer).callback(http.MethodGet, "/api/entity/"+child+"/1", "", s.req.rc.token)
+		rc := *s.req.rc
+		rc.h = s.overREST(bearer)
+		res, err := rc.h.callback(http.MethodGet, "/api/entity/"+child+"/1", "", rc.token)
 		if err != nil || res.StatusCode != http.StatusOK {
 			t.Errorf("the second try's read: %d %s, %v", res.StatusCode, res.Body, err)
 		}
-		found.Store(int32(strings.Count(res.Body, `"child"`)))
+		n := strings.Count(res.Body, `"child"`)
+		found.Store(int32(n))
+		if n == 0 {
+			if _, err := createChild(&rc, child); err != nil {
+				t.Error(err)
+			}
+		}
 		return s.reply(answerOK())
 	})
 	child, bearer = h.childModel(t), h.computeBearer(t)
@@ -498,7 +532,8 @@ func TestEndpointFailure_ApplicationGone(t *testing.T) {
 
 // TestEndpointFailure_ServerStops: a server that stops breaks off the callout,
 // however many tries are left. The client is told to retry, and nothing of the
-// operation is stored.
+// operation is stored. Two guards give this answer, the broken stream and, on a
+// further try, the closed dialer: the test shows that one of them holds.
 func TestEndpointFailure_ServerStops(t *testing.T) {
 	var child, bearer string
 	working := make(chan struct{}, 1)

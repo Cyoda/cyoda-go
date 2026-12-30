@@ -155,12 +155,18 @@ func schedFnConfigJSON(name, tags string, responseTimeoutMs int64) string {
 // envelope.
 func createScheduledEntity(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, modelName string) events.EntityTransactionResponseJson {
 	t.Helper()
+	return createNamedEntity(t, svc, ctx, modelName, "Test Order")
+}
+
+// createNamedEntity is createScheduledEntity for an entity with the given name.
+func createNamedEntity(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, modelName, name string) events.EntityTransactionResponseJson {
+	t.Helper()
 	createCE := makeCE(EntityCreateRequest, map[string]any{
 		"id":         "create-1",
 		"dataFormat": "JSON",
 		"payload": map[string]any{
 			"model": map[string]any{"name": modelName, "version": 1},
-			"data":  map[string]any{"name": "Test Order", "amount": 100, "status": "draft"},
+			"data":  map[string]any{"name": name, "amount": 100, "status": "draft"},
 		},
 	})
 	resp, err := svc.EntityManage(ctx, createCE)

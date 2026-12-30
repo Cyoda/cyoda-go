@@ -300,11 +300,6 @@ func (a *scriptedApplication) record(req calcRequest) receivedCallout {
 	return a.h.callouts.add(receivedOf("application", req))
 }
 
-func receivedOf(cnode string, req calcRequest) receivedCallout {
-	return receivedCallout{Cnode: cnode, Kind: req.kind, Name: req.name, RequestID: req.requestID,
-		EventID: req.eventID, EntityID: req.rc.entityID, pass: req.rc.token}
-}
-
 func writeJSON(w http.ResponseWriter, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, body)
@@ -330,10 +325,10 @@ func newHandWrittenHarness(t *testing.T, configure func(*app.Config), script fun
 }
 
 // serveHandWritten runs a hand-written compute node of h on lis.
-func serveHandWritten(t *testing.T, h *callbackHarness, lis net.Listener, script func(*cnodeStream) error) *handWrittenCnode {
+func serveHandWritten(t *testing.T, h *callbackHarness, lis net.Listener, script func(*cnodeStream) error, options ...grpc.ServerOption) *handWrittenCnode {
 	t.Helper()
 	n := &handWrittenCnode{url: "http://" + lis.Addr().String(), script: script, h: h}
-	gs := grpc.NewServer(grpc.MaxRecvMsgSize(calloutstream.MaxMessage))
+	gs := grpc.NewServer(append(options, grpc.MaxRecvMsgSize(calloutstream.MaxMessage))...)
 	cyodapb.RegisterCalloutServiceServer(gs, n)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)

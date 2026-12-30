@@ -186,7 +186,8 @@ const sidecarSupersededDetail = "the callout this transaction token belongs to h
 
 // TestEndpointCallback_LateIs410: the pass of a callout that has ended is
 // refused on every door, although the transaction is still open for the next
-// callout, whose pass works.
+// callout, whose pass works. The server would refuse it with the same code; the
+// text shows that the sidecar did.
 func TestEndpointCallback_LateIs410(t *testing.T) {
 	release := make(chan struct{})
 	releaseNow := closeOnce(release)
@@ -273,7 +274,6 @@ func TestEndpointCallback_OutsideTheTransaction(t *testing.T) {
 func TestEndpointCallback_PublicAddressFails(t *testing.T) {
 	const wantCode = "CALLBACK_FORWARD_FAILED"
 	closed := listenLoopback(t)
-	_ = closed.Close()
 	breaks := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
 	t.Cleanup(breaks.Close)
 
@@ -292,6 +292,8 @@ func TestEndpointCallback_PublicAddressFails(t *testing.T) {
 	s := startSidecar(t, h, callouts, application, at("http://"+closed.Addr().String()))
 	through := s.callbacksOf(t)
 	application.attach(h, through)
+	lost := startSidecar(t, h, listenLoopback(t), application, at(breaks.URL)).callbacksOf(t)
+	_ = closed.Close() // last, or the system could give the port to another listener
 	bearer, child := h.computeBearer(t), h.childModel(t)
 	joined := make(chan error, len(callbackDoors()))
 	h.RegisterProc("p", func(rc *reqCtx) (map[string]any, error) {
@@ -313,7 +315,6 @@ func TestEndpointCallback_PublicAddressFails(t *testing.T) {
 		t.Errorf("gRPC: %v; want Unavailable", err)
 	}
 
-	lost := startSidecar(t, h, listenLoopback(t), application, at(breaks.URL)).callbacksOf(t)
 	res, err = lost.callbackBearer(http.MethodPost, path, childPayload, "", bearer)
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +372,8 @@ func TestEndpointCallback_TenMiB(t *testing.T) {
 
 // TestEndpointCallback_SlowReader: a callback whose answer nobody reads holds up
 // neither the other callbacks nor the callout, and giving it up harms nothing.
+// The end of the server's request cannot be seen from here;
+// TestCallbacks_CancelReachesCyoda in internal/sidecar shows it, on a stream too.
 func TestEndpointCallback_SlowReader(t *testing.T) {
 	h := newEndpointHarness(t, nil, nil)
 	child := h.childModel(t)

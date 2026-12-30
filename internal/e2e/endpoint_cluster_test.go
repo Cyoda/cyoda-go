@@ -101,7 +101,9 @@ func TestEndpoint_OtherTenantNeverServed(t *testing.T) {
 }
 
 // TestEndpoint_CalloutTokenRefusedByTheAPI: the token that shows a compute node
-// who calls opens no door of the server.
+// who calls opens no door of the server. It names no user and no tenant as a
+// client's token does, and either is enough to refuse it with 401: the test
+// shows that one of the two checks holds.
 func TestEndpoint_CalloutTokenRefusedByTheAPI(t *testing.T) {
 	tokens := make(chan []string, 1)
 	h, node := newHandWrittenHarness(t, nil, func(s *cnodeStream) error {
