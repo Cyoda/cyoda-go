@@ -24,6 +24,7 @@ import (
 	"github.com/cyoda/cyoda-go/internal/api/middleware"
 	"github.com/cyoda/cyoda-go/internal/auth"
 	"github.com/cyoda/cyoda-go/internal/callout"
+	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
 	"github.com/cyoda/cyoda-go/internal/cluster"
 	clusterdispatch "github.com/cyoda/cyoda-go/internal/cluster/dispatch"
 	"github.com/cyoda/cyoda-go/internal/cluster/modelcache"
@@ -69,7 +70,8 @@ type App struct {
 	memberRegistry     *internalgrpc.MemberRegistry
 	grpcServer         *internalgrpc.Server
 	handler            http.Handler
-	closeGRPCOverHTTP  func() // nil unless the HTTP port serves gRPC
+	closeGRPCOverHTTP  func()           // nil unless the HTTP port or a callout's stream serves gRPC
+	endpoints          *endpoint.Client // nil unless the operator lists endpoints
 	tokenSigner        *token.Signer
 	selfNodeID         string
 	nodeRegistry       contract.NodeRegistry
@@ -122,6 +124,12 @@ func New(cfg Config) *App {
 	// auth for operators who thought they'd enabled it.
 	if err := validateMetricsAuth(&cfg); err != nil {
 		slog.Error("invalid metrics auth configuration", "pkg", "app", "err", err)
+		os.Exit(1)
+	}
+
+	endpoints, err := loadEndpoints(cfg.Callout.EndpointsFile)
+	if err != nil {
+		slog.Error("startup failure", "phase", "callout-endpoints", "error", err.Error())
 		os.Exit(1)
 	}
 
@@ -570,23 +578,6 @@ func New(cfg Config) *App {
 		})
 	}
 
-	// The scheduler: this node claims due scheduled tasks and runs them
-	// itself. A disabled scheduler starts nothing; Shutdown drains it either way.
-	a.scheduler = scheduler.New(scheduler.Config(cfg.Scheduler), scheduler.Deps{
-		Store:              a.storeFactory,
-		TxManager:          a.transactionManager,
-		Coord:              a.coord,
-		Firer:              a.workflowEngine,
-		Clock:              clk,
-		HealthLatch:        a.healthLatch,
-		Meter:              observability.Meter(),
-		CalloutDeadlineMax: schedulerCalloutDeadlineMax(cfg),
-	})
-	if err := a.scheduler.Start(context.Background()); err != nil {
-		slog.Error("startup failure", "phase", "scheduler-start", "error", err.Error())
-		os.Exit(1)
-	}
-
 	// The join layer: every request that carries a pass runs through it, on
 	// either door — joined, in a scope of its own, and holding the
 	// transaction's gate until its scope has ended.
@@ -823,14 +814,17 @@ func New(cfg Config) *App {
 	// client store is nil in mock IAM mode, so no member stream is re-checked.
 	a.grpcServer = internalgrpc.NewServer(a.authService, accountM2MStore, a.memberRegistry, a.transactionManager, entityHandler, modelHandler, a.searchService, a.tokenSigner, a.joiner, a.nodeRegistry, a.selfNodeID, cfg.OTelEnabled, cfg.GRPC.Port, cfg.Cluster.DispatchAllowLoopback, cfg.Cluster.ProxyTimeout, a.healthLatch, internalgrpc.KeepAliveConfig{Interval: time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second, Timeout: time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second}, a.consistency, clockState, a.ReadinessCheck)
 
-	// gRPC on the HTTP port. It goes round every HTTP middleware: the gRPC
-	// server's own interceptors and stats handler do for a gRPC request what
-	// recovery, tracing, cluster routing and auth do for a REST one, and CORS is
-	// for browsers, which cannot speak gRPC.
-	if cfg.HTTP.ServeGRPC {
-		var grpcHandler http.Handler
+	// gRPC over HTTP, for the HTTP port and for the callbacks on a callout's
+	// stream. It goes round every HTTP middleware: the gRPC server's own
+	// interceptors and stats handler do for a gRPC request what recovery, tracing,
+	// cluster routing and auth do for a REST one, and CORS is for browsers, which
+	// cannot speak gRPC.
+	restHandler := a.handler
+	var grpcHandler http.Handler
+	if cfg.HTTP.ServeGRPC || endpoints != nil {
 		grpcHandler, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer())
-		restHandler := a.handler
+	}
+	if cfg.HTTP.ServeGRPC {
 		a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if internalgrpc.IsGRPC(r) {
 				grpcHandler.ServeHTTP(w, r)
@@ -838,6 +832,30 @@ func New(cfg Config) *App {
 			}
 			restHandler.ServeHTTP(w, r)
 		})
+	}
+	if endpoints != nil {
+		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, grpcHandler))
+		localDispatcher.UseEndpoints(endpoints, a.endpoints)
+	}
+
+	// The scheduler: this node claims due scheduled tasks and runs them
+	// itself. It starts last: a run that is due makes its callouts at once, and
+	// they need the endpoints and the doors that serve their callbacks. Nothing
+	// after it may fail the start, which would cut its runs off. A disabled
+	// scheduler starts nothing; Shutdown drains it either way.
+	a.scheduler = scheduler.New(scheduler.Config(cfg.Scheduler), scheduler.Deps{
+		Store:              a.storeFactory,
+		TxManager:          a.transactionManager,
+		Coord:              a.coord,
+		Firer:              a.workflowEngine,
+		Clock:              clk,
+		HealthLatch:        a.healthLatch,
+		Meter:              observability.Meter(),
+		CalloutDeadlineMax: schedulerCalloutDeadlineMax(cfg),
+	})
+	if err := a.scheduler.Start(context.Background()); err != nil {
+		slog.Error("startup failure", "phase", "scheduler-start", "error", err.Error())
+		os.Exit(1)
 	}
 
 	a.lifecycle.MarkStarted()
@@ -1062,8 +1080,10 @@ func (a *App) stopAuthLoop() {
 //
 // Close is the single teardown path for storeFactory and the gRPC server;
 // Shutdown only releases background goroutines and cluster registration.
-// Order: storage first, then gRPC. The gRPC server can block waiting on
-// in-flight streams, so we want pools released before that blocks.
+// Order: the scheduler, the streams to compute-node endpoints, storage, then
+// gRPC. The gRPC server can block waiting on in-flight streams, so we want
+// pools released before that blocks. Endpoint streams break off here, so call
+// Close after the servers have drained.
 //
 // gRPC is stopped via GracefulStop bounded by gRPCGracefulStopBudget; if
 // the budget elapses without graceful completion (a stuck stream, a
@@ -1075,6 +1095,12 @@ func (a *App) Close() error {
 	// Shutdown does not leave it claiming and heartbeating against a store
 	// that is closing. After Shutdown this does nothing.
 	a.DrainScheduler(context.Background())
+	// A callout on an endpoint that the servers' drains did not wait out ends
+	// here: it would hold its transaction, and a store that waits for its
+	// connections to come back, until its deadline.
+	if a.endpoints != nil {
+		_ = a.endpoints.Close() // never fails
+	}
 	// Stop the reaper and the auth re-read loop first so a node whose store
 	// is closing does not keep sweeping or reconciling against a store being
 	// torn down.
@@ -1099,9 +1125,9 @@ func (a *App) StopGRPC() {
 		if a.grpcServer == nil {
 			return
 		}
-		// First the way in from the HTTP port, so that a request which comes
-		// there from now on is refused as one that is expected. Those in
-		// progress drain with the rest.
+		// First the way in over HTTP, so that a request which comes there from
+		// now on, a callback on a callout's stream included, is refused as one
+		// that is expected. Those in progress drain with the rest.
 		if a.closeGRPCOverHTTP != nil {
 			a.closeGRPCOverHTTP()
 		}
