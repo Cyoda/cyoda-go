@@ -280,29 +280,37 @@ itself takes no new connection.
 
 ## 10. Tests
 
-e2e runs on PostgreSQL with a real sidecar and a small HTTP application; "gRPC" means `internal/grpc`.
+e2e runs on PostgreSQL with a real sidecar and a small HTTP application. "gRPC" means a gRPC client: in
+`internal/grpc`, or in the package a row names. A "unit" test runs real servers where a row says so.
 
 | Scenario | unit | e2e | parity | gRPC |
 |---|---|---|---|---|
 | processor, criterion, schedule function through an endpoint | | x | x | |
 | REST and gRPC callback: joined, undone when the callout fails, 410 when late | | x | x | |
 | each row of §3's failure table: kind, code, status, retryable | x | x | | x |
+| Google login refused (the metadata server's address is no setting) | x | | | |
 | `NoHandOffProof` for `not_delivered`; a scheduled run that never ran | x | x | | |
 | a processor that is not `idempotent`: retried before the hand-off, not after | | x | x | |
-| ready budget apart from the answer limit; deadline formula | x | x | | |
+| ready budget apart from the answer limit | x | x | | |
+| deadline formula | x | | | |
 | endpoint down, dial-in member on a peer answers, with tries to spare; `NONE` asks no peer | x | x (cluster) | | |
 | at startup, a due scheduled run waits for the doors | x | | | |
-| peer running a hand-over does not use its endpoints | x | | | |
-| pauses; endpoint recovers; more streams than one connection takes | x | | | |
+| peer running a hand-over does not use its endpoints | x | x (cluster) | | |
+| endpoint recovers | x | x | | |
+| pauses; more streams than one connection takes | x | | | |
 | tenant A's endpoint never gets tenant B's work | x | x | | |
-| callout token: each wrong claim, unknown key id, keys unavailable | x | | | x |
+| callout token: another audience, another tenant | x | x | | x (`internal/sidecar`) |
+| callout token: each other wrong claim | x | | | |
+| callout token: unknown key id, keys unavailable | x | | | x (`internal/sidecar`) |
 | callout token refused at the HTTP and gRPC API doors | | x | | x |
 | inner connection: another pass, no pass, on each door | | x | | x |
 | inner connection: slow reader beside a fast call, cancellation, 10 MiB bodies | x | x | | |
 | sidecar: each row of its callback table, own `Authorization`, redirect | x | x | | |
-| sidecar: application gone, SIGTERM with work open, startup refusals | x | x | | |
+| sidecar: application gone, stop with work open | x | x | | |
+| sidecar: SIGTERM, startup refusals (`cmd/cyoda`, `internal/sidecar`) | x | | | |
 | list: each startup refusal | x | | | |
-| gRPC on the HTTP port: off, on, a stream longer than the read timeout | | x | | |
+| gRPC on the HTTP port: on (unit: `cmd/cyoda`, real servers) | x | x | | |
+| gRPC on the HTTP port: off, a stream longer than the read timeout (`cmd/cyoda`, real servers) | x | | | |
 | application answer without or with a wrong `requestId` | x | x | | |
 
 Not provable here, checked by hand on Cloud Run before release: `ready` before `work` through Google's proxy,
