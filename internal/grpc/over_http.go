@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -65,7 +64,15 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 		HTTP2:              &http.HTTP2Config{MaxReceiveBufferPerStream: answerWindow},
 		DisableCompression: true, // it would add a header of its own to the request
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return listener.DialContext(ctx)
+			conn, err := listener.DialContext(ctx)
+			switch {
+			case err == nil:
+				return bridgeConn{conn}, nil
+			case ctx.Err() != nil:
+				return nil, err // the client left; the server may be well
+			default:
+				return nil, serverGone(err)
+			}
 		},
 	}
 	// The proxy sends on each part of a streamed answer as it comes. FlushInterval
@@ -75,13 +82,26 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 	bridge := &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(r *httputil.ProxyRequest) {
-			r.Out.URL.Scheme, r.Out.URL.Host = "http", "grpc"
+			// Nothing behind the bridge reads the host, and one the client made
+			// up can be invalid.
+			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = "http", "grpc", ""
+			// gRPC has no request trailers, and its server ends the connection,
+			// with the calls of every other client, when it gets some.
+			r.Out.Trailer = nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() == nil && !errors.Is(err, errRequestBody) {
-				slog.Error("failed to forward a gRPC request", "pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err)
+			deadline, _ := r.Context().Value(clientDeadlineKey{}).(time.Time)
+			switch {
+			case errors.Is(err, errServerGone):
+				slog.Error("failed to reach the gRPC server", "pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err)
+				writeGRPCStatus(w, codes.Unavailable, "the gRPC server did not answer")
+			case !deadline.IsZero() && !time.Now().Before(deadline): // realtime: the client's own time limit
+				writeGRPCStatus(w, codes.DeadlineExceeded, "the call's deadline has passed")
+			case r.Context().Err() != nil:
+				writeGRPCStatus(w, codes.Canceled, "the call was cancelled")
+			default:
+				writeGRPCStatus(w, codes.Unavailable, "the call was not completed")
 			}
-			writeGRPCStatus(w, codes.Unavailable, "the gRPC server did not answer")
 		},
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
@@ -96,7 +116,9 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 			writeGRPCStatus(w, codes.Internal, "internal error")
 			return
 		}
-		r.Body = requestBody{r.Body}
+		if deadline, ok := clientDeadline(r); ok {
+			r = r.WithContext(context.WithValue(r.Context(), clientDeadlineKey{}, deadline))
+		}
 		bridge.ServeHTTP(w, r)
 	})
 	return h, func() {
@@ -106,17 +128,51 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 	}
 }
 
-// errRequestBody marks a failure to read the client's request body. It is the
-// client's doing, and can be seen before the request's context ends.
-var errRequestBody = errors.New("failed to read the request body")
+// errServerGone marks the loss of the gRPC server: the bridge cannot connect to
+// it, or its connection broke. It is the one failure of the bridge that is this
+// server's own and is logged as such. Every other comes from what one client
+// sent or stopped sending, and a client must not be able to fill the log.
+var errServerGone = errors.New("the gRPC server is gone")
 
-// requestBody marks the errors of a request body with errRequestBody.
-type requestBody struct{ io.ReadCloser }
+// bridgeConn marks the errors of the connection to the gRPC server with
+// errServerGone.
+type bridgeConn struct{ net.Conn }
 
-func (b requestBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = fmt.Errorf("%w: %w", errRequestBody, err)
+func (c bridgeConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, serverGone(err)
+}
+
+func (c bridgeConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, serverGone(err)
+}
+
+func serverGone(err error) error {
+	if err == nil {
+		return nil
 	}
-	return n, err
+	return fmt.Errorf("%w: %w", errServerGone, err)
+}
+
+type clientDeadlineKey struct{}
+
+// clientDeadline is the end of the time limit the client set for the call. The
+// gRPC server applies the limit: it resets a call that has passed it, and the
+// reset does not say why. Read before the call is forwarded, this deadline is
+// never later than the server's.
+func clientDeadline(r *http.Request) (time.Time, bool) {
+	limit := r.Header.Get("Grpc-Timeout")
+	if limit == "" {
+		return time.Time{}, false
+	}
+	units := map[byte]string{'H': "h", 'M': "m", 'S': "s", 'm': "ms", 'u': "us", 'n': "ns"}
+	last := len(limit) - 1
+	d, err := time.ParseDuration(limit[:last] + units[limit[last]])
+	if err != nil {
+		// The server refuses a malformed limit. One too long to express never
+		// passes.
+		return time.Time{}, false
+	}
+	return time.Now().Add(d), true // realtime: the client's own time limit
 }

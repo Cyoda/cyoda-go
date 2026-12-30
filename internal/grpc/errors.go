@@ -31,11 +31,18 @@ func withRequestMessage(ctx context.Context, ce *cepb.CloudEvent) context.Contex
 	return withRequestEvent(ctx, ev.rpc, ce.Type, ce.Id)
 }
 
+// maxRPCName is the most bytes of a method's name that go to the log.
+const maxRPCName = 64
+
 // rpcName is the log name of a CloudEventsService method — its last path
 // segment with a lower-case first letter, as the RPC entries name it
-// ("/…CloudEventsService/EntityManage" → "entityManage").
+// ("/…CloudEventsService/EntityManage" → "entityManage"). A client can ask for a
+// method of any length; the name is cut at maxRPCName.
 func rpcName(fullMethod string) string {
 	name := fullMethod[strings.LastIndex(fullMethod, "/")+1:]
+	if len(name) > maxRPCName {
+		name = name[:maxRPCName] + "..."
+	}
 	if name == "" {
 		return name
 	}

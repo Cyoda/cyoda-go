@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -18,6 +19,7 @@ import (
 
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -175,6 +177,14 @@ func (g *gate) EntityManage(ctx context.Context, ce *cepb.CloudEvent) (*cepb.Clo
 	return ce, ctx.Err()
 }
 
+func (g *gate) StartStreaming(s googlegrpc.BidiStreamingServer[cepb.CloudEvent, cepb.CloudEvent]) error {
+	for {
+		if _, err := s.Recv(); err != nil {
+			return nil
+		}
+	}
+}
+
 func TestGRPCOverHTTP_Cancellation(t *testing.T) {
 	g := newGate()
 	s := googlegrpc.NewServer()
@@ -315,27 +325,64 @@ func newGRPCRequest(ctx context.Context, method string, body io.Reader) *http.Re
 	return r
 }
 
-// Only a failure on the server's side is logged as one.
+// Only the loss of the gRPC server is logged at ERROR. Nothing a client sends
+// or leaves out is, whatever comes of its request.
 func TestGRPCOverHTTP_RequestNotForwarded(t *testing.T) {
+	const empty = "\x00\x00\x00\x00\x00" // an empty gRPC message
 	up := func(*googlegrpc.Server) {}
+	down := (*googlegrpc.Server).Stop
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
+	unfinished, _ := io.Pipe() // a body the client leaves open
+	post := func(ctx context.Context, change func(*http.Request)) *http.Request {
+		r := newGRPCRequest(ctx, http.MethodPost, strings.NewReader(empty))
+		change(r)
+		return r
+	}
 	for name, tc := range map[string]struct {
 		prepare func(*googlegrpc.Server)
 		request *http.Request
 		want    codes.Code
 		errors  int
 	}{
-		"the server has stopped": {(*googlegrpc.Server).Stop,
-			newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")), codes.Unavailable, 1},
-		"the client has cancelled": {up,
-			newGRPCRequest(gone, http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")), codes.Unavailable, 0},
+		"the server has stopped": {down, post(t.Context(), func(*http.Request) {}), codes.Unavailable, 1},
+		"the server has stopped, a long name": {down, post(t.Context(), func(r *http.Request) {
+			r.URL.Path = "/" + strings.Repeat("x", 700<<10)
+		}), codes.Unavailable, 1},
+		"the client has cancelled": {up, post(gone, func(*http.Request) {}), codes.Canceled, 0},
 		"the client's body breaks off": {up,
 			newGRPCRequest(t.Context(), http.MethodPost, iotest.ErrReader(errors.New("stream reset"))), codes.Unavailable, 0},
-		"not a POST": {(*googlegrpc.Server).Stop,
-			newGRPCRequest(t.Context(), http.MethodGet, nil), codes.InvalidArgument, 0},
-		"a CONNECT": {(*googlegrpc.Server).Stop,
-			newGRPCRequest(t.Context(), http.MethodConnect, nil), codes.InvalidArgument, 0},
+		"the client's deadline expires": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Grpc-Timeout", "50m")
+			r.Body, r.ContentLength = unfinished, -1
+		}), codes.DeadlineExceeded, 0},
+		"a deadline of zero": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Grpc-Timeout", "0n")
+		}), codes.DeadlineExceeded, 0},
+		"a deadline beyond all time": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Grpc-Timeout", "99999999H")
+		}), codes.OK, 0},
+		"a malformed deadline": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Grpc-Timeout", "soon")
+		}), codes.Internal, 0},
+		"an invalid host": {up, post(t.Context(), func(r *http.Request) { r.Host = "no host/ at all" }), codes.OK, 0},
+		"a header HTTP/2 does not know": {up, post(t.Context(), func(r *http.Request) {
+			r.Header["Upgrade"] = []string{"a", "b"}
+		}), codes.OK, 0},
+		"a header value with a line break": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("X-Any", "a\r\nb")
+		}), codes.Unavailable, 0},
+		"a TE other than trailers": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Te", "gzip")
+		}), codes.OK, 0},
+		"binary metadata that is not": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("Any-Bin", "%%%")
+		}), codes.Internal, 0},
+		"the largest header net/http lets in": {up, post(t.Context(), func(r *http.Request) {
+			r.Header.Set("X-Any", strings.Repeat("x", http.DefaultMaxHeaderBytes))
+		}), codes.OK, 0},
+		"not a POST": {down, newGRPCRequest(t.Context(), http.MethodGet, nil), codes.InvalidArgument, 0},
+		"a CONNECT":  {down, newGRPCRequest(t.Context(), http.MethodConnect, nil), codes.InvalidArgument, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -345,16 +392,133 @@ func TestGRPCOverHTTP_RequestNotForwarded(t *testing.T) {
 			tc.prepare(s)
 			w := limitedRecorder{httptest.NewRecorder()}
 			h.ServeHTTP(w, tc.request)
-			if got := w.Result().Trailer.Get("Grpc-Status"); got != strconv.Itoa(int(tc.want)) {
+			resp := w.Result()
+			got := resp.Trailer.Get("Grpc-Status")
+			if got == "" { // an answer without a message has its status in the header
+				got = resp.Header.Get("Grpc-Status")
+			}
+			if got != strconv.Itoa(int(tc.want)) {
 				t.Errorf("status %q, want %d, %v", got, tc.want, tc.want)
 			}
-			if got := logs.lines("ERROR"); len(got) != tc.errors {
-				t.Errorf("logged at ERROR: %q, want %d lines", got, tc.errors)
+			lines := logs.lines("ERROR")
+			if len(lines) != tc.errors {
+				t.Errorf("%d lines at ERROR, want %d: %.300q", len(lines), tc.errors, lines)
 			}
-			if got := logs.lines("WARN"); len(got) != 0 {
-				t.Errorf("logged at WARN: %q, want nothing", got)
+			for _, line := range append(lines, logs.lines("WARN")...) {
+				if len(line) > 1<<10 {
+					t.Errorf("a line of %d bytes: %.300q", len(line), line)
+				}
+			}
+			if warned := logs.lines("WARN"); len(warned) != 0 {
+				t.Errorf("logged at WARN: %.300q, want nothing", warned)
 			}
 		})
+	}
+}
+
+// The deadline of an ordinary client ends the call on both sides at about the
+// same time.
+func TestGRPCOverHTTP_ExpiredCallsAreNotLogged(t *testing.T) {
+	logs := captureLogs(t)
+	client, closeBridge := overHTTP(t, newEchoServer(t), 0)
+	t.Cleanup(closeBridge)
+	var calls sync.WaitGroup
+	for range 40 {
+		calls.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			stream, err := client.StartStreaming(ctx)
+			if err == nil {
+				_, err = stream.Recv()
+			}
+			if status.Code(err) != codes.DeadlineExceeded {
+				t.Errorf("an expired call: %v, want DeadlineExceeded", err)
+			}
+		})
+	}
+	calls.Wait()
+	// A call after them all: the connection to the server still stands.
+	if _, err := client.EntityManage(callbackContext(t), &cepb.CloudEvent{}); err != nil {
+		t.Errorf("a call after the expired ones: %v", err)
+	}
+	if lines := logs.lines("ERROR"); len(lines) != 0 {
+		t.Errorf("%d lines at ERROR, want none: %.300q", len(lines), lines)
+	}
+}
+
+// All clients share the connection to the gRPC server, so nothing one of them
+// sends may end it.
+func TestGRPCOverHTTP_ClientCannotBreakAnothersCall(t *testing.T) {
+	for name, attack := range map[string]func(t *testing.T, h http.Handler){
+		// To the gRPC server a second header of a request breaks the protocol.
+		"a request with trailers": func(t *testing.T, h http.Handler) {
+			for range 3 {
+				r := newGRPCRequest(t.Context(), http.MethodPost, io.MultiReader(strings.NewReader("\x00\x00\x00\x00\x00")))
+				r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
+				r.Trailer = http.Header{"X-Any": {"x"}}
+				h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
+			}
+		},
+		// The bridge's transport sends a ping with a reset, and the gRPC server
+		// ends a connection that pings too often.
+		"many abandoned requests": func(t *testing.T, h http.Handler) {
+			for i := range 200 {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%5)*time.Millisecond)
+				body, _ := io.Pipe()
+				r := newGRPCRequest(ctx, http.MethodPost, body)
+				r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
+				h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
+				cancel()
+				if i%3 == 0 { // an answered one between them
+					h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, func() *http.Request {
+						r := newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00"))
+						r.URL.Path = "/none/none"
+						return r
+					}())
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGate()
+			s := googlegrpc.NewServer(googlegrpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}))
+			cyodapb.RegisterCloudEventsServiceServer(s, g)
+			t.Cleanup(s.Stop)
+			h, closeBridge := GRPCOverHTTP(s)
+			t.Cleanup(closeBridge)
+			client := cyodapb.NewCloudEventsServiceClient(grpcClientOf(t, h, 0))
+			ctx := callbackContext(t)
+			answered := make(chan error, 1)
+			go func() {
+				_, err := client.EntityManage(ctx, &cepb.CloudEvent{})
+				answered <- err
+			}()
+			<-g.running
+			attack(t, h)
+			close(g.release)
+			if err := <-answered; err != nil {
+				t.Errorf("the other client's call: %v", err)
+			}
+		})
+	}
+}
+
+func TestGRPCOverHTTP_ServerStopsDuringACall(t *testing.T) {
+	logs := captureLogs(t)
+	g := newGate()
+	s := googlegrpc.NewServer()
+	cyodapb.RegisterCloudEventsServiceServer(s, g)
+	client, closeBridge := overHTTP(t, s, 0)
+	t.Cleanup(closeBridge)
+	go func() {
+		<-g.running
+		s.Stop()
+	}()
+	if _, err := client.EntityManage(callbackContext(t), &cepb.CloudEvent{}); status.Code(err) != codes.Unavailable {
+		t.Errorf("a call the server broke off: %v, want Unavailable", err)
+	}
+	if lines := logs.lines("ERROR"); len(lines) != 1 {
+		t.Errorf("logged at ERROR: %q, want one line", lines)
 	}
 }
 
