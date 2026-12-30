@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -167,7 +166,7 @@ func (a *Application) Post(ctx context.Context, ce *cepb.CloudEvent) *cyodapb.Ca
 		GotConn: func(httptrace.GotConnInfo) { connected = true },
 	}), ce)
 	if err != nil && !connected {
-		if errors.Is(err, syscall.ECONNREFUSED) {
+		if errors.Is(err, errRefused) {
 			a.refusedOnce.Do(func() { close(a.refused) })
 		}
 		if ctx.Err() == nil {
