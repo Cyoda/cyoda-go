@@ -531,3 +531,31 @@ func TestLoop_WithoutEndpointsUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// A closed dialer means that this pnode is stopping: the callout ends at once,
+// without a pause and without a peer.
+func TestLoop_DialerClosedEndsTheCallout(t *testing.T) {
+	for name, try := range map[string]endpointTry{
+		"not ready":      {open: func(context.Context) error { return internalgrpc.ErrDialerClosed }},
+		"after the work": endsAs(internalgrpc.Delivery{Lost: true, Closed: true}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, Config{FixedNumRetries: 3, Patience: 5 * time.Second, ReadyTimeout: 20 * time.Second})
+				router := newScriptedRouter("node-b")
+				router.script("node-b", peerAnswers("node-b"))
+				e.owner.peers = router
+				ep := e.useEndpoint(try)
+				start := time.Now()
+
+				if by, err := e.dispatchFunction(userCtx(tenantA), "x", ""); err == nil {
+					t.Errorf("answered by %q, want a failure", by)
+				}
+				if ep.tries() != 1 || len(router.made()) != 0 {
+					t.Errorf("%d tries and %d hand-overs, want one try and no hand-over", ep.tries(), len(router.made()))
+				}
+				wantElapsed(t, start, 0)
+			})
+		})
+	}
+}

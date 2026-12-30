@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,9 @@ import (
 	"github.com/cyoda/cyoda-go/internal/logging"
 )
 
+// ErrDialerClosed is what Open's error wraps once the dialer is closed.
+var ErrDialerClosed = errors.New("the endpoint dialer is closed")
+
 // EndpointDialer opens the stream of one try to an endpoint.
 type EndpointDialer interface {
 	// Open returns once the endpoint has said that it can take the work.
@@ -31,7 +35,9 @@ type EndpointDialer interface {
 	// The stream lives until Close.
 	//
 	// The dialer logs its failures: its error, which may name the URL, is
-	// neither logged nor shown to a client by the caller.
+	// neither logged nor shown to a client by the caller. An error that wraps
+	// ErrDialerClosed is no failure of the endpoint and is not logged: this pnode
+	// is stopping, and the callout ends.
 	Open(ctx context.Context, ep *Endpoint) (EndpointStream, error)
 }
 
@@ -62,8 +68,11 @@ type Delivery struct {
 	// SawCallback: the stream carried a callback, which proves that the
 	// application had the work whatever else the Delivery says.
 	SawCallback bool
-	Status      int
-	Reason      cyodapb.AppFailed_Reason
+	// Closed is set beside NotDelivered or Lost if the dialer was closed: no
+	// failure of the endpoint, and the callout ends.
+	Closed bool
+	Status int
+	Reason cyodapb.AppFailed_Reason
 }
 
 // ReadyBudget is the time a callout may spend, over all its tries, waiting for
@@ -143,6 +152,8 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 			fmt.Sprintf("%s dispatch cut off at the callout deadline: member not ready", label)).AsRetryable()), false)
 	case ctx.Err() != nil:
 		return tryOutcome{ctxErr: ctx.Err()}
+	case errors.Is(err, ErrDialerClosed):
+		return brokenOff(call, ep, false)
 	case err != nil && openErr != nil:
 		return failedTry(appFailure(contract.NoHandOff, common.Operational(http.StatusServiceUnavailable, common.ErrCodeDispatchTimeout,
 			fmt.Sprintf("%s dispatch timed out: member not ready", label)).AsRetryable()), false)
@@ -170,6 +181,8 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 			return failedTry(failure, true)
 		}
 		return tryOutcome{result: result, handedOff: true}
+	case del.Closed:
+		return brokenOff(call, ep, !del.NotDelivered || del.SawCallback)
 	case del.NotDelivered:
 		// A callback proves that the application had the work after all.
 		kind := contract.NoHandOff
@@ -193,6 +206,16 @@ func (d *ProcessorDispatcher) tryEndpoint(ctx context.Context, ep *Endpoint, cal
 		slog.Error("endpoint's stream was lost mid-dispatch", "pkg", "grpc", "memberId", ep.Name, "tenantId", string(ep.TenantID), "label", label, "name", call.Name, "requestId", call.RequestID)
 		return failedTry(appFailure(contract.NoAnswer, disconnectedErr(label)), true)
 	}
+}
+
+// brokenOff is a try that ended because this pnode is stopping. The failure is
+// Terminal, so that the callout ends and its transaction with it: no pause, no
+// other cnode and no peer.
+func brokenOff(call Callout, ep *Endpoint, handedOff bool) tryOutcome {
+	label := call.Kind.String()
+	slog.Warn("callout broken off: this node is stopping", "pkg", "grpc", "memberId", ep.Name, "tenantId", string(ep.TenantID), "label", label, "name", call.Name,
+		"requestId", call.RequestID, "handedOff", handedOff)
+	return failedTry(unavailableMember(contract.Terminal, fmt.Sprintf("%s dispatch was broken off: the server is stopping", label)), handedOff)
 }
 
 // endpointAnswer decodes the answer an endpoint gave to call. The stream

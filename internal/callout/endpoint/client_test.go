@@ -709,9 +709,11 @@ func TestClient_CloseEndsEverything(t *testing.T) {
 	if s, err := c.Open(within(t, patience), at(lis.url())); err == nil {
 		s.Close()
 		t.Error("a closed client opened a stream")
+	} else if !errors.Is(err, internalgrpc.ErrDialerClosed) {
+		t.Errorf("err = %v, want ErrDialerClosed", err)
 	}
 	for _, s := range streams[1:] {
-		if del := s.Deliver(within(t, patience), event("hi"), ""); !del.NotDelivered && !del.Lost {
+		if del := s.Deliver(within(t, patience), event("hi"), ""); !del.NotDelivered && !del.Lost || !del.Closed {
 			t.Errorf("Delivery on a closed client = %+v", del)
 		}
 		s.Close()
@@ -722,5 +724,58 @@ func TestClient_CloseEndsEverything(t *testing.T) {
 			buf := make([]byte, 1<<20)
 			t.Fatalf("%d goroutines, %d before:\n%s", runtime.NumGoroutine(), before, buf[:runtime.Stack(buf, true)])
 		}
+	}
+}
+
+// Close ends an Open wherever it is, and that is no failure of the endpoint.
+func TestClient_CloseEndsOpen(t *testing.T) {
+	for name, start := range map[string]func(t *testing.T, reached func()) (url string, o endpoint.Options){
+		"waiting for ready": func(t *testing.T, reached func()) (string, endpoint.Options) {
+			return startCnode(t, func(s calloutServer) error { reached(); <-s.Context().Done(); return nil }).url(), endpoint.Options{}
+		},
+		"in the TLS handshake": func(t *testing.T, reached func()) (string, endpoint.Options) {
+			lis := listen(t, "127.0.0.1:0")
+			go func() {
+				if conn, err := lis.Accept(); err == nil {
+					reached()
+					_, _ = io.Copy(io.Discard, conn)
+				}
+			}()
+			return "https://" + lis.Addr().String(), endpoint.Options{}
+		},
+		"waiting for a token": func(t *testing.T, reached func()) (string, endpoint.Options) {
+			return "http://127.0.0.1:1", endpoint.Options{Token: func(ctx context.Context, _ string, _ spi.TenantID) (string, error) {
+				reached()
+				<-ctx.Done()
+				return "", ctx.Err()
+			}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			reached := make(chan struct{}, 1)
+			url, options := start(t, func() { reached <- struct{}{} })
+			c := newClient(t, options)
+			failed := make(chan error, 1)
+			go func() {
+				s, err := c.Open(within(t, patience), at(url))
+				if err == nil {
+					s.Close()
+				}
+				failed <- err
+			}()
+			await(t, reached)
+			begin := time.Now()
+			_ = c.Close()
+			if err := <-failed; !errors.Is(err, internalgrpc.ErrDialerClosed) {
+				t.Errorf("err = %v, want ErrDialerClosed", err)
+			}
+			if took := time.Since(begin); took > patience/5 {
+				t.Errorf("Open ended %v after Close", took)
+			}
+			if got := logs.String(); strings.Contains(got, "level=ERROR") {
+				t.Errorf("logged as a failure: %s", got)
+			}
+		})
 	}
 }

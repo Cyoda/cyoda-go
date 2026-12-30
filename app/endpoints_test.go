@@ -248,15 +248,18 @@ func (c apiClient) model(name string) {
 	c.ok(http.MethodPut, "/model/"+name+"/1/lock", "")
 }
 
+const oneTry = `,"retryPolicy":"NONE"`
+
 // orders sets up the model "order". Its entities leave state OPEN for DONE
-// through a processor for the tag "orders"; more is added to that transition.
-func (c apiClient) orders(more string) {
+// through a processor for the tag "orders"; more is added to that transition,
+// and config to the processor's settings.
+func (c apiClient) orders(more, config string) {
 	c.t.Helper()
 	c.model("order")
 	c.ok(http.MethodPost, "/model/order/1/workflow/import", `{"importMode":"REPLACE","workflows":[{
 		"version":"1.1","name":"wf","initialState":"OPEN","active":true,"states":{
 			"OPEN":{"transitions":[{"name":"go","next":"DONE","manual":false`+more+`,"processors":[
-				{"type":"externalized","name":"p","executionMode":"SYNC","config":{"attachEntity":true,"calculationNodesTags":"orders","retryPolicy":"NONE"}}]}]},
+				{"type":"externalized","name":"p","executionMode":"SYNC","config":{"attachEntity":true,"calculationNodesTags":"orders"`+config+`}}]}]},
 			"DONE":{}}}]}`)
 }
 
@@ -342,7 +345,7 @@ func TestApp_CalloutThroughAnEndpoint(t *testing.T) {
 			root := api.url
 			api.url = root + "/api"
 			api.model("note")
-			api.orders("")
+			api.orders("", oneTry)
 			api.url = root
 
 			id := createdID(api.ok(http.MethodPost, "/api/entity/JSON/order/1", `{"n":1}`))
@@ -379,7 +382,7 @@ func TestApp_CalloutThroughAnEndpoint(t *testing.T) {
 func TestApp_EndpointInMockModeGetsNoToken(t *testing.T) {
 	n := startEndpointNode(t, &endpointNode{})
 	api := serveApp(t, app.New(mockConfig(t, n.url)), "")
-	api.orders("")
+	api.orders("", oneTry)
 	api.ok(http.MethodPost, "/entity/JSON/order/1", `{"n":1}`)
 	if tokens := <-n.tokens; len(tokens) != 0 {
 		t.Errorf("%d callout tokens, want none", len(tokens))
@@ -392,7 +395,7 @@ func TestApp_EndpointNotReadyWithinTheBudget(t *testing.T) {
 	cfg := mockConfig(t, n.url)
 	cfg.Callout.ReadyTimeout = 300 * time.Millisecond
 	api := serveApp(t, app.New(cfg), "")
-	api.orders("")
+	api.orders("", oneTry)
 	start := time.Now()
 	status, answer := api.do(http.MethodPost, "/entity/JSON/order/1", `{"n":1}`)
 	if status != http.StatusServiceUnavailable || !strings.Contains(answer, "DISPATCH_TIMEOUT") {
@@ -424,7 +427,7 @@ func TestApp_SchedulerStartsAfterTheDoors(t *testing.T) {
 	srv := httptest.NewServer(before.Handler())
 	api := apiClient{t: t, url: srv.URL}
 	api.model("note")
-	api.orders(`,"schedule":{"delayMs":1}`)
+	api.orders(`,"schedule":{"delayMs":1}`, oneTry)
 	id := createdID(api.ok(http.MethodPost, "/entity/JSON/order/1", `{"n":1}`))
 	srv.Close()
 	before.Shutdown()
@@ -470,7 +473,7 @@ func TestApp_CloseBreaksOffCalloutStreams(t *testing.T) {
 	a := app.New(mockConfig(t, n.url))
 	api := serveApp(t, a, "")
 	api.model("note")
-	api.orders("")
+	api.orders("", oneTry)
 	created := make(chan struct{})
 	go func() {
 		defer close(created)
@@ -497,6 +500,63 @@ func TestApp_CloseBreaksOffCalloutStreams(t *testing.T) {
 	<-created
 }
 
+// Close ends a callout, however many tries it has left: it holds a transaction.
+func TestApp_CloseEndsACalloutWithTriesLeft(t *testing.T) {
+	working := make(chan struct{}, 10)
+	for name, tc := range map[string]struct {
+		node    *endpointNode
+		config  string
+		started func(*endpointNode)
+	}{
+		"endpoint not ready": {&endpointNode{notReady: true}, "", func(n *endpointNode) { <-n.tokens; n.tokens <- nil }},
+		"after the work, repeat-safe": {&endpointNode{work: func(c callbacks) { working <- struct{}{}; <-c.ctx.Done() }},
+			`,"idempotent":true`, func(*endpointNode) { <-working }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			n := startEndpointNode(t, tc.node)
+			a := app.New(mockConfig(t, n.url))
+			api := serveApp(t, a, "")
+			api.orders("", tc.config)
+			type answer struct {
+				status int
+				body   string
+				err    error
+			}
+			created := make(chan answer, 1)
+			go func() {
+				req, err := http.NewRequest(http.MethodPost, api.url+"/entity/JSON/order/1", strings.NewReader(`{"n":1}`))
+				if err != nil {
+					created <- answer{err: err}
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				status, body, err := send(http.DefaultClient, req, "")
+				created <- answer{status, body, err}
+			}()
+			tc.started(n)
+			begin := time.Now()
+			if err := a.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			got := <-created
+			// The pauses before the other tries take 1.75s.
+			if took := time.Since(begin); took > time.Second {
+				t.Errorf("the callout ended %v after Close began", took)
+			}
+			if got.err != nil || got.status != http.StatusServiceUnavailable || !strings.Contains(got.body, `"retryable":true`) {
+				t.Errorf("answered %d %s, %v, want a retryable 503", got.status, got.body, got.err)
+			}
+			if len(n.tokens) != 1 {
+				t.Errorf("%d tries, want 1", len(n.tokens))
+			}
+			if out := logs.String(); strings.Contains(out, "level=ERROR") {
+				t.Errorf("logged as a failure: %s", out)
+			}
+		})
+	}
+}
+
 // Peers have the same list, so a node does not tell them of its endpoints. It
 // serves their callbacks itself, though others can reach it at another address.
 func TestApp_EndpointTagsAreNotAdvertised(t *testing.T) {
@@ -515,7 +575,7 @@ func TestApp_EndpointTagsAreNotAdvertised(t *testing.T) {
 	a := app.New(cfg)
 	api := serveApp(t, a, "")
 	api.model("note")
-	api.orders("")
+	api.orders("", oneTry)
 	api.ok(http.MethodPost, "/entity/JSON/order/1", `{"n":1}`) // the endpoint serves this node
 
 	nodes, err := a.NodeRegistry().List(t.Context())

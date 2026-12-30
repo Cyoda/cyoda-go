@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cyoda/cyoda-go/internal/common"
+	internalgrpc "github.com/cyoda/cyoda-go/internal/grpc"
 )
 
 const (
@@ -29,17 +30,18 @@ const (
 	writeStall = 15 * time.Second
 )
 
-var errClientClosed = errors.New("the endpoint client is closed")
-
 // connections holds the HTTP/2 connections to the endpoints. A stream goes on a
 // kept connection that has room for it and is known to work, or on one of its
 // own; a connection is made only by a stream that needs it.
 type connections struct {
 	transport *http.Transport
+	// closing ends when the client is closed. It is ended with mu held, so that
+	// no connection is added after close has taken them all.
+	closing context.Context
+	end     context.CancelFunc
 
-	mu     sync.Mutex
-	closed bool
-	open   map[string][]*connection // by the endpoint's URL
+	mu   sync.Mutex
+	open map[string][]*connection // by the endpoint's URL
 }
 
 // connection is guarded by connections.mu.
@@ -98,8 +100,11 @@ func newConnections() *connections {
 	h2.SetUnencryptedHTTP2(true)
 	// The standard dialer has TCP probe an idle connection.
 	dialer := &net.Dialer{KeepAlive: -1}
+	closing, end := context.WithCancel(context.Background())
 	return &connections{
-		open: map[string][]*connection{},
+		closing: closing,
+		end:     end,
+		open:    map[string][]*connection{},
 		transport: &http.Transport{
 			Protocols: &h2,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -138,7 +143,7 @@ func (cs *connections) take(ctx context.Context, u *url.URL) (conn *connection, 
 	conn = &connection{ClientConn: cc, url: key, heard: h, streams: 1}
 	if !cs.add(conn) {
 		_ = cc.Close()
-		return nil, false, errClientClosed
+		return nil, false, internalgrpc.ErrDialerClosed
 	}
 	return conn, false, nil
 }
@@ -147,10 +152,11 @@ func (cs *connections) take(ctx context.Context, u *url.URL) (conn *connection, 
 func (cs *connections) add(c *connection) bool {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if !cs.closed {
-		cs.open[c.url] = append(cs.open[c.url], c)
+	if cs.closed() {
+		return false
 	}
-	return !cs.closed
+	cs.open[c.url] = append(cs.open[c.url], c)
+	return true
 }
 
 // takeKept returns nil if no kept connection can take the stream.
@@ -160,8 +166,8 @@ func (cs *connections) takeKept(key string) (*connection, error) {
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if cs.closed {
-		return nil, errClientClosed
+	if cs.closed() {
+		return nil, internalgrpc.ErrDialerClosed
 	}
 	cs.open[key] = slices.DeleteFunc(cs.open[key], func(c *connection) bool {
 		if c.streams > 0 || c.Err() == nil && c.heard.lately() {
@@ -213,14 +219,22 @@ func (cs *connections) leave(c *connection) bool {
 	return true
 }
 
+// closed reports whether close was called.
+func (cs *connections) closed() bool { return cs.closing.Err() != nil }
+
 // close closes every connection, those with streams included.
 func (cs *connections) close() {
+	closeAll(cs.takeAll())
+}
+
+// takeAll ends closing and returns the connections that are open.
+func (cs *connections) takeAll() []*connection {
 	cs.mu.Lock()
-	cs.closed = true
+	defer cs.mu.Unlock()
+	cs.end()
 	all := slices.Concat(slices.Collect(maps.Values(cs.open))...)
 	clear(cs.open)
-	cs.mu.Unlock()
-	closeAll(all)
+	return all
 }
 
 // closeAll closes conns. The caller does not hold connections.mu: closing can

@@ -51,7 +51,8 @@ func NewClient(o Options) *Client {
 	return &Client{options: o, conns: newConnections(), google: newGoogleLogin(googleMetadataServer)}
 }
 
-// Close breaks off every open stream and lets no new one open.
+// Close breaks off every open stream and every Open in progress, and lets no
+// new stream open.
 func (c *Client) Close() error {
 	c.conns.close()
 	return nil
@@ -64,9 +65,15 @@ func (c *Client) Open(ctx context.Context, ep *internalgrpc.Endpoint) (internalg
 		"Content-Type": {"application/grpc"},
 		"Te":           {"trailers"},
 	}
-	s, err := c.open(ctx, ep, header, log)
+	openCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.conns.closing, cancel)()
+	s, err := c.open(openCtx, ep, header, log)
 	if err == nil {
 		return s, nil
+	}
+	if c.conns.closed() {
+		return nil, fmt.Errorf("failed to open a callout stream: %w", internalgrpc.ErrDialerClosed)
 	}
 	// A connection attempt ends by a timer of its own, which can be ahead of the
 	// context's. The caller reads from the context that the time is up.

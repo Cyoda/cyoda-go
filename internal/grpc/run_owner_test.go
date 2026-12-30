@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -699,5 +700,38 @@ func TestRunOwner_UnbuildableRequestOpensNothing(t *testing.T) {
 	res := d.RunOwner(testContext(), call, 4, budget())
 	if res.Failure == nil || res.Failure.Kind != contract.Terminal || !errors.Is(res.Err(), contract.ErrAuthContextUnavailable) || res.HandedOff || len(dialer.openedNames()) != 0 {
 		t.Errorf("res = %+v opened %v; want Terminal (auth context) and nothing opened", res, dialer.openedNames())
+	}
+}
+
+// A closed dialer means that this pnode is stopping: nobody else is given the
+// work, whatever the callout allows, and the endpoint is not blamed.
+func TestRunOwner_DialerClosed(t *testing.T) {
+	notOpened := fakeEndpoint{open: func(context.Context) error { return fmt.Errorf("not opened: %w", ErrDialerClosed) }}
+	for name, tc := range map[string]struct {
+		endpoint  fakeEndpoint
+		handedOff bool
+	}{
+		"before the stream was open":        {notOpened, false},
+		"before the work":                   {ends(Delivery{NotDelivered: true, Closed: true}), false},
+		"after the work":                    {ends(Delivery{Lost: true, Closed: true}), true},
+		"not delivered, but it called back": {ends(Delivery{NotDelivered: true, SawCallback: true, Closed: true}), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			records := captureSlog(t)
+			d, dialer := endpointDispatcher(t, NewMemberRegistry(), []*Endpoint{endpointNamed("a"), endpointNamed("b")}, tc.endpoint, tc.endpoint)
+			res := d.RunOwner(testContext(), processorCall("x", true, 5*time.Second), 4, budget())
+			if res.Failure == nil || res.Failure.Kind.MayTryAnother(true) || res.TriesUsed != 1 || len(dialer.openedNames()) != 1 || res.HandedOff != tc.handedOff {
+				t.Fatalf("res = %+v, want one try, HandedOff %v and a failure that forbids another", res, tc.handedOff)
+			}
+			var appErr *common.AppError
+			if !errors.As(res.Err(), &appErr) || appErr.Status != http.StatusServiceUnavailable || !appErr.Retryable {
+				t.Errorf("err = %v, want a retryable 503", res.Err())
+			}
+			for _, r := range *records {
+				if r.level >= slog.LevelError {
+					t.Errorf("logged as a failure: %+v", r)
+				}
+			}
+		})
 	}
 }

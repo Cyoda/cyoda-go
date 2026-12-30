@@ -114,6 +114,9 @@ func (s *stream) Deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) 
 	end.SawCallback = s.sawCallback.Load()
 	s.broken = end.cause != nil
 	if end.cause != nil && (end.NotDelivered || end.Lost) {
+		if end.Closed = s.conns.closed(); end.Closed {
+			return end.Delivery
+		}
 		// The caller logs the failed try at ERROR. It does not know the cause.
 		s.log.Warn("callout stream failed", "err", redact(end.cause, s.header, pass))
 	}
@@ -190,7 +193,7 @@ func (s *stream) receiveAll() ending {
 	var watch requestWatch
 	for {
 		f, err := s.receive()
-		if errors.Is(err, errTooLarge) {
+		if errors.Is(err, errTooLarge) && s.work.Load() != nil {
 			// Nothing but an answer is ever as large.
 			return ending{Delivery: internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}}
 		}

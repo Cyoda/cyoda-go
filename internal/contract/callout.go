@@ -25,7 +25,8 @@ const (
 	NoAnswer
 	// MemberFailed: the cnode answered success=false.
 	MemberFailed
-	// Terminal: the try would fail identically on any cnode.
+	// Terminal: no other try is of use. It would fail identically on any cnode,
+	// or this pnode is stopping.
 	Terminal
 )
 

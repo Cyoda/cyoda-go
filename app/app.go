@@ -1096,9 +1096,10 @@ func (a *App) Close() error {
 	// Shutdown does not leave it claiming and heartbeating against a store
 	// that is closing. After Shutdown this does nothing.
 	a.DrainScheduler(context.Background())
-	// A callout on an endpoint that the servers' drains did not wait out ends
-	// here: it would hold its transaction, and a store that waits for its
-	// connections to come back, until its deadline.
+	// A callout whose try on an endpoint is still open after the servers' drains
+	// ends here, with no further try. It would hold its transaction, and a store
+	// that waits for its connections to come back, until its deadline. One that
+	// pauses between two tries ends when it begins the next, within 2 s.
 	if a.endpoints != nil {
 		_ = a.endpoints.Close() // never fails
 	}

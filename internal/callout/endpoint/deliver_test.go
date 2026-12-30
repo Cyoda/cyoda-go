@@ -168,26 +168,40 @@ func TestDeliver_AnswerOverTheLimit(t *testing.T) {
 }
 
 func TestDeliver_StreamBrokenBeforeTheWork(t *testing.T) {
-	received := make(chan struct{}, 1)
 	for name, end := range map[string]func(calloutServer) error{
 		"ended":        func(calloutServer) error { return nil },
 		"out of order": func(s calloutServer) error { return sendAnswer(s, "early") },
+		"too large":    func(s calloutServer) error { return s.Send(tunnel(make([]byte, calloutstream.MaxMessage+1))) },
 	} {
 		t.Run(name, func(t *testing.T) {
+			received := make(chan struct{}, 2)
+			logs := captureLogs(t)
 			lis := startCnode(t, func(s calloutServer) error {
 				if err := sendReady(s); err != nil {
 					return err
 				}
 				defer func() { received <- struct{}{} }()
 				return end(s)
-			})
-			s := open(t, newClient(t, endpoint.Options{}), lis.url())
-			defer s.Close()
-			await(t, received)
+			}, grpc.MaxSendMsgSize(2*calloutstream.MaxMessage))
+			c := newClient(t, endpoint.Options{})
+			s := open(t, c, lis.url())
+			if name == "too large" {
+				time.Sleep(200 * time.Millisecond) // the server cannot send all of it
+			} else {
+				await(t, received)
+			}
 			time.Sleep(200 * time.Millisecond) // for the end to arrive
 			want := internalgrpc.Delivery{NotDelivered: true}
 			if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
 				t.Errorf("Delivery = %+v, want %+v", del, want)
+			}
+			s.Close()
+			if got := logs.String(); !strings.Contains(got, "callout stream failed") {
+				t.Errorf("the cause is not logged: %s", got)
+			}
+			open(t, c, lis.url()).Close()
+			if got := lis.accepted.Load(); got != 2 {
+				t.Errorf("%d connections, want 2: the broken one is not used again", got)
 			}
 		})
 	}
@@ -580,5 +594,20 @@ func TestDeliver_AnswerAfterTheCallbacksEnded(t *testing.T) {
 	defer s.Close()
 	if del := s.Deliver(within(t, patience), event("work"), "pass"); del.Answer.GetTextData() != "done" {
 		t.Errorf("Delivery = %+v, want the answer", del)
+	}
+}
+
+func TestDeliver_ClientClosedAfterTheWork(t *testing.T) {
+	c := newClient(t, endpoint.Options{})
+	lis := startCnode(t, afterWork(func(s calloutServer) error { _ = c.Close(); <-s.Context().Done(); return nil }))
+	logs := captureLogs(t)
+	s := open(t, c, lis.url())
+	defer s.Close()
+	want := internalgrpc.Delivery{Lost: true, Closed: true}
+	if del := s.Deliver(within(t, patience), event("work"), ""); del != want {
+		t.Errorf("Delivery = %+v, want %+v", del, want)
+	}
+	if got := logs.String(); strings.Contains(got, "level=WARN") || strings.Contains(got, "level=ERROR") {
+		t.Errorf("logged as a failure: %s", got)
 	}
 }
