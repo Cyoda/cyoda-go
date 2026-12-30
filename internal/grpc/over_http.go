@@ -3,11 +3,14 @@ package grpc
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +28,8 @@ const (
 	// answerWindow is how many bytes of an answer the bridge takes from the gRPC
 	// server before the client has read them.
 	answerWindow = 64 << 10
+
+	serverStopped = "the gRPC server has stopped"
 )
 
 // IsGRPC reports whether r is a gRPC request.
@@ -164,14 +169,39 @@ func (b *grpcBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = "http", "grpc", ""
 			r.Out.Trailer = nil
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Body = &bridgeAnswer{ReadCloser: resp.Body, answer: resp, listener: b.listener}
+			return nil
+		},
 		ErrorHandler: notForwarded,
 		ErrorLog:     b.proxyLog,
 	}
 	proxy.ServeHTTP(w, r)
 }
 
+// bridgeAnswer is the body of an answer. One that the server's stop breaks off
+// ends with the status Unavailable, as the client of a lost connection sees it.
+type bridgeAnswer struct {
+	io.ReadCloser
+	answer   *http.Response
+	listener *bridgeListener
+}
+
+func (a *bridgeAnswer) Read(p []byte) (int, error) {
+	n, err := a.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && a.listener.closed.Load() {
+		a.answer.Trailer = http.Header{
+			"Grpc-Status":  {strconv.Itoa(int(codes.Unavailable))},
+			"Grpc-Message": {url.PathEscape(serverStopped)},
+		}
+		err = io.EOF
+	}
+	return n, err
+}
+
 // notForwarded answers a request that got no answer from the gRPC server. An
-// answer that breaks off later is reset by the proxy, which logs it at DEBUG.
+// answer that breaks off later for another reason than the server's stop is
+// reset by the proxy, which logs it at DEBUG.
 //
 // Only a stop of the server that the bridge's owner did not announce is a
 // failure of this node, and the listener tells it: the server also closes a
@@ -188,7 +218,7 @@ func (b *grpcBridge) notForwarded(w http.ResponseWriter, r *http.Request, expire
 		if !b.closing.Load() {
 			b.logGone.Do(func() { slog.Error("failed to forward a gRPC request: the gRPC server has stopped", attrs...) })
 		}
-		writeGRPCStatus(w, codes.Unavailable, "the gRPC server has stopped")
+		writeGRPCStatus(w, codes.Unavailable, serverStopped)
 	default:
 		slog.Debug("gRPC request was not completed", attrs...)
 		writeGRPCStatus(w, codes.Unavailable, "the call was not completed")

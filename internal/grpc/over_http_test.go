@@ -603,6 +603,28 @@ func TestGRPCOverHTTP_ServerStopsDuringACall(t *testing.T) {
 	}
 }
 
+// The client of a stream that a stop breaks off learns what the client of the
+// gRPC port does: another try, elsewhere, may succeed.
+func TestGRPCOverHTTP_ServerStopsDuringAStream(t *testing.T) {
+	s := newEchoServer(t)
+	client, closeBridge := overHTTP(t, s, 0)
+	stream, err := client.StartStreaming(callbackContext(t))
+	if err != nil {
+		t.Fatalf("startStreaming: %v", err)
+	}
+	if err := stream.Send(&cepb.CloudEvent{Id: "1"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	closeBridge()
+	s.Stop()
+	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
+		t.Errorf("a stream the server broke off: %v, want Unavailable", err)
+	}
+}
+
 // floodServer answers with 16 MiB in messages of 16 KiB and counts what it has
 // handed over.
 type floodServer struct {
