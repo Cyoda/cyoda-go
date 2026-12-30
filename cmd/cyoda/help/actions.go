@@ -146,14 +146,17 @@ func emitOpenAPIYAML(w io.Writer) int {
 	return 0
 }
 
-// emitGRPCProto writes the raw .proto source to w, concatenating the
-// cyoda-cloud-api.proto and the cloudevents.proto with separator
-// comments so they are human-readable in one stream.
+// emitGRPCProto writes the raw .proto sources to w, concatenated with
+// separator comments so they are human-readable in one stream.
 func emitGRPCProto(w io.Writer) int {
 	fmt.Fprintln(w, "// ====================================================================")
 	fmt.Fprintln(w, "// proto/cyoda/cyoda-cloud-api.proto")
 	fmt.Fprintln(w, "// ====================================================================")
 	fmt.Fprintln(w, protos.CyodaCloudAPIProto)
+	fmt.Fprintln(w, "// ====================================================================")
+	fmt.Fprintln(w, "// proto/cyoda/callout-service.proto")
+	fmt.Fprintln(w, "// ====================================================================")
+	fmt.Fprintln(w, protos.CalloutServiceProto)
 	fmt.Fprintln(w, "// ====================================================================")
 	fmt.Fprintln(w, "// proto/cloudevents/cloudevents.proto")
 	fmt.Fprintln(w, "// ====================================================================")

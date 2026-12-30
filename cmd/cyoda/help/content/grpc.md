@@ -705,7 +705,7 @@ grpcurl -plaintext -import-path ./proto -proto cyoda/cyoda-cloud-api.proto local
 grpcurl -plaintext -import-path ./proto -proto cyoda/cyoda-cloud-api.proto localhost:9090 list org.cyoda.cloud.api.grpc.CloudEventsService
 ```
 
-The `-import-path ./proto` examples below need the two proto files on disk: write them with `cyoda help grpc proto` (it prints `cyoda-cloud-api.proto` and `cloudevents.proto`, separated by comments) and save them as `./proto/cyoda/cyoda-cloud-api.proto` and `./proto/cloudevents/cloudevents.proto`. The server does not serve gRPC reflection, so every `grpcurl` call, `list` included, needs the proto files.
+The `-import-path ./proto` examples below need two proto files on disk: `cyoda help grpc proto` prints `cyoda-cloud-api.proto`, `callout-service.proto` and `cloudevents.proto`, separated by comments. Save the first and the last as `./proto/cyoda/cyoda-cloud-api.proto` and `./proto/cloudevents/cloudevents.proto`. The server does not serve gRPC reflection, so every `grpcurl` call, `list` included, needs the proto files.
 
 **Describe the CloudEventsService:**
 
@@ -744,7 +744,7 @@ grpcurl -plaintext \
 
 ## ACTION DETAILS
 
-- `cyoda help grpc proto` — emit raw `.proto` source for `cyoda-cloud-api.proto` and `cloudevents.proto` (concatenated with separator comments)
+- `cyoda help grpc proto` — emit raw `.proto` source for `cyoda-cloud-api.proto`, `callout-service.proto` and `cloudevents.proto` (concatenated with separator comments)
 - `cyoda help grpc json` — emit the gRPC service `FileDescriptorSet` as JSON (standard protobuf descriptor form)
 
 ## SEE ALSO
