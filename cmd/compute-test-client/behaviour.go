@@ -23,14 +23,18 @@ const (
 	// behaviourCriterionReasonNUL answers a criterion as a refusal whose reason
 	// holds U+0000, and serves every other request from the catalog.
 	behaviourCriterionReasonNUL behaviour = "criterion-reason-nul"
+
+	// behaviourOtherKind answers with a success of another kind of callout: a
+	// criterion as a processor, every other request as a criterion that matches.
+	behaviourOtherKind behaviour = "other-kind"
 )
 
 func parseBehaviour(s string) (behaviour, error) {
 	switch b := behaviour(strings.TrimSpace(s)); b {
-	case behaviourCatalog, behaviourStall, behaviourFail, behaviourFailRetryable, behaviourFailSilent, behaviourLateCallback, behaviourDrop, behaviourHold, behaviourCriterionReasonNUL:
+	case behaviourCatalog, behaviourStall, behaviourFail, behaviourFailRetryable, behaviourFailSilent, behaviourLateCallback, behaviourDrop, behaviourHold, behaviourCriterionReasonNUL, behaviourOtherKind:
 		return b, nil
 	default:
-		return "", fmt.Errorf("unknown behaviour %q (want stall, fail, fail-retryable, fail-silent, late-callback, drop, hold, criterion-reason-nul, or unset)", s)
+		return "", fmt.Errorf("unknown behaviour %q (want stall, fail, fail-retryable, fail-silent, late-callback, drop, hold, criterion-reason-nul, other-kind, or unset)", s)
 	}
 }
 

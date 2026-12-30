@@ -319,6 +319,15 @@ func (d *dispatcher) handleCallout(ctx context.Context, msg *cepb.CloudEvent, pa
 			reply, err := d.buildCriteriaRefusal(head.RequestID, head.EntityID, "scripted reason\x00with U+0000")
 			return reply, false, err
 		}
+	case behaviourOtherKind:
+		var reply *cepb.CloudEvent
+		var err error
+		if kind == "criterion" {
+			reply, err = d.buildProcessorResponse(head.RequestID, head.EntityID, nil, true, "", nil)
+		} else {
+			reply, err = d.buildCriteriaResponse(head.RequestID, head.EntityID, true, true, "", nil)
+		}
+		return reply, false, err
 	case behaviourFail, behaviourFailRetryable, behaviourFailSilent:
 		var verdict *bool
 		if d.behaviour == behaviourFailRetryable {
