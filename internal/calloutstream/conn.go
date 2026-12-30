@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+// What both ends of a callout stream must agree on beside the frames.
+const (
+	// MaxMessage is the most bytes one message of the stream may have. Both
+	// ends set it as their gRPC receive limit.
+	MaxMessage = 16 << 20
+	// TokenKey is the metadata key of the callout token.
+	TokenKey = "cyoda-callout-token"
+)
+
 const (
 	maxFrame  = 32 << 10 // the most bytes one frame carries
 	maxUnread = 1 << 20  // the most received bytes held for Read
