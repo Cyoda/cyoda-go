@@ -239,22 +239,55 @@ func TestDeliver_StreamBrokenMidwayThroughTheWork(t *testing.T) {
 	}
 }
 
-// An application that is slow says nothing against the connection. One that did
-// not take the work does.
-func TestDeliver_ConnectionAfterNoAnswer(t *testing.T) {
+// Only the compute node's verdict proves that the connection works.
+func TestDeliver_ConnectionIsKeptAfterAVerdict(t *testing.T) {
+	tooLarge := eventFilling(t, calloutstream.MaxMessage+1, answerFrame)
+	silence := func(s calloutServer) error { <-s.Context().Done(); return nil }
 	for name, tc := range map[string]struct {
-		serve func(calloutServer) error
+		serve func(lis *listener, s calloutServer) error
 		bytes int
+		leave bool // the caller leaves, rather than the time being up
 		conns int32
 	}{
-		"slow application": {afterWork(func(s calloutServer) error { <-s.Context().Done(); return nil }), 10, 1},
-		"work not taken":   {readyThenWait, 8 << 20, 2},
+		"answer":                {serve: func(_ *listener, s calloutServer) error { return echo(s) }, conns: 1},
+		"not delivered":         {serve: func(_ *listener, s calloutServer) error { return send(notDelivered())(s) }, conns: 1},
+		"application failed":    {serve: func(_ *listener, s calloutServer) error { return send(appFailed(cyodapb.AppFailed_STATUS, 500))(s) }, conns: 1},
+		"answer over the limit": {serve: func(_ *listener, s calloutServer) error { return send(answerFrame(tooLarge))(s) }, conns: 1},
+		"verdict before the whole work was taken": {serve: func(lis *listener, s calloutServer) error {
+			before := lis.received.Load()
+			if err := sendReady(s); err != nil {
+				return err
+			}
+			for lis.received.Load() < before+32<<10 && s.Context().Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			if err := s.Send(appFailed(cyodapb.AppFailed_STATUS, 413)); err != nil {
+				return err
+			}
+			return silence(s)
+		}, bytes: 8 << 20, conns: 1},
+		"no answer in time": {serve: func(_ *listener, s calloutServer) error { return afterWork(silence)(s) }, conns: 2},
+		"caller left":       {serve: func(_ *listener, s calloutServer) error { return afterWork(silence)(s) }, leave: true, conns: 2},
+		"work not taken":    {serve: func(_ *listener, s calloutServer) error { return readyThenWait(s) }, bytes: 8 << 20, conns: 2},
+		"stream lost": {serve: func(_ *listener, s calloutServer) error {
+			return afterWork(func(calloutServer) error { return nil })(s)
+		}, conns: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			lis := startCnode(t, tc.serve)
+			lis := listen(t, "127.0.0.1:0")
+			serveCnode(t, lis, func(s calloutServer) error { return tc.serve(lis, s) }, grpc.MaxSendMsgSize(2*calloutstream.MaxMessage))
 			c := newClient(t, endpoint.Options{})
 			s := open(t, c, lis.url())
-			s.Deliver(within(t, 200*time.Millisecond), event(strings.Repeat("x", tc.bytes)), "")
+			limit := patience
+			if tc.conns == 2 && !tc.leave {
+				limit = 200 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			if tc.leave {
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+			s.Deliver(ctx, event(strings.Repeat("x", tc.bytes)), "")
 			s.Close()
 			open(t, c, lis.url()).Close()
 			if got := lis.accepted.Load(); got != tc.conns {
@@ -262,6 +295,22 @@ func TestDeliver_ConnectionAfterNoAnswer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A compute node can vanish without a word. The next try must not spend the
+// callout's ready budget on the connection to it.
+func TestOpen_AfterTheCnodeVanished(t *testing.T) {
+	url, shut := valve(t, startCnode(t, readyThenWait).Addr().String())
+	c := newClient(t, endpoint.Options{})
+	s := open(t, c, url)
+	shut()
+	s.Deliver(within(t, 200*time.Millisecond), event("work"), "")
+	s.Close()
+	next, err := c.Open(within(t, 2*time.Second), at(url))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	next.Close()
 }
 
 func TestDeliver_CancelReachesTheCnode(t *testing.T) {
@@ -279,12 +328,13 @@ func TestDeliver_CancelReachesTheCnode(t *testing.T) {
 	await(t, cancelled)
 }
 
-// valve passes bytes between a client and a server until it is shut: then it
-// takes no more from the client.
+// valve passes bytes between a client and a server. shut makes it take no more
+// from the client on the connections open by then; later ones work.
 func valve(t *testing.T, target string) (url string, shut func()) {
 	t.Helper()
 	lis := listen(t, "127.0.0.1:0")
-	closed := make(chan struct{})
+	var mu sync.Mutex
+	current := make(chan struct{})
 	go func() {
 		for {
 			in, err := lis.Listener.Accept()
@@ -297,6 +347,9 @@ func valve(t *testing.T, target string) (url string, shut func()) {
 				return
 			}
 			t.Cleanup(func() { in.Close(); out.Close() })
+			mu.Lock()
+			closed := current
+			mu.Unlock()
 			go io.Copy(in, out)
 			go func() {
 				buf := make([]byte, 4<<10)
@@ -316,7 +369,12 @@ func valve(t *testing.T, target string) (url string, shut func()) {
 			}()
 		}
 	}()
-	return lis.url(), sync.OnceFunc(func() { close(closed) })
+	return lis.url(), func() {
+		mu.Lock()
+		defer mu.Unlock()
+		close(current)
+		current = make(chan struct{})
+	}
 }
 
 // A compute node that hangs must not hold the callout, whose transaction is

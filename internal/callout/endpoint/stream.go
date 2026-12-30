@@ -45,10 +45,10 @@ type stream struct {
 	// another. Closing it fails the Write in progress and every later one.
 	out  *io.PipeWriter
 	resp *http.Response // nil until the server has answered
-	// broken: the connection is in doubt and gets no further stream. That is so
-	// while the server has not answered on it, and when it did not take the whole
-	// work. A slow application says nothing against it, and a connection that has
-	// ended or gone silent is found when the next stream looks for one.
+	// broken: the connection gets no further stream. That is so when the try
+	// ended without a verdict of the compute node: it may be slow, but the
+	// connection may also be dead, and nothing tells the two apart. A new
+	// greeting is cheap; a dead connection costs the callout its ready budget.
 	broken bool
 
 	work        atomic.Pointer[work] // nil until the work is sent
@@ -81,7 +81,6 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 	if err != nil {
 		return false, fmt.Errorf("failed to start the stream: %w", err)
 	}
-	s.broken = false
 	s.conns.share(s.conn)
 	if s.resp.StatusCode != http.StatusOK {
 		return true, fmt.Errorf("the server answered with HTTP status %d", s.resp.StatusCode)
@@ -99,6 +98,7 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 	if !stop() {
 		return true, context.Cause(ctx)
 	}
+	s.broken = false
 	s.ended = make(chan struct{})
 	go func() {
 		s.end = s.receiveAll()
@@ -112,6 +112,7 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 func (s *stream) Deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) internalgrpc.Delivery {
 	end := s.deliver(ctx, ce, pass)
 	end.SawCallback = s.sawCallback.Load()
+	s.broken = end.cause != nil
 	if end.cause != nil && (end.NotDelivered || end.Lost) {
 		// The caller logs the failed try at ERROR. It does not know the cause.
 		s.log.Warn("callout stream failed", "err", redact(end.cause, s.header, pass))
@@ -141,7 +142,6 @@ func (s *stream) deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) 
 	stop := context.AfterFunc(ctx, func() { s.out.CloseWithError(errStreamClosed) })
 	sent, err := s.out.Write(message)
 	stop()
-	s.broken = err != nil
 	if err != nil && sent == 0 && ctx.Err() == nil {
 		return notDelivered(fmt.Errorf("the stream broke before the work: %w", err))
 	}
@@ -171,7 +171,7 @@ type work struct {
 	tunnel *calloutstream.Conn // nil if the callout has no callbacks
 }
 
-// ending is how a stream ended. cause is set if that was not by a frame.
+// ending is how a stream ended. cause is set if that was not by a verdict.
 type ending struct {
 	internalgrpc.Delivery
 	cause error
@@ -192,7 +192,7 @@ func (s *stream) receiveAll() ending {
 		f, err := s.receive()
 		if errors.Is(err, errTooLarge) {
 			// Nothing but an answer is ever as large.
-			return ending{Delivery: internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}, cause: err}
+			return ending{Delivery: internalgrpc.Delivery{AppFailed: true, Reason: cyodapb.AppFailed_TOO_LARGE}}
 		}
 		if err != nil {
 			return lost(err)
