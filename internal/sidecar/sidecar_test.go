@@ -131,13 +131,22 @@ func publicCyoda(t *testing.T) string {
 	return listen(t, http.HandlerFunc(ok), false).URL
 }
 
+// wantRefused opens streams until one is refused. One that is opened just after
+// the reason to refuse it can still be taken.
 func wantRefused(t *testing.T, client cyodapb.CalloutServiceClient) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), patience)
-	defer cancel()
-	s, err := client.Callout(ctx) // it can fail here, if a new connection is needed
-	if err == nil {
-		_, err = s.Recv()
+	first := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), patience)
+		defer cancel()
+		s, err := client.Callout(ctx) // it can fail here, if a new connection is needed
+		if err == nil {
+			_, err = s.Recv()
+		}
+		return err
+	}
+	err := first()
+	for deadline := time.Now().Add(patience); err == nil && time.Now().Before(deadline); err = first() {
+		time.Sleep(time.Millisecond)
 	}
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("a new stream ends with %v, want Unavailable", err)
