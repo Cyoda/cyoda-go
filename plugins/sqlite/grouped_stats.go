@@ -49,19 +49,19 @@ var _ spi.GroupedAggregator = (*entityStore)(nil)
 // filter parts go into SQL WHERE; the residual is applied inside Next() via
 // the same evaluateFilter() used by Search.
 //
-// PointInTime (when non-nil) walks entity_versions at the requested snapshot
-// time (snapshotRowsQuery), matching getSnapshot and GetAsAt.
+// PointInTime (when non-nil) reads the entities as they were at that instant
+// (snapshotRowsQuery), matching getSnapshot and GetAsAt.
 //
 // In-tx semantics (D11 RYW): when a transaction is active and PointInTime
 // is NOT set, the iterator streams the same overlay
-// (entity_versions @ tx.SnapshotTime + tx.Buffer − tx.Deletes) through one
+// (the entities at tx.SnapshotTime + tx.Buffer − tx.Deletes) through one
 // cursor (tx_overlay.go). Without this branch, grouped-stats would query
 // the `entities` table directly and miss buffered writes / fail to mask
 // buffered deletes, violating read-your-writes promised by spec D11.
 //
 // A point-in-time read is committed-only: with PointInTime set, an ambient
 // transaction is ignored and its buffer is not overlaid. The read goes
-// through the plain PIT path over entity_versions, as do counts and
+// through the plain point-in-time path, as do counts and
 // grouped stats at an instant.
 //
 // OrderBy: empty means order is unspecified (a deterministic entity_id
@@ -97,7 +97,7 @@ func (s *entityStore) Iterate(
 	}
 
 	// Zero-value Filter means "match all" per the spi.EntityStore.Iterate contract.
-	plan, err := planFor(filter, rowsAt(opts.PointInTime))
+	plan, err := planFor(filter)
 	if err != nil {
 		return nil, fmt.Errorf("Iterate: %w", err)
 	}
@@ -112,7 +112,7 @@ func (s *entityStore) Iterate(
 	var baseArgs []any
 	pointInTime := opts.PointInTime != nil
 	if pointInTime {
-		baseQuery, baseArgs, err = s.snapshotRowsQuery(searchOpts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, -1, 0)
+		baseQuery, baseArgs, err = s.snapshotRowsQuery(searchOpts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, -1)
 		if err != nil {
 			return nil, fmt.Errorf("Iterate: %w", err)
 		}
@@ -236,7 +236,7 @@ func (s *entityStore) GroupedAggregate(
 	// unknown meta path, an operand fitting no declared type, ...). It too
 	// comes before the stdev decline, for the same reason as path validation.
 	// Zero-value Filter means "match all" (same convention as Iterate).
-	plan, err := planFor(filter, rowsAt(opts.PointInTime))
+	plan, err := planFor(filter)
 	if err != nil {
 		return nil, fmt.Errorf("GroupedAggregate: %w", err)
 	}
@@ -266,21 +266,14 @@ func (s *entityStore) GroupedAggregate(
 		groupPaths[i] = path
 	}
 
-	// SELECT list: group-key columns first, then COUNT(*), then each agg.
-	selectParts := make([]string, 0, len(groupExprs)+1+len(opts.Aggregations))
-	for i, expr := range groupExprs {
-		selectParts = append(selectParts, fmt.Sprintf("%s AS gk_%d", expr, i))
-	}
-	selectParts = append(selectParts, "COUNT(*) AS gs_count")
+	aggregates := make([]aggregateSQL, len(opts.Aggregations))
 	for i, a := range opts.Aggregations {
-		aggSQL, err := aggregateExprToSQL(a)
-		if err != nil {
+		if aggregates[i], err = aggregateExprToSQL(a); err != nil {
 			return nil, err
 		}
-		selectParts = append(selectParts, fmt.Sprintf("%s AS agg_%d", aggSQL, i))
 	}
 
-	q, args, queryDB := s.groupedAggregateQuery(model, groupExprs, selectParts, plan, opts)
+	q, args, queryDB := s.groupedAggregateQuery(model, groupExprs, aggregates, plan, opts)
 
 	rows, err := queryDB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -364,46 +357,47 @@ func (s *entityStore) GroupedAggregate(
 // Inputs are normally validated upstream; this is defence-in-depth.
 var ErrInvalidGroupExpr = errors.New("invalid group expression")
 
-// groupedAggregateQuery builds the GroupedAggregate statement over
-// selectParts, grouped by groupExprs and filtered by plan, with its
-// arguments, and returns the pool it runs on.
-func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs, selectParts []string, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, *sql.DB) {
-	// The live read aggregates the current-state table on the writer; an
-	// instant aggregates the latest version of each entity at or before it,
-	// committed only, on the read pool, over snapshotBase. Both expose the
-	// data (the JSONB BLOB) and metadata columns, under the same names, that
-	// the group, aggregate and filter SQL reference unqualified.
-	var q string
-	var args []any
-	queryDB := s.db
+// groupedAggregateQuery builds the GroupedAggregate statement, grouped by
+// groupExprs and filtered by plan, with its arguments, and returns the pool it
+// runs on. Its columns are the group keys, the count and the aggregates.
+//
+// The live read aggregates the live rows of entities on the writer; an instant
+// aggregates the entities as they were then (snapshotRows), committed only, on
+// the read pool. A subquery computes the group keys and the aggregates' inputs
+// from each row, so the grouping above it, which spans the parts of the
+// candidates, carries no document.
+func (s *entityStore) groupedAggregateQuery(model spi.ModelRef, groupExprs []string, aggregates []aggregateSQL, plan sqlPlan, opts spi.GroupedAggregationsOptions) (string, []any, *sql.DB) {
+	searchOpts := spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}
+	rows, queryDB := s.currentRows(searchOpts, plan), s.db
 	if opts.PointInTime != nil {
-		q, args = s.snapshotBase(strings.Join(selectParts, ", "), versionAsEntity,
-			spi.SearchOptions{ModelName: model.EntityName, ModelVersion: model.ModelVersion}, timeToMicro(*opts.PointInTime))
-		queryDB = s.readDB
-	} else {
-		q = "SELECT " + strings.Join(selectParts, ", ") +
-			" FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND " + liveRowTerm
-		args = []any{string(s.tenantID), model.EntityName, model.ModelVersion}
+		rows, queryDB = s.snapshotRows(searchOpts, timeToMicro(*opts.PointInTime), plan), s.readDB
 	}
-	if plan.where != "" {
-		q += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
+	var inputs, keys, selected []string
+	for i, expr := range groupExprs {
+		key := fmt.Sprintf("gk_%d", i)
+		inputs = append(inputs, expr+" AS "+key)
+		keys = append(keys, key)
 	}
-	if len(groupExprs) > 0 {
-		// GROUP BY uses full expressions (not aliases) for portability — D17.
-		q += " GROUP BY " + strings.Join(groupExprs, ", ")
+	selected = append(selected, keys...)
+	selected = append(selected, "COUNT(*) AS gs_count")
+	for i, a := range aggregates {
+		inputs = append(inputs, fmt.Sprintf("%s AS av_%d, %s AS al_%d", a.value, i, a.long, i))
+		selected = append(selected, fmt.Sprintf("CASE WHEN MAX(al_%[2]d) THEN 9e999 ELSE %[1]s(av_%[2]d) END AS agg_%[2]d", a.fn, i))
 	}
-	// D17 cardinality detection: select one over the cap so we can detect
-	// overflow without an extra COUNT(DISTINCT) round-trip.
-	limit := opts.MaxBuckets + 1
-	if opts.MaxBuckets <= 0 {
-		limit = 0 // 0 disables LIMIT, treat as unbounded
+	if len(inputs) == 0 {
+		inputs = []string{"1"}
 	}
-	if limit > 0 {
+	q := "SELECT " + strings.Join(selected, ", ") + " FROM (" + rows.union(same(strings.Join(inputs, ", ")), -1) + ")"
+	args := rows.args
+	if len(keys) > 0 {
+		q += " GROUP BY " + strings.Join(keys, ", ")
+	}
+	// One over the cap, so that an overflow is detected without a second count
+	// of the groups. No cap, no bound.
+	if opts.MaxBuckets > 0 {
 		q += " LIMIT ?"
-		args = append(args, limit)
+		args = append(args, opts.MaxBuckets+1)
 	}
-
 	return q, args, queryDB
 }
 
@@ -454,6 +448,14 @@ const tallyReadDigits = 20
 // ErrInvalidAggregate signals a malformed AggregateExpr reaching the plugin.
 var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 
+// aggregateSQL is an aggregate in SQL: the function fn over value, unless a row
+// of the group has long.
+type aggregateSQL struct {
+	fn    string // SUM, AVG, MIN or MAX
+	value string // the row's number as REAL, NULL when it is left out
+	long  string // whether the row holds a number of tallyReadDigits digits or more
+}
+
 // aggregateExprToSQL translates AggSum/AggAvg/AggMin/AggMax into the matching
 // SQL aggregate over the stored JSON numbers as REAL. As in the service's Go
 // tally, any other value and a number beyond binary64 range are left out, and
@@ -467,9 +469,9 @@ var ErrInvalidAggregate = errors.New("invalid aggregate expression")
 //
 // Safety invariant: a.Field MUST have been validated upstream — see
 // validateJSONPath grammar.
-func aggregateExprToSQL(a spi.AggregateExpr) (string, error) {
+func aggregateExprToSQL(a spi.AggregateExpr) (aggregateSQL, error) {
 	if err := validateJSONPath(a.Field); err != nil {
-		return "", err
+		return aggregateSQL{}, err
 	}
 	// 9e999 reads as infinity. A test with abs() would fail on -2^63.
 	col := fmt.Sprintf("CASE WHEN json_type(data, '$.%[1]s') IN ('integer','real') "+
@@ -481,24 +483,21 @@ func aggregateExprToSQL(a spi.AggregateExpr) (string, error) {
 	r := fmt.Sprintf("(data -> '$.%s')", a.Field)
 	digits := "length(CASE WHEN instr(lower(" + r + "), 'e') > 0 THEN substr(" + r + ", 1, instr(lower(" + r + "), 'e') - 1) ELSE " + r + " END)" +
 		" - (substr(" + r + ", 1, 1) = '-') - (instr(" + r + ", '.') > 0)"
-	long := fmt.Sprintf("MAX(json_type(data, '$.%[1]s') IN ('integer','real') AND length(%[2]s) >= %[3]d AND %[4]s >= %[3]d)",
+	long := fmt.Sprintf("json_type(data, '$.%[1]s') IN ('integer','real') AND length(%[2]s) >= %[3]d AND %[4]s >= %[3]d",
 		a.Field, r, tallyReadDigits, digits)
-	aggregate := func(fn string) string {
-		return "CASE WHEN " + long + " THEN 9e999 ELSE " + fn + "(" + col + ") END"
-	}
 	switch a.Op {
 	case spi.AggSum:
-		return aggregate("SUM"), nil
+		return aggregateSQL{fn: "SUM", value: col, long: long}, nil
 	case spi.AggAvg:
-		return aggregate("AVG"), nil
+		return aggregateSQL{fn: "AVG", value: col, long: long}, nil
 	case spi.AggMin:
-		return aggregate("MIN"), nil
+		return aggregateSQL{fn: "MIN", value: col, long: long}, nil
 	case spi.AggMax:
-		return aggregate("MAX"), nil
+		return aggregateSQL{fn: "MAX", value: col, long: long}, nil
 	case spi.AggStdev:
 		// Caller filters stdev out before reaching us. Defence-in-depth.
-		return "", fmt.Errorf("%w: stdev not pushable", ErrInvalidAggregate)
+		return aggregateSQL{}, fmt.Errorf("%w: stdev not pushable", ErrInvalidAggregate)
 	default:
-		return "", fmt.Errorf("%w: unknown op %q", ErrInvalidAggregate, a.Op)
+		return aggregateSQL{}, fmt.Errorf("%w: unknown op %q", ErrInvalidAggregate, a.Op)
 	}
 }

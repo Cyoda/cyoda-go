@@ -12,8 +12,8 @@ import (
 )
 
 // entityStore implements spi.EntityStore backed by SQLite.
-// Transactional reads use snapshot isolation against entity_versions;
-// non-transactional reads query the entities table (current state).
+// A transaction reads the entities at its snapshot (pit_read.go) with its own
+// writes over them; other reads query the entities table (current state).
 type entityStore struct {
 	db       *sql.DB
 	readDB   *sql.DB
@@ -516,7 +516,7 @@ func (s *entityStore) liveAtSnapshot(ctx context.Context, entityID string, snaps
 // Snapshot-time convention: submit_time <= snapshotTime (non-strict).
 // This matches the memory plugin's !v.submitTime.After(snapshotTime) and is
 // used consistently across getSnapshot, the tx overlay (tx_overlay.go),
-// DeleteAll tx, snapshotRowsQuery (point-in-time search, iterate and page), and GetAsAt.
+// DeleteAll tx, the model-wide reads at an instant (pit_read.go), and GetAsAt.
 func (s *entityStore) getSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (*spi.Entity, error) {
 	snapshotMicro := timeToMicro(snapshotTime)
 	row := s.db.QueryRowContext(ctx, getSnapshotQuery,
@@ -688,10 +688,9 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 		// Stage every committed id of the model visible at the snapshot —
 		// ids only, no payload bytes. Reads on readDB (see tx_overlay.go
 		// for why an in-tx snapshot read on readDB is correct).
-		query, args := s.snapshotBase("ev.entity_id", versionMetaAsEntity,
-			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion},
-			timeToMicro(tx.SnapshotTime))
-		rows, err := s.readDB.QueryContext(ctx, query, args...)
+		ids := s.snapshotRows(spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion},
+			timeToMicro(tx.SnapshotTime), sqlPlan{})
+		rows, err := s.readDB.QueryContext(ctx, ids.union(same("entity_id"), -1), ids.args...)
 		if err != nil {
 			return fmt.Errorf("query snapshot ids for deleteAll: %w", err)
 		}
@@ -829,9 +828,9 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 		// An instant reads committed history only and ignores any ambient
 		// transaction, on the committed read pool.
 		var count int64
-		base, args := s.snapshotIDStateBase(
-			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(*asAt))
-		err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+base+")", args...).Scan(&count)
+		live := s.snapshotRows(
+			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(*asAt), sqlPlan{})
+		err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+live.union(same("1"), -1)+")", live.args...).Scan(&count)
 		if err != nil {
 			return 0, fmt.Errorf("count entities as at: %w", err)
 		}
@@ -1021,10 +1020,9 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 // larger base parameter list cannot push a full-size filter past the
 // bound-variable cap.
 func (s *entityStore) countByStateAsAt(ctx context.Context, modelRef spi.ModelRef, states []string, asAt time.Time) (map[string]int64, error) {
-	base, args := s.snapshotIDStateBase(
+	query, args := s.snapshotCountByStateQuery(
 		spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(asAt))
-	rows, err := s.readDB.QueryContext(ctx,
-		"SELECT state, COUNT(*) FROM ("+base+") GROUP BY state", args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("count entities by state as at: %w", err)
 	}
@@ -1094,7 +1092,7 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 // against a stale plan after the production query drifted.
 const getPageDirectQuery = `SELECT ` + entityColumnList + `
 		 FROM entities
-		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0
+		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted + 0 = 0
 		 ORDER BY entity_id
 		 LIMIT ? OFFSET ?`
 
@@ -1124,18 +1122,12 @@ func (s *entityStore) getPageDirect(ctx context.Context, modelRef spi.ModelRef, 
 	return page, nil
 }
 
-// getPageAsAt is the asAt!=nil path: the committed-only snapshot statement
-// (snapshotRowsQuery, which the tx overlay (tx_overlay.go) and point-in-time
-// search also run), paged in entity_id order by LIMIT/OFFSET. Ignores any
-// ambient transaction, reading committed-only state.
+// getPageAsAt is the asAt!=nil path: a walk of the model in entity_id order
+// that stops at the page's end (getPageAsAtQuery, which the in-tx page also
+// runs). Ignores any ambient transaction, reading committed-only state.
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
-	searchOpts := spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}
-	query, args, err := s.snapshotRowsQuery(searchOpts, timeToMicro(asAt), sqlPlan{}, nil, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("GetPage: %w", err)
-	}
-
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, getPageAsAtQuery,
+		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, timeToMicro(asAt), limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: asAt query: %w", err)
 	}
@@ -1170,7 +1162,7 @@ func (s *entityStore) getPageTx(ctx context.Context, tx *spi.TransactionState, m
 	if tx.Closed {
 		return nil, fmt.Errorf("GetPage: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
-	overlay, err := s.openTxOverlay(ctx, tx, modelRef, spi.Filter{}, projectFull)
+	overlay, err := s.openTxOverlay(ctx, tx, modelRef, spi.Filter{}, projectPage)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: %w", err)
 	}

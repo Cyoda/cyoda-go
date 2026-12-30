@@ -76,7 +76,7 @@ user and executor, transaction id, creation and submit times). `data` holds the
 entity's domain data only and is the last column. A deleted version is
 `change_type = 'DELETED'` with a `NULL` `data`; `entities.deleted` marks a
 deleted entity. The state index is `idx_entities_state` on `entities (tenant_id,
-model_name, model_version, state) WHERE deleted = 0`. `entities_readable` and
+model_name, model_version, state, 0 + updated_at) WHERE deleted = 0`. `entities_readable` and
 `entity_versions_readable` expose the columns and the decoded `data`.
 `entity_versions` is a rowid table whose primary key
 `(tenant_id, entity_id, version)` is a unique index. A statement that evaluates
@@ -85,35 +85,64 @@ serves, has its `data` read once more for the output. An `ORDER BY entity_id`
 over current state is served by `idx_entities_model_id` and reads each
 document once.
 
-**Latest versions.** A read at an instant and a read inside a transaction
-select each entity's latest version at or before the instant. For one entity,
-`idx_entity_versions_submit_time` finds its versions. For a model,
-`idx_entity_versions_model` on `entity_versions (tenant_id, model_name,
-model_version, entity_id, submit_time, version)` holds every column the
-selection needs. The cost follows the entity's or the model's versions, not the
-tenant's. The join order is fixed (`CROSS JOIN`) and the single-entity
-selection names its index (`INDEXED BY`), so the plans hold without planner
-statistics, which the plugin does not gather (no `ANALYZE`, no `PRAGMA
-optimize`), and with those an operator's `ANALYZE` leaves, also for a tenant
-that has grown since. `TestPlans_FollowTheRowsNotTheTenantsHistory` pins these
-plans and that of the commit's audit stamp in all three cases.
+**Reads at an instant.** A read at an instant T, and a read inside a
+transaction, whose T is the transaction's snapshot, selects each entity's
+latest version at or before T. For one entity,
+`idx_entity_versions_submit_time` finds it. A read of a model joins two parts
+in one statement:
+
+- The entities unchanged since T (last change at or before T), from `entities`, live
+  rows only.
+- The entities changed since T that existed at T, through
+  `idx_entities_model_changed`, with one lookup in
+  `idx_entity_versions_submit_time` for the version of each. A deleted
+  version is dropped.
+
+`GetPage` walks `idx_entities_model_id` in entity-id order instead, with the
+same lookup, and stops at the page's end. No read visits a version replaced
+before T or the row of an entity deleted before T. A count, or a count by
+state, reads the unchanged part from `idx_entities_state` alone.
+
+`idx_entities_model_changed` and `idx_entities_model_id` hold deleted entities
+too, and hold the dates (and the latter the deleted flag) as expressions, for
+example `updated_at + 0`. Only these statements spell them so, which keeps
+SQLite from choosing the two indexes for a condition or sort on the last
+update or creation time. `idx_entities_state` holds its date as `0 + updated_at`,
+so that none of these indexes serves the others' statements.
+
+The statements name the indexes they depend on (`INDEXED BY`) and fix the join
+order (`CROSS JOIN`), so the plans hold without planner statistics, which the
+plugin does not gather (no `ANALYZE`, no `PRAGMA optimize`), and with those an
+operator's `ANALYZE` leaves, also for a tenant that has grown since.
+`TestPlans_FollowTheRowsNotTheTenantsHistory` pins these plans and that of the
+commit's audit stamp in all three cases, and
+`TestSnapshotReads_CostFollowsTheLiveEntities` the work the reads do. The
+design is in [ADR 0007](../adr/0007-sqlite-point-in-time-reads.md).
 
 **Operator indexes.** The plugin creates no index on entity data; `cyoda help
 crud` (Index guidance — sqlite) lists the expressions an operator indexes per
 field type. Each documented index has the prefix `(tenant_id, model_name,
 model_version)` and the predicate `WHERE deleted = 0`, the live-row term of
-every current-state statement (Search, Iterate, grouped statistics). The
+every statement over live entities (Search, Iterate, grouped statistics). The
 predicate lets the planner match the index to that term on an analysed file.
 Without it, on a file where one model holds every row, `ANALYZE` has run and
 the documented indexes exist, SQLite reads the whole table and sorts it for a
 numeric sort in either direction rather than read the index on
 `cyoda_number_order`; on that file the date sorts and the conditions are
 served without it. SQLite matches a partial index to each term of an OR by
-that term alone, so a condition rendered for the current state repeats
+that term alone, so a condition repeats
 `deleted = 0` in every OR term: the two terms of a numeric condition, each
 served by one of its two indexes, and the terms of an OR of conditions or of a
-field's declared types. A condition rendered over `entity_versions` (a point
-in time, a transaction's snapshot) has no such term. A data sort renders the
+field's declared types. A read at an instant or inside a transaction renders
+the same condition in both its parts, and these indexes serve it in the part
+of the unchanged entities; they serve no sort of such a read. SQL gets a
+condition of at most 800 entries, with at most 100 members of ANDs on a path to
+an entry. Of a larger outer AND it gets the members that fit, and of a larger
+outer OR nothing: SQLite refuses an expression more than 1,000 operators deep,
+and its planning time grows with the square of the entries, most with those of
+an AND. The rest is tested in Go. An OR of two terms is rendered with a third that
+matches no row (`state = NULL`): SQLite's work to plan nested ORs of exactly two
+terms doubles with each, until it runs out of memory. A data sort renders the
 class's key, then one `cyoda_sort_tail` term (the kind of a value of another
 kind, the value, and the entity id), so that SQLite reads the order from the
 key's index and sorts only within equal keys. A Boolean `EQUALS` renders
@@ -201,6 +230,15 @@ as the postgres plugin. Runs automatically on startup when
   last.
 - `000017` rebuilds `idx_entity_versions_model` with `entity_id`,
   `submit_time` and `version` after the model columns.
+- `000018` creates `idx_entities_model_changed`, adds columns to
+  `idx_entities_state` and `idx_entities_model_id`, and drops
+  `idx_entity_versions_model`. It first checks the stored history: every
+  entity has versions 1 to its current one, each dated after the one before,
+  and its row carries the dates of the first and the last. A database that
+  breaks this, as one with entities written before v0.9.0 may, is refused with
+  `entities hold history from before v0.9.0`. Its data and indexes are
+  unchanged, the migration version is left marked dirty at 18, and the
+  database must be created anew.
 
 ## Canonical entity-ID order
 

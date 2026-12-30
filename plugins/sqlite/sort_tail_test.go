@@ -79,7 +79,7 @@ func TestSortTail_OrdersAsTheKernel(t *testing.T) {
 				{first, {Source: spi.SourceData, Path: "w", Kind: spi.OrderText, Desc: !desc}},
 			} {
 				t.Run(fmt.Sprintf("%s desc=%v keys=%d", c.name, desc, len(order)), func(t *testing.T) {
-					keys, err := orderKeys(order, "")
+					keys, err := orderKeys(order)
 					if err != nil {
 						t.Fatalf("orderKeys: %v", err)
 					}

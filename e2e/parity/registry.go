@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 308 scenarios in this package: the entries of its literal
+// allTests holds 309 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -230,6 +230,7 @@ var allTests = []NamedTest{
 	// ArrayClauseOperator: the clause's operatorType applies at every tested
 	// position, pushed down, in memory (inside NOT) and through async search.
 	{"ArrayClauseOperator", RunArrayClauseOperator},
+	{"SearchLargeCondition", RunSearchLargeCondition},
 	{"PathAddressingByDeclaredShape", RunPathAddressingByDeclaredShape},
 	{"PathVacuity", RunPathVacuity},
 

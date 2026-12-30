@@ -32,12 +32,12 @@ func TestGroupedAtInstantReadsBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, versionRows)
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	q, _, _ := s.groupedAggregateQuery(model, []string{groupExpr},
-		[]string{groupExpr + " AS gk_0", "COUNT(*) AS gs_count", agg + " AS agg_0"}, plan,
+		[]aggregateSQL{agg}, plan,
 		spi.GroupedAggregationsOptions{PointInTime: &at, MaxBuckets: 10})
 	if strings.Contains(q, "json(") {
 		t.Fatalf("grouped point-in-time statement renders the data as text (json()); "+
@@ -50,10 +50,10 @@ func TestGroupedAtInstantReadsBlob(t *testing.T) {
 
 // TestSnapshotRowsQuery_OrdersKeysThenReadsData pins late materialisation of
 // the point-in-time and in-transaction full-row statement. The filter, the
-// ORDER BY and the LIMIT/OFFSET run in a subquery that carries the metadata
+// ORDER BY and the LIMIT run in a subquery that carries the metadata
 // columns and the sort keys only; the outer query fetches each chosen row's
 // data and renders it as JSON text (json(), once), so a sort orders keys,
-// never documents, and a page reads the data of its own rows only.
+// never documents.
 func TestSnapshotRowsQuery_OrdersKeysThenReadsData(t *testing.T) {
 	f, err := NewStoreFactoryForTest(context.Background(), filepath.Join(t.TempDir(), "rows.db"))
 	if err != nil {
@@ -62,23 +62,23 @@ func TestSnapshotRowsQuery_OrdersKeysThenReadsData(t *testing.T) {
 	defer f.Close()
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, versionRows)
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	for _, tc := range []struct {
-		name          string
-		order         []spi.OrderSpec
-		limit, offset int
+		name  string
+		order []spi.OrderSpec
+		limit int
 	}{
-		{"default order, one page", nil, 10, 5},
-		{"data sort key, bounded", []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}}, 11, 0},
-		{"data sort key, unbounded", []spi.OrderSpec{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText}}, -1, 0},
-		{"metadata sort key, unbounded", []spi.OrderSpec{{Path: "creationDate", Source: spi.SourceMeta, Kind: spi.OrderTemporal}}, -1, 0},
+		{"default order, bounded", nil, 10},
+		{"data sort key, bounded", []spi.OrderSpec{{Path: "n", Source: spi.SourceData, Kind: spi.OrderNumeric, Desc: true}}, 11},
+		{"data sort key, unbounded", []spi.OrderSpec{{Path: "s", Source: spi.SourceData, Kind: spi.OrderText}}, -1},
+		{"metadata sort key, unbounded", []spi.OrderSpec{{Path: "creationDate", Source: spi.SourceMeta, Kind: spi.OrderTemporal}}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q, args, err := s.snapshotRowsQuery(opts, 1000, plan, tc.order, tc.limit, tc.offset)
+			q, args, err := s.snapshotRowsQuery(opts, 1000, plan, tc.order, tc.limit)
 			if err != nil {
 				t.Fatalf("snapshotRowsQuery: %v", err)
 			}
@@ -102,7 +102,7 @@ func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
 	defer f.Close()
 	s := &entityStore{db: f.db, readDB: f.readDB, tenantID: "t", tm: f.tm, cfg: f.cfg}
 	opts := spi.SearchOptions{ModelName: "M", ModelVersion: "1"}
-	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}}, currentRows)
+	plan, err := planFor(spi.Filter{Op: spi.FilterEq, Source: spi.SourceData, Path: "k", Value: "v", Declared: []spi.DataType{spi.String}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestCurrentRowsQuery_SortedRowsReadDataLate(t *testing.T) {
 }
 
 // assertLateRows asserts a full-row statement is late-materialised: json()
-// once, in the outer projection; the filter, ORDER BY and LIMIT/OFFSET in the
+// once, in the outer projection; the filter, ORDER BY and LIMIT in the
 // FROM subquery; no filter or data expression in the outer query; and no sort
 // at the outer level (the outer ORDER BY is served by the subquery's order).
 func assertLateRows(t *testing.T, db *sql.DB, q string, args []any) {
@@ -182,8 +182,8 @@ func assertLateRows(t *testing.T, db *sql.DB, q string, args []any) {
 	if strings.Count(q, "json(") != 1 || !strings.Contains(projection, "json(") {
 		t.Errorf("json() must appear once, in the outer projection:\n%s", q)
 	}
-	if !strings.Contains(subquery, "ORDER BY") || !strings.Contains(subquery, "LIMIT ? OFFSET ?") {
-		t.Errorf("the filter, ORDER BY and LIMIT/OFFSET must run in the subquery:\n%s", q)
+	if !strings.Contains(subquery, "ORDER BY") || !strings.Contains(subquery, "LIMIT ?") {
+		t.Errorf("the filter, ORDER BY and LIMIT must run in the subquery:\n%s", q)
 	}
 	if strings.Contains(outer, "json_extract") || strings.Contains(outer, "WHERE") {
 		t.Errorf("the outer query must neither filter nor evaluate a data expression:\n%s", q)

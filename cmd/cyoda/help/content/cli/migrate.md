@@ -107,11 +107,17 @@ An index created in the same migration as its own table needs no `CONCURRENTLY`:
 
 **In this project every index added to a populated table has taken a documented exception to that rule**, because `CONCURRENTLY` deterministically deadlocks cyoda's concurrent multi-node boot: the migration driver holds one session-level advisory lock for a migrator's entire run, and `CONCURRENTLY`'s multi-phase build waits on every other backend's in-flight statement — including a second node's migrator merely blocked on that same advisory lock. That is a genuine lock cycle, reproduced deterministically, and two nodes racing to auto-migrate is the primary deployment shape. A plain `CREATE INDEX` is used instead, at the cost of blocking writers to that table for the build. The exception is not automatic: a static guard over the migration files rejects a plain `CREATE INDEX` on a pre-existing table unless the file is listed explicitly, and each listing carries its own lock-profile reasoning rather than citing precedent. Derive the lock profile for the migration you are writing, write it down, then add the entry.
 
+## SQLITE HISTORY REFUSAL
+
+**`entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions whose numbers or dates do not follow each other, as v0.8.x could write them. There is no repair: start with a new database file, or keep running the earlier version on a backup of the file from before the upgrade.
+
+The refusal changes no data and leaves the database marked dirty at version 18. Later runs report only `database migration state is dirty at version 18`, so look for the refusal in the log of the first failed run.
+
 ## RECOVERING FROM A DIRTY MIGRATION STATE
 
 A migration that dies partway leaves the schema half-applied and the migration state marked dirty. Startup then refuses with `database migration state is dirty at version N`, on both PostgreSQL and SQLite.
 
-A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
+A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS; for SQLite version 18, see SQLITE HISTORY REFUSAL). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
 
 **1. Undo the partial work.** On PostgreSQL the usual cause is a `CREATE INDEX CONCURRENTLY` that failed, which leaves an INVALID index behind. Find it and drop it — concurrently, so live traffic is unaffected:
 

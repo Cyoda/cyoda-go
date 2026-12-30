@@ -57,9 +57,9 @@ func stepsFrom(x float64, n int) float64 {
 // JSON text of the addressed field.
 func TestLeafSQL(t *testing.T) {
 	const (
-		atLeast = "{T} IN ('integer','real') AND (CAST({J} AS REAL) >= ? OR length({raw}) > 1000)"
-		atMost  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) <= ? OR length({raw}) > 1000)"
-		within  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) BETWEEN ? AND ? OR length({raw}) > 1000)"
+		atLeast = "{T} IN ('integer','real') AND (CAST({J} AS REAL) >= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
+		atMost  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) <= ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
+		within  = "{T} IN ('integer','real') AND (CAST({J} AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length({raw}) > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"
 	)
 	num := func(s string) json.Number { return json.Number(s) }
 	inf := math.Inf(1)
@@ -203,7 +203,7 @@ func TestLeafSQL(t *testing.T) {
 			if tc.want == "" {
 				return
 			}
-			got, args, err := leafSQL(view, versionRows)
+			got, args, err := leafSQL(view)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -278,7 +278,7 @@ func TestDateLeafSQL(t *testing.T) {
 			if class != spi.LeafExact {
 				t.Errorf("classifyLeaf = %v, want LeafExact", class)
 			}
-			sql, args, err := leafSQL(view, versionRows)
+			sql, args, err := leafSQL(view)
 			if err != nil {
 				t.Fatalf("leafSQL: %v", err)
 			}
@@ -327,16 +327,16 @@ func TestPlanFor_Groups(t *testing.T) {
 		{"empty OR", group(spi.FilterOr), "", nil, true},
 		{"one leaf", state, "state = ?", []any{"S"}, false},
 		{"AND", group(spi.FilterAnd, state, id), "(state = ?) AND (entity_id = ?)", []any{"S", uuidText}, false},
-		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) OR (state = ?)", []any{uuidText, "S"}, false},
+		{"OR", group(spi.FilterOr, id, state), "(entity_id = ?) AND deleted = 0 OR (state = ?) AND deleted = 0 OR state = NULL AND deleted = 0", []any{uuidText, "S"}, false},
 		{"OR inside AND", group(spi.FilterAnd, group(spi.FilterOr, id, creation), state),
-			"((entity_id = ?) OR (created_at >= ? AND created_at <= ?)) AND (state = ?)", []any{uuidText, int64(0), int64(1000), "S"}, false},
+			"((entity_id = ?) AND deleted = 0 OR (created_at >= ? AND created_at <= ?) AND deleted = 0 OR state = NULL AND deleted = 0) AND (state = ?)", []any{uuidText, int64(0), int64(1000), "S"}, false},
 		{"superset leaf", group(spi.FilterAnd, number, state), "(json_type(data, '$.n') IN ('integer','real')) AND (state = ?)", []any{"S"}, true},
 		{"unpushable leaf beside a pushed one", group(spi.FilterAnd, regex, state), "state = ?", []any{"S"}, true},
 		{"unpushable leaf", regex, "", nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planFor(tc.filter, versionRows)
+			plan, err := planFor(tc.filter)
 			if err != nil {
 				t.Fatalf("planFor: %v", err)
 			}
@@ -376,7 +376,7 @@ func TestPlanFor_RefusesWhatTheKernelRefuses(t *testing.T) {
 	}
 	for name, f := range refused {
 		t.Run(name, func(t *testing.T) {
-			if plan, err := planFor(f, currentRows); !errors.Is(err, spi.ErrUnevaluableLeaf) {
+			if plan, err := planFor(f); !errors.Is(err, spi.ErrUnevaluableLeaf) {
 				t.Errorf("planFor = %+v, %v; want ErrUnevaluableLeaf", plan, err)
 			}
 		})
@@ -400,7 +400,7 @@ func TestCommittedSearchQuery_LimitOnlyWithoutResidual(t *testing.T) {
 		{"residual plan", compareOn("k", spi.FilterNe, "v", spi.String), false},
 	} {
 		for _, pit := range []*time.Time{nil, &at} {
-			plan, err := planFor(tc.filter, rowsAt(pit))
+			plan, err := planFor(tc.filter)
 			if err != nil {
 				t.Fatalf("%s: planFor: %v", tc.name, err)
 			}
@@ -557,6 +557,13 @@ func TestNumericMargin(t *testing.T) {
 	} {
 		check(lit)
 	}
+	// An exponent longer than any integer type holds.
+	for n := 5; n < 900; n += 7 {
+		for _, digit := range []string{"0", "2", "9"} {
+			check("1e4" + strings.Repeat(digit, n))
+			check("1e-4" + strings.Repeat(digit, n))
+		}
+	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 100_000 {
 		check(halfwayLiteral(rng))
@@ -596,41 +603,79 @@ func TestNumericBounds_InfinityBindsAsANumber(t *testing.T) {
 	}
 }
 
-// TestPlanFor_LiveRowTermInEveryOrTerm: a condition rendered for the current
-// rows repeats the statement's live-row term in every OR term, so that SQLite,
-// which matches a partial index to each OR term by that term alone, can serve
-// the term from an operator index that carries the term as its predicate. A
-// condition rendered for the versions, which have no such term, is unchanged.
+// TestPlanFor_LiveRowTermInEveryOrTerm: a condition repeats the statement's
+// live-row term in every OR term, so that SQLite, which matches a partial
+// index to each OR term by that term alone, can serve the term from an
+// operator index that carries the term as its predicate.
 func TestPlanFor_LiveRowTermInEveryOrTerm(t *testing.T) {
 	number := compareOn("n", spi.FilterEq, json.Number("5"), spi.Integer)
 	text := compareOn("s", spi.FilterEq, "v", spi.String)
 	for _, tc := range []struct {
-		name             string
-		filter           spi.Filter
-		current, version string
+		name   string
+		filter spi.Filter
+		want   string
 	}{
 		{"numeric condition", number,
-			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0)",
-			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? OR length(data -> '$.n') > 1000)"},
+			"json_type(data, '$.n') IN ('integer','real') AND (CAST(json_extract(data, '$.n') AS REAL) BETWEEN ? AND ? AND deleted = 0 OR length(data -> '$.n') > 1000 AND deleted = 0 OR state = NULL AND deleted = 0)"},
 		{"OR of conditions", spi.Filter{Op: spi.FilterOr, Children: []spi.Filter{text, compareOn("t", spi.FilterEq, "w", spi.String)}},
-			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0",
-			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?)"},
+			"(json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?) AND deleted = 0 OR (json_type(data, '$.t') = 'text' AND json_extract(data, '$.t') = ?) AND deleted = 0 OR state = NULL AND deleted = 0"},
 		{"no OR", text,
-			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?",
 			"json_type(data, '$.s') = 'text' AND json_extract(data, '$.s') = ?"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, r := range []struct {
-				rows rowSource
-				want string
-			}{{currentRows, tc.current}, {versionRows, tc.version}} {
-				plan, err := planFor(tc.filter, r.rows)
-				if err != nil {
-					t.Fatalf("planFor: %v", err)
-				}
-				if plan.where != r.want {
-					t.Errorf("where for %+v:\n  got  %s\n  want %s", r.rows, plan.where, r.want)
-				}
+			plan, err := planFor(tc.filter)
+			if err != nil {
+				t.Fatalf("planFor: %v", err)
+			}
+			if plan.where != tc.want {
+				t.Errorf("where:\n  got  %s\n  want %s", plan.where, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlanFor_BoundsWhatItPushes: SQL gets all of an OR of 800 conditions, the
+// first 100 members of a longer AND, and nothing of an OR that is over either
+// bound. What it does not get in full is decided by the re-check.
+func TestPlanFor_BoundsWhatItPushes(t *testing.T) {
+	// SQL alone decides a condition on the state.
+	group := func(op spi.FilterOp, n int, member spi.Filter) spi.Filter {
+		g := spi.Filter{Op: op}
+		for range n {
+			g.Children = append(g.Children, member)
+		}
+		return g
+	}
+	state := spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s"}
+	or := func(members ...spi.Filter) spi.Filter { return spi.Filter{Op: spi.FilterOr, Children: members} }
+	and := func(members ...spi.Filter) spi.Filter { return spi.Filter{Op: spi.FilterAnd, Children: members} }
+	for _, tc := range []struct {
+		name   string
+		filter spi.Filter
+		pushed int // conditions in the SQL
+		exact  bool
+	}{
+		{"OR of 800", group(spi.FilterOr, 800, state), 800, true},
+		{"OR of 801", group(spi.FilterOr, 801, state), 0, false},
+		{"AND of 100", group(spi.FilterAnd, 100, state), 100, true},
+		{"AND of 101", group(spi.FilterAnd, 101, state), 100, false},
+		{"condition beside an OR of 801", and(group(spi.FilterOr, 801, state), state), 1, false},
+		{"condition beside an OR of 700", and(group(spi.FilterOr, 700, state), state), 701, true},
+		{"OR of ANDs of 100", or(group(spi.FilterAnd, 100, state), group(spi.FilterAnd, 100, state)), 200, true},
+		{"OR that holds an AND of 101", or(group(spi.FilterAnd, 101, state), state), 0, false},
+		{"AND of 60 in an OR in an AND of 60", and(append(group(spi.FilterAnd, 59, state).Children,
+			or(group(spi.FilterAnd, 60, state), state))...), 59, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planFor(tc.filter)
+			if err != nil {
+				t.Fatalf("planFor: %v", err)
+			}
+			if got := len(plan.args); got != tc.pushed {
+				t.Errorf("%d conditions pushed, want %d", got, tc.pushed)
+			}
+			if exact := plan.residual == nil; exact != tc.exact {
+				t.Errorf("SQL alone decides = %t, want %t", exact, tc.exact)
 			}
 		})
 	}

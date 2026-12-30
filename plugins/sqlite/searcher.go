@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -140,7 +141,7 @@ func (s *entityStore) committedSearchQuery(plan sqlPlan, opts spi.SearchOptions)
 		limit = opts.Limit + 1
 	}
 	if opts.PointInTime != nil {
-		return s.snapshotRowsQuery(opts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, limit, 0)
+		return s.snapshotRowsQuery(opts, timeToMicro(*opts.PointInTime), plan, opts.OrderBy, limit)
 	}
 	return s.currentRowsQuery(opts, plan, opts.OrderBy, limit)
 }
@@ -155,115 +156,75 @@ func (s *entityStore) committedSearchQuery(plan sqlPlan, opts spi.SearchOptions)
 // nothing and reads each row's data once, for output. Any other order needs a
 // sort, so the statement is late-materialised (lateRowsQuery).
 func (s *entityStore) currentRowsQuery(opts spi.SearchOptions, plan sqlPlan, order []spi.OrderSpec, limit int) (string, []any, error) {
-	base := func(projection string) (string, []any) {
-		return `SELECT ` + projection + `
-		        FROM entities
-		        WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND ` + liveRowTerm,
-			[]any{string(s.tenantID), opts.ModelName, opts.ModelVersion}
-	}
-	keys, err := orderKeys(order, "")
+	keys, err := orderKeys(order)
 	if err != nil {
 		return "", nil, err
 	}
+	rows := s.currentRows(opts, plan)
 	if !entityIDOrder(keys) {
-		return lateRowsQuery(base, "", "rowid", "entities", plan, order, limit, 0)
+		return lateRowsQuery(rows, order, limit)
 	}
-	query, args := base(entityColumnList)
-	if plan.where != "" {
-		query += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
-	}
-	query += orderByClause(keys)
+	query := rows.union(same(entityColumnList), -1) + orderByClause(keys)
 	if limit >= 0 {
-		query += " LIMIT ?"
-		args = append(args, limit)
+		return query + " LIMIT ?", append(rows.args, limit), nil
 	}
-	return query, args, nil
+	return query, rows.args, nil
 }
 
-// entityIDOrder reports whether keys (orderKeys's keys, built with no table
-// prefix) order by entity_id alone, in either direction, in its stored
+// entityIDOrder reports whether keys (orderKeys's keys) order by entity_id alone, in either direction, in its stored
 // (binary) collation: the order an index ending in entity_id serves.
 func entityIDOrder(keys []orderKey) bool {
 	return len(keys) == 1 && (keys[0].expr == "entity_id" || keys[0].expr == "entity_id COLLATE BINARY")
 }
 
-// snapshotBase selects projection from the latest non-deleted version of
-// each entity of the model as of snapshotMicro. The derived table ev carries
-// versionColumns (versionAsEntity or versionMetaAsEntity) under the entities
-// column names; the data, where present, is the stored JSONB BLOB, which
-// filter, sort, group and aggregate expressions read directly. A caller
-// appends " AND (...)" to the WHERE.
-//
-// Uses submit_time <= ? (non-strict) matching the memory plugin's convention
-// (!v.submitTime.After(snapshotTime)) and all other snapshot queries in this
-// package (getSnapshot, GetAsAt, the tx overlay in tx_overlay.go, DeleteAll
-// tx).
-func (s *entityStore) snapshotBase(projection, versionColumns string, opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := latestVersions(projection, versionColumns,
-		"WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?") +
-		" WHERE ev.change_type != 'DELETED'"
-	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
-	return query, args
-}
-
-// snapshotRowsQuery returns the statement selecting full rows (scanEntity's
-// shape) of the latest non-deleted version of each entity of the model as of
-// snapshotMicro that plan's WHERE admits, ordered by order (orderKeys's
-// order), at most limit of them (-1: no bound) after skipping offset. Every
-// point-in-time and in-transaction full-row read runs it, so they all agree
-// with getSnapshot. No index serves any order of the latest-version join, not
-// even entity_id order (SQLite sorts the join's rows for it too), so the
-// statement is always late-materialised (lateRowsQuery).
-func (s *entityStore) snapshotRowsQuery(opts spi.SearchOptions, snapshotMicro int64, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
-	base := func(projection string) (string, []any) {
-		return s.snapshotBase(projection, versionAsEntity+", ev.rowid AS rid", opts, snapshotMicro)
-	}
-	return lateRowsQuery(base, "ev", "ev.rid", "entity_versions", plan, order, limit, offset)
-}
-
 // lateRowsQuery returns a full-row statement whose data is read late. A
-// subquery k applies plan's filter, the ORDER BY and the LIMIT/OFFSET over the
-// metadata columns, each sort key (ok_N) and the row's rowid in table; the
-// outer query fetches the data of k's rows by rowid and renders it as JSON
-// text. A sort therefore orders keys, not documents, and a page reads the data
-// of its own rows only. A row whose data a filter or sort key also reads has
-// it read twice: once in k, once for output.
+// subquery k applies the ORDER BY and the LIMIT over the candidates' metadata
+// columns, each sort key (ok_N) and the row's rowid; the outer query fetches
+// the data of k's rows by rowid and renders it as JSON text. A sort therefore
+// orders keys, not documents. A row whose data a filter or sort key also reads
+// has it read twice: once in k, once for output.
 //
-// base(projection) selects projection from the candidate rows, with a WHERE
-// the filter is appended to; its columns carry the entities column names
-// (qualified by prefix when prefix is not empty), and ridExpr names the row's
-// rowid in table. The outer ORDER BY repeats k's order over k's columns:
-// SQLite takes it from the subquery and does not sort again. The subquery
-// always has a LIMIT (-1 when unbounded), which keeps SQLite from flattening
-// it into the outer query; CROSS JOIN keeps k the outer loop.
-func lateRowsQuery(base func(projection string) (string, []any), prefix, ridExpr, table string, plan sqlPlan, order []spi.OrderSpec, limit, offset int) (string, []any, error) {
-	keys, err := orderKeys(order, prefix)
+// Candidates of several parts are sorted into one order. limit (-1: no bound) also
+// bounds each part, before the sort, so a result that reaches it holds
+// unspecified rows; that of one part holds the first ones.
+//
+// The outer ORDER BY repeats k's order over k's columns: SQLite takes it from
+// the subquery and does not sort again. The subquery always has a LIMIT (-1
+// when unbounded), which keeps SQLite from flattening it into the outer query;
+// CROSS JOIN keeps k the outer loop.
+func lateRowsQuery(rows candidateRows, order []spi.OrderSpec, limit int) (string, []any, error) {
+	keys, err := orderKeys(order)
 	if err != nil {
 		return "", nil, err
 	}
-	columns := entityMetaColumns
-	if prefix != "" {
-		columns = qualifiedColumns(prefix, entityMetaColumns)
-	}
-	projection := columns + ", " + ridExpr + " AS rid"
-	outerKeys := make([]orderKey, len(keys))
+	named := make([]orderKey, len(keys))
+	outer := make([]orderKey, len(keys))
+	sortColumns := ""
 	for i, k := range keys {
-		projection += fmt.Sprintf(", %s AS ok_%d", k.expr, i)
-		outerKeys[i] = orderKey{expr: fmt.Sprintf("k.ok_%d", i), suffix: k.suffix}
+		sortColumns += fmt.Sprintf(", %s AS ok_%d", k.expr, i)
+		named[i] = orderKey{expr: fmt.Sprintf("ok_%d", i), suffix: k.suffix}
+		outer[i] = orderKey{expr: fmt.Sprintf("k.ok_%d", i), suffix: k.suffix}
 	}
-	query, args := base(projection)
-	if plan.where != "" {
-		query += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
+	projection := func(i int) string {
+		return entityMetaColumns + ", " + rows.parts[i].rowid + " AS rid, " + strconv.Itoa(i) + " AS part" + sortColumns
 	}
-	query += orderByClause(keys) + " LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-	query = `SELECT ` + qualifiedColumns("k", entityMetaColumns) + `, json(d.data) AS data
-	         FROM (` + query + `) k
-	         CROSS JOIN ` + table + ` d ON d.rowid = k.rid` +
-		orderByClause(outerKeys)
-	return query, args, nil
+	query := rows.union(projection, limit)
+	data, join := "d.data", ""
+	if len(rows.parts) == 1 {
+		// The expressions themselves, which an index can serve.
+		query += orderByClause(keys)
+		join = " CROSS JOIN " + rows.parts[0].table + " d ON d.rowid = k.rid"
+	} else {
+		query = "SELECT * FROM (" + query + ")" + orderByClause(named)
+		data = "CASE k.part"
+		for i, p := range rows.parts {
+			data += fmt.Sprintf(" WHEN %d THEN (SELECT d.data FROM %s d WHERE d.rowid = k.rid)", i, p.table)
+		}
+		data += " END"
+	}
+	query += " LIMIT ?"
+	return `SELECT ` + qualifiedColumns("k", entityMetaColumns) + `, json(` + data + `) AS data
+	         FROM (` + query + `) k` + join + orderByClause(outer), append(rows.args, limit), nil
 }
 
 // sortEntitiesByOrder sorts entities in place by the canonical spi.LessByOrder
@@ -303,7 +264,7 @@ func sortEntitiesByOrder(ctx context.Context, rows []*spi.Entity, order []spi.Or
 // tx.OpMu before the sql.DB query — identical to Save/GetPage in this package.
 func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionState, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	modelRef := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
-	plan, err := planFor(filter, versionRows)
+	plan, err := planFor(filter)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -313,7 +274,7 @@ func (s *entityStore) searchTxOverlay(ctx context.Context, tx *spi.TransactionSt
 	pf, _ := spi.Prepare(filter)
 
 	// Committed candidate SQL: snapshot at tx.SnapshotTime, ORDER BY, no LIMIT.
-	baseQuery, baseArgs, err := s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, opts.OrderBy, -1, 0)
+	baseQuery, baseArgs, err := s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, opts.OrderBy, -1)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
@@ -464,19 +425,14 @@ type orderKey struct{ expr, suffix string }
 //   - The order ends with the entity_id tiebreaker: inside the tail term of a
 //     last data spec (orderByTerms), else appended, unless the last OrderSpec
 //     already resolves to entity_id (Source=SourceMeta, Path="id").
-//   - tablePrefix qualifies column references (e.g., "ev" for the
-//     point-in-time base).
-func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
-	idCol := "entity_id"
-	if tablePrefix != "" {
-		idCol = tablePrefix + ".entity_id"
-	}
+func orderKeys(order []spi.OrderSpec) ([]orderKey, error) {
+	const idCol = "entity_id"
 	if len(order) == 0 {
 		return []orderKey{{expr: idCol}}, nil
 	}
 	keys := make([]orderKey, 0, 2*len(order)+1)
 	for i, spec := range order {
-		terms, err := orderByTerms(spec, tablePrefix, i == len(order)-1)
+		terms, err := orderByTerms(spec, i == len(order)-1)
 		if err != nil {
 			return nil, err
 		}
@@ -528,16 +484,10 @@ func orderKeys(order []spi.OrderSpec, tablePrefix string) ([]orderKey, error) {
 // and MUST have been validated by validateOrderSpecs at the Search() boundary
 // (see path_validation.go). Adding a new caller that bypasses Search() re-
 // introduces SQL injection.
-func orderByTerms(spec spi.OrderSpec, tablePrefix string, last bool) ([]orderKey, error) {
+func orderByTerms(spec spi.OrderSpec, last bool) ([]orderKey, error) {
 	direction := " NULLS LAST"
 	if spec.Desc {
 		direction = " DESC NULLS LAST"
-	}
-	qualify := func(col string) string {
-		if tablePrefix != "" {
-			return tablePrefix + "." + col
-		}
-		return col
 	}
 	if spec.Source == spi.SourceMeta {
 		col, err := metaColumnFor(spec.Path)
@@ -546,16 +496,16 @@ func orderByTerms(spec spi.OrderSpec, tablePrefix string, last bool) ([]orderKey
 		case err != nil:
 			return nil, err
 		case mf.Type == spi.ZonedDateTime:
-			col = qualify(col)
+			// The column as it is.
 		case spec.Path == "id" || spec.Desc:
-			col = qualify(col) + " COLLATE BINARY"
+			col += " COLLATE BINARY"
 		default:
-			col = "NULLIF(" + qualify(col) + ", '') COLLATE BINARY"
+			col = "NULLIF(" + col + ", '') COLLATE BINARY"
 		}
 		return []orderKey{{expr: col, suffix: direction}}, nil
 	}
 
-	v := fmt.Sprintf("%s -> '$.%s'", qualify("data"), spec.Path)
+	v := fmt.Sprintf("data -> '$.%s'", spec.Path)
 	var key, class string
 	switch spec.Kind {
 	case spi.OrderNumeric:
@@ -571,7 +521,7 @@ func orderByTerms(spec spi.OrderSpec, tablePrefix string, last bool) ([]orderKey
 	}
 	var id string
 	if last {
-		id = qualify("entity_id")
+		id = "entity_id"
 	}
 	return []orderKey{{expr: key, suffix: direction}, {expr: sortTailSQL(v, class, spec.Desc, id)}}, nil
 }

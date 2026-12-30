@@ -30,51 +30,113 @@ type sqlPlan struct {
 // rows of entities.
 const liveRowTerm = "deleted = 0"
 
-// rowSource is the table whose rows a plan's condition is rendered for.
-type rowSource struct {
-	// live is the statement's live-row term, which every OR term the
-	// condition renders repeats. SQLite matches a partial index to each term
-	// of an OR by that term alone, so an operator index whose predicate is
-	// the term serves an OR term only when the OR term holds it. "" for a
-	// table without such a term.
-	live string
-}
+// noRow is a term that matches no row, for an OR of two terms to have a third.
+// SQLite plans an OR of exactly two terms by also combining each condition of
+// one with each of the other. Its work then doubles with every such OR inside
+// another and grows as fast with several side by side, until it finds no plan
+// or runs out of memory; the driver answers that with a panic, which loses the
+// connection. An index serves the term, as each term of an OR needs one for
+// the OR to be read through indexes.
+const noRow = "state = NULL AND " + liveRowTerm
 
-var (
-	// currentRows is entities, read at the current state.
-	currentRows = rowSource{live: liveRowTerm}
-	// versionRows is entity_versions, read at a point in time.
-	versionRows = rowSource{}
+// maxPushedLeaves and maxPushedConjuncts bound what a filter may push. A chain
+// of conditions is as deep an expression as it is long, and SQLite refuses one
+// more than 1,000 operators deep. The time to plan a statement grows with the
+// square of the number of conditions, and most with those joined by AND, each
+// of which SQLite tries on each index: on a file with a dozen operator indexes
+// and statistics, an OR of 800 conditions takes up to 0.6 s and an AND of 800 up
+// to 7 s. The re-check decides what is not pushed.
+const (
+	maxPushedLeaves    = 800
+	maxPushedConjuncts = 100
 )
 
-// rowsAt is the table a read at pit reads: entities when pit is nil, the
-// versions otherwise.
-func rowsAt(pit *time.Time) rowSource {
-	if pit == nil {
-		return currentRows
+// plannable reports whether n is within the two bounds.
+func plannable(n spi.PushNode) bool {
+	return leaves(n) <= maxPushedLeaves && conjuncts(n) <= maxPushedConjuncts
+}
+
+// conjuncts is the most members of AND groups on a path from n to a leaf, the
+// members beside the path included.
+func conjuncts(n spi.PushNode) int {
+	most := 0
+	for _, c := range n.Children {
+		most = max(most, conjuncts(c))
 	}
-	return versionRows
+	if n.Leaf == nil && n.Op == spi.FilterAnd {
+		most += len(n.Children)
+	}
+	return most
+}
+
+// leaves is the number of leaves of a pushed tree.
+func leaves(n spi.PushNode) int {
+	if n.Leaf != nil {
+		return 1
+	}
+	sum := 0
+	for _, c := range n.Children {
+		sum += leaves(c)
+	}
+	return sum
+}
+
+// plannablePart is a part of n, which is not plannable, that is and selects
+// every row n does: of an AND the conditions that fit, in their order, of
+// anything else nothing.
+func plannablePart(n spi.PushNode) *spi.PushNode {
+	if n.Op != spi.FilterAnd {
+		return nil
+	}
+	part := spi.PushNode{Op: n.Op}
+	size, deepest := 0, 0 // of the members taken: their leaves, their most conjuncts
+	for _, c := range n.Children {
+		withC, deepestC := size+leaves(c), max(deepest, conjuncts(c))
+		if withC > maxPushedLeaves || len(part.Children)+1+deepestC > maxPushedConjuncts {
+			continue
+		}
+		part.Children = append(part.Children, c)
+		size, deepest = withC, deepestC
+	}
+	if len(part.Children) == 0 {
+		return nil
+	}
+	return &part
 }
 
 // planFor splits filter with the split both SQL backends share (spi.PlanPushdown)
-// and renders its pushed part for the table rows. Every read that takes a
-// filter plans through it. The zero Filter matches everything and gives the
-// zero plan.
+// and renders its pushed part. Every read that takes a filter plans through
+// it, and the condition applies to entities and to the versions a read at an
+// instant selects alike (snapshotRows). The zero Filter matches everything and
+// gives the zero plan. Of a filter with too many conditions (plannable) it
+// pushes a part, and the residual decides every row that part selects.
 //
 // A filter the kernel cannot evaluate is refused with the kernel's error
 // (spi.ErrUnevaluableLeaf), whatever the rest of it would push.
-func planFor(filter spi.Filter, rows rowSource) (sqlPlan, error) {
+func planFor(filter spi.Filter) (sqlPlan, error) {
 	push, err := spi.PlanPushdown(filter, classifyLeaf)
 	if err != nil {
 		return sqlPlan{}, err
 	}
-	plan := sqlPlan{residual: push.Residual}
-	if push.Pushed != nil {
-		if plan.where, plan.args, err = nodeSQL(*push.Pushed, rows); err != nil {
+	if push.Pushed == nil {
+		return sqlPlan{residual: push.Residual}, nil
+	}
+	pushed, residual := push.Pushed, push.Residual
+	if !plannable(*pushed) {
+		whole, err := spi.Prepare(filter)
+		if err != nil {
 			return sqlPlan{}, err
 		}
+		residual = &whole
+		if pushed = plannablePart(*pushed); pushed == nil {
+			return sqlPlan{residual: residual}, nil
+		}
 	}
-	return plan, nil
+	where, args, err := nodeSQL(*pushed)
+	if err != nil {
+		return sqlPlan{}, err
+	}
+	return sqlPlan{where: where, args: args, residual: residual}, nil
 }
 
 // classifyLeaf says how well SQL answers a leaf.
@@ -102,17 +164,17 @@ func classifyLeaf(l spi.LeafView) spi.LeafClass {
 	return spi.LeafExact
 }
 
-// nodeSQL renders a pushed tree for rows: a group's children in parentheses,
+// nodeSQL renders a pushed tree: a group's children in parentheses,
 // joined with its operator, and the arguments in the order of their
 // placeholders.
-func nodeSQL(n spi.PushNode, rows rowSource) (string, []any, error) {
+func nodeSQL(n spi.PushNode) (string, []any, error) {
 	if n.Leaf != nil {
-		return leafSQL(*n.Leaf, rows)
+		return leafSQL(*n.Leaf)
 	}
 	parts := make([]string, len(n.Children))
 	var args []any
 	for i, c := range n.Children {
-		sql, childArgs, err := nodeSQL(c, rows)
+		sql, childArgs, err := nodeSQL(c)
 		if err != nil {
 			return "", nil, err
 		}
@@ -120,7 +182,7 @@ func nodeSQL(n spi.PushNode, rows rowSource) (string, []any, error) {
 		args = append(args, childArgs...)
 	}
 	if n.Op == spi.FilterOr {
-		return rows.or(parts), args, nil
+		return joinOr(parts), args, nil
 	}
 	return joinConditions(parts, " AND "), args, nil
 }
@@ -134,13 +196,20 @@ func joinConditions(parts []string, sep string) string {
 	return "(" + strings.Join(parts, ")"+sep+"(") + ")"
 }
 
-// or joins conditions with OR, each in parentheses when there are several,
-// and each followed by the live-row term when r has one.
-func (r rowSource) or(parts []string) string {
-	if len(parts) == 1 || r.live == "" {
-		return joinConditions(parts, " OR ")
+// joinOr joins conditions with OR, each in parentheses when there are several,
+// and each followed by the live-row term. SQLite matches a partial index to
+// each term of an OR by that term alone, so an operator index whose predicate
+// is the live-row term serves an OR term only when the OR term holds it. A
+// version selected at an instant has deleted = 0 too (snapshotRows).
+func joinOr(parts []string) string {
+	if len(parts) == 1 {
+		return parts[0]
 	}
-	return "(" + strings.Join(parts, ") AND "+r.live+" OR (") + ") AND " + r.live
+	or := "(" + strings.Join(parts, ") AND "+liveRowTerm+" OR (") + ") AND " + liveRowTerm
+	if len(parts) == 2 {
+		or += " OR " + noRow
+	}
+	return or
 }
 
 // leafSQL renders a leaf classifyLeaf does not leave to the kernel, from the
@@ -156,8 +225,8 @@ func (r rowSource) or(parts []string) string {
 // to satisfy the filter-path grammar, which admits no character that could end
 // the literal. spi.PlanPushdown refuses any other path, and
 // validateFilterPaths does at the Search() boundary (path_validation.go).
-func leafSQL(l spi.LeafView, rows rowSource) (string, []any, error) {
-	field, err := storedFieldOf(l, rows)
+func leafSQL(l spi.LeafView) (string, []any, error) {
+	field, err := storedFieldOf(l)
 	if err != nil {
 		return "", nil, err
 	}
@@ -218,7 +287,7 @@ func leafSQL(l spi.LeafView, rows rowSource) (string, []any, error) {
 	if len(parts) == 0 {
 		return "0", nil, nil
 	}
-	return rows.or(parts), args, nil
+	return joinOr(parts), args, nil
 }
 
 // compareSQL is the comparison with a placeholder, per operator.
@@ -238,11 +307,9 @@ type storedField struct {
 	// the empty text, that it is not the empty text of an absent value. "" for
 	// none.
 	gate string
-	// rows is the table the condition is rendered for.
-	rows rowSource
 }
 
-func storedFieldOf(l spi.LeafView, rows rowSource) (storedField, error) {
+func storedFieldOf(l spi.LeafView) (storedField, error) {
 	if l.Source == spi.SourceMeta {
 		col, err := metaColumnFor(l.Path)
 		if err != nil {
@@ -250,9 +317,9 @@ func storedFieldOf(l spi.LeafView, rows rowSource) (storedField, error) {
 		}
 		// spi.Prepare gives a built-in field its one type, the column's.
 		if mf, _ := spi.ResolveMetaField(l.Path); mf.Type == spi.ZonedDateTime {
-			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL", rows: rows}, nil
+			return storedField{value: col, absent: col + " IS NULL", present: col + " IS NOT NULL"}, nil
 		}
-		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''", rows: rows}
+		field := storedField{value: col, absent: col + " = ''", present: col + " <> ''"}
 		if l.SelectsEmptyText() {
 			field.gate = field.present
 		}
@@ -262,7 +329,7 @@ func storedFieldOf(l spi.LeafView, rows rowSource) (storedField, error) {
 	kind := fmt.Sprintf("json_type(data, '$.%s')", l.Path)
 	return storedField{
 		value: value, kind: kind, raw: fmt.Sprintf("data -> '$.%s'", l.Path),
-		absent: value + " IS NULL", present: value + " IS NOT NULL", gate: kind + " = 'text'", rows: rows,
+		absent: value + " IS NULL", present: value + " IS NOT NULL", gate: kind + " = 'text'",
 	}, nil
 }
 
@@ -347,22 +414,19 @@ func (f storedField) number(c spi.NumericSubCondition) (string, []any) {
 // (longLiteralLength). The stored number is cast because SQLite compares an
 // INTEGER with a REAL exactly: as REAL on both sides, every stored number is
 // rounded once, which is what numericMarginSteps is derived for. The two
-// terms are an OR, so each repeats the live-row term (rowSource).
+// terms are an OR, so each repeats the live-row term, and noRow is a third
+// (joinOr).
 func (f storedField) numberWithin(bounds string) string {
-	live := ""
-	if f.rows.live != "" {
-		live = " AND " + f.rows.live
-	}
-	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s%s OR length(%s) > %d%s)",
-		f.kind, f.value, bounds, live, f.raw, longLiteralLength, live)
+	return fmt.Sprintf("%s IN ('integer','real') AND (CAST(%s AS REAL)%s AND %s OR length(%s) > %d AND %s OR %s)",
+		f.kind, f.value, bounds, liveRowTerm, f.raw, longLiteralLength, liveRowTerm, noRow)
 }
 
 // numericMarginSteps is how many binary64 steps a numeric bound lies outside
 // the operand.
 //
 // The operand is converted by Go, correctly rounded, and the stored number by
-// SQLite, whose conversion is not shown to be. sqlite3AtoF (SQLite 3.54.1,
-// translated in github.com/ncruces/go-sqlite3-wasm/v6@v6.5.35401/sqlite3.go:44032)
+// SQLite, whose conversion is not shown to be. sqlite3AtoF (SQLite 3.55.0,
+// translated in github.com/ncruces/go-sqlite3-wasm/v6@v6.8.35500/sqlite3.go:47903)
 // keeps the first 19 or 20 significant digits and drops the rest toward zero,
 // a relative error below 5.5e-19. That is far below half a step, so dropping
 // them moves the result at most one step from the correctly rounded one. The
@@ -376,10 +440,10 @@ func (f storedField) numberWithin(bounds string) string {
 const numericMarginSteps = 2
 
 // longLiteralLength is the length in characters up to which a stored number's
-// conversion is relied on. sqlite3AtoF reads a written exponent of 100,000 or
-// more as 10,000, so a literal with 100,000 zeros behind the point and an
-// exponent that cancels them reads as 0. A shorter literal cannot cancel such
-// an exponent: its value is beyond binary64 either way.
+// conversion is relied on. sqlite3AtoF reads a written exponent exactly
+// up to 2^32 only (earlier versions up to 100,000), so a literal with as many
+// zeros that such an exponent cancels reads as another number. A literal of
+// this length cannot cancel one: its value is beyond binary64.
 const longLiteralLength = 1000
 
 // numericBounds are the binary64 values numericMarginSteps below and above v.

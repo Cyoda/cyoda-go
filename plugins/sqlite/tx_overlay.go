@@ -21,6 +21,10 @@ const (
 	// evaluate against, so the projection is valid only for a filter that
 	// leaves none.
 	projectIDState
+	// projectPage reads the whole row too, by a statement whose work ends
+	// when the caller stops pulling. Draining it reads every entity the
+	// model ever held. Valid only for a zero-value filter.
+	projectPage
 )
 
 // txOverlay is the merged (committed snapshot ∪ transaction buffer − staged
@@ -55,11 +59,10 @@ type txOverlay struct {
 // both tx.RolledBack and tx.Closed. Entities are yielded in byte-wise
 // entity-ID order.
 //
-// Projection precondition: projectIDState callers pass a zero-value filter;
-// the residual is not applied on that projection, which reads no payload for
-// it to evaluate against.
+// Projection precondition: projectIDState and projectPage callers pass a
+// zero-value filter; their statements apply none.
 func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionState, modelRef spi.ModelRef, filter spi.Filter, proj txOverlayProjection) (*txOverlay, error) {
-	plan, err := planFor(filter, versionRows)
+	plan, err := planFor(filter)
 	if err != nil {
 		return nil, err
 	}
@@ -73,14 +76,12 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 	var args []any
 	switch proj {
 	case projectIDState:
-		query, args = s.snapshotIDStateBase(opts, timeToMicro(tx.SnapshotTime))
-		if plan.where != "" {
-			query += " AND (" + plan.where + ")"
-			args = append(args, plan.args...)
-		}
-		query += " ORDER BY ev.entity_id"
+		query, args = s.snapshotIDStateQuery(opts, timeToMicro(tx.SnapshotTime))
+	case projectPage:
+		query = getPageAsAtQuery
+		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, timeToMicro(tx.SnapshotTime), -1, 0}
 	default:
-		query, args, err = s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, nil, -1, 0)
+		query, args, err = s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, nil, -1)
 		if err != nil {
 			return nil, err
 		}
@@ -204,16 +205,6 @@ func (o *txOverlay) Close() error {
 	rows := o.rows
 	o.rows = nil
 	return rows.Close()
-}
-
-// snapshotIDStateBase is snapshotRowsQuery's id/state twin: the same
-// latest-version-at-snapshot base (snapshotBase over versionMetaAsEntity),
-// selecting only the entity id and the state — no data. Its derived table ev carries every
-// metadata column under its entity name, so a metadata plan.where fragment
-// applies unchanged; a data fragment has no column here (projectIDState
-// callers pass no filter).
-func (s *entityStore) snapshotIDStateBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	return s.snapshotBase("ev.entity_id AS entity_id, ev.state AS state", versionMetaAsEntity, opts, snapshotMicro)
 }
 
 // scanIDState scans the projectIDState row shape: entity_id and the state,
