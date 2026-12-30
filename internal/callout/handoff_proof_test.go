@@ -16,8 +16,9 @@ import (
 )
 
 // The proof the engine reads: contract.NoHandOffProof on the callout's error
-// exactly when no try had Member.Send return nil and no hand-over got past
-// connecting without an authenticated no_handoff answer.
+// exactly when no try had Member.Send return nil, no endpoint may have given its
+// application the work, and no hand-over got past connecting without an
+// authenticated no_handoff answer.
 
 // dispatchProcessor makes a processor callout; unsafe unless idempotent.
 func (e *env) dispatchProcessor(ctx context.Context, p spi.ProcessorDefinition, entity *spi.Entity) error {

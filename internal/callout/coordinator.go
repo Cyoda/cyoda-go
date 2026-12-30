@@ -51,6 +51,9 @@ type Config struct {
 	// HandoverAllowance is what the owner allows a hand-over on top of
 	// tries × answer limit.
 	HandoverAllowance time.Duration
+	// ReadyTimeout is how long one callout waits, in total over its tries, for
+	// endpoints to be ready. It is read only for a callout an endpoint matches.
+	ReadyTimeout time.Duration
 }
 
 // Coordinator implements contract.ExternalProcessingService on the owner.
@@ -123,11 +126,13 @@ type progress struct {
 	// noCnode is what the latest pass that made no try reported.
 	noCnode *contract.CalloutFailure
 	stats   contract.CalloutStats
-	// handedOff is set once the work may have reached a cnode — a local try
-	// whose Member.Send returned nil, or a hand-over that got past
-	// StageNotConnected without an authenticated no_handoff answer to a
-	// callout that is not repeat-safe — and is never cleared. While it is
-	// false the callout's error carries contract.NoHandOffProof.
+	// handedOff is set once the work may have reached a cnode — a try of the
+	// owner's that may have handed it off (LocalResult.HandedOff: Member.Send
+	// returned nil, or an endpoint was sent the work and did not prove that its
+	// application never got it), or a hand-over that got past StageNotConnected
+	// without an authenticated no_handoff answer to a callout that is not
+	// repeat-safe — and is never cleared. While it is false the callout's error
+	// carries contract.NoHandOffProof.
 	handedOff bool
 }
 
@@ -173,7 +178,8 @@ func (c *Coordinator) run(ctx context.Context, call internalgrpc.Callout) (inter
 	// tells "this callout ran out of time" — the try in progress is NoAnswer —
 	// from "the caller went away".
 	start := time.Now() // realtime: callout wait and deadline
-	deadline := start.Add(time.Duration(tries)*limit + c.cfg.Patience + c.cfg.HandoverAllowance)
+	deadline := start.Add(MaxDuration(tries, limit, c.cfg.Patience, c.cfg.HandoverAllowance, c.cfg.ReadyTimeout,
+		c.local.HasEndpoint(call.TenantID, call.Tags)))
 	cctx, cancel := context.WithDeadlineCause(cctx, deadline, contract.ErrCalloutDeadline)
 	defer cancel()
 
@@ -217,12 +223,20 @@ func withHandOffProof(err error, handedOff bool) error {
 	return &contract.NoHandOffProof{Err: err}
 }
 
-// loop makes passes — the local procedure, then one hand-over per peer — until
-// a cnode answers, a failure forbids another try, the tries are used up, or
-// nothing more can be done within the patience and the deadline.
+// loop makes passes — this pnode's own candidates, then one hand-over per peer —
+// until a cnode answers, a failure forbids another try, the tries are used up,
+// or nothing more can be done within the patience, the ready budget and the
+// deadline.
+//
+// What it waits for between two passes depends on the pass. An endpoint stands
+// for many instances, so a pass that tried one is followed by a pause and a
+// further pass. After any other pass only a change among the cnodes and pnodes
+// can help, and the patience bounds the wait for one.
 func (c *Coordinator) loop(cctx context.Context, call internalgrpc.Callout, number *majorCounter, p *progress) (internalgrpc.CalloutResult, error) {
 	none := internalgrpc.CalloutResult{}
 	patienceLeft := c.cfg.Patience
+	ready := internalgrpc.NewReadyBudget(c.cfg.ReadyTimeout)
+	pauses := 0
 	for {
 		// Both channels are taken before looking, so a change that happens
 		// while this pass looks is not lost to the wait that follows it.
@@ -232,7 +246,7 @@ func (c *Coordinator) loop(cctx context.Context, call internalgrpc.Callout, numb
 			peersChanged = c.peers.Changed()
 		}
 
-		r := c.local.RunLocal(cctx, call, p.triesLeft)
+		r := c.local.RunOwner(cctx, call, p.triesLeft, ready)
 		if r.HandedOff {
 			p.handedOff = true
 		}
@@ -243,7 +257,7 @@ func (c *Coordinator) loop(cctx context.Context, call internalgrpc.Callout, numb
 		}
 		switch {
 		case r.CtxErr != nil:
-			// No calloutDeadlinePassed filter here: RunLocal never returns CtxErr
+			// No calloutDeadlinePassed filter here: RunOwner never returns CtxErr
 			// for the callout's own deadline — that ends a try as NoAnswer or
 			// NoHandOff instead, and CtxErr stays nil.
 			if r.TriesUsed > len(r.Attempts) {
@@ -267,6 +281,22 @@ func (c *Coordinator) loop(cctx context.Context, call internalgrpc.Callout, numb
 			if done {
 				return result, err
 			}
+		}
+
+		if r.TriedEndpoint {
+			// With the ready budget used up no endpoint would be tried again,
+			// and the callout ends with what its tries reported.
+			if ready.Left() <= 0 {
+				return none, p.stop(cctx)
+			}
+			pauses++
+			pause := pauseBefore(pauses)
+			slog.Debug("callout pauses before it tries its endpoints again", "pkg", "callout", "kind", call.Kind.String(), "name", call.Name,
+				"requestId", call.RequestID, "tags", call.Tags, "pauseMs", pause.Milliseconds(), "triesLeft", p.triesLeft)
+			if !sleep(cctx, pause) {
+				return none, p.stop(cctx)
+			}
+			continue
 		}
 
 		// No cnode anywhere took the work in this pass. A pass that made tries
@@ -303,7 +333,7 @@ func (c *Coordinator) askPeers(cctx context.Context, call internalgrpc.Callout, 
 		}
 		asked[peer.NodeID] = struct{}{}
 
-		// The same counter RunLocal draws from: the cnode that held the work
+		// The same counter RunOwner draws from: the cnode that held the work
 		// is shut out before the work goes to another pnode.
 		major, _ := number.Next()
 		// Raising the number waits for the callbacks of the earlier passes,
@@ -421,7 +451,8 @@ func (p *progress) verdict(repeatSafe bool) (bool, error) {
 }
 
 // stop is the error when nothing more can be done: the patience is spent, the
-// callout's deadline has passed, or its context ended for another reason.
+// ready budget of a callout that tried an endpoint is used up, the callout's
+// deadline has passed, or its context ended for another reason.
 // Attempts on record beat "no cnode": NO_COMPUTE_MEMBER_FOR_TAG is returned
 // only when no try was ever made.
 func (p *progress) stop(cctx context.Context) error {
@@ -457,6 +488,18 @@ func waitForChange(ctx context.Context, localChanged, peersChanged <-chan struct
 		return patienceLeft, false
 	case <-ctx.Done():
 		return min(time.Since(start), patienceLeft), false // realtime: callout wait and deadline
+	}
+}
+
+// sleep waits for d and reports whether it did: false when ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
