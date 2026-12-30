@@ -555,6 +555,35 @@ func TestGRPCOverHTTP_StoppedServerIsLoggedOnce(t *testing.T) {
 	}
 }
 
+// A shutdown closes the bridge and then stops the server. What clients still
+// send is refused, and is no failure of this node.
+func TestGRPCOverHTTP_ShutdownIsNotLogged(t *testing.T) {
+	logs := captureLogs(t)
+	g := newGate()
+	s := googlegrpc.NewServer()
+	cyodapb.RegisterCloudEventsServiceServer(s, g)
+	t.Cleanup(s.Stop)
+	client, closeBridge := overHTTP(t, s, 0)
+	ctx := callbackContext(t)
+	broken := make(chan error, 1)
+	go func() {
+		_, err := client.EntityManage(ctx, &cepb.CloudEvent{})
+		broken <- err
+	}()
+	<-g.running
+	closeBridge()
+	if _, err := client.EntityModelManage(ctx, &cepb.CloudEvent{}); status.Code(err) != codes.Unavailable {
+		t.Errorf("a call after the close: %v, want Unavailable", err)
+	}
+	s.Stop()
+	if err := <-broken; status.Code(err) != codes.Unavailable {
+		t.Errorf("a call the stop broke off: %v, want Unavailable", err)
+	}
+	if lines := logs.lines("ERROR"); len(lines) != 0 {
+		t.Errorf("logged at ERROR: %q, want nothing", lines)
+	}
+}
+
 func TestGRPCOverHTTP_ServerStopsDuringACall(t *testing.T) {
 	logs := captureLogs(t)
 	g := newGate()

@@ -45,8 +45,9 @@ func IsGRPC(r *http.Request) bool {
 // requests.
 //
 // Every service must be registered on s before the call. close ends the bridge
-// and leaves s as it is. It does not wait for a request in progress and does not
-// end it: to drain them, stop s first.
+// and leaves s as it is: new requests are answered Unavailable, and those in
+// progress run on, for a stop of s to drain or end. Close the bridge before s is
+// stopped. A stop that finds it open is logged at ERROR when a request meets it.
 func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 	b := &grpcBridge{listener: &bridgeListener{Listener: bufconn.Listen(bridgeBuffer)}}
 	var h2c http.Protocols
@@ -72,6 +73,7 @@ func GRPCOverHTTP(s *googlegrpc.Server) (h http.Handler, close func()) {
 		_ = s.Serve(b.listener)
 	})
 	return b, func() {
+		b.closing.Store(true)
 		_ = b.listener.Close() // never fails
 		serving.Wait()
 	}
@@ -82,6 +84,7 @@ type grpcBridge struct {
 	listener  *bridgeListener
 	transport *http.Transport
 	proxyLog  *log.Logger
+	closing   atomic.Bool // by its owner, so that no stop is a failure
 	logGone   sync.Once
 }
 
@@ -170,10 +173,10 @@ func (b *grpcBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // notForwarded answers a request that got no answer from the gRPC server. An
 // answer that breaks off later is reset by the proxy, which logs it at DEBUG.
 //
-// Only the server's stop is this node's own doing, and the listener tells it:
-// the server also closes a connection because of what the client sent. It is
-// logged once, because how many requests meet a stopped server is up to the
-// clients.
+// Only a stop of the server that the bridge's owner did not announce is a
+// failure of this node, and the listener tells it: the server also closes a
+// connection because of what the client sent. It is logged once, because how
+// many requests meet a stopped server is up to the clients.
 func (b *grpcBridge) notForwarded(w http.ResponseWriter, r *http.Request, expired bool, err error) {
 	attrs := []any{"pkg", "grpc", "rpc", rpcName(r.URL.Path), "err", err}
 	switch {
@@ -182,7 +185,9 @@ func (b *grpcBridge) notForwarded(w http.ResponseWriter, r *http.Request, expire
 	case r.Context().Err() != nil:
 		writeGRPCStatus(w, codes.Canceled, "the call was cancelled")
 	case b.listener.closed.Load():
-		b.logGone.Do(func() { slog.Error("failed to forward a gRPC request: the gRPC server has stopped", attrs...) })
+		if !b.closing.Load() {
+			b.logGone.Do(func() { slog.Error("failed to forward a gRPC request: the gRPC server has stopped", attrs...) })
+		}
 		writeGRPCStatus(w, codes.Unavailable, "the gRPC server has stopped")
 	default:
 		slog.Debug("gRPC request was not completed", attrs...)
