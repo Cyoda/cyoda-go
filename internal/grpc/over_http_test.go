@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,7 +278,8 @@ func TestGRPCOverHTTP_OutlivesTheServersTimeouts(t *testing.T) {
 	}
 }
 
-// synctest.Test fails on a goroutine that is left.
+// No connection or goroutine outlives its request, or the bridge: synctest.Test
+// fails on a goroutine that is left, and closing the bridge ends no request.
 func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 	for name, stop := range map[string]func(*googlegrpc.Server){
 		"after a graceful stop":  (*googlegrpc.Server).GracefulStop,
@@ -293,11 +295,43 @@ func TestGRPCOverHTTP_CloseFreesTheBridge(t *testing.T) {
 				if _, err := client.EntityManage(ctx, &cepb.CloudEvent{}); err != nil {
 					t.Errorf("entityManage: %v", err)
 				}
+				expired := newGRPCRequest(t.Context(), http.MethodPost, nil)
+				expired.Body, _ = io.Pipe()
+				expired.ContentLength = -1
+				expired.Header.Set("Grpc-Timeout", "1S")
+				h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, expired)
 				stop(s)
 				closeBridge()
 			})
 		})
 	}
+}
+
+// net/http keeps a used connection reachable for some seconds. What it keeps of
+// a request that has ended must be small.
+func TestGRPCOverHTTP_EndedRequestsHoldLittleMemory(t *testing.T) {
+	const requests = 500
+	h, closeBridge := GRPCOverHTTP(newEchoServer(t))
+	t.Cleanup(closeBridge)
+	heap := func() int64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := heap()
+	for range requests {
+		h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00")))
+	}
+	// The gRPC server lets go of its ends in its own time.
+	var each int64
+	for range 100 {
+		if each = (heap() - before) / requests; each < bridgeBuffer {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("%d bytes held for each ended request", each)
 }
 
 // A stream whose time limits cannot be lifted would be cut later, so it is
@@ -446,40 +480,37 @@ func TestGRPCOverHTTP_ExpiredCallsAreNotLogged(t *testing.T) {
 	}
 }
 
-// All clients share the connection to the gRPC server, so nothing one of them
-// sends may end it.
+// Nothing a client does to the connection its call has to the gRPC server
+// reaches another client's call. The gRPC server ends a connection on a request
+// with trailers, and on pings that come too often: the bridge's transport sends
+// one when a call is abandoned unanswered, and the server's early refusal of
+// the next call does not count as an answer to it.
 func TestGRPCOverHTTP_ClientCannotBreakAnothersCall(t *testing.T) {
-	for name, attack := range map[string]func(t *testing.T, h http.Handler){
-		// To the gRPC server a second header of a request breaks the protocol.
-		"a request with trailers": func(t *testing.T, h http.Handler) {
-			for range 3 {
-				r := newGRPCRequest(t.Context(), http.MethodPost, io.MultiReader(strings.NewReader("\x00\x00\x00\x00\x00")))
-				r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
-				r.Trailer = http.Header{"X-Any": {"x"}}
-				h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
-			}
-		},
-		// The bridge's transport sends a ping with a reset, and the gRPC server
-		// ends a connection that pings too often.
-		"many abandoned requests": func(t *testing.T, h http.Handler) {
-			for i := range 200 {
-				ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%5)*time.Millisecond)
-				body, _ := io.Pipe()
-				r := newGRPCRequest(ctx, http.MethodPost, body)
-				r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
-				h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
-				cancel()
-				if i%3 == 0 { // an answered one between them
-					h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, func() *http.Request {
-						r := newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00"))
-						r.URL.Path = "/none/none"
-						return r
-					}())
-				}
-			}
-		},
+	abandon := func(t *testing.T, h http.Handler) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		unfinished, _ := io.Pipe()
+		r := newGRPCRequest(ctx, http.MethodPost, unfinished)
+		r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
+		h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
+	}
+	send := func(change func(*http.Request)) func(*testing.T, http.Handler) {
+		return func(t *testing.T, h http.Handler) {
+			r := newGRPCRequest(t.Context(), http.MethodPost, strings.NewReader("\x00\x00\x00\x00\x00"))
+			r.URL.Path = cyodapb.CloudEventsService_StartStreaming_FullMethodName
+			change(r)
+			h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, r)
+		}
+	}
+	for name, attack := range map[string]func(*testing.T, http.Handler){
+		"trailers":            send(func(r *http.Request) { r.Trailer = http.Header{"X-Any": {"x"}} }),
+		"a malformed timeout": send(func(r *http.Request) { r.Header.Set("Grpc-Timeout", "soon") }),
+		"a timeout of zero":   send(func(r *http.Request) { r.Header.Set("Grpc-Timeout", "0n") }),
+		"invalid metadata":    send(func(r *http.Request) { r.Header.Set("Any-Bin", "%%%") }),
+		"an unknown method":   send(func(r *http.Request) { r.URL.Path = "/none/none" }),
 	} {
 		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
 			g := newGate()
 			s := googlegrpc.NewServer(googlegrpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}))
 			cyodapb.RegisterCloudEventsServiceServer(s, g)
@@ -494,12 +525,33 @@ func TestGRPCOverHTTP_ClientCannotBreakAnothersCall(t *testing.T) {
 				answered <- err
 			}()
 			<-g.running
-			attack(t, h)
+			for range 20 {
+				abandon(t, h)
+				attack(t, h)
+			}
 			close(g.release)
 			if err := <-answered; err != nil {
 				t.Errorf("the other client's call: %v", err)
 			}
+			if lines := logs.lines("ERROR"); len(lines) != 0 {
+				t.Errorf("%d lines at ERROR, want none: %.300q", len(lines), lines)
+			}
 		})
+	}
+}
+
+// Clients that keep calling a server that has stopped do not fill the log.
+func TestGRPCOverHTTP_StoppedServerIsLoggedOnce(t *testing.T) {
+	logs := captureLogs(t)
+	s := newEchoServer(t)
+	h, closeBridge := GRPCOverHTTP(s)
+	t.Cleanup(closeBridge)
+	s.Stop()
+	for range 3 {
+		h.ServeHTTP(limitedRecorder{httptest.NewRecorder()}, newGRPCRequest(t.Context(), http.MethodPost, nil))
+	}
+	if lines := logs.lines("ERROR"); len(lines) != 1 {
+		t.Errorf("logged at ERROR: %q, want one line", lines)
 	}
 }
 
