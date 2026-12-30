@@ -158,7 +158,7 @@ For a new callout, do not assume that what you did before is gone:
 
 So `requestId` alone does not protect against doing the work twice, in cyoda or outside it. Take a key from your own data that is the same for every repeat, for example the order's number with the name of the step:
 
-- **Before you create an entity in a callback,** search for the one with this key, and create it only if it is not there. A composite unique key on its model (`cyoda help models`) is a second guard, but no replacement for the search: the callback that creates the second entity succeeds, and then the commit is refused, so that the whole operation fails with `409 UNIQUE_VIOLATION`.
+- **Before you create an entity in a callback,** search for the one with this key, and create it only if it is not there. A composite unique key on its model (`cyoda help models`) is a second guard, but no replacement for the search: with the transaction token the callback that creates the second entity succeeds, and then the commit is refused, so that the whole operation fails with `409 UNIQUE_VIOLATION`. Without the token, the create itself gets this error.
 - **Before you charge a card or send a message,** give the key to the other system as its idempotency key.
 
 Each callout comes on a connection of its own, and many can come at the same time. The sidecar does not limit their number. Limit it on the platform, or in the application.
