@@ -5,12 +5,15 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 const (
@@ -29,8 +32,8 @@ const (
 var errClientClosed = errors.New("the endpoint client is closed")
 
 // connections holds the HTTP/2 connections to the endpoints. A stream goes on a
-// kept connection that has room for it and is known to work, or on one of its own; a connection is
-// made only by a stream that needs it.
+// kept connection that has room for it and is known to work, or on one of its
+// own; a connection is made only by a stream that needs it.
 type connections struct {
 	transport *http.Transport
 
@@ -64,14 +67,11 @@ func (h *heard) now() {
 	h.at = time.Now() // realtime: age of a connection
 }
 
-// lately reports whether that was less than connFresh ago, by the monotonic or
-// the wall clock, whichever says more. The monotonic clock can stand still while
-// the host or container is suspended, and the wall clock can be set back.
+// lately reports whether that was less than connFresh ago.
 func (h *heard) lately() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	now := time.Now() // realtime: age of a connection
-	return max(now.Sub(h.at), now.Round(0).Sub(h.at.Round(0))) < connFresh
+	return common.Elapsed(h.at) < connFresh
 }
 
 // heardConn notes in heard when something is received.
@@ -135,29 +135,40 @@ func (cs *connections) take(ctx context.Context, u *url.URL) (conn *connection, 
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to connect: %w", err)
 	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	if cs.closed {
+	conn = &connection{ClientConn: cc, url: key, heard: h, streams: 1}
+	if !cs.add(conn) {
 		_ = cc.Close()
 		return nil, false, errClientClosed
 	}
-	conn = &connection{ClientConn: cc, url: key, heard: h, streams: 1}
-	cs.open[key] = append(cs.open[key], conn)
 	return conn, false, nil
 }
 
+// add reports false if the client is closed.
+func (cs *connections) add(c *connection) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if !cs.closed {
+		cs.open[c.url] = append(cs.open[c.url], c)
+	}
+	return !cs.closed
+}
+
+// takeKept returns nil if no kept connection can take the stream.
 func (cs *connections) takeKept(key string) (*connection, error) {
+	var useless []*connection
+	defer func() { closeAll(useless) }() // after the lock is given back
+
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if cs.closed {
 		return nil, errClientClosed
 	}
 	cs.open[key] = slices.DeleteFunc(cs.open[key], func(c *connection) bool {
-		useless := c.streams == 0 && (c.Err() != nil || !c.heard.lately())
-		if useless {
-			_ = c.Close()
+		if c.streams > 0 || c.Err() == nil && c.heard.lately() {
+			return false
 		}
-		return useless
+		useless = append(useless, c)
+		return true
 	})
 	for _, c := range cs.open[key] {
 		if c.shared && !c.retired && c.heard.lately() && c.Reserve() == nil {
@@ -185,24 +196,37 @@ func (cs *connections) retire(c *connection) {
 
 // release gives a stream's place on c back.
 func (cs *connections) release(c *connection) {
+	if cs.leave(c) {
+		_ = c.Close()
+	}
+}
+
+// leave takes a stream off c and reports whether c is of no more use.
+func (cs *connections) leave(c *connection) bool {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	c.streams--
-	if c.streams == 0 && (c.retired || !c.shared) {
-		cs.open[c.url] = slices.DeleteFunc(cs.open[c.url], func(o *connection) bool { return o == c })
-		_ = c.Close()
+	if c.streams > 0 || c.shared && !c.retired {
+		return false
 	}
+	cs.open[c.url] = slices.DeleteFunc(cs.open[c.url], func(o *connection) bool { return o == c })
+	return true
 }
 
 // close closes every connection, those with streams included.
 func (cs *connections) close() {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	cs.closed = true
-	for _, conns := range cs.open {
-		for _, c := range conns {
-			_ = c.Close()
-		}
-	}
+	all := slices.Concat(slices.Collect(maps.Values(cs.open))...)
 	clear(cs.open)
+	cs.mu.Unlock()
+	closeAll(all)
+}
+
+// closeAll closes conns. The caller does not hold connections.mu: closing can
+// wait for a peer that takes no bytes.
+func closeAll(conns []*connection) {
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }

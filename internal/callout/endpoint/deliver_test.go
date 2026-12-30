@@ -216,6 +216,54 @@ func TestDeliver_ServerGoneAfterTheWork(t *testing.T) {
 	}
 }
 
+// Half of the work can be enough to act on. Only a callout of which nothing was
+// sent may run again without harm.
+func TestDeliver_StreamBrokenMidwayThroughTheWork(t *testing.T) {
+	lis := startCnode(t, readyThenWait) // does not read, so the windows fill
+	s := open(t, newClient(t, endpoint.Options{}), lis.url())
+	defer s.Close()
+	const part = 32 << 10
+	opening := lis.received.Load()
+	go func() {
+		for end := time.Now().Add(patience); lis.received.Load() < opening+part && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		lis.conns.Range(func(_, conn any) bool { conn.(net.Conn).Close(); return true })
+	}()
+	want := internalgrpc.Delivery{Lost: true}
+	if del := s.Deliver(within(t, 2*patience), event(strings.Repeat("x", 8<<20)), ""); del != want {
+		t.Errorf("Delivery = %+v, want %+v", del, want)
+	}
+	if got := lis.received.Load() - opening; got < part || got > 4<<20 {
+		t.Errorf("the compute node was sent %d bytes, want a part of the work", got)
+	}
+}
+
+// An application that is slow says nothing against the connection. One that did
+// not take the work does.
+func TestDeliver_ConnectionAfterNoAnswer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		serve func(calloutServer) error
+		bytes int
+		conns int32
+	}{
+		"slow application": {afterWork(func(s calloutServer) error { <-s.Context().Done(); return nil }), 10, 1},
+		"work not taken":   {readyThenWait, 8 << 20, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lis := startCnode(t, tc.serve)
+			c := newClient(t, endpoint.Options{})
+			s := open(t, c, lis.url())
+			s.Deliver(within(t, 200*time.Millisecond), event(strings.Repeat("x", tc.bytes)), "")
+			s.Close()
+			open(t, c, lis.url()).Close()
+			if got := lis.accepted.Load(); got != tc.conns {
+				t.Errorf("%d connections, want %d", got, tc.conns)
+			}
+		})
+	}
+}
+
 func TestDeliver_CancelReachesTheCnode(t *testing.T) {
 	cancelled := make(chan struct{})
 	lis := startCnode(t, afterWork(func(s calloutServer) error {

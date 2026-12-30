@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/cyoda/cyoda-go-spi/strictjson"
+
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 // ErrKeysUnavailable is returned by RemoteKeySource when the server's keys
@@ -79,7 +81,7 @@ func (s *RemoteKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 func (s *RemoteKeySource) known(kid string) *rsa.PublicKey {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if age(s.asOf) >= remoteKeysMaxAge {
+	if common.Elapsed(s.asOf) >= remoteKeysMaxAge {
 		return nil
 	}
 	return s.keys[kid]
@@ -119,15 +121,7 @@ func (s *RemoteKeySource) refresh(kid string) error {
 func (s *RemoteKeySource) lastRead() (recent bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return age(s.lastEnd) < remoteKeysPause, s.lastErr
-}
-
-// age returns the time since t by the monotonic or the wall clock, whichever
-// says more. The monotonic clock can stand still while the host or container is
-// suspended, and the wall clock can be set back.
-func age(t time.Time) time.Duration {
-	now := time.Now() // realtime: age and throttling of key reads
-	return max(now.Sub(t), now.Round(0).Sub(t.Round(0)))
+	return common.Elapsed(s.lastEnd) < remoteKeysPause, s.lastErr
 }
 
 // read fetches the document and returns its keys by kid.

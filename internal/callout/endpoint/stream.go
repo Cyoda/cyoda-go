@@ -32,14 +32,6 @@ var (
 	errTooLarge     = fmt.Errorf("a message has more than %d bytes", calloutstream.MaxMessage)
 )
 
-// endedError says that the server ended the stream in good order.
-type endedError struct{ code codes.Code }
-
-// The server's own text is left out: it could repeat the token.
-func (e endedError) Error() string {
-	return "the server ended the stream with status " + e.code.String()
-}
-
 // stream is one callout stream, and implements internalgrpc.EndpointStream.
 type stream struct {
 	conns     *connections
@@ -51,9 +43,13 @@ type stream struct {
 	cancel context.CancelFunc
 	// out takes one whole message per Write and passes them on one after
 	// another. Closing it fails the Write in progress and every later one.
-	out    *io.PipeWriter
-	resp   *http.Response // nil until the server has answered
-	broken bool           // the connection is not to be used again
+	out  *io.PipeWriter
+	resp *http.Response // nil until the server has answered
+	// broken: the connection is in doubt and gets no further stream. That is so
+	// while the server has not answered on it, and when it did not take the whole
+	// work. A slow application says nothing against it, and a connection that has
+	// ended or gone silent is found when the next stream looks for one.
+	broken bool
 
 	work        atomic.Pointer[work] // nil until the work is sent
 	sawCallback atomic.Bool
@@ -85,6 +81,7 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 	if err != nil {
 		return false, fmt.Errorf("failed to start the stream: %w", err)
 	}
+	s.broken = false
 	s.conns.share(s.conn)
 	if s.resp.StatusCode != http.StatusOK {
 		return true, fmt.Errorf("the server answered with HTTP status %d", s.resp.StatusCode)
@@ -94,7 +91,6 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 	}
 	first, err := s.receive()
 	if err != nil {
-		s.broken = !errors.As(err, new(endedError))
 		return true, fmt.Errorf("the endpoint did not become ready: %w", err)
 	}
 	if first.GetReady() == nil {
@@ -103,7 +99,6 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 	if !stop() {
 		return true, context.Cause(ctx)
 	}
-	s.broken = false
 	s.ended = make(chan struct{})
 	go func() {
 		s.end = s.receiveAll()
@@ -117,7 +112,6 @@ func (s *stream) open(ctx context.Context, u *url.URL) (answered bool, err error
 func (s *stream) Deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) internalgrpc.Delivery {
 	end := s.deliver(ctx, ce, pass)
 	end.SawCallback = s.sawCallback.Load()
-	s.broken = end.cause != nil && !errors.As(end.cause, new(endedError))
 	if end.cause != nil && (end.NotDelivered || end.Lost) {
 		// The caller logs the failed try at ERROR. It does not know the cause.
 		s.log.Warn("callout stream failed", "err", redact(end.cause, s.header, pass))
@@ -147,6 +141,7 @@ func (s *stream) deliver(ctx context.Context, ce *cepb.CloudEvent, pass string) 
 	stop := context.AfterFunc(ctx, func() { s.out.CloseWithError(errStreamClosed) })
 	sent, err := s.out.Write(message)
 	stop()
+	s.broken = err != nil
 	if err != nil && sent == 0 && ctx.Err() == nil {
 		return notDelivered(fmt.Errorf("the stream broke before the work: %w", err))
 	}
@@ -270,7 +265,8 @@ func encode(f *cyodapb.CalloutFrame) ([]byte, error) {
 func (s *stream) receive() (*cyodapb.CalloutFrame, error) {
 	var prefix [messagePrefix]byte
 	if _, err := io.ReadFull(s.resp.Body, prefix[:]); err == io.EOF {
-		return nil, endedError{s.status()}
+		// The server's own text is left out: it could repeat the token.
+		return nil, fmt.Errorf("the server ended the stream with status %v", s.status())
 	} else if err != nil {
 		return nil, err
 	}
