@@ -75,6 +75,9 @@ func newTestEnvWithOwner(t *testing.T, answerLimitDefault, answerLimitMax time.D
 		t.Fatalf("token.NewSigner: %v", err)
 	}
 	dispatcher := NewProcessorDispatcher(registry, NewRoundRobinSelector(registry), signer, answerLimitDefault, answerLimitMax, 30*time.Second, false)
+	if owner.Dialer != nil {
+		dispatcher.UseEndpoints(owner.Endpoints, owner.Dialer)
+	}
 	if NewOwnerForTest == nil {
 		t.Fatal("owner_wiring_test.go did not set NewOwnerForTest")
 	}

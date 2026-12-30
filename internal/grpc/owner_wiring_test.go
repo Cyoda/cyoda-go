@@ -18,6 +18,7 @@ func init() {
 			FixedNumRetries:   cfg.FixedNumRetries,
 			Patience:          cfg.Patience,
 			HandoverAllowance: 30 * time.Second,
+			ReadyTimeout:      cfg.ReadyTimeout,
 		})
 	}
 }

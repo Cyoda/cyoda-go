@@ -11,6 +11,11 @@ import (
 type OwnerTestConfig struct {
 	FixedNumRetries int
 	Patience        time.Duration
+	// ReadyTimeout, Endpoints and Dialer are for callouts to endpoints; a nil
+	// Dialer is a server without them.
+	ReadyTimeout time.Duration
+	Endpoints    []*Endpoint
+	Dialer       EndpointDialer
 }
 
 // NewOwnerForTest builds the owner's loop (internal/callout.Coordinator) over a
