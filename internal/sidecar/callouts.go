@@ -98,8 +98,8 @@ func (c *Callouts) Callout(stream cyodapb.CalloutService_CalloutServer) error {
 		return err
 	}
 	work := first.GetWork()
-	if _, known := responseTypes[work.GetType()]; !known {
-		return status.Error(codes.InvalidArgument, "the first frame is not a callout of a known type")
+	if err := checkWork(work); err != nil {
+		return status.Errorf(codes.InvalidArgument, "the first frame is refused: %v", err)
 	}
 	return c.run(stream, out, work)
 }

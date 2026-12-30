@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,29 +38,64 @@ var responseTypes = map[string]string{
 	internalgrpc.EntityFunctionCalculationRequest:  internalgrpc.EntityFunctionCalculationResponse,
 }
 
+// checkWork refuses an event that no request to the application can stand for:
+// one of an unknown type, or with an attribute name that CloudEvents does not
+// allow, which might be no header name either.
+func checkWork(ce *cepb.CloudEvent) error {
+	if _, known := responseTypes[ce.GetType()]; !known {
+		return errors.New("not a callout of a known type")
+	}
+	for name := range ce.Attributes {
+		if name == "" || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
+			return errors.New("an attribute name is not made of lower-case letters and digits")
+		}
+	}
+	return nil
+}
+
 // Application is the web service that does the work.
 type Application struct {
-	url       string
+	url       *url.URL
 	transport *http.Transport
 
 	refusedOnce sync.Once
 	refused     chan struct{}
 }
 
-// NewApplication returns the application to which callouts are posted at url.
-func NewApplication(url string) *Application {
+// NewApplication returns the application to which callouts are posted at
+// address, an http or https URL with a host and without a user. The error does
+// not repeat the address, which may hold a password.
+func NewApplication(address string) (*Application, error) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return nil, errors.New("the application's address is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("the application's URL must begin with http:// or https://")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("the application's URL names no host")
+	}
+	if u.User != nil {
+		return nil, errors.New("the application's URL must not name a user")
+	}
+	var http1 http.Protocols
+	http1.SetHTTP1(true)
 	return &Application{
-		url: url,
+		url: u,
 		transport: &http.Transport{
 			// Every callout gets a connection of its own. An application may
 			// close an idle one at any time, and a callout sent on it at that
 			// moment would be lost without a way to tell whether it ran.
+			// HTTP/2 is left out because its connections are kept for reuse
+			// whatever DisableKeepAlives says.
 			DisableKeepAlives: true,
+			Protocols:         &http1,
 			// The answer is passed on as the application wrote it.
 			DisableCompression: true,
 		},
 		refused: make(chan struct{}),
-	}
+	}, nil
 }
 
 // Refused returns a channel that is closed once the application has refused a
@@ -68,9 +104,9 @@ func (a *Application) Refused() <-chan struct{} { return a.refused }
 
 // Post sends a callout to the application and returns the frame that ends the
 // try: its answer, not_delivered if no connection to it could be made, so that
-// it cannot have seen the callout, or app_failed. The type of ce is a key of
-// responseTypes. When ctx ends, the request is cancelled and the frame says
-// nothing about the application.
+// it cannot have seen the callout, or app_failed. ce has passed checkWork. When
+// ctx ends, the request is cancelled and the frame says nothing about the
+// application.
 func (a *Application) Post(ctx context.Context, ce *cepb.CloudEvent) *cyodapb.CalloutFrame {
 	connected := false
 	resp, err := a.send(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
@@ -125,17 +161,23 @@ func (a *Application) send(ctx context.Context, ce *cepb.CloudEvent) (*http.Resp
 	if b := ce.GetBinaryData(); b != nil {
 		data = string(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.url, strings.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("failed to build the request: %w", err)
-	}
+	req := (&http.Request{
+		Method:        http.MethodPost,
+		URL:           a.url,
+		Header:        http.Header{},
+		Body:          io.NopCloser(strings.NewReader(data)),
+		ContentLength: int64(len(data)),
+	}).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("ce-id", headerText(ce.Id))
 	req.Header.Set("ce-type", headerText(ce.Type))
 	req.Header.Set("ce-source", headerText(ce.Source))
 	req.Header.Set("ce-specversion", headerText(ce.SpecVersion))
 	for name, v := range ce.Attributes {
-		req.Header.Set("ce-"+name, headerText(attributeText(v)))
+		// The binding gives this one as Content-Type only.
+		if name != "datacontenttype" {
+			req.Header.Set("ce-"+name, headerText(attributeText(v)))
+		}
 	}
 	return a.transport.RoundTrip(req)
 }

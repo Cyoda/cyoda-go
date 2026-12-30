@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"testing"
@@ -62,7 +65,16 @@ func application(t *testing.T, h http.HandlerFunc) *Application {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return NewApplication(srv.URL + "/callouts?v=1")
+	return newApplication(t, srv.URL+"/callouts?v=1")
+}
+
+func newApplication(t *testing.T, url string) *Application {
+	t.Helper()
+	app, err := NewApplication(url)
+	if err != nil {
+		t.Fatalf("application: %v", err)
+	}
+	return app
 }
 
 // refusedApplication is an application whose port nobody listens on.
@@ -73,7 +85,7 @@ func refusedApplication(t *testing.T) *Application {
 		t.Fatalf("listen: %v", err)
 	}
 	lis.Close()
-	return NewApplication("http://" + lis.Addr().String())
+	return newApplication(t, "http://"+lis.Addr().String())
 }
 
 func answerJSON(w http.ResponseWriter, body string) {
@@ -118,7 +130,9 @@ func TestApp_RequestHeaders(t *testing.T) {
 		answerJSON(w, answerBody)
 	})
 
-	app.Post(t.Context(), callout("the-pass"))
+	ce := callout("the-pass")
+	ce.Attributes["datacontenttype"] = stringAttr("application/json")
+	app.Post(t.Context(), ce)
 
 	if got == nil {
 		t.Fatal("nothing was posted")
@@ -147,10 +161,35 @@ func TestApp_RequestHeaders(t *testing.T) {
 			t.Errorf("%s = %q, want %q", name, v, want)
 		}
 	}
+	// The binding gives this attribute as Content-Type only.
+	if v := got.Header.Values("ce-datacontenttype"); v != nil {
+		t.Errorf("ce-datacontenttype = %q, want none", v)
+	}
 	// The answer is passed on as it is, so none may be compressed for the
 	// sidecar's sake.
 	if v := got.Header.Get("Accept-Encoding"); v != "" {
 		t.Errorf("Accept-Encoding = %q, want none", v)
+	}
+}
+
+func TestNewApplication_Refuses(t *testing.T) {
+	for _, url := range []string{
+		"",
+		"127.0.0.1:8080",
+		"/callouts",
+		"ftp://127.0.0.1",
+		"http://",
+		"http://:8080",
+		"http://127.0.0.1:port",
+		"http://user:s3cret@127.0.0.1",
+		"http://user:s3cret/@127.0.0.1",
+	} {
+		_, err := NewApplication(url)
+		if err == nil {
+			t.Errorf("NewApplication(%q) accepted the URL", url)
+		} else if strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("the error repeats the password: %v", err)
+		}
 	}
 }
 
@@ -327,10 +366,68 @@ func TestApp_NoReuseOfClosedConnection(t *testing.T) {
 		}
 	}()
 
-	app := NewApplication("http://" + lis.Addr().String())
+	app := newApplication(t, "http://"+lis.Addr().String())
 	for i := range 50 {
 		if got := app.Post(t.Context(), callout("")); got.GetAnswer() == nil {
 			t.Fatalf("post %d = %v, want an answer", i, got)
+		}
+	}
+}
+
+// An application that offers HTTP/2 gets every callout by HTTP/1.1, on a
+// connection opened for it, also after a try given up while connecting.
+func TestApp_NewConnectionOverTLS(t *testing.T) {
+	var mu sync.Mutex
+	opened := map[string]bool{} // by the address of the client's end
+	var got []*http.Request
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r)
+		mu.Unlock()
+		answerJSON(w, answerBody)
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			mu.Lock()
+			opened[c.RemoteAddr().String()] = true
+			mu.Unlock()
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	app := newApplication(t, srv.URL)
+	// A transport that is given a TLS configuration before its first use leaves
+	// HTTP/2 out for that reason alone. This call settles its protocols first.
+	app.transport.CloseIdleConnections()
+	if app.transport.TLSClientConfig == nil {
+		app.transport.TLSClientConfig = &tls.Config{}
+	}
+	app.transport.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+
+	for i := range 10 {
+		ctx, cancel := context.WithCancel(t.Context())
+		app.Post(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			TLSHandshakeDone: func(tls.ConnectionState, error) { cancel() },
+		}), callout(""))
+		cancel()
+
+		mu.Lock()
+		before := maps.Clone(opened)
+		got = nil
+		mu.Unlock()
+		if f := app.Post(t.Context(), callout("")); f.GetAnswer() == nil {
+			t.Fatalf("post %d = %v, want an answer", i, f)
+		}
+		mu.Lock()
+		r := got[len(got)-1]
+		mu.Unlock()
+		if r.Proto != "HTTP/1.1" {
+			t.Errorf("post %d came by %s, want HTTP/1.1", i, r.Proto)
+		}
+		if before[r.RemoteAddr] {
+			t.Errorf("post %d came on a connection opened before it", i)
 		}
 	}
 }

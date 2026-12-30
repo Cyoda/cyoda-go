@@ -146,6 +146,9 @@ func TestCallouts_Order(t *testing.T) {
 
 	unknown := workFrame("")
 	unknown.GetWork().Type = "EntityOtherCalculationRequest"
+	badName, noName := workFrame(""), workFrame("")
+	badName.GetWork().Attributes["a b"] = stringAttr("x")
+	noName.GetWork().Attributes[""] = stringAttr("x")
 	for _, tc := range []struct {
 		name   string
 		frames []*cyodapb.CalloutFrame
@@ -153,6 +156,8 @@ func TestCallouts_Order(t *testing.T) {
 		{"tunnel before work", []*cyodapb.CalloutFrame{tunnelFrame([]byte("x"))}},
 		{"an empty frame", []*cyodapb.CalloutFrame{{}}},
 		{"work of an unknown type", []*cyodapb.CalloutFrame{unknown}},
+		{"work with an invalid attribute name", []*cyodapb.CalloutFrame{badName}},
+		{"work with an empty attribute name", []*cyodapb.CalloutFrame{noName}},
 		{"tunnel without a pass", []*cyodapb.CalloutFrame{workFrame(""), tunnelFrame([]byte("x"))}},
 		{"ready from the caller", []*cyodapb.CalloutFrame{workFrame("p"), {Frame: &cyodapb.CalloutFrame_Ready{Ready: &cyodapb.Ready{}}}}},
 	} {
