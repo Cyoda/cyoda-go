@@ -14,10 +14,13 @@ import (
 )
 
 const (
-	// keepIdle is how long a connection without a stream is kept. It is shorter
-	// than the time after which routers on the way commonly forget a connection
-	// and drop what is sent on it without a word.
-	keepIdle = time.Minute
+	// connFresh is how long a connection is trusted after the other end was last
+	// heard on it. Routers on the way forget a connection on which nothing
+	// happens and drop what is sent on it without a word, and a node that was
+	// frozen meanwhile does not know. A new stream on such a connection would
+	// wait for ready in vain. An idle connection closes after the same time, as
+	// it is of no more use.
+	connFresh = 10 * time.Second
 	// writeStall is how long the other end may take none of the bytes waiting to
 	// be written before its connection is given up.
 	writeStall = 15 * time.Second
@@ -26,7 +29,7 @@ const (
 var errClientClosed = errors.New("the endpoint client is closed")
 
 // connections holds the HTTP/2 connections to the endpoints. A stream goes on a
-// kept connection that has room for it, or on one of its own; a connection is
+// kept connection that has room for it and is known to work, or on one of its own; a connection is
 // made only by a stream that needs it.
 type connections struct {
 	transport *http.Transport
@@ -40,6 +43,7 @@ type connections struct {
 type connection struct {
 	*http.ClientConn
 	url     string
+	heard   *heard
 	streams int
 	// shared: other streams may use it. Not before the server has answered the
 	// first one, because its limit of streams is unknown until then.
@@ -47,6 +51,46 @@ type connection struct {
 	// retired: no further stream may use it, and it closes after its last one.
 	retired bool
 }
+
+// heard is when the other end was last heard on a connection.
+type heard struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func (h *heard) now() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.at = time.Now() // realtime: age of a connection
+}
+
+// lately reports whether that was less than connFresh ago, by the monotonic or
+// the wall clock, whichever says more. The monotonic clock can stand still while
+// the host or container is suspended, and the wall clock can be set back.
+func (h *heard) lately() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now() // realtime: age of a connection
+	return max(now.Sub(h.at), now.Round(0).Sub(h.at.Round(0))) < connFresh
+}
+
+// heardConn notes in heard when something is received.
+type heardConn struct {
+	net.Conn
+	heard *heard
+}
+
+func (c heardConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.heard.now()
+	}
+	return n, err
+}
+
+// heardKey is the context key under which take gives the dialer the heard of
+// the new connection.
+type heardKey struct{}
 
 func newConnections() *connections {
 	var h2 http.Protocols
@@ -57,8 +101,14 @@ func newConnections() *connections {
 	return &connections{
 		open: map[string][]*connection{},
 		transport: &http.Transport{
-			Protocols:   &h2,
-			DialContext: dialer.DialContext,
+			Protocols: &h2,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return heardConn{c, ctx.Value(heardKey{}).(*heard)}, nil
+			},
 			TLSClientConfig: &tls.Config{VerifyConnection: func(s tls.ConnectionState) error {
 				if s.NegotiatedProtocol != "h2" {
 					return errors.New("the server does not offer HTTP/2")
@@ -66,7 +116,7 @@ func newConnections() *connections {
 				return nil
 			}},
 			DisableCompression: true,
-			IdleConnTimeout:    keepIdle,
+			IdleConnTimeout:    connFresh,
 			HTTP2:              &http.HTTP2Config{WriteByteTimeout: writeStall},
 		},
 	}
@@ -80,7 +130,8 @@ func (cs *connections) take(ctx context.Context, u *url.URL) (conn *connection, 
 	if conn != nil || err != nil {
 		return conn, true, err
 	}
-	cc, err := cs.transport.NewClientConn(ctx, u.Scheme, net.JoinHostPort(u.Hostname(), u.Port()))
+	h := &heard{}
+	cc, err := cs.transport.NewClientConn(context.WithValue(ctx, heardKey{}, h), u.Scheme, net.JoinHostPort(u.Hostname(), u.Port()))
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to connect: %w", err)
 	}
@@ -90,7 +141,7 @@ func (cs *connections) take(ctx context.Context, u *url.URL) (conn *connection, 
 		_ = cc.Close()
 		return nil, false, errClientClosed
 	}
-	conn = &connection{ClientConn: cc, url: key, streams: 1}
+	conn = &connection{ClientConn: cc, url: key, heard: h, streams: 1}
 	cs.open[key] = append(cs.open[key], conn)
 	return conn, false, nil
 }
@@ -101,9 +152,15 @@ func (cs *connections) takeKept(key string) (*connection, error) {
 	if cs.closed {
 		return nil, errClientClosed
 	}
-	cs.open[key] = slices.DeleteFunc(cs.open[key], func(c *connection) bool { return c.streams == 0 && c.Err() != nil })
+	cs.open[key] = slices.DeleteFunc(cs.open[key], func(c *connection) bool {
+		useless := c.streams == 0 && (c.Err() != nil || !c.heard.lately())
+		if useless {
+			_ = c.Close()
+		}
+		return useless
+	})
 	for _, c := range cs.open[key] {
-		if c.shared && !c.retired && c.Reserve() == nil {
+		if c.shared && !c.retired && c.heard.lately() && c.Reserve() == nil {
 			c.streams++
 			return c, nil
 		}

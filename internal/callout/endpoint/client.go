@@ -36,7 +36,8 @@ type Options struct {
 //
 // It speaks gRPC over HTTP/2 connections it manages itself, because a
 // grpc.ClientConn fails a try on an earlier attempt's error, and queues a stream
-// unseen when the server's limit of streams is reached.
+// unseen when the server's limit of streams is reached. Proxy settings of the
+// environment are not used.
 type Client struct {
 	options Options
 	conns   *connections

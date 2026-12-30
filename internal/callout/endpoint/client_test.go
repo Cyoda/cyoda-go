@@ -58,17 +58,21 @@ type listener struct {
 	net.Listener
 	accepted atomic.Int32
 	received atomic.Int64
-	conns    sync.Map // by remote address
+	ended    atomic.Int32 // connections the client has closed
+	conns    sync.Map     // by remote address
 }
 
 type countedConn struct {
 	net.Conn
-	received *atomic.Int64
+	lis *listener
 }
 
 func (c countedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.received.Add(int64(n))
+	c.lis.received.Add(int64(n))
+	if err == io.EOF {
+		c.lis.ended.Add(1)
+	}
 	return n, err
 }
 
@@ -79,7 +83,7 @@ func (l *listener) Accept() (net.Conn, error) {
 	}
 	l.accepted.Add(1)
 	l.conns.Store(c.RemoteAddr().String(), c)
-	return countedConn{c, &l.received}, nil
+	return countedConn{c, l}, nil
 }
 
 func (l *listener) url() string { return "http://" + l.Addr().String() }
@@ -521,6 +525,67 @@ func TestOpen_SilentConnectionIsNotUsedAgain(t *testing.T) {
 	open(t, c, lis.url()).Close()
 	if got := lis.accepted.Load(); got != 2 {
 		t.Errorf("%d connections, want 2: a new one after the silence", got)
+	}
+}
+
+// Routers forget a connection on which nothing happens, and a node that was
+// frozen meanwhile does not know. So a connection the other end was not heard on
+// lately gets no new stream.
+func TestOpen_UnheardConnectionGetsNoNewStream(t *testing.T) {
+	const limit = 10 * time.Second
+	for name, tc := range map[string]struct {
+		silence time.Duration
+		conns   int32
+	}{
+		"heard lately":     {limit - time.Second, 1},
+		"not heard lately": {limit + time.Second, 2},
+	} {
+		t.Run("unused, "+name, func(t *testing.T) {
+			lis := startCnode(t, readyThenWait)
+			c := newClient(t, endpoint.Options{})
+			open(t, c, lis.url()).Close()
+			time.Sleep(100 * time.Millisecond) // the last frames of the stream
+			c.LastHeard(tc.silence)
+			defer open(t, c, lis.url()).Close()
+			if got := lis.accepted.Load(); got != tc.conns {
+				t.Errorf("%d connections, want %d", got, tc.conns)
+			}
+			// The stale one is closed, and not only when its idle time is over.
+			for end := time.Now().Add(patience / 2); lis.ended.Load() != tc.conns-1; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%d connections closed, want %d", lis.ended.Load(), tc.conns-1)
+				}
+			}
+		})
+		t.Run("in use, "+name, func(t *testing.T) {
+			lis := startCnode(t, echo)
+			c := newClient(t, endpoint.Options{})
+			first := open(t, c, lis.url())
+			time.Sleep(100 * time.Millisecond)
+			c.LastHeard(tc.silence)
+			defer open(t, c, lis.url()).Close()
+			if got := lis.accepted.Load(); got != tc.conns {
+				t.Errorf("%d connections, want %d", got, tc.conns)
+			}
+			if del := first.Deliver(within(t, patience), event("hi"), ""); del.Answer.GetTextData() != "hi" {
+				t.Errorf("Delivery on the first stream = %+v, want the answer", del)
+			}
+			first.Close()
+		})
+	}
+}
+
+func TestOpen_ConnectionHeardAgainIsUsedAgain(t *testing.T) {
+	lis := startCnode(t, echo)
+	c := newClient(t, endpoint.Options{})
+	first, second := open(t, c, lis.url()), open(t, c, lis.url())
+	defer second.Close()
+	c.LastHeard(time.Minute)
+	first.Deliver(within(t, patience), event("hi"), "")
+	first.Close()
+	defer open(t, c, lis.url()).Close()
+	if got := lis.accepted.Load(); got != 1 {
+		t.Errorf("%d connections, want 1", got)
 	}
 }
 
