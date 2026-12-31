@@ -424,6 +424,43 @@ func TestRun_WarnsWithoutCallerCheck(t *testing.T) {
 			if got := strings.Contains(log.String(), "level=WARN"); got != tc.want {
 				t.Errorf("a WARN = %v, want %v; log:\n%s", got, tc.want, log)
 			}
+			if tc.want && !strings.Contains(log.String(), "gets everything the application sends in its callbacks, access tokens included") {
+				t.Errorf("the WARN does not say what is exposed; log:\n%s", log)
+			}
+		})
+	}
+}
+
+// The audience is the URL that cyoda calls, so it says whether TLS protects the
+// way from there, also where a platform in front ends it.
+func TestRun_WarnsOfAStreamInClear(t *testing.T) {
+	for _, tc := range []struct {
+		name, audience string
+		client, want   bool
+	}{
+		{"http", "http://orders.example", false, true},
+		{"http, client", "http://orders.example", true, true},
+		{"https", "https://orders.example", true, false},
+		{"loopback", "http://127.0.0.1:8090", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := captureLog(t)
+			cfg := testConfig(echoApplication(t), "https://cyoda.example/api")
+			if tc.client {
+				cfg = withClient(cfg, "hidden")
+			}
+			cfg.CallerCheck, cfg.Audience = CallerCheckToken, tc.audience
+			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			warned := strings.Contains(log.String(), "level=WARN")
+			if warned != tc.want {
+				t.Errorf("a WARN = %v, want %v; log:\n%s", warned, tc.want, log)
+			}
+			if tc.want && !(strings.Contains(log.String(), "everything on the stream travels in clear, access tokens included") &&
+				strings.Contains(log.String(), envAudience)) {
+				t.Errorf("the WARN does not say what is exposed and by which setting; log:\n%s", log)
+			}
 		})
 	}
 }

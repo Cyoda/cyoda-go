@@ -54,7 +54,7 @@ endpoints:
 Startup fails on: a file that is missing, unreadable or not valid YAML; an unknown key; an unknown `login`; a
 missing field; empty `tags`; an invalid tenant id; a `url` that is not `http` or `https`, or that has a user, a
 path (a trailing slash included), a query, a fragment, an upper-case host or its scheme's default port; two entries with the same tenant and name. An `http` URL that is not loopback logs
-a WARN, because entity data, the pass, the callout token and, with login `google`, the ID token then travel in clear.
+a WARN, because everything on the stream then travels in clear, access tokens included.
 
 `login: google` sends a Google-signed ID token for the URL, from the metadata server, in
 `x-serverless-authorization`; a private Cloud Run service checks it. The token is cached until shortly before it
@@ -241,12 +241,12 @@ same machine must not get them.
 | `CYODA_SIDECAR_APP_URL` | required | where callouts are posted, path included |
 | `CYODA_SIDECAR_CYODA_URL` | required | the pnode's public address with its context path |
 | `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | the gRPC address for calls without a pass |
-| `CYODA_SIDECAR_AUDIENCE` | required with `token` | this cnode's URL as in the operator's list |
+| `CYODA_SIDECAR_AUDIENCE` | required with `token` | this cnode's URL as in the operator's list; WARN for an `http` URL that is not loopback |
 | `CYODA_SIDECAR_TENANT_ID` | required | the tenant of its client; with the caller check `token` also the only tenant it takes work for, with `none` it takes every tenant's |
 | `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (`_FILE`) | unset | its M2M client; both or neither, and neither with the caller check `none` |
 | `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT` | `127.0.0.1`, `8090` | the callout door |
 | `CYODA_SIDECAR_CALLBACK_PORT` | `8091` | the callback door |
-| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a pnode in mock mode; refused together with a client, whose token every caller would get with a callback; WARN when not on loopback |
+| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a pnode in mock mode; refused together with a client, whose token every caller would get with a callback, as they get everything in it; WARN when not on loopback |
 
 A missing or contradictory setting fails startup.
 

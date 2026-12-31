@@ -20,9 +20,9 @@ const (
 	// of the cyoda at CyodaURL.
 	CallerCheckToken = "token"
 	// CallerCheckNone takes callouts from every caller. A cyoda node in mock IAM
-	// mode sends no callout token. It goes without a client: a callback returns
-	// on the stream of the callout it belongs to, with the client's token, and
-	// so to whoever sent the callout.
+	// mode sends no callout token. A callback goes to whoever sent the callout it
+	// belongs to, with everything in it, access tokens included. So this check
+	// goes without a client, whose token the sidecar would add.
 	CallerCheckNone = "none"
 )
 
@@ -120,6 +120,8 @@ func portFromEnv(name, fallback string) (int, error) {
 type addresses struct {
 	app         *Application
 	cyoda, grpc *url.URL
+	// audience is nil without the caller check that needs it.
+	audience *url.URL
 }
 
 // parse checks c and parses its URLs.
@@ -168,7 +170,7 @@ func (c Config) parse() (addresses, error) {
 		}
 		// The token names the URL as it is in the operator's list, which has
 		// passed the same check.
-		if _, err := endpoint.ParseURL(c.Audience); err != nil {
+		if a.audience, err = endpoint.ParseURL(c.Audience); err != nil {
 			return fail(envAudience, err)
 		}
 	default:
