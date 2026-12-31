@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -45,8 +46,7 @@ type Sidecar struct {
 	app       *Application
 	callouts  *Callouts
 	callbacks http.Handler
-	// inClear are the settings whose URL takes the client's credentials without
-	// TLS.
+	// inClear are the settings with a URL to which requests go without TLS.
 	inClear []string
 	// keysInClear: the keys that verify callers come without TLS.
 	keysInClear bool
@@ -81,7 +81,7 @@ func New(cfg Config) (*Sidecar, error) {
 		callouts:  NewCallouts(a.app, streams, check),
 		callbacks: NewCallbacks(options),
 
-		inClear:       credentialsInClear(cfg, a),
+		inClear:       requestsInClear(cfg, a),
 		keysInClear:   cfg.CallerCheck == CallerCheckToken && endpoint.SendsInClear(a.cyoda),
 		streamInClear: a.audience != nil && endpoint.SendsInClear(a.audience),
 	}, nil
@@ -136,7 +136,12 @@ func (s *Sidecar) Run(ctx context.Context, callouts, callbacks net.Listener) err
 			"pkg", "sidecar", "setting", envCyodaURL)
 	}
 	if len(s.inClear) > 0 {
-		slog.Warn("the client's credentials are sent to cyoda without TLS; use https", "pkg", "sidecar", "settings", s.inClear)
+		included := "access tokens included"
+		if s.config.ClientID != "" && slices.Contains(s.inClear, envCyodaURL) {
+			included = "access tokens and the client's secret included"
+		}
+		slog.Warn("cyoda is reached without TLS: everything sent to cyoda there travels in clear, "+included+"; use https",
+			"pkg", "sidecar", "settings", s.inClear)
 	}
 	slog.Info("sidecar starting", "pkg", "sidecar",
 		"callouts", callouts.Addr().String(), "callbacks", callbacks.Addr().String(),
@@ -238,12 +243,9 @@ func newCallbackServer(h http.Handler) *http.Server {
 	return s
 }
 
-// credentialsInClear returns the settings whose URL makes the client's secret or
-// tokens cross a network unencrypted.
-func credentialsInClear(cfg Config, a addresses) []string {
-	if cfg.ClientID == "" {
-		return nil
-	}
+// requestsInClear returns the settings whose URL makes what is sent to cyoda
+// cross a network unencrypted.
+func requestsInClear(cfg Config, a addresses) []string {
 	var settings []string
 	if endpoint.SendsInClear(a.cyoda) {
 		settings = append(settings, envCyodaURL)

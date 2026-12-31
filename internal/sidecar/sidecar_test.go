@@ -465,7 +465,9 @@ func TestRun_WarnsOfAStreamInClear(t *testing.T) {
 	}
 }
 
-func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
+// The application's own access tokens go to cyoda too, so a client makes no
+// difference but for its secret, which goes to CYODA_SIDECAR_CYODA_URL.
+func TestRun_WarnsOfRequestsInClear(t *testing.T) {
 	const (
 		cyoda = "CYODA_SIDECAR_CYODA_URL"
 		rpc   = "CYODA_SIDECAR_CYODA_GRPC_URL"
@@ -475,14 +477,17 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 		name            string
 		cyodaURL, grpc  string
 		withoutClient   bool
+		secret          bool // the warning names the client's secret
 		warned, notSaid []string
 	}{
-		{"http", "http://cyoda.example/api", "", false, []string{cyoda}, []string{rpc}},
-		{"http for gRPC", "https://cyoda.example/api", "http://cyoda.example:9090", false, []string{rpc}, []string{cyoda}},
-		{"http for both", "http://cyoda.example/api", "http://cyoda.example:9090", false, []string{cyoda, rpc}, nil},
-		{"https", "https://cyoda.example/api", "https://grpc.example", false, nil, nil},
-		{"loopback", "http://localhost:8080/api", "http://[::1]:9090", false, nil, nil},
-		{"no client", "http://cyoda.example/api", "http://cyoda.example:9090", true, nil, nil},
+		{"http", "http://cyoda.example/api", "", false, true, []string{cyoda}, []string{rpc}},
+		{"http for gRPC", "https://cyoda.example/api", "http://cyoda.example:9090", false, false, []string{rpc}, []string{cyoda}},
+		{"http for both", "http://cyoda.example/api", "http://cyoda.example:9090", false, true, []string{cyoda, rpc}, nil},
+		{"https", "https://cyoda.example/api", "https://grpc.example", false, false, nil, nil},
+		{"loopback", "http://localhost:8080/api", "http://[::1]:9090", false, false, nil, nil},
+		{"no client, http for both", "http://cyoda.example/api", "http://cyoda.example:9090", true, false, []string{cyoda, rpc}, nil},
+		{"no client, http for gRPC", "https://cyoda.example/api", "http://cyoda.example:9090", true, false, []string{rpc}, []string{cyoda}},
+		{"no client, loopback", "http://localhost:8080/api", "http://[::1]:9090", true, false, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			log := captureLog(t)
@@ -496,7 +501,7 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 			}
 			var warnings []string
 			for line := range strings.Lines(log.String()) {
-				if strings.Contains(line, "level=WARN") && strings.Contains(line, "the client's credentials") {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, "everything sent to cyoda there travels in clear, access tokens ") {
 					warnings = append(warnings, line)
 				}
 			}
@@ -506,6 +511,9 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 			}
 			if len(warnings) != want {
 				t.Fatalf("warnings = %q, want %d", warnings, want)
+			}
+			if want == 1 && strings.Contains(warnings[0], "the client's secret") != tc.secret {
+				t.Errorf("warning = %q; names the client's secret: %v, want %v", warnings[0], !tc.secret, tc.secret)
 			}
 			for _, setting := range tc.warned {
 				if !strings.Contains(warnings[0], setting) {
@@ -532,13 +540,13 @@ func TestRun_WarnsOfCallerKeysInClear(t *testing.T) {
 	}
 	client := func(cfg Config) Config { return withClient(cfg, "hidden") }
 	for _, tc := range []struct {
-		name, cyodaURL    string
-		configure         func(Config) Config
-		keys, credentials bool
+		name, cyodaURL string
+		configure      func(Config) Config
+		keys, requests bool
 	}{
-		{"no client", "http://cyoda.example/api", check, true, false},
+		{"no client", "http://cyoda.example/api", check, true, true},
 		{"client", "http://cyoda.example/api", client, true, true},
-		{"no check", "http://cyoda.example/api", func(cfg Config) Config { return cfg }, false, false},
+		{"no check", "http://cyoda.example/api", func(cfg Config) Config { return cfg }, false, true},
 		{"https", "https://cyoda.example/api", client, false, false},
 		{"loopback", "http://127.0.0.1:8080/api", check, false, false},
 	} {
@@ -548,7 +556,7 @@ func TestRun_WarnsOfCallerKeysInClear(t *testing.T) {
 			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
 				t.Fatalf("Run = %v", err)
 			}
-			var keys, credentials bool
+			var keys, requests bool
 			for line := range strings.Lines(log.String()) {
 				if !strings.Contains(line, "level=WARN") {
 					continue
@@ -557,10 +565,10 @@ func TestRun_WarnsOfCallerKeysInClear(t *testing.T) {
 					t.Errorf("warning = %q, want it to name %s", line, envCyodaURL)
 				}
 				keys = keys || strings.Contains(line, "the keys that verify callers")
-				credentials = credentials || strings.Contains(line, "the client's credentials")
+				requests = requests || strings.Contains(line, "everything sent to cyoda")
 			}
-			if keys != tc.keys || credentials != tc.credentials {
-				t.Errorf("warned of keys: %v, of credentials: %v; want %v, %v; log:\n%s", keys, credentials, tc.keys, tc.credentials, log)
+			if keys != tc.keys || requests != tc.requests {
+				t.Errorf("warned of keys: %v, of requests: %v; want %v, %v; log:\n%s", keys, requests, tc.keys, tc.requests, log)
 			}
 		})
 	}

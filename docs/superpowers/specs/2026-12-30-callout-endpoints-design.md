@@ -239,8 +239,8 @@ same machine must not get them.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CYODA_SIDECAR_APP_URL` | required | where callouts are posted, path included |
-| `CYODA_SIDECAR_CYODA_URL` | required | the pnode's public address with its context path |
-| `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | the gRPC address for calls without a pass |
+| `CYODA_SIDECAR_CYODA_URL` | required | the pnode's public address with its context path; WARN for an `http` URL that is not loopback |
+| `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | the gRPC address for calls without a pass; WARN for an `http` URL that is not loopback |
 | `CYODA_SIDECAR_AUDIENCE` | required with `token` | this cnode's URL as in the operator's list; WARN for an `http` URL that is not loopback |
 | `CYODA_SIDECAR_TENANT_ID` | required | the tenant of its client; with the caller check `token` also the only tenant it takes work for, with `none` it takes every tenant's |
 | `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (`_FILE`) | unset | its M2M client; both or neither, and neither with the caller check `none` |
