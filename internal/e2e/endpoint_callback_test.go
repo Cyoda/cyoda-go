@@ -280,7 +280,7 @@ func TestEndpointCallback_PublicAddressFails(t *testing.T) {
 	callouts := listenLoopback(t)
 	h := newCalloutHarness(t, withEndpoints(t, nil, endpointAt("http://"+callouts.Addr().String())))
 	// The callout token is checked with the server's keys, which such a sidecar
-	// could not read, and it has no server to get a token of its own from.
+	// could not read; without that check it has no client.
 	at := func(address string) func(*sidecar.Config) {
 		return func(cfg *sidecar.Config) {
 			cfg.CyodaURL, cfg.CyodaGRPCURL = address, address

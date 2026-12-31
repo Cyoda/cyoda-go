@@ -54,6 +54,14 @@ func testConfig(appURL, cyodaURL string) Config {
 	return Config{AppURL: appURL, CyodaURL: cyodaURL, TenantID: testTenant, CallerCheck: CallerCheckNone, BindAddress: "127.0.0.1"}
 }
 
+// withClient returns cfg with an M2M client, and with the caller check that a
+// client needs.
+func withClient(cfg Config, secret string) Config {
+	cfg.CallerCheck, cfg.Audience = CallerCheckToken, testAudience
+	cfg.ClientID, cfg.ClientSecret = "c", secret
+	return cfg
+}
+
 func newSidecar(t *testing.T, cfg Config) *Sidecar {
 	t.Helper()
 	s, err := New(cfg)
@@ -444,14 +452,14 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 			cfg := testConfig(app, tc.cyodaURL)
 			cfg.CyodaGRPCURL = tc.grpc
 			if !tc.withoutClient {
-				cfg.ClientID, cfg.ClientSecret = "c", "hidden"
+				cfg = withClient(cfg, "hidden")
 			}
 			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
 				t.Fatalf("Run = %v", err)
 			}
 			var warnings []string
 			for line := range strings.Lines(log.String()) {
-				if strings.Contains(line, "level=WARN") {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, "the client's credentials") {
 					warnings = append(warnings, line)
 				}
 			}
@@ -481,23 +489,25 @@ func TestRun_WarnsOfCredentialsInClear(t *testing.T) {
 
 // Whoever can change what the sidecar reads as cyoda's keys can sign callouts.
 func TestRun_WarnsOfCallerKeysInClear(t *testing.T) {
+	check := func(cfg Config) Config {
+		cfg.CallerCheck, cfg.Audience = CallerCheckToken, testAudience
+		return cfg
+	}
+	client := func(cfg Config) Config { return withClient(cfg, "hidden") }
 	for _, tc := range []struct {
-		name, cyodaURL, check, clientID string
-		keys, credentials               bool
+		name, cyodaURL    string
+		configure         func(Config) Config
+		keys, credentials bool
 	}{
-		{"no client", "http://cyoda.example/api", CallerCheckToken, "", true, false},
-		{"client", "http://cyoda.example/api", CallerCheckToken, "c", true, true},
-		{"client, no check", "http://cyoda.example/api", CallerCheckNone, "c", false, true},
-		{"https", "https://cyoda.example/api", CallerCheckToken, "c", false, false},
-		{"loopback", "http://127.0.0.1:8080/api", CallerCheckToken, "", false, false},
+		{"no client", "http://cyoda.example/api", check, true, false},
+		{"client", "http://cyoda.example/api", client, true, true},
+		{"no check", "http://cyoda.example/api", func(cfg Config) Config { return cfg }, false, false},
+		{"https", "https://cyoda.example/api", client, false, false},
+		{"loopback", "http://127.0.0.1:8080/api", check, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			log := captureLog(t)
-			cfg := testConfig(echoApplication(t), tc.cyodaURL)
-			cfg.CallerCheck, cfg.Audience = tc.check, testAudience
-			if tc.clientID != "" {
-				cfg.ClientID, cfg.ClientSecret = tc.clientID, "hidden"
-			}
+			cfg := tc.configure(testConfig(echoApplication(t), tc.cyodaURL))
 			if err := runBriefly(t, cfg, func(_, _ *net.Listener) {}); err != nil {
 				t.Fatalf("Run = %v", err)
 			}
@@ -681,9 +691,7 @@ func TestRun_Callbacks(t *testing.T) {
 	cfg := testConfig(echoApplication(t), cyoda.URL+"/api")
 
 	t.Run("with a client", func(t *testing.T) {
-		withClient := cfg
-		withClient.ClientID, withClient.ClientSecret = "c", testSecret
-		r := start(t, withClient)
+		r := start(t, withClient(cfg, testSecret))
 		for _, version := range []int{1, 2} {
 			do(t, version, http.MethodGet, "http://"+r.callbacks+"/api/model/", nil, nil)
 			if got := arrived(t, seen); got != "GET /api/model/ Bearer tok" {
@@ -708,7 +716,6 @@ func TestRun_Callbacks(t *testing.T) {
 func TestRun_LogsHowItRuns(t *testing.T) {
 	log := captureLog(t)
 	cfg := testConfig(echoApplication(t)+"/in?key=hidden", publicCyoda(t))
-	cfg.ClientID, cfg.ClientSecret = "c", "hidden"
 	r := start(t, cfg)
 	_, cancel := openReady(t, calloutClient(t, r.callouts))
 	cancel()

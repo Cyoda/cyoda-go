@@ -243,10 +243,10 @@ same machine must not get them.
 | `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | the gRPC address for calls without a pass |
 | `CYODA_SIDECAR_AUDIENCE` | required with `token` | this cnode's URL as in the operator's list |
 | `CYODA_SIDECAR_TENANT_ID` | required | the tenant of its client; with the caller check `token` also the only tenant it takes work for, with `none` it takes every tenant's |
-| `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (`_FILE`) | unset | its M2M client; both or neither |
+| `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (`_FILE`) | unset | its M2M client; both or neither, and neither with the caller check `none` |
 | `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT` | `127.0.0.1`, `8090` | the callout door |
 | `CYODA_SIDECAR_CALLBACK_PORT` | `8091` | the callback door |
-| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a pnode in mock mode; WARN when not on loopback |
+| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a pnode in mock mode; refused together with a client, whose token every caller would get with a callback; WARN when not on loopback |
 
 A missing or contradictory setting fails startup.
 

@@ -177,7 +177,7 @@ A **callback** is a request to cyoda that the application makes while it works o
 
 **Outside it.** A request without the token is an ordinary request. The sidecar sends it to cyoda's public address, at any time, also while no callout is open. A callout that runs outside a transaction has no token: for example that of a `COMMIT_BEFORE_DISPATCH` processor with `startNewTxOnDispatch: false`, or of a criterion evaluated for a read. Its callbacks are ordinary requests.
 
-**Who the callback is from.** The sidecar adds the token of its M2M client to a request that has no `Authorization` header. Any other `Authorization` goes on unchanged. The client must be a plain client with `ROLE_M2M` in the tenant of the endpoint (`cyoda help auth clients`). In mock IAM mode no client is needed.
+**Who the callback is from.** The sidecar adds the token of its M2M client to a request that has no `Authorization` header. Any other `Authorization` goes on unchanged. The client must be a plain client with `ROLE_M2M` in the tenant of the endpoint (`cyoda help auth clients`). In mock IAM mode no client is needed, and the sidecar takes none with `CYODA_SIDECAR_CALLER_CHECK=none`: it checks no caller there, and whoever sent it a callout would get the token.
 
 **When a callback fails.** An error over REST is a JSON object with `detail` (the text) and `properties`, in which `errorCode` is the code. `properties.retryable` is `true` when you may repeat the request, and otherwise absent. In a gRPC error envelope these are `error.message`, which begins with the code, and `error.retryable`. For a callback with the transaction token:
 

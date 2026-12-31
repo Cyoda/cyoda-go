@@ -20,7 +20,9 @@ const (
 	// of the cyoda at CyodaURL.
 	CallerCheckToken = "token"
 	// CallerCheckNone takes callouts from every caller. A cyoda node in mock IAM
-	// mode sends no callout token.
+	// mode sends no callout token. It goes without a client: a callback returns
+	// on the stream of the callout it belongs to, with the client's token, and
+	// so to whoever sent the callout.
 	CallerCheckNone = "none"
 )
 
@@ -55,6 +57,7 @@ type Config struct {
 	// one whose callouts are taken.
 	TenantID spi.TenantID
 	// ClientID and ClientSecret are those of an M2M client, or both empty.
+	// CallerCheckNone needs them empty.
 	ClientID, ClientSecret string
 	// CallerCheck is CallerCheckToken or CallerCheckNone.
 	CallerCheck string
@@ -155,6 +158,10 @@ func (c Config) parse() (addresses, error) {
 
 	switch c.CallerCheck {
 	case CallerCheckNone:
+		if c.ClientID != "" || c.ClientSecret != "" {
+			return fail(envCallerCheck, fmt.Errorf("%s goes without %s and %s: every caller would get the client's token with the application's callbacks",
+				CallerCheckNone, envClientID, envClientSecret))
+		}
 	case CallerCheckToken:
 		if c.Audience == "" {
 			return fail(envAudience, fmt.Errorf("required, but not set, when %s is %s", envCallerCheck, CallerCheckToken))

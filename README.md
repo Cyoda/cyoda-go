@@ -305,10 +305,10 @@ The sidecar is a process of its own and reads these variables; the server does n
 | `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | Cyoda's address for gRPC requests outside a callout's transaction. |
 | `CYODA_SIDECAR_AUDIENCE` | required with caller check `token` | This compute node's `url` as in the list of endpoints. |
 | `CYODA_SIDECAR_TENANT_ID` | (required) | The tenant of this compute node. |
-| `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (or `CYODA_SIDECAR_CLIENT_SECRET_FILE`) | (unset) | Its M2M client; both or neither. |
+| `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (or `CYODA_SIDECAR_CLIENT_SECRET_FILE`) | (unset) | Its M2M client; both or neither, and neither with the caller check `none`. |
 | `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT` | `127.0.0.1`, `8090` | Where cyoda calls it. |
 | `CYODA_SIDECAR_CALLBACK_PORT` | `8091` | Where the application sends its requests to cyoda; on `127.0.0.1` only. |
-| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a server with mock IAM, which sends no callout token. |
+| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a server with mock IAM, which sends no callout token; refused together with a client. |
 
 See `cyoda help callout-endpoints`, `cyoda help cli sidecar`, `cyoda help config grpc` and `cyoda help config cluster`.
 

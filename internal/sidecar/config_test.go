@@ -140,6 +140,8 @@ func TestConfigFromEnv_Refuses(t *testing.T) {
 		{"secret without id", map[string]string{secret: "hidden"}, []string{id, secret}},
 		{"secret file missing", map[string]string{id: "c", secret + "_FILE": "/does/not/exist"}, []string{secret + "_FILE"}},
 		{"unknown caller check", map[string]string{check: "off"}, []string{check, "token", "none"}},
+		{"client without a caller check", map[string]string{check: "none", id: "c", secret: "hidden"}, []string{check, id, secret, "every caller"}},
+		{"client without a caller check, on every address", map[string]string{check: "none", id: "c", secret: "hidden", "CYODA_SIDECAR_BIND_ADDRESS": "0.0.0.0"}, []string{check, id, secret, "every caller"}},
 		{"port not a number", map[string]string{port: "http"}, []string{port}},
 		{"port too high", map[string]string{port: "65536"}, []string{port}},
 		{"callback port negative", map[string]string{callback: "-1"}, []string{callback}},
