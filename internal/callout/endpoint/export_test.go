@@ -1,6 +1,10 @@
 package endpoint
 
 import (
+	"context"
+	"maps"
+	"net"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -42,3 +46,47 @@ func (c *Client) LastHeard(d time.Duration) {
 		}
 	}
 }
+
+// UseDialer makes every connection of c one that dial returns.
+func (c *Client) UseDialer(dial func(context.Context) (net.Conn, error)) {
+	c.conns.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		conn, err := dial(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return heardConn{conn, ctx.Value(heardKey{}).(*heard)}, nil
+	}
+}
+
+// Connections is the number of connections c holds.
+func (c *Client) Connections() int {
+	c.conns.mu.Lock()
+	defer c.conns.mu.Unlock()
+	n := 0
+	for _, conns := range c.conns.open {
+		n += len(conns)
+	}
+	return n
+}
+
+// Expiries returns the number of connections that c holds now whose idle time is
+// still running when it is called.
+func (c *Client) Expiries() func() int {
+	c.conns.mu.Lock()
+	defer c.conns.mu.Unlock()
+	held := slices.Concat(slices.Collect(maps.Values(c.conns.open))...)
+	return func() int {
+		c.conns.mu.Lock()
+		defer c.conns.mu.Unlock()
+		n := 0
+		for _, conn := range held {
+			if conn.expiry != nil && conn.expiry.Stop() {
+				n++
+			}
+		}
+		return n
+	}
+}
+
+// IdleTime is how long a connection without a stream is kept.
+const IdleTime = connFresh

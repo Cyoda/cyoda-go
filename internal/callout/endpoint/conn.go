@@ -22,8 +22,8 @@ const (
 	// heard on it. Routers on the way forget a connection on which nothing
 	// happens and drop what is sent on it without a word, and a node that was
 	// frozen meanwhile does not know. A new stream on such a connection would
-	// wait for ready in vain. An idle connection closes after the same time, as
-	// it is of no more use.
+	// wait for ready in vain. A connection without a stream is dropped after
+	// the same time, as it is of no more use.
 	connFresh = 10 * time.Second
 	// writeStall is how long the other end may take none of the bytes waiting to
 	// be written before its connection is given up.
@@ -55,6 +55,9 @@ type connection struct {
 	shared bool
 	// retired: no further stream may use it, and it closes after its last one.
 	retired bool
+	// expiry drops the connection after its idle time. It runs while a kept
+	// connection has no stream.
+	expiry *time.Timer
 }
 
 // heard is when the other end was last heard on a connection.
@@ -121,7 +124,6 @@ func newConnections() *connections {
 				return nil
 			}},
 			DisableCompression: true,
-			IdleConnTimeout:    connFresh,
 			HTTP2:              &http.HTTP2Config{WriteByteTimeout: writeStall},
 		},
 	}
@@ -173,11 +175,15 @@ func (cs *connections) takeKept(key string) (*connection, error) {
 		if c.streams > 0 || c.Err() == nil && c.heard.lately() {
 			return false
 		}
+		c.expiry.Stop()
 		useless = append(useless, c)
 		return true
 	})
 	for _, c := range cs.open[key] {
 		if c.shared && !c.retired && c.heard.lately() && c.Reserve() == nil {
+			if c.streams == 0 {
+				c.expiry.Stop()
+			}
 			c.streams++
 			return c, nil
 		}
@@ -207,16 +213,46 @@ func (cs *connections) release(c *connection) {
 	}
 }
 
-// leave takes a stream off c and reports whether c is of no more use.
+// leave takes a stream off c and reports whether c is of no more use. If it is,
+// it is no longer in open; if not, and this was its last stream, its idle time
+// starts.
 func (cs *connections) leave(c *connection) bool {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	c.streams--
-	if c.streams > 0 || c.shared && !c.retired {
+	if c.streams > 0 {
 		return false
 	}
-	cs.open[c.url] = slices.DeleteFunc(cs.open[c.url], func(o *connection) bool { return o == c })
+	if c.shared && !c.retired && !cs.closed() {
+		c.expiry = time.AfterFunc(connFresh, func() { cs.expire(c) })
+		return false
+	}
+	cs.drop(c)
 	return true
+}
+
+// expire drops and closes c, unless a stream has taken it since its idle time
+// ended.
+func (cs *connections) expire(c *connection) {
+	if cs.dropIdle(c) {
+		_ = c.Close()
+	}
+}
+
+// dropIdle reports whether c had no stream and so was dropped.
+func (cs *connections) dropIdle(c *connection) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if c.streams > 0 {
+		return false
+	}
+	cs.drop(c)
+	return true
+}
+
+// drop takes c out of open. The caller holds mu.
+func (cs *connections) drop(c *connection) {
+	cs.open[c.url] = slices.DeleteFunc(cs.open[c.url], func(o *connection) bool { return o == c })
 }
 
 // closed reports whether close was called.
@@ -233,6 +269,11 @@ func (cs *connections) takeAll() []*connection {
 	defer cs.mu.Unlock()
 	cs.end()
 	all := slices.Concat(slices.Collect(maps.Values(cs.open))...)
+	for _, c := range all {
+		if c.streams == 0 {
+			c.expiry.Stop()
+		}
+	}
 	clear(cs.open)
 	return all
 }
