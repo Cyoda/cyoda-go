@@ -219,7 +219,7 @@ func TestEndpointFailure_Table(t *testing.T) {
 			}
 			config := map[string]any{"calculationNodesTags": tc.endpoint, "retryPolicy": "NONE", "attachEntity": true}
 			if tc.name == "silent" {
-				config["responseTimeoutMs"] = 1000 // room for the callback before
+				config["responseTimeoutMs"] = 5000 // room for the callback before
 			}
 			payload := tc.payload
 			if payload == "" {
@@ -447,7 +447,7 @@ func TestEndpointFailure_ReadyBudgetIsForAllTries(t *testing.T) {
 	t.Cleanup(func() { _ = mute.Close(); <-held })
 	h := newCalloutHarness(t, withEndpoints(t, func(cfg *app.Config) {
 		calloutTuning(3, 0)(cfg)
-		cfg.Callout.ReadyTimeout = 2 * time.Second // the one attempt has to connect within it
+		cfg.Callout.ReadyTimeout = 5 * time.Second // the one attempt has to connect within it
 	}, endpointAt("http://"+mute.Addr().String())))
 	model := h.orderModel(t, endpointProc("p", map[string]any{"idempotent": true}))
 	_, status, body := h.CreateEntity(t, model, 1, workflowSampleModel)

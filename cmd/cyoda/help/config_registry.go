@@ -128,7 +128,7 @@ var rootConfigVars = []ConfigVar{
 	{Name: "CYODA_SIDECAR_CYODA_URL", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "Cyoda's public address with its context path."},
 	{Name: "CYODA_SIDECAR_CYODA_GRPC_URL", Topic: "sidecar", Type: "string", Default: "", Description: "Cyoda's public gRPC address, with http:// or https:// and without a path. Unset: the scheme and host of CYODA_SIDECAR_CYODA_URL."},
 	{Name: "CYODA_SIDECAR_AUDIENCE", Topic: "sidecar", Type: "string", Default: "", Description: "This compute node's URL exactly as in the operator's list of endpoints; required when CYODA_SIDECAR_CALLER_CHECK is token."},
-	{Name: "CYODA_SIDECAR_TENANT_ID", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "The tenant whose callouts the sidecar takes, and that of its M2M client."},
+	{Name: "CYODA_SIDECAR_TENANT_ID", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "The tenant of this compute node and of its M2M client. With the caller check token the sidecar takes callouts of this tenant only; with none it takes every tenant's."},
 	{Name: "CYODA_SIDECAR_CLIENT_ID", Topic: "sidecar", Type: "string", Default: "", Description: "Id of the sidecar's M2M client. Set it together with CYODA_SIDECAR_CLIENT_SECRET, or neither."},
 	{Name: "CYODA_SIDECAR_CLIENT_SECRET", Topic: "sidecar", Type: "string", Default: "", Description: "Secret of the sidecar's M2M client. Supports _FILE suffix."},
 	{Name: "CYODA_SIDECAR_BIND_ADDRESS", Topic: "sidecar", Type: "string", Default: "127.0.0.1", Description: "Bind address of the port for callouts: a bare host, IPv4 or IPv6, without brackets. The port for callbacks is always on loopback."},

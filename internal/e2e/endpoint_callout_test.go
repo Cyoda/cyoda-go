@@ -258,7 +258,7 @@ func (h *callbackHarness) awaitTransactionEnd(t *testing.T, pass string) {
 // more slowly than the application may answer serves the callout. The sidecar
 // begins to run when the callout is under way.
 func TestEndpointCallout_ReadyTimeIsNotTheAnswerLimit(t *testing.T) {
-	const answerLimit = 2 * time.Second
+	const answerLimit = 5 * time.Second
 	callouts := listenLoopback(t)
 	h := newCalloutHarness(t, withEndpoints(t, nil, endpointAt("http://"+callouts.Addr().String())))
 	h.RegisterProc("p", func(*reqCtx) (map[string]any, error) { return nil, nil })

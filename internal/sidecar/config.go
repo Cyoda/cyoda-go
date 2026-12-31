@@ -51,7 +51,8 @@ type Config struct {
 	// Audience is this compute node's URL as in the operator's list. Only
 	// CallerCheckToken needs it.
 	Audience string
-	// TenantID is the tenant of the callouts and of the client.
+	// TenantID is the tenant of the client and, with CallerCheckToken, the only
+	// one whose callouts are taken.
 	TenantID spi.TenantID
 	// ClientID and ClientSecret are those of an M2M client, or both empty.
 	ClientID, ClientSecret string
