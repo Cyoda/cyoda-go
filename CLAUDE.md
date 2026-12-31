@@ -52,23 +52,21 @@ When changing the `WorkflowConfigurationDto` import surface — DTO shape, valid
 ### Gate 5: Verify before claiming done
 Use `superpowers:verification-before-completion` skill before claiming work is complete.
 
-**Run tests pragmatically.** Run what can tell you something about the change in
-hand, never a full suite as a matter of principle. A full run that nothing calls
-for inflates the implementation time for very little gain. This is the one test
+**Run tests pragmatically.** A change gets one full run, at its end. Full runs in
+between inflate the implementation time for very little gain. This is the one test
 policy; every other place that names a test command follows it.
 
 - **While working:** the one test you are driving, then the tests of the packages
   you touched, plus `go vet ./...`. `make test` (unit + cross-backend parity) when
-  the change reaches across packages or storage backends, not after every step.
-  A change of documents only needs no test run.
-- **The full run belongs to the PR.** CI's `test` (root module, E2E included),
-  `plugins`, `race` and `smoke` jobs run it on every push to a PR and to a
-  release branch. Do not run `make test-full` or `make race` locally before or
-  beside it. CI passes most of the time, and a CI failure is simply fixed and
-  pushed again.
-- **After a CI failure:** the narrowest run that shows it, fix, push.
-- **A full local run needs a reason you can name**, such as a failure that shows
-  only in the full run. "To be sure" and "before the push" are not reasons.
+  a step reaches across packages or storage backends. No full suite between steps,
+  tasks or review rounds. A change of documents only needs no test run.
+- **At the end of the change: the full run, once.** With a PR, that run is CI's:
+  the `test` (root module, E2E included), `plugins`, `race` and `smoke` jobs run
+  on every push to a PR and to a release branch. Do not run tests just before you
+  open or push the PR that CI is about to run anyway. Where no CI run follows, run
+  `make test-full` yourself, and `make race` if the change touches concurrency.
+- **After a CI failure:** the narrowest run that shows it, fix, push. A full local
+  run only if the failure shows nowhere else.
 - **Collect small fixes into one push,** because each push costs a full CI run.
 - **Subagents follow the same policy.** A task brief names the tests to run.
 - **Done means CI green on the exact PR head.** Read the printed check list, not
@@ -181,7 +179,8 @@ nothing and prints failures verbatim instead of burying them in `-v` output.
   re-executing, which they always do. Excludes
   `internal/e2e` and the plugin submodules, and says so when it runs.
 - **Everything: `make test-full`** — root + all three plugin submodules,
-  ~15 min. CI runs the same on every push, so it is not a local gate (Gate 5).
+  ~15 min. CI runs the same on every push; locally only where no CI run
+  follows (Gate 5).
 - Race detector (CI-parity scope): `make race` — `go test -race` on every
   package except `internal/e2e`; the same target CI runs. Local use is for
   debugging a race or reproducing a CI race failure, on the package concerned

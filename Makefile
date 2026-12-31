@@ -142,14 +142,15 @@ test-root-packages: preflight   ## Root packages including internal/e2e, without
 	@pkgs=$$(go list ./... | grep -Ev '^($(PARITY_EXCLUDE))$$'); \
 	go test -json -timeout 30m $$pkgs | go run ./scripts/testreport -must-run 'internal/e2e'
 
-test-full: test-root   ## Everything, root + every plugin submodule (~15 min). CI runs the same on every push; locally only when something calls for it
+test-full: test-root   ## Everything, root + every plugin submodule (~15 min). CI runs the same on every push; locally only where no CI run follows
 	@rpt=$$(mktemp -t testreport); go build -o "$$rpt" ./scripts/testreport; \
 	for m in $(PLUGIN_MODULES); do \
 	  echo "==> $$m"; \
 	  (cd $$m && go test -json -timeout 20m ./... | "$$rpt" -must-run "$$m") || { rm -f "$$rpt"; exit 1; }; \
 	done; rm -f "$$rpt"
 
-# Race detector — CI runs it on every push; locally only to chase a race.
+# Race detector — CI runs it on every push; locally only to chase a race, or
+# where no CI run follows.
 # Race instrumentation makes tests 2-10× slower (see .claude/rules/race-testing.md).
 # `internal/e2e` is excluded because under race it exceeds the default per-package
 # 10m timeout; the production paths it covers (engine, cluster, store mutexes) are

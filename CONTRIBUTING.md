@@ -47,9 +47,8 @@ Every feature must have tests at the appropriate level before it can be merged.
 **Reconciliation tests** (`test/recon/`, build tag `cyoda_recon`) compare Cyoda-Go responses against Cyoda Cloud to verify API-level compatibility. These are optional and require Cloud credentials.
 
 Run tests pragmatically: the tests of what you touched while you work, and the
-full suites in CI, which runs them on every push to a PR or a release branch.
-Running a full suite locally as well takes a lot of time for very little gain;
-do it only when something calls for it, such as a failure that shows nowhere else.
+full suites once, at the end of the change. With a PR, CI does that run, so do not
+run them locally just before you open it.
 
 - `make test` — for a change that reaches across packages: unit + cross-backend parity (~115s cold, ~85s warm).
 - `make test-full` — everything: the root module and all three plugin submodules (~15 min).

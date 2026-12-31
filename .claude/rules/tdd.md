@@ -11,4 +11,5 @@ In this project:
   test.
 - "The rest of the suite still passes" means the touched packages while
   iterating, and CI green on the PR head before calling the work done
-  (CLAUDE.md Gate 5) — not a full suite after each red/green step.
+  (CLAUDE.md Gate 5) — not a full suite between steps, and none just
+  before the PR.

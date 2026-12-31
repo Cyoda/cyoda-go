@@ -21,7 +21,8 @@ exactly the same scope.
   less than it appears to. See `scripts/testreport`.
 - **Before and after a push**, to a PR or to a release branch: let CI's `race`
   job run. Reproduce a race it reports with `-race` on the package concerned;
-  `make race` only if the race shows nowhere else.
+  `make race` only if the race shows nowhere else, or once at the end of a
+  change that no CI run follows.
 - **If a race-related bug is suspected**: run `-race` on the specific package
   while debugging, then drop it once the fix lands.
 - **If you touch `internal/e2e`** and want race coverage on the change:
