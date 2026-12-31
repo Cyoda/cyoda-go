@@ -49,7 +49,7 @@ func NewDispatchHandler(local LocalRunner, auth PeerAuth) *DispatchHandler {
 
 // Register registers the dispatch routes on the provided ServeMux.
 func (h *DispatchHandler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /internal/dispatch/callout", h.handleCallout)
+	handlePeerRoute(mux, "/internal/dispatch/callout", h.handleCallout)
 }
 
 // handleCallout runs the local procedure over a hand-over and answers what

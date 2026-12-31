@@ -10,8 +10,8 @@ import (
 )
 
 // attemptsFailure is the error for a callout that recorded attempts and can do
-// nothing more: every try is used, or the patience or the callout's deadline
-// ran out with tries still left.
+// nothing more: every try is used, or the patience, the ready budget or the
+// callout's deadline ran out with tries still left.
 //
 // Exactly one attempt is reported as itself — last is that attempt's failure,
 // returned with its own code and not wrapped. More than one becomes

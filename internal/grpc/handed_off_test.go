@@ -106,7 +106,7 @@ func TestTry_HandedOff_FalseOnEveryReturnBeforeTheSend(t *testing.T) {
 func TestTry_HandedOff_TrueOnEveryReturnAfterTheSend(t *testing.T) {
 	unreadable := func(t *testing.T) (context.Context, *ProcessorDispatcher, *Member, Callout) {
 		reg := NewMemberRegistry()
-		m, _ := attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{Success: true}))
+		m, _ := attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true}))
 		call := rawCall(5 * time.Second)
 		call.mapResponse = func(*ProcessingResponse) (CalloutResult, error) { return CalloutResult{}, errors.New("cannot read") }
 		return testContext(), newTestDispatcher(t, reg), m, call
@@ -130,9 +130,9 @@ func TestTry_HandedOff_TrueOnEveryReturnAfterTheSend(t *testing.T) {
 		ok    bool
 		setup func(t *testing.T) (context.Context, *ProcessorDispatcher, *Member, Callout)
 	}{
-		{"the cnode answers success", true, answering(answers(ProcessingResponse{Success: true}))},
-		{"the cnode answers failure (MemberFailed)", false, answering(answers(ProcessingResponse{Success: false, Error: "declined"}))},
-		{"the answer is unreadable at the stream (Terminal)", false, answering(answers(ProcessingResponse{Unreadable: "success was null"}))},
+		{"the cnode answers success", true, answering(answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true}))},
+		{"the cnode answers failure (MemberFailed)", false, answering(answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "declined"}))},
+		{"the answer is unreadable at the stream (Terminal)", false, answering(answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Unreadable: "success was null"}))},
 		{"the answer does not map (Terminal)", false, unreadable},
 		{"the cnode drops after the send (NoAnswer)", false, answering(drops())},
 		{"no answer within the answer limit (NoAnswer)", false, silent(func(*testing.T) context.Context { return testContext() }, 50*time.Millisecond)},
@@ -197,7 +197,7 @@ func TestRunLocal_HandedOff(t *testing.T) {
 		}},
 		{"the answer is unreadable (Terminal after the send)", true, nil, func(t *testing.T) (context.Context, *ProcessorDispatcher, Callout) {
 			reg := NewMemberRegistry()
-			attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{Success: true, Payload: json.RawMessage(`not json`)}))
+			attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`not json`)}))
 			return testContext(), newTestDispatcher(t, reg), processorCall("x", false, 5*time.Second)
 		}},
 		{"the caller goes away after the send", true, nil, func(t *testing.T) (context.Context, *ProcessorDispatcher, Callout) {

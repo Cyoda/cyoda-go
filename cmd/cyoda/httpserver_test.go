@@ -15,11 +15,15 @@ import (
 
 func serve(t *testing.T, h http.Handler, cfg app.HTTPConfig) string {
 	t.Helper()
+	return serveOn(t, newHTTPServer(h, cfg))
+}
+
+func serveOn(t *testing.T, srv *http.Server) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := newHTTPServer(h, cfg)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)

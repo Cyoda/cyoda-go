@@ -77,20 +77,21 @@ Cyoda-Warning: no workflows imported for model %E2%80%94 using default workflow
 ## ERROR CODE INDEX
 
 - `errors.BAD_REQUEST` — `400` — not retryable — request body, query parameter, or header is malformed or structurally invalid
-- `errors.CALLOUT_FAILED` — `503` — retryable — a processor, criterion or function callout was tried on more than one compute member and no try produced an answer; the message lists the tries
+- `errors.CALLBACK_FORWARD_FAILED` — `502` — retryable (see note) — `cyoda sidecar` got no answer from cyoda for the application's request; retryable only when the request was not sent
+- `errors.CALLOUT_FAILED` — `503` — retryable — a processor, criterion or function callout was tried more than once and no try produced an answer; the message lists the tries
 - `errors.CALLOUT_SUPERSEDED` — `410` — not retryable — request carrying a transaction token belongs to a compute node that was replaced, or to a callout that has ended; a request still in progress when that happened is discarded (a schema extension it made stays)
 - `errors.CLOCK_BEFORE_RECORDED_TIME` — `409` — not retryable — a request to set the platform clock named a time earlier than the latest time the store has recorded; the clock is unchanged
 - `errors.CLOCK_CONTROL_DISABLED` — `403` — not retryable — a request to change the platform clock reached a node not started with clock control enabled
 - `errors.CLOCK_NOT_CONFIRMED` — `503` — not retryable — a node of the cluster did not confirm a platform clock change; nothing is rolled back
 - `errors.COMMIT_IN_JOINED_TRANSACTION` — `409` — not retryable — a write made under a transaction token ran a workflow that reached a `COMMIT_BEFORE_DISPATCH` processor, which would commit the transaction the request joined; refused before that transaction is flushed or committed and before the processor is dispatched
 - `errors.COMPOSITE_KEY_UNSUPPORTED` — `422` — not retryable — the storage backend does not enforce composite unique keys
-- `errors.COMPUTE_MEMBER_DISCONNECTED` — `503` — retryable — the compute member tried for a callout went away, before or after it was handed the work
+- `errors.COMPUTE_MEMBER_DISCONNECTED` — `503` — retryable — the compute member tried for a callout could not be reached or was lost, before or after it was handed the work
 - `errors.CONDITION_TYPE_MISMATCH` — `400` — not retryable — a condition's operand has no type among the field's declared data types that the operator applies to (`EQUALS "7"` on a number field)
 - `errors.CONFLICT` — `409` — retryable, except on a request that joined a transaction which lost the race (its owner is retried) — generic 409 used by storage-level transaction serialization aborts; permanent business-logic conflicts use a specific code instead (e.g. `MODEL_ALREADY_LOCKED`, `ENTITY_MODIFIED`)
 - `errors.CONSISTENCY_TIME_UNAVAILABLE` — `503` — retryable — the store could not certify a consistency time within its wait budget
 - `errors.DELETE_NOT_CONVERGED` — `409` — retryable — batched delete (`transactionSize`) kept finding newly created matching entities and was stopped at its batch cap; earlier batches stay deleted
 - `errors.DISPATCH_FORWARD_FAILED` — `503` — retryable — a callout was handed over to another cluster node and no usable answer came back; the work may have run
-- `errors.DISPATCH_TIMEOUT` — `503` — retryable (see note) — a compute member did not take, or did not answer, a callout within its answer limit; the work may have run
+- `errors.DISPATCH_TIMEOUT` — `503` — retryable (see note) — a compute member was not ready, did not take a callout, or did not answer it in time; the work may have run
 - `errors.DUPLICATE_AGGREGATION_ALIAS` — `400` — not retryable — two grouped-stats aggregations over different `(op, field)` pairs resolve to the same response key
 - `errors.DUPLICATE_GROUP_BY` — `400` — not retryable — the same grouped-stats `groupBy` dimension was listed twice
 - `errors.ENTITY_MODEL_MISMATCH` — `400` — not retryable — a save targeted an existing entity under a different model; an entity's model is fixed at creation

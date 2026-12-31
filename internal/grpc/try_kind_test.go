@@ -28,6 +28,7 @@ func rawCall(limit time.Duration) Callout {
 		Kind:     ProcessorCallout, Name: "p", TenantID: testTenantID, RequestID: "r1", AnswerLimit: limit, OwnerNodeID: "node-test",
 		At:           testCalloutAt,
 		eventType:    EntityProcessorCalculationRequest,
+		answerType:   EntityProcessorCalculationResponse,
 		buildRequest: func(id string) any { return map[string]any{"requestId": id} },
 		mapResponse:  func(*ProcessingResponse) (CalloutResult, error) { return CalloutResult{}, nil },
 	}
@@ -145,7 +146,7 @@ func TestTryKind_MemberAnsweredFailure_IsMemberFailedWithItsVerdict(t *testing.T
 			member := registry.Get(memberID)
 			go func() {
 				<-sentCh
-				member.CompleteRequest("r1", &ProcessingResponse{Success: false, Error: tt.memberErr, Retryable: tt.verdict})
+				member.CompleteRequest("r1", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: tt.memberErr, Retryable: tt.verdict})
 			}()
 			failure, ctxErr := kindOf(d, testContext(), member, rawCall(5*time.Second))
 			assertKindAndCode(t, failure, ctxErr, contract.MemberFailed, "")
@@ -224,7 +225,7 @@ func TestTryKind_ResponsePayloadUnmarshal_IsTerminal(t *testing.T) {
 			t.Errorf("extractRequestID: %v", err)
 			return nil
 		}
-		registry.Get("m-1").CompleteRequest(reqID, &ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":`)})
+		registry.Get("m-1").CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":`)})
 		return nil
 	}, nil)
 	t.Cleanup(func() { registry.Unregister(m) })

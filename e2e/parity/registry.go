@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 309 scenarios in this package: the entries of its literal
+// allTests holds 312 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -12,9 +12,10 @@ import "testing"
 // paging, bi-temporal reads, audit and history, tenant isolation, messaging,
 // search (operators, paths, temporal filters, sort, negation, grouped
 // statistics), workflows with processors and criteria, compute-node callbacks
-// and callout failover, schema extensions and type admission, entity PATCH,
-// composite unique keys, attribution and on-behalf-of writes, scheduled tasks,
-// signing keys, M2M clients, trusted keys and the token exchange.
+// and callout failover, callouts to the operator's endpoints, schema
+// extensions and type admission, entity PATCH, composite unique keys,
+// attribution and on-behalf-of writes, scheduled tasks, signing keys, M2M
+// clients, trusted keys and the token exchange.
 //
 // The packages e2e/parity/externalapi, e2e/parity/scheduledtransition and
 // e2e/parity/scheduledfunction add further scenarios with Register; they are
@@ -289,6 +290,13 @@ var allTests = []NamedTest{
 	{"CalloutMemberFailedStops", RunCalloutMemberFailedStops},
 	{"CalloutRetryPolicyNoneOneTry", RunCalloutRetryPolicyNoneOneTry},
 	{"CalloutEveryTryUsed", RunCalloutEveryTryUsed},
+
+	// Callouts to an address of the operator's list, where a sidecar gives them
+	// to a web service. Each scenario has a fresh stack of its own
+	// (FreshStackFixture); skipped on a fixture without it.
+	{"EndpointCalloutKinds", RunEndpointCalloutKinds},
+	{"EndpointCallbacks", RunEndpointCallbacks},
+	{"EndpointRetryRule", RunEndpointRetryRule},
 
 	// Function conditions in criteria groups and the function pre-check: the
 	// stop rule, workflow selection and the manual refusal message. Each case

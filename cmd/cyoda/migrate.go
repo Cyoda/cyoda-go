@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cyoda/cyoda-go/app"
+	"github.com/cyoda/cyoda-go/internal/common"
 	pgplugin "github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
@@ -83,7 +84,7 @@ func runMigrate(args []string) int {
 }
 
 func runPostgresMigrate(ctx context.Context) int {
-	dsn, err := app.ResolveSecretEnv("CYODA_POSTGRES_URL")
+	dsn, err := common.ResolveSecretEnv("CYODA_POSTGRES_URL")
 	if err != nil {
 		slog.Error("failed to read postgres DSN", "err", err)
 		return 1

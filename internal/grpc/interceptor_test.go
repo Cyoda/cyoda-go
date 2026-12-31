@@ -319,12 +319,43 @@ func claimTokenCall(t *testing.T, user, tenant string) (context.Context, googleg
 // interceptor as well as the unary one.
 func claimTokenAuth(t *testing.T, user, tenant string) (context.Context, contract.AuthenticationService) {
 	t.Helper()
+	authSvc, ks := keyStoreAuth(t)
+	kp, signer, err := ks.Signer()
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	now := time.Now()
+	tok, err := auth.Sign(context.Background(), map[string]any{
+		"iss":          testIssuer,
+		"sub":          user,
+		"caas_user_id": user,
+		"caas_org_id":  tenant,
+		"iat":          float64(now.Unix()),
+		"exp":          float64(now.Add(time.Hour).Unix()),
+	}, signer, kp.KID)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	return bearerContext(tok), authSvc
+}
+
+// testIssuer issues the tokens that the authenticator of keyStoreAuth accepts.
+const testIssuer = "cyoda-grpc-test"
+
+// bearerContext is the context of a call that carries tok.
+func bearerContext(tok string) context.Context {
+	return metadata.NewIncomingContext(context.Background(),
+		metadata.MD{"authorization": []string{"Bearer " + tok}})
+}
+
+// keyStoreAuth is the authenticator of a server with a fresh signing key, and
+// the key store it signs with.
+func keyStoreAuth(t *testing.T) (contract.AuthenticationService, auth.KeyStore) {
+	t.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	const issuer = "cyoda-grpc-test"
-
 	// The key store signs with priv as its bootstrap key.
 	systemCtx := spi.WithUserContext(context.Background(), &spi.UserContext{
 		UserID: "system", Tenant: spi.Tenant{ID: spi.SystemTenantID, Name: "System"},
@@ -337,30 +368,7 @@ func claimTokenAuth(t *testing.T, user, tenant string) (context.Context, contrac
 	if err != nil {
 		t.Fatalf("key store: %v", err)
 	}
-	kid, err := auth.DeriveKID(&priv.PublicKey)
-	if err != nil {
-		t.Fatalf("derive KID: %v", err)
-	}
-
-	validator := auth.NewValidatorFromSource(auth.NewLocalKeySource(ks), issuer)
-	authSvc := auth.NewDelegatingAuthenticator(validator)
-
-	now := time.Now()
-	tok, err := auth.Sign(context.Background(), map[string]any{
-		"iss":          issuer,
-		"sub":          user,
-		"caas_user_id": user,
-		"caas_org_id":  tenant,
-		"iat":          float64(now.Unix()),
-		"exp":          float64(now.Add(time.Hour).Unix()),
-	}, auth.NewRSASigner(priv), kid)
-	if err != nil {
-		t.Fatalf("sign: %v", err)
-	}
-
-	ctx := metadata.NewIncomingContext(context.Background(),
-		metadata.MD{"authorization": []string{"Bearer " + tok}})
-	return ctx, authSvc
+	return auth.NewDelegatingAuthenticator(auth.NewValidatorFromSource(auth.NewLocalKeySource(ks), testIssuer)), ks
 }
 
 // TestInterceptor_StreamRejectsSystemTenant: the stream door refuses the

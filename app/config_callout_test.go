@@ -23,6 +23,7 @@ func validCalloutConfig() CalloutConfig {
 		FixedNumRetries:        3,
 		ResponseTimeout:        30 * time.Second,
 		ResponseTimeoutMax:     60 * time.Second,
+		ReadyTimeout:           20 * time.Second,
 		HandoverAllowance:      30 * time.Second,
 		PassAllowance:          30 * time.Second,
 		JoinedResponseMaxBytes: 10485760,
@@ -213,5 +214,50 @@ func TestValidateCallout_Allowances(t *testing.T) {
 				t.Errorf("error must name %s; got: %v", tc.wantName, err)
 			}
 		})
+	}
+}
+
+func TestDefaultConfig_CalloutEndpoints(t *testing.T) {
+	unsetEnv(t, "CYODA_CALLOUT_ENDPOINTS_FILE", "CYODA_CALLOUT_READY_TIMEOUT_MS", "CYODA_HTTP_SERVE_GRPC")
+
+	got := DefaultConfig()
+	if got.Callout.EndpointsFile != "" {
+		t.Errorf("default EndpointsFile = %q, want empty", got.Callout.EndpointsFile)
+	}
+	if got.Callout.ReadyTimeout != 20*time.Second {
+		t.Errorf("default ReadyTimeout = %s, want 20s", got.Callout.ReadyTimeout)
+	}
+	if got.HTTP.ServeGRPC {
+		t.Error("default ServeGRPC = true, want false")
+	}
+
+	t.Setenv("CYODA_CALLOUT_ENDPOINTS_FILE", "/etc/cyoda/endpoints.yaml")
+	t.Setenv("CYODA_CALLOUT_READY_TIMEOUT_MS", "1500")
+	t.Setenv("CYODA_HTTP_SERVE_GRPC", "true")
+	got = DefaultConfig()
+	if got.Callout.EndpointsFile != "/etc/cyoda/endpoints.yaml" {
+		t.Errorf("EndpointsFile override = %q", got.Callout.EndpointsFile)
+	}
+	if got.Callout.ReadyTimeout != 1500*time.Millisecond {
+		t.Errorf("ReadyTimeout override = %s, want 1.5s", got.Callout.ReadyTimeout)
+	}
+	if !got.HTTP.ServeGRPC {
+		t.Error("ServeGRPC override = false, want true")
+	}
+}
+
+func TestValidateCallout_ReadyTimeout(t *testing.T) {
+	atMinimum := validCalloutConfig()
+	atMinimum.ReadyTimeout = time.Millisecond
+	if err := ValidateCallout(atMinimum); err != nil {
+		t.Fatalf("1ms rejected: %v", err)
+	}
+	for _, d := range []time.Duration{0, -time.Second} {
+		c := validCalloutConfig()
+		c.ReadyTimeout = d
+		err := ValidateCallout(c)
+		if err == nil || !strings.Contains(err.Error(), "CYODA_CALLOUT_READY_TIMEOUT_MS") {
+			t.Errorf("ReadyTimeout %s: err = %v, want it to name CYODA_CALLOUT_READY_TIMEOUT_MS", d, err)
+		}
 	}
 }

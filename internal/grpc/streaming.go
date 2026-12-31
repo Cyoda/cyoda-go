@@ -17,7 +17,6 @@ import (
 	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	events "github.com/cyoda/cyoda-go/api/grpc/events"
 	"github.com/cyoda/cyoda-go/internal/auth"
-	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
 	"github.com/cyoda/cyoda-go/internal/logging"
 )
@@ -300,238 +299,35 @@ func (s *CloudEventsServiceImpl) keepAliveLoop(ctx context.Context, member *Memb
 	}
 }
 
-// reportedSuccess is the `success` flag of a calculation response, decoded so
-// that the three states of the key stay apart: absent, present and null, and
-// present and boolean.
+// completeAnswer ends the member's pending request that an answer names.
 //
-// Absent is the schema's default. docs/cyoda/schema/common/BaseEvent.json
-// declares the field optional with the default `true`, so a member that omits
-// it has reported success; a member reporting a failure sends `success: false`.
-// The literal null is neither: `null` is not a boolean, so it is not the
-// default and not a flag, and an answer carrying it cannot be read at all.
-//
-// A `*bool` cannot express that — encoding/json leaves it nil for an absent key
-// and for an explicit null alike. A type with an UnmarshalJSON method is
-// instead handed the literal `null` to decode, which is what tells the two
-// apart here. The three decoders resolve the flag through this one type, so
-// ProcessingResponse.Success stays a plain bool that every reader downstream
-// can trust, beside the Unreadable reason that marks the answer refused.
-//
-// The default stands in for a flag, never for a verdict: `matches` on a
-// criteria response is kept absent (see handleCriteriaResponse) and an answer
-// that cannot be read is still refused.
-type reportedSuccess struct {
-	present bool // the key was in the response at all
-	null    bool // ... and carried the literal null rather than a boolean
-	value   bool // ... and, when not null, the boolean it carried
-}
-
-// UnmarshalJSON records which of the three states the key was in.
-func (s *reportedSuccess) UnmarshalJSON(data []byte) error {
-	s.present = true
-	if string(data) == "null" {
-		s.null = true
-		return nil
+// An answer that does not decode still ends the request it names, as
+// unreadable: leaving it pending would spend the try on an answer that has
+// already arrived, and blame a member that did answer for silence. One that
+// names no request has nothing to end — the answer limit is the only remaining
+// bound, which is correct, because nothing identifies what it was an answer to.
+func completeAnswer(member *Member, eventType string, payload json.RawMessage) {
+	requestID, resp := parseAnswer(eventType, payload)
+	if resp.decodeErr != nil {
+		warnUndecodable(eventType, member.ID, requestID, resp.decodeErr)
 	}
-	return strictjson.Decode(data, &s.value)
-}
-
-// succeeded reports whether the member reported success, the schema's default
-// standing in for an absent key. An unreadable flag reports no success, so a
-// reader that consults this alone fails closed.
-func (s reportedSuccess) succeeded() bool {
-	return !s.present || s.value
-}
-
-// unreadable reports whether the key carried the literal null.
-func (s reportedSuccess) unreadable() bool {
-	return s.null
-}
-
-// The client-safe reasons an answer is unreadable. Both are this node's own
-// fixed text: nothing a member sent is quoted back, and each says as much
-// about what could not be read as it honestly can — the key, where one key is
-// at fault — which is what a member's author needs to hear in the 400 the
-// callout ends with. The decode error's shape goes to the log, never to the
-// caller.
-const (
-	unreadableNullSuccess = "success was null"
-	unreadableUndecodable = "the answer did not decode"
-)
-
-// completeUndecodable ends the pending request an answer names when the answer
-// itself does not decode into the shape its event type promises.
-//
-// Returning without completing anything would leave the callout waiting for an
-// answer that has already arrived, until its answer limit runs out: the try is
-// spent, the operation is told a retryable "no answer came", and a member that
-// did answer is blamed for silence. So the request id is recovered on its own,
-// from a decode narrow enough to survive whatever made the full one fail, and
-// the callout is ended at once.
-//
-// A payload that is not JSON at all has no request id to recover, and then
-// there is genuinely nothing to complete — the answer limit is the only
-// remaining bound, which is correct, because nothing identifies what it was an
-// answer to.
-func completeUndecodable(member *Member, kind string, payload json.RawMessage, cause error) {
-	var ident struct {
-		RequestID string `json:"requestId"`
-	}
-	// encoding/json (v1), deliberately: it recovers the id from an answer
-	// the strict decode refused (a duplicate or misspelt member), so the
-	// callout ends now, as unreadable, rather than at its timeout.
-	if err := json.Unmarshal(payload, &ident); err != nil || ident.RequestID == "" {
-		slog.Warn("failed to unmarshal "+kind+" response, and it names no request",
-			"pkg", "grpc", "memberId", member.ID, "error", common.JSONErrorShape(cause))
-		return
-	}
-	slog.Warn("failed to unmarshal "+kind+" response",
-		"pkg", "grpc", "memberId", member.ID, "requestId", ident.RequestID, "error", common.JSONErrorShape(cause))
-	member.CompleteRequest(ident.RequestID, &ProcessingResponse{Unreadable: unreadableUndecodable})
-}
-
-// unreadableReason is the reason a decoded answer still cannot be read, or "".
-func unreadableReason(s reportedSuccess) string {
-	if s.unreadable() {
-		return unreadableNullSuccess
-	}
-	return ""
-}
-
-// The answer types declare every member of their schema
-// (EntityProcessorCalculationResponse, EntityCriteriaCalculationResponse,
-// EntityFunctionCalculationResponse): the strict decode refuses any other,
-// so a member missing here would make a valid answer unreadable.
-// TestAnswerTypes_DeclareTheSchemaMembers keeps them in step with the
-// generated types. They are not the generated types: a processor's payload
-// data must reach the entity as the member's own bytes, which the generated
-// type holds as interface{}; a null success must stay apart from an answer
-// that does not decode, so the callout can say success was null; and the
-// generated types refuse an answer without id or entityId, or a payload
-// without type, which the server does not read.
-type answerError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable *bool  `json:"retryable"`
-}
-
-type processorAnswer struct {
-	ID        string          `json:"id"`
-	EntityID  string          `json:"entityId"`
-	RequestID string          `json:"requestId"`
-	Success   reportedSuccess `json:"success"`
-	Error     *answerError    `json:"error"`
-	Warnings  []string        `json:"warnings"`
-	Payload   json.RawMessage `json:"payload"`
-}
-
-type criteriaAnswer struct {
-	ID        string          `json:"id"`
-	EntityID  string          `json:"entityId"`
-	RequestID string          `json:"requestId"`
-	Success   reportedSuccess `json:"success"`
-	// A pointer: a response that says nothing about matches must arrive at
-	// the callout saying nothing. Decoded into a bool it would arrive as "does
-	// not match" — a verdict on a criterion that decides a transition,
-	// invented here, which the callout could no longer refuse.
-	Matches  *bool        `json:"matches"`
-	Reason   string       `json:"reason"`
-	Error    *answerError `json:"error"`
-	Warnings []string     `json:"warnings"`
-}
-
-type functionAnswer struct {
-	ID         string           `json:"id"`
-	EntityID   string           `json:"entityId"`
-	RequestID  string           `json:"requestId"`
-	Success    reportedSuccess  `json:"success"`
-	Result     *json.RawMessage `json:"result"`
-	ResultKind *string          `json:"resultKind"`
-	Error      *answerError     `json:"error"`
-	Warnings   []string         `json:"warnings"`
+	member.CompleteRequest(requestID, resp)
 }
 
 // handleProcessorResponse routes a processor calculation response to the
 // pending request on the given member.
 func handleProcessorResponse(member *Member, payload json.RawMessage) {
-	var resp processorAnswer
-	if err := strictjson.Decode(payload, &resp); err != nil {
-		completeUndecodable(member, "processor", payload, err)
-		return
-	}
-
-	errMsg := ""
-	var retryable *bool
-	if resp.Error != nil {
-		errMsg = resp.Error.Message
-		retryable = resp.Error.Retryable
-	}
-	member.CompleteRequest(resp.RequestID, &ProcessingResponse{
-		Payload:    resp.Payload,
-		Success:    resp.Success.succeeded(),
-		Unreadable: unreadableReason(resp.Success),
-		Error:      errMsg,
-		Warnings:   resp.Warnings,
-		Retryable:  retryable,
-	})
+	completeAnswer(member, EntityProcessorCalculationResponse, payload)
 }
 
 // handleCriteriaResponse routes a criteria calculation response to the
 // pending request on the given member.
 func handleCriteriaResponse(member *Member, payload json.RawMessage) {
-	var resp criteriaAnswer
-	if err := strictjson.Decode(payload, &resp); err != nil {
-		completeUndecodable(member, "criteria", payload, err)
-		return
-	}
-
-	errMsg := ""
-	var retryable *bool
-	if resp.Error != nil {
-		errMsg = resp.Error.Message
-		retryable = resp.Error.Retryable
-	}
-	member.CompleteRequest(resp.RequestID, &ProcessingResponse{
-		Success:    resp.Success.succeeded(),
-		Unreadable: unreadableReason(resp.Success),
-		Error:      errMsg,
-		Matches:    resp.Matches,
-		Reason:     resp.Reason,
-		Warnings:   resp.Warnings,
-		Retryable:  retryable,
-	})
+	completeAnswer(member, EntityCriteriaCalculationResponse, payload)
 }
 
 // handleFunctionResponse routes a function calculation response to the
 // pending request on the given member.
 func handleFunctionResponse(member *Member, payload json.RawMessage) {
-	var resp functionAnswer
-	if err := strictjson.Decode(payload, &resp); err != nil {
-		completeUndecodable(member, "function", payload, err)
-		return
-	}
-
-	errMsg := ""
-	var retryable *bool
-	if resp.Error != nil {
-		errMsg = resp.Error.Message
-		retryable = resp.Error.Retryable
-	}
-	var result json.RawMessage
-	if resp.Result != nil {
-		result = *resp.Result
-	}
-	resultKind := ""
-	if resp.ResultKind != nil {
-		resultKind = *resp.ResultKind
-	}
-	member.CompleteRequest(resp.RequestID, &ProcessingResponse{
-		Success:    resp.Success.succeeded(),
-		Unreadable: unreadableReason(resp.Success),
-		Error:      errMsg,
-		Result:     result,
-		ResultKind: resultKind,
-		Warnings:   resp.Warnings,
-		Retryable:  retryable,
-	})
+	completeAnswer(member, EntityFunctionCalculationResponse, payload)
 }

@@ -19,7 +19,6 @@ import (
 	"log/slog"
 	"net"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -56,14 +55,14 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 		{"driver closed it under pgx's own wrapping", fmt.Errorf(
 			"failed to deallocate cached statement(s): %w", pgconn.ErrConnClosed)},
 		{"unexpected EOF", io.ErrUnexpectedEOF},
-		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
-		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+		{"broken pipe", &net.OpError{Op: "write", Err: brokenPipe}},
+		{"connection reset", &net.OpError{Op: "read", Err: connReset}},
 		{"socket already closed", net.ErrClosed},
-		{"server host gone", &net.OpError{Op: "read", Err: syscall.ETIMEDOUT}},
-		{"host unreachable", &net.OpError{Op: "read", Err: syscall.EHOSTUNREACH}},
-		{"network unreachable", &net.OpError{Op: "write", Err: syscall.ENETUNREACH}},
-		{"network down", &net.OpError{Op: "write", Err: syscall.ENETDOWN}},
-		{"connection aborted", &net.OpError{Op: "read", Err: syscall.ECONNABORTED}},
+		{"server host gone", &net.OpError{Op: "read", Err: connTimedOut}},
+		{"host unreachable", &net.OpError{Op: "read", Err: hostUnreachable}},
+		{"network unreachable", &net.OpError{Op: "write", Err: netUnreachable}},
+		{"network down", &net.OpError{Op: "write", Err: netDown}},
+		{"connection aborted", &net.OpError{Op: "read", Err: connAborted}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,8 +187,8 @@ func TestClassifyCommitError_TornSocketStaysNonRetryable(t *testing.T) {
 		err  error
 	}{
 		{"unexpected EOF", io.ErrUnexpectedEOF},
-		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
-		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+		{"broken pipe", &net.OpError{Op: "write", Err: brokenPipe}},
+		{"connection reset", &net.OpError{Op: "read", Err: connReset}},
 		{"driver closed the connection", pgconn.ErrConnClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

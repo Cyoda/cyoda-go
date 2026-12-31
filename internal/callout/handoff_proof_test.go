@@ -16,8 +16,9 @@ import (
 )
 
 // The proof the engine reads: contract.NoHandOffProof on the callout's error
-// exactly when no try had Member.Send return nil and no hand-over got past
-// connecting without an authenticated no_handoff answer.
+// exactly when no try had Member.Send return nil, no endpoint may have given its
+// application the work, and no hand-over got past connecting without an
+// authenticated no_handoff answer.
 
 // dispatchProcessor makes a processor callout; unsafe unless idempotent.
 func (e *env) dispatchProcessor(ctx context.Context, p spi.ProcessorDefinition, entity *spi.Entity) error {
@@ -47,8 +48,8 @@ func failureOf(t *testing.T, err error) *contract.CalloutFailure {
 // answersUnreadably answers success with a payload the processor cannot decode:
 // the work reached the cnode, and the try is Terminal.
 func answersUnreadably() script {
-	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string) {
-		m.CompleteRequest(requestID, &internalgrpc.ProcessingResponse{Success: true, Payload: json.RawMessage(`not json`)})
+	return func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string) {
+		m.CompleteRequest(requestID, &internalgrpc.ProcessingResponse{EventType: answerType, Success: true, Payload: json.RawMessage(`not json`)})
 	}
 }
 
@@ -119,7 +120,7 @@ func TestProof_CallerGoneAfterTheSend_DoesNotProve(t *testing.T) {
 	defer cancel()
 	// The cnode cancels the caller when it is given the work: Member.Send has
 	// returned nil by then.
-	e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string) { cancel() })
+	e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string, string) { cancel() })
 	p := processorDef("x", "", false)
 	p.Config.ResponseTimeoutMs = patientLimitMs
 

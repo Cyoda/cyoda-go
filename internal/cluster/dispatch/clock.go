@@ -39,7 +39,7 @@ func NewClockHandler(auth PeerAuth, holder ClockHolder) *ClockHandler {
 
 // Register registers the clock route on mux.
 func (h *ClockHandler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+ClockPath, h.handle)
+	handlePeerRoute(mux, ClockPath, h.handle)
 }
 
 func (h *ClockHandler) handle(w http.ResponseWriter, r *http.Request) {

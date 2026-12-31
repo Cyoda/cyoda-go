@@ -24,6 +24,11 @@ const (
 	// ComputeBehaviourCriterionReasonNUL answers a criterion as a refusal whose
 	// reason holds U+0000; every other request is served from the catalog.
 	ComputeBehaviourCriterionReasonNUL = "criterion-reason-nul"
+
+	// ComputeBehaviourOtherKind answers with a success of another kind of
+	// callout: a criterion as a processor, every other request as a criterion
+	// that matches.
+	ComputeBehaviourOtherKind = "other-kind"
 )
 
 // ComputeClientSpec describes a further compute client for one scenario.

@@ -8,6 +8,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 
 	genapi "github.com/cyoda/cyoda-go/api"
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 func RegisterDiscoveryRoutes(mux *http.ServeMux, contextPath string) {
@@ -35,24 +36,36 @@ func handleScalarUI(contextPath string) http.HandlerFunc {
 }
 
 func handleOpenAPISpec(contextPath string) http.HandlerFunc {
+	docs := &documents{}
 	return func(w http.ResponseWriter, r *http.Request) {
-		swagger, err := genapi.GetSwagger()
-		if err != nil {
-			http.Error(w, "failed to load spec", http.StatusInternalServerError)
+		// The document without its servers.
+		doc, ok := docs.load(w, r, "openapi", func() ([]byte, error) {
+			swagger, err := genapi.GetSwagger()
+			if err != nil {
+				return nil, err
+			}
+			swagger.Servers = nil
+			return json.Marshal(swagger)
+		})
+		if !ok {
 			return
 		}
 
-		// Override servers to match the actual runtime host and context path
-		// so Scalar sends test requests to the right address.
+		// The servers name the actual runtime host and context path, so that
+		// Scalar sends test requests to the right address.
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		swagger.Servers = openapi3.Servers{
-			{URL: scheme + "://" + r.Host + contextPath},
+		servers, err := json.Marshal(openapi3.Servers{{URL: scheme + "://" + r.Host + contextPath}})
+		if err != nil {
+			common.WriteError(w, r, common.Internal("failed to name the servers of the API document", err))
+			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(swagger)
+		// A write fails when the client has gone.
+		_, _ = fmt.Fprintf(w, `{"servers":%s,`, servers)
+		_, _ = w.Write(doc[len("{"):])
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/cyoda/cyoda-go/internal/api/middleware"
 	"github.com/cyoda/cyoda-go/internal/auth"
 	"github.com/cyoda/cyoda-go/internal/callout"
+	"github.com/cyoda/cyoda-go/internal/callout/endpoint"
 	"github.com/cyoda/cyoda-go/internal/cluster"
 	clusterdispatch "github.com/cyoda/cyoda-go/internal/cluster/dispatch"
 	"github.com/cyoda/cyoda-go/internal/cluster/modelcache"
@@ -69,6 +70,9 @@ type App struct {
 	memberRegistry     *internalgrpc.MemberRegistry
 	grpcServer         *internalgrpc.Server
 	handler            http.Handler
+	grpcOverHTTP       *internalgrpc.GRPCBridge // nil unless the HTTP port or a callout's stream serves gRPC
+	closeGRPCOverHTTP  func()                   // set with grpcOverHTTP
+	endpoints          *endpoint.Client         // nil unless the operator lists endpoints
 	tokenSigner        *token.Signer
 	selfNodeID         string
 	nodeRegistry       contract.NodeRegistry
@@ -121,6 +125,12 @@ func New(cfg Config) *App {
 	// auth for operators who thought they'd enabled it.
 	if err := validateMetricsAuth(&cfg); err != nil {
 		slog.Error("invalid metrics auth configuration", "pkg", "app", "err", err)
+		os.Exit(1)
+	}
+
+	endpoints, err := loadEndpoints(cfg.Callout.EndpointsFile)
+	if err != nil {
+		slog.Error("startup failure", "phase", "callout-endpoints", "error", err.Error())
 		os.Exit(1)
 	}
 
@@ -544,6 +554,7 @@ func New(cfg Config) *App {
 			FixedNumRetries:   cfg.Callout.FixedNumRetries,
 			Patience:          cfg.Cluster.DispatchWaitTimeout,
 			HandoverAllowance: cfg.Callout.HandoverAllowance,
+			ReadyTimeout:      cfg.Callout.ReadyTimeout,
 		})
 	}
 	if cfg.OTelEnabled {
@@ -566,23 +577,6 @@ func New(cfg Config) *App {
 			}
 			return nil
 		})
-	}
-
-	// The scheduler: this node claims due scheduled tasks and runs them
-	// itself. A disabled scheduler starts nothing; Shutdown drains it either way.
-	a.scheduler = scheduler.New(scheduler.Config(cfg.Scheduler), scheduler.Deps{
-		Store:              a.storeFactory,
-		TxManager:          a.transactionManager,
-		Coord:              a.coord,
-		Firer:              a.workflowEngine,
-		Clock:              clk,
-		HealthLatch:        a.healthLatch,
-		Meter:              observability.Meter(),
-		CalloutDeadlineMax: schedulerCalloutDeadlineMax(cfg),
-	})
-	if err := a.scheduler.Start(context.Background()); err != nil {
-		slog.Error("startup failure", "phase", "scheduler-start", "error", err.Error())
-		os.Exit(1)
 	}
 
 	// The join layer: every request that carries a pass runs through it, on
@@ -821,6 +815,49 @@ func New(cfg Config) *App {
 	// client store is nil in mock IAM mode, so no member stream is re-checked.
 	a.grpcServer = internalgrpc.NewServer(a.authService, accountM2MStore, a.memberRegistry, a.transactionManager, entityHandler, modelHandler, a.searchService, a.tokenSigner, a.joiner, a.nodeRegistry, a.selfNodeID, cfg.OTelEnabled, cfg.GRPC.Port, cfg.Cluster.DispatchAllowLoopback, cfg.Cluster.ProxyTimeout, a.healthLatch, internalgrpc.KeepAliveConfig{Interval: time.Duration(cfg.GRPC.KeepAliveInterval) * time.Second, Timeout: time.Duration(cfg.GRPC.KeepAliveTimeout) * time.Second}, a.consistency, clockState, a.ReadinessCheck)
 
+	// gRPC over HTTP, for the HTTP port and for the callbacks on a callout's
+	// stream. It goes round every HTTP middleware: the bridge authenticates a gRPC
+	// request before it takes anything in, the gRPC server's own interceptors and
+	// stats handler do for it what recovery, tracing, cluster routing and auth do
+	// for a REST one, and CORS is for browsers, which cannot speak gRPC.
+	restHandler := a.handler
+	if cfg.HTTP.ServeGRPC || endpoints != nil {
+		a.grpcOverHTTP, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer(), a.authService)
+	}
+	if cfg.HTTP.ServeGRPC {
+		a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if internalgrpc.IsGRPC(r) {
+				a.grpcOverHTTP.ServeHTTP(w, r)
+				return
+			}
+			restHandler.ServeHTTP(w, r)
+		})
+	}
+	if endpoints != nil {
+		a.endpoints = newEndpointClient(cfg, authSvc, internalgrpc.NewCallbackDoor(restHandler, http.HandlerFunc(a.grpcOverHTTP.ServeCallback)))
+		localDispatcher.UseEndpoints(endpoints, a.endpoints)
+	}
+
+	// The scheduler: this node claims due scheduled tasks and runs them
+	// itself. It starts last: a run that is due makes its callouts at once, and
+	// they need the endpoints and the doors that serve their callbacks. Nothing
+	// after it may fail the start, which would cut its runs off. A disabled
+	// scheduler starts nothing; Shutdown drains it either way.
+	a.scheduler = scheduler.New(scheduler.Config(cfg.Scheduler), scheduler.Deps{
+		Store:              a.storeFactory,
+		TxManager:          a.transactionManager,
+		Coord:              a.coord,
+		Firer:              a.workflowEngine,
+		Clock:              clk,
+		HealthLatch:        a.healthLatch,
+		Meter:              observability.Meter(),
+		CalloutDeadlineMax: schedulerCalloutDeadlineMax(cfg),
+	})
+	if err := a.scheduler.Start(context.Background()); err != nil {
+		slog.Error("startup failure", "phase", "scheduler-start", "error", err.Error())
+		os.Exit(1)
+	}
+
 	a.lifecycle.MarkStarted()
 	return a
 }
@@ -981,10 +1018,11 @@ func (a *App) DrainScheduler(ctx context.Context) {
 }
 
 // schedulerCalloutDeadlineMax is the longest one callout can take: every try
-// at the largest answer limit, the patience and the hand-over allowance.
+// at the largest answer limit, the patience and the hand-over allowance, and
+// with endpoints configured the ready budget and the pauses between passes.
 func schedulerCalloutDeadlineMax(c Config) time.Duration {
-	return time.Duration(1+c.Callout.FixedNumRetries)*c.Callout.ResponseTimeoutMax +
-		c.Cluster.DispatchWaitTimeout + c.Callout.HandoverAllowance
+	return callout.MaxDuration(1+c.Callout.FixedNumRetries, c.Callout.ResponseTimeoutMax,
+		c.Cluster.DispatchWaitTimeout, c.Callout.HandoverAllowance, c.Callout.ReadyTimeout, c.Callout.EndpointsFile != "")
 }
 
 func (a *App) StoreFactory() spi.StoreFactory             { return a.storeFactory }
@@ -1007,7 +1045,8 @@ func (a *App) NodeRegistry() contract.NodeRegistry          { return a.nodeRegis
 // gRPCGracefulStopBudget is the upper bound on graceful drain at shutdown.
 // Matched to shutdownDrainBudget, the HTTP and admin drain deadline in
 // cmd/cyoda/run.go, so a caller can predict total stop time as
-// ~max(http, admin, grpc) drain budgets.
+// ~max(http, admin, grpc) drain budgets. With gRPC on the HTTP port the HTTP
+// budget is grpcWindDown (there) longer.
 const gRPCGracefulStopBudget = 10 * time.Second
 
 // searchDrainBudget bounds how long Shutdown waits for in-flight async
@@ -1042,8 +1081,10 @@ func (a *App) stopAuthLoop() {
 //
 // Close is the single teardown path for storeFactory and the gRPC server;
 // Shutdown only releases background goroutines and cluster registration.
-// Order: storage first, then gRPC. The gRPC server can block waiting on
-// in-flight streams, so we want pools released before that blocks.
+// Order: the scheduler, the streams to compute-node endpoints, storage, then
+// gRPC. The gRPC server can block waiting on in-flight streams, so we want
+// pools released before that blocks. Endpoint streams break off here, so call
+// Close after the servers have drained.
 //
 // gRPC is stopped via GracefulStop bounded by gRPCGracefulStopBudget; if
 // the budget elapses without graceful completion (a stuck stream, a
@@ -1055,6 +1096,13 @@ func (a *App) Close() error {
 	// Shutdown does not leave it claiming and heartbeating against a store
 	// that is closing. After Shutdown this does nothing.
 	a.DrainScheduler(context.Background())
+	// A callout whose try on an endpoint is still open after the servers' drains
+	// ends here, with no further try. It would hold its transaction, and a store
+	// that waits for its connections to come back, until its deadline. One that
+	// pauses between two tries ends when it begins the next, within 2 s.
+	if a.endpoints != nil {
+		_ = a.endpoints.Close() // never fails
+	}
 	// Stop the reaper and the auth re-read loop first so a node whose store
 	// is closing does not keep sweeping or reconciling against a store being
 	// torn down.
@@ -1079,19 +1127,34 @@ func (a *App) StopGRPC() {
 		if a.grpcServer == nil {
 			return
 		}
+		// First the way in over HTTP, so that a request which comes there from
+		// now on, a callback on a callout's stream included, is refused as one
+		// that is expected. Those in progress drain with the rest, until their
+		// clients have the answers.
+		if a.grpcOverHTTP != nil {
+			a.closeGRPCOverHTTP()
+		}
+		budget, cancel := context.WithTimeout(context.Background(), gRPCGracefulStopBudget)
+		defer cancel()
 		done := make(chan struct{})
 		go func() {
 			a.grpcServer.GracefulStop()
+			if a.grpcOverHTTP != nil {
+				a.grpcOverHTTP.Finish(budget)
+			}
 			close(done)
 		}()
 		select {
 		case <-done:
 			// Graceful drain completed within budget.
-		case <-time.After(gRPCGracefulStopBudget):
+		case <-budget.Done():
 			slog.Warn("gRPC graceful stop deadline exceeded; forcing",
 				"phase", "shutdown",
 				"budget", gRPCGracefulStopBudget.String())
 			a.grpcServer.GRPCServer().Stop()
+			if a.grpcOverHTTP != nil {
+				a.grpcOverHTTP.Finish(budget) // whose time is up: ends them
+			}
 		}
 	})
 }

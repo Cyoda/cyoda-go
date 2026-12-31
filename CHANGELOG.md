@@ -134,6 +134,34 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Added
 
+- **Cyoda can call compute nodes at an address.** An operator lists compute
+  nodes in the file `CYODA_CALLOUT_ENDPOINTS_FILE` names. For each try of a
+  callout cyoda opens one gRPC stream to such an address, and the compute node's
+  callbacks come back on it, joined to the transaction. The compute node keeps no
+  stream open, so it can run on a platform that starts instances on request.
+  `CYODA_CALLOUT_READY_TIMEOUT_MS` (default `20000`) is the time a callout waits
+  for one to be ready. Workflow definitions do not change. A callout to such an
+  address may take longer in all, 176.75 s instead of 155 s at the defaults. See
+  `cyoda help callout-endpoints`.
+
+- **`cyoda sidecar` gives callouts to an application as plain HTTP requests.** It
+  runs beside the application, checks that cyoda is the caller, posts each callout,
+  and takes the application's requests to cyoda, which join the callout's
+  transaction when they carry its token. A callback it cannot pass on is answered
+  `502 CALLBACK_FORWARD_FAILED`, a new error code. See `cyoda help cli sidecar`.
+
+- **`CYODA_HTTP_SERVE_GRPC` (default `false`) serves gRPC on the HTTP port as
+  well,** over HTTP/2 without TLS, for a platform that exposes one port. The gRPC
+  port stays open. With it the headers of a request on the HTTP port may be 64 KiB
+  in all instead of 1 MiB, and the HTTP server drains for up to 12 seconds at
+  shutdown instead of 10. The routes that cluster nodes use among themselves take
+  HTTP/1.1 only, so a proxy between nodes must not turn their requests into
+  HTTP/2. See `cyoda help config`.
+
+- **Helm: `extraVolumes` and `extraVolumeMounts`** add volumes to the cyoda pods,
+  for example for the list of callout endpoints. Both are empty by default.
+  See `cyoda help helm`.
+
 - **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
   or without the period table.** The table makes counts and statistics by state
   at an old `pointInTime` cost about the same as at a recent one; each commit
@@ -183,6 +211,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Changed
 
+- **Helm: `terminationGracePeriodSeconds` defaults to `400`, up from `390`.** The
+  longest shutdown at the defaults is 375 s, 396.75 s with a list of callout
+  endpoints, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. The new default
+  covers all of these. See `cyoda help run` (SHUTDOWN TIMING).
+
 - **A write that would add a date or time type to a unique-key field is
   refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its
   fields' date and time types when it is defined; a model that holds entities
@@ -190,6 +223,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   declares `STRING`, such a value is accepted as text. Unlocking a model and
   changing its unique keys are done only on an idle system, and operators
   ensure it.
+
+- **The WARN for a rejected token names nothing of the token.** Its `detail` gives
+  the reason and the issuer or audience that was expected, and no longer the
+  token's own key id, issuer, audience or algorithm.
 
 - **PostgreSQL: reads of a model at a `pointInTime` cost less.** A list,
   search, count, statistics read, conditional delete and async search at an
@@ -277,6 +314,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ### Fixed
 
+- **An answer of the wrong kind from a compute node is refused.** A compute node
+  that answered a processor callout with a criterion's or a function's response was
+  taken to have succeeded with no data, and the operation went on. The callout now
+  fails with `400 WORKFLOW_FAILED`, not retryable.
+- **A long request path is cut in the log.** The log line of a refused request held
+  its whole path, up to about 1 MiB, also before authentication.
 - **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
   retryable, not an opaque `500`.** This covers a server that is starting up,
   shutting down or in crash recovery, one with no connection slot left, one

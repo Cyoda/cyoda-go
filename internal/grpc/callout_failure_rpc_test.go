@@ -89,7 +89,7 @@ func TestRPC_ProcessorMemberFailed_EnvelopeCarriesTheMemberMessage(t *testing.T)
 						t.Errorf("extractRequestID: %v", err)
 						return nil
 					}
-					svc.registry.Get(id).CompleteRequest(reqID, &ProcessingResponse{Success: false, Error: "card declined", Retryable: verdict})
+					svc.registry.Get(id).CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "card declined", Retryable: verdict})
 					return nil
 				}, nil)
 			}

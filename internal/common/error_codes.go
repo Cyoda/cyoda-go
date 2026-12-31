@@ -89,6 +89,10 @@ const (
 	// while the transaction is still open. Not retryable: the compute node must
 	// stop working on that request.
 	ErrCodeCalloutSuperseded = "CALLOUT_SUPERSEDED"
+	// ErrCodeCallbackForwardFailed is returned by the sidecar, never by a node,
+	// for a callback that it could not pass on to cyoda. Retryable only when the
+	// callback was not sent: past that, cyoda may have carried it out.
+	ErrCodeCallbackForwardFailed = "CALLBACK_FORWARD_FAILED"
 	// ErrCodeJoinedResponseTooLarge is returned to a compute node's callback
 	// whose answer is larger than CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES. The
 	// answer is held in memory while the transaction's gate is held, so the
@@ -304,6 +308,7 @@ const (
 // TestKnownErrorCode_IsExactlyWhatThisFileDefines.
 var knownErrorCodes = map[string]struct{}{
 	ErrCodeBadRequest:                       {},
+	ErrCodeCallbackForwardFailed:            {},
 	ErrCodeCalloutFailed:                    {},
 	ErrCodeCalloutSuperseded:                {},
 	ErrCodeCommitInJoinedTransaction:        {},

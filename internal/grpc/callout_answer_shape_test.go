@@ -126,7 +126,7 @@ func TestHandleResponses_MemberNamesAreExact(t *testing.T) {
 // the member's own text.
 func TestDispatchCriteria_MissingMatchesIsUnreadable(t *testing.T) {
 	dispatcher, registry, memberID, sentCh := setupTestDispatcher(t)
-	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{Success: true, Reason: "no verdict here"})
+	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Reason: "no verdict here"})
 
 	matches, reason, err := dispatchCriteria(dispatcher, testContext(), testEntity(),
 		json.RawMessage(answerCriterion), "transition", "wf1", "t1", "", "tx-1")
@@ -159,7 +159,8 @@ func TestDispatchCriteria_UnreadableAnswerSurfacesNoWarning(t *testing.T) {
 	dispatcher, registry, memberID, sentCh := setupTestDispatcher(t)
 	ctx := common.WithDiagnostics(testContext())
 	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{
-		Success: true, Reason: "no verdict here", Warnings: []string{"the member warns"}})
+		EventType: EntityCriteriaCalculationResponse,
+		Success:   true, Reason: "no verdict here", Warnings: []string{"the member warns"}})
 
 	matches, _, err := dispatchCriteria(dispatcher, ctx, testEntity(),
 		json.RawMessage(answerCriterion), "transition", "wf1", "t1", "", "tx-1")
@@ -178,7 +179,8 @@ func TestDispatchCriteria_ReportedFailureStillSurfacesItsWarnings(t *testing.T) 
 	dispatcher, registry, memberID, sentCh := setupTestDispatcher(t)
 	ctx := common.WithDiagnostics(testContext())
 	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{
-		Success: false, Error: "the member says no", Warnings: []string{"the member warns"}})
+		EventType: EntityCriteriaCalculationResponse,
+		Success:   false, Error: "the member says no", Warnings: []string{"the member warns"}})
 
 	if _, _, err := dispatchCriteria(dispatcher, ctx, testEntity(),
 		json.RawMessage(answerCriterion), "transition", "wf1", "t1", "", "tx-1"); err == nil {
@@ -200,7 +202,7 @@ func TestDispatchCriteria_ReasonIsBounded(t *testing.T) {
 	dispatcher, registry, memberID, sentCh := setupTestDispatcher(t)
 	matchesFalse := false
 	long := strings.Repeat("é", MaxCriterionReasonRunes+50)
-	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{Success: true, Matches: &matchesFalse, Reason: long})
+	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Matches: &matchesFalse, Reason: long})
 
 	_, reason, err := dispatchCriteria(dispatcher, testContext(), testEntity(),
 		json.RawMessage(answerCriterion), "transition", "wf1", "t1", "", "tx-1")
@@ -222,7 +224,8 @@ func TestDispatchFunction_ResultKindIsBounded(t *testing.T) {
 	dispatcher, registry, memberID, sentCh := setupTestDispatcher(t)
 	long := strings.Repeat("ß", maxMemberMessageRunes+50)
 	replyOnce(t, registry, memberID, sentCh, &ProcessingResponse{
-		Success: true, ResultKind: long, Result: json.RawMessage(`{"fireAfterMs":1}`)})
+		EventType: EntityFunctionCalculationResponse,
+		Success:   true, ResultKind: long, Result: json.RawMessage(`{"fireAfterMs":1}`)})
 
 	res, err := dispatchFunction(dispatcher, testContext(), testEntity(), spi.ScheduleFunction{
 		Name:                 "my-schedule-fn",

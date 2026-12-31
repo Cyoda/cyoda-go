@@ -2,7 +2,6 @@ package auth_test
 
 import (
 	"crypto/rsa"
-	"fmt"
 
 	"github.com/cyoda/cyoda-go/internal/auth"
 )
@@ -15,5 +14,5 @@ func (s staticKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 	if k, ok := s[kid]; ok {
 		return k, nil
 	}
-	return nil, fmt.Errorf("kid %q: %w", kid, auth.ErrKeyNotFound)
+	return nil, auth.ErrKeyNotFound
 }

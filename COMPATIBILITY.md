@@ -219,7 +219,9 @@ store), `TransactionManager.LatestRecordedTime`, a `CreateJob` that stamps
 for every business stamp. Its conformance harness sets `ClockFactory` and its
 parity fixture implements `parity.FreshStackFixture`; without them the clock
 cases, the `ScheduledTasks/SchedulerActivity/*` cases and the clock scenarios
-skip. [cyoda-go-cassandra#117](https://github.com/Cyoda/cyoda-go-cassandra/issues/117) tracks it.
+skip, and from `v0.10.0` the scenarios `EndpointCalloutKinds`,
+`EndpointCallbacks` and `EndpointRetryRule` too, which also need the fresh stack
+to accept the tokens of the fixture's `NewTenant`. [cyoda-go-cassandra#117](https://github.com/Cyoda/cyoda-go-cassandra/issues/117) tracks it.
 Also for `v0.9.0`: the store check. A plugin implements `StoreFactory.Ping`
 and passes the `spitest` `Ping/*` cases; the parity scenario
 `PlatformClusterStatus` needs it to report the store as reachable. A plugin
@@ -249,7 +251,8 @@ tracks the capability.
 
 | Chart `version:` | Chart `appVersion:` | Default binary | Notes |
 |---|---|---|---|
-| **`0.9.1`** | `0.9.1` | `cyoda-go v0.9.1` | Chart tag `cyoda-0.9.1`. No template, values or schema change. |
+| **`0.10.0`** (in progress) | `0.9.1` until the release cut, then `0.10.0` | `cyoda-go v0.9.1`, then `v0.10.0` | **Unreleased, not tagged.** Adds `extraVolumes` and `extraVolumeMounts` (both empty by default) for the cyoda pods, for example to mount the list of callout endpoints. `terminationGracePeriodSeconds` defaults to `400`, up from `390`: with that list the worst case from `SIGTERM` to exit is 396.75 s at the binary's defaults, 398.75 s with `CYODA_HTTP_SERVE_GRPC=true`. Adds `postgres.entityPeriods` (default `true`): the database is installed with the period table, fixed when its schema is created or upgraded; see `cyoda help config database`. |
+| `0.9.1` | `0.9.1` | `cyoda-go v0.9.1` | Chart tag `cyoda-0.9.1`. No template, values or schema change. |
 | `0.9.0` | `0.9.0` | `cyoda-go v0.9.0` | Chart tag `cyoda-0.9.0`. `jwt.expirySeconds` now defaults to `300` and the schema caps it at `3600` (1 hour, down from `31622400`/366 days): a revoked M2M client's issued tokens now end within at most an hour. Adds `terminationGracePeriodSeconds` (default `390`, schema minimum `1`) so a node can finish its scheduled runs before Kubernetes kills the pod — the worst case from `SIGTERM` to exit is `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10s, callout deadline) + 100s`, 375 s at the binary's defaults; see `cyoda help run` (SHUTDOWN TIMING). Removes the `bootstrap.*` values, the bootstrap Secret and its mount: the binary defines no M2M client from configuration, and `NOTES.txt` shows how to get the first admin token with `kubectl exec <pod> -- /cyoda token --tenant <tenant>`. A leftover `bootstrap.*` value is ignored (the schema admits unknown top-level keys). The schema refuses an empty `jwt.issuer`, which the binary refuses at startup. The ConfigMap sets `CYODA_HTTP_BIND_ADDRESS` and `CYODA_GRPC_BIND_ADDRESS` to `0.0.0.0`, which the binary now needs to listen beyond loopback. `CYODA_NODE_ADDR` names the HTTP port `8080`; charts before `0.9.0` named the gRPC port `9090`, so cross-node transaction proxying and callout hand-over reached the gRPC server. |
 | `0.8.4` | `0.8.4` | `cyoda-go v0.8.4` | Chart tag `cyoda-0.8.4`. |
 | `0.8.3` | `0.8.3` | `cyoda-go v0.8.3` | Chart tag `cyoda-0.8.3`. |

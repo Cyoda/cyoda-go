@@ -67,6 +67,9 @@ For **product context** — value proposition, target use cases, scale envelope,
 - Calculation member registration with capability tags
 - Server-initiated keep-alive with configurable interval/timeout
 - Processor and criteria dispatch to external compute nodes
+- Callout endpoints: cyoda opens a gRPC stream to a compute node's address for each callout, so that the node can run on a platform that starts instances on request
+- `cyoda sidecar`: gives callouts to an application as plain HTTP requests and takes its callbacks to cyoda
+- gRPC on the HTTP port, for platforms that expose one port (off by default)
 - Entity, model, and search operations over gRPC
 - Transaction context propagation (gRPC callbacks can join caller's transaction)
 

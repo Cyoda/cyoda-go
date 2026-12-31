@@ -49,6 +49,9 @@ func TestAction_GRPCProto(t *testing.T) {
 	if !strings.Contains(s, "cyoda-cloud-api.proto") {
 		t.Errorf("output should include cyoda-cloud-api.proto marker")
 	}
+	if !strings.Contains(s, "// proto/cyoda/callout-service.proto") || !strings.Contains(s, "service CalloutService {") {
+		t.Errorf("output should include callout-service.proto under its marker")
+	}
 	if !strings.Contains(s, "cloudevents.proto") {
 		t.Errorf("output should include cloudevents.proto marker")
 	}

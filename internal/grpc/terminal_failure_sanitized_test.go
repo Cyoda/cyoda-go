@@ -22,7 +22,7 @@ import (
 func TestRunLocal_MemberResponseUnreadable_IsTerminal_NoMarkerLeak(t *testing.T) {
 	const marker = "SECRET-MARKER-123"
 	reg := NewMemberRegistry()
-	bad := ProcessingResponse{Success: true, Payload: json.RawMessage(marker + " this is not valid json")}
+	bad := ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(marker + " this is not valid json")}
 	attach(t, reg, "m-1", testTenantID, "x", answers(bad))
 	d := newTestDispatcher(t, reg)
 

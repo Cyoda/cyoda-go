@@ -5,6 +5,7 @@ stability: stable
 see_also:
   - config
   - grpc
+  - callout-endpoints
   - run
 ---
 
@@ -20,7 +21,8 @@ cyoda exposes a gRPC endpoint for compute-node integration. The listener port is
 via `CYODA_GRPC_PORT` and its address via `CYODA_GRPC_BIND_ADDRESS`, which is loopback by
 default. The listener serves plaintext: TLS comes from the ingress,
 gateway or service mesh in front of it. External compute nodes authenticate as an M2M
-client of their own (see `cyoda help auth integration`). The `CYODA_COMPUTE_*` variables
+client of their own (see `cyoda help auth integration`). With `CYODA_HTTP_SERVE_GRPC=true`
+the HTTP port answers gRPC too (see `cyoda help config`, Server options). The `CYODA_COMPUTE_*` variables
 below are read by compute-node clients, not by the server.
 
 ## OPTIONS
@@ -61,6 +63,16 @@ member. These settings apply on a single node and in a cluster alike.
   a bound lowered after it was imported is not clamped: its callout fails,
   naming this setting. Must be `>= 1`; startup fails otherwise
   (default: `60000`)
+- `CYODA_CALLOUT_ENDPOINTS_FILE` — path of the YAML file that lists the
+  compute nodes cyoda calls at an address, their *endpoints*
+  (`cyoda help callout-endpoints`). It is read once, at startup; startup fails
+  when it is missing, empty or wrong. Every node of a cluster needs the same
+  file (default: unset, no endpoints)
+- `CYODA_CALLOUT_READY_TIMEOUT_MS` — how long one callout waits, over all its
+  tries of endpoints, for an endpoint to connect and say that it is ready. The
+  answer limit starts after that. When this time is used up, no endpoint is
+  tried again for the callout. Must be `>= 1`; startup fails otherwise
+  (default: `20000`)
 - `CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES` — ceiling on the answer to a
   callback, a request a compute member makes under its transaction token. Such
   an answer is built in memory and sent only once the transaction has been let
@@ -106,9 +118,12 @@ its transaction's connection idle while it waits, and
 that long. The relation is documented, not enforced: keep
 `(retries + 1) × the upper bound`, plus `CYODA_DISPATCH_WAIT_TIMEOUT` and
 `CYODA_CALLOUT_HANDOVER_ALLOWANCE`, under that ceiling — 275 s at the upper
-bound with every other default. The transaction token a compute member
+bound with every other default. For a callout that an endpoint matches, add
+`CYODA_CALLOUT_READY_TIMEOUT_MS` and the pauses between its tries (250 ms,
+500 ms, 1 s, then 2 s each; one fewer than the tries) — 296.75 s at the upper
+bound with every other default, and 176.75 s with the default answer limit. The transaction token a compute member
 receives outlives its try by `CYODA_CALLOUT_PASS_ALLOWANCE`, on a single node
-too. These three are described in `config cluster`.
+too. The wait, the hand-over allowance and the token's allowance are described in `config cluster`.
 
 ### Compute-node client
 
@@ -164,4 +179,5 @@ CYODA_COMPUTE_CLIENT_SECRET=<client secret>
 
 - config
 - grpc
+- callout-endpoints
 - run

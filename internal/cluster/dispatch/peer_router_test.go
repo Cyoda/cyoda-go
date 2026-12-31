@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -229,9 +228,9 @@ func TestNotConnectedReason(t *testing.T) {
 		{"a name lookup that timed out is reported as the lookup it was",
 			&net.DNSError{Err: "i/o timeout", Name: "peer-1", IsTimeout: true}, "dns"},
 		{"the connect timeout ran out", &net.OpError{Op: "dial", Err: timeoutErr{}}, "timeout"},
-		{"nothing is listening", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, "refused"},
-		{"the host cannot be reached", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.EHOSTUNREACH)}, "unreachable"},
-		{"the network cannot be reached", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ENETUNREACH)}, "unreachable"},
+		{"nothing is listening", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", common.ConnRefused)}, "refused"},
+		{"the host cannot be reached", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", common.HostUnreachable)}, "unreachable"},
+		{"the network cannot be reached", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", common.NetUnreachable)}, "unreachable"},
 		{"anything else", errors.New("something the socket did not name"), "other"},
 		{"no error at all", nil, "other"},
 	}

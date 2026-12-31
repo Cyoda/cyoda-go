@@ -45,7 +45,7 @@ func answers(resp ProcessingResponse) script {
 }
 
 func answersAs(id string) script {
-	return answers(ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":{"by":"` + id + `"}}`)})
+	return answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":{"by":"` + id + `"}}`)})
 }
 
 func drops() script {
@@ -102,12 +102,12 @@ type goneOnPick struct {
 	ids   map[string]struct{}
 }
 
-func (s goneOnPick) Select(candidates []*Member) *Member {
-	m := s.inner.Select(candidates)
-	if _, leaves := s.ids[m.ID]; leaves {
-		m.Evict(errors.New("gone"))
+func (s goneOnPick) Select(candidates []Candidate) Candidate {
+	c := s.inner.Select(candidates)
+	if _, leaves := s.ids[c.CandidateID()]; leaves {
+		c.(*Member).Evict(errors.New("gone"))
 	}
-	return m
+	return c
 }
 
 // dispatcherGoneOnPick is the local procedure over reg whose cnodes named in ids
@@ -245,7 +245,7 @@ func TestRunLocal_NoAnswer_RepeatSafe_NextCnodeAnswers(t *testing.T) {
 		check  func(t *testing.T, r CalloutResult)
 	}{
 		{"processor declared idempotent", processorCall("x", true, 50*time.Millisecond),
-			ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":{"by":"m-2"}}`)},
+			ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":{"by":"m-2"}}`)},
 			func(t *testing.T, r CalloutResult) {
 				if string(r.Entity.Data) != `{"by":"m-2"}` {
 					t.Errorf("entity data = %s", r.Entity.Data)
@@ -253,14 +253,14 @@ func TestRunLocal_NoAnswer_RepeatSafe_NextCnodeAnswers(t *testing.T) {
 			}},
 		// the builders mark these repeat-safe; armed is told to keep that
 		{"criterion", armed(criteriaCall, criteriaCall.RepeatSafe, 50*time.Millisecond),
-			ProcessingResponse{Success: true, Matches: &yes},
+			ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Matches: &yes},
 			func(t *testing.T, r CalloutResult) {
 				if !r.Matches {
 					t.Error("expected matches=true from the second cnode")
 				}
 			}},
 		{"function", armed(functionCall, functionCall.RepeatSafe, 50*time.Millisecond),
-			ProcessingResponse{Success: true, ResultKind: "Schedule", Result: json.RawMessage(`{"fireAfterMs":1}`)},
+			ProcessingResponse{EventType: EntityFunctionCalculationResponse, Success: true, ResultKind: "Schedule", Result: json.RawMessage(`{"fireAfterMs":1}`)},
 			func(t *testing.T, r CalloutResult) {
 				if r.Function.Kind != "Schedule" {
 					t.Errorf("function result = %+v", r.Function)
@@ -323,7 +323,7 @@ func TestRunLocal_MemberFailed_StopsAfterOneTry_WithTheVerdict(t *testing.T) {
 	for name, verdict := range map[string]*bool{"true": &yes, "false": &no, "absent": nil} {
 		t.Run("verdict "+name, func(t *testing.T) {
 			reg := NewMemberRegistry()
-			attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{Success: false, Error: "card declined", Retryable: verdict}))
+			attach(t, reg, "m-1", testTenantID, "x", answers(ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "card declined", Retryable: verdict}))
 			_, second := attach(t, reg, "m-2", testTenantID, "x", answersAs("m-2"))
 			d := newTestDispatcher(t, reg)
 

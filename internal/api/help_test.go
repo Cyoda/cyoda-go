@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -307,5 +309,23 @@ func TestRespectsContextPath(t *testing.T) {
 	defer resp2.Body.Close()
 	if resp2.StatusCode == 200 {
 		t.Errorf("default /api/help should not respond when ContextPath is /v1/api")
+	}
+}
+
+// The routes answer callers that are not authenticated.
+func TestUnknownTopic_ALongOneIsCut(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	mux := http.NewServeMux()
+	RegisterHelpRoutes(mux, help.DefaultTree, "/api", "dev")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/help/"+strings.Repeat("x", 700<<10), nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+	if buf.Len() == 0 || buf.Len() > 2<<10 {
+		t.Errorf("logged %d bytes, want one short line", buf.Len())
 	}
 }

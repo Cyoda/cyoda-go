@@ -27,6 +27,13 @@ var allowlist = map[site]string{
 	{"torn_connection_e2e_test.go", "newPGProxy", "net.Listen"}:                                         "a TCP proxy in front of PostgreSQL; it carries no HTTP",
 	{"torn_connection_e2e_test.go", "refuse", "net.Listen"}:                                             "the same TCP proxy, listening again after an outage",
 	{"tx_lifecycle_e2e_test.go", "TestE2E_PanicInOwnedWrite_ReturnsConnection", "httptest.NewRecorder"}: "drives the admin handler's /readyz and /livez, operational paths outside the API spec",
+	{"endpoint_callback_test.go", "TestEndpointCallback_PublicAddressFails", "httptest.NewServer"}:      "a stand-in for a public address that loses every request: it answers none",
+	{"endpoint_failure_test.go", "TestEndpointFailure_Table", "httptest.NewServer"}:                     "counts the requests to where an application redirects a sidecar; it is no cyoda",
+	{"endpoint_failure_test.go", "selfSigned", "httptest.NewTLSServer"}:                                 "started for its self-signed certificate and closed at once; serves nothing",
+	{"endpoint_harness_test.go", "startSidecar", "httptest.NewServer"}:                                  "the application behind a sidecar: it answers callouts; the REST callbacks go through validatedCallbacks",
+	{"endpoint_harness_test.go", "listenLoopback", "net.Listen"}:                                        "the ports of sidecars, compute nodes and faulty peers; what serves the API on one puts it through validated (validatedCallbacks, serveHTTPPort)",
+	{"endpoint_harness_test.go", "validatedCallbacks", "httptest.NewServer"}:                            "passes callbacks on to a sidecar: the API answers go through validated, the sidecar's own refusals are not in the API spec",
+	{"grpc_on_http_port_test.go", "serveHTTPPort", "http.Server{}"}:                                     "serves gRPC, to which the HTTP validator does not apply, beside the API, which its handler puts through validated",
 }
 
 // TestEveryServerIsValidated asserts that every server, handler assignment,

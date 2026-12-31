@@ -17,14 +17,16 @@ var ErrCalloutDeadline = errors.New("callout deadline passed")
 type CalloutFailureKind int
 
 const (
-	// NoHandOff: the work provably never left this pnode.
+	// NoHandOff: the work provably reached no cnode's application: it never left
+	// this pnode, or the endpoint it went to answered that it was not delivered.
 	NoHandOff CalloutFailureKind = iota
 	// NoAnswer: the work was handed to a cnode, then silence or a dropped
 	// connection. The work may have run.
 	NoAnswer
 	// MemberFailed: the cnode answered success=false.
 	MemberFailed
-	// Terminal: the try would fail identically on any cnode.
+	// Terminal: no other try is of use. It would fail identically on any cnode,
+	// or this pnode is stopping.
 	Terminal
 )
 
@@ -107,11 +109,12 @@ func (f *CalloutFailure) Error() string {
 func (f *CalloutFailure) Unwrap() error { return f.Err }
 
 // NoHandOffProof marks a callout error that proves the work never reached a
-// compute node. No try had Member.Send return nil. No hand-over to a peer got
-// past connecting, unless the peer's authenticated answer was no_handoff to a
-// callout that is not repeat-safe. Only the owner's callout loop attaches it.
-// Its absence proves nothing: an error without it may have followed a
-// hand-off.
+// compute node's application. No try had Member.Send return nil, and every
+// endpoint sent the work answered that it was not delivered. No hand-over to a
+// peer got past connecting, unless the peer's authenticated answer was
+// no_handoff to a callout that is not repeat-safe. Only the owner's callout loop
+// attaches it. Its absence proves nothing: an error without it may have
+// followed a hand-off.
 //
 // It changes nothing a reader of the error sees: Error is the wrapped error's
 // text, and Unwrap exposes it to errors.Is and errors.As.

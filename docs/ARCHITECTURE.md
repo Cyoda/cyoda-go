@@ -88,7 +88,8 @@ internal/
   logging/                slog wrappers
   observability/          OpenTelemetry SDK init, tracing decorators
   auth/                   JWT (RS256, JWKS), M2M clients, OBO token exchange, trusted keys,
-                          signing-key management, admin and operator guards
+                          callout tokens, signing-key management, admin and
+                          operator guards
   iam/mock/               Mock authentication for development
   httpmw/                 Transaction-join middleware and the class (write, read,
                           outside) of every route a joined request can reach
@@ -123,10 +124,17 @@ internal/
                           check shared by paged endpoints
     txjoin/               Callback transaction-join: the pass, the tenant, and
                           the request's scope from entry to end
-  callout/                The owner's loop: tries, hand-overs, patience, the
-                          callout deadline
+  callout/                The owner's loop: tries, hand-overs, patience, pauses,
+                          the callout deadline
+    endpoint/             The operator's list of endpoints and the client that opens
+                          a callout's stream to one (§6.7)
+  calloutstream/          What both ends of a callout stream share: the message limit
+                          and the net.Conn made of its tunnel frames
+  sidecar/                `cyoda sidecar`: callouts as HTTP requests for one
+                          application, and its callbacks back over the stream (§6.8)
   grpc/                   CloudEventsService, streaming, the local procedure of
-                          a callout
+                          a callout, a try on an endpoint, the callback door, and
+                          gRPC over the HTTP port
   api/                    HTTP server: composes the domain handlers into the generated
                           OpenAPI interface; route guard, health, help and admin routes;
                           middleware/
@@ -464,7 +472,7 @@ How an abort surfaces depends on whether retrying could plausibly work:
 
 The server log names the ceiling when PostgreSQL reports it — `statement_timeout`, `idle_in_transaction_session_timeout` when the server's report reaches the driver, and `CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT` for an async scan — which is what turns an otherwise unexplained failure into a diagnosable one. An acquire timeout is logged as a failure to get a connection within the limit that applied: `CYODA_POSTGRES_ACQUIRE_TIMEOUT` and its value on the main and model pools, the fixed 5s wait on the scheduler and heartbeat pools. See `cmd/cyoda/help/content/errors/STORAGE_UNAVAILABLE.md` for the caller-facing statement of the retryable/non-retryable split.
 
-**Callout timeouts must fit under the idle ceiling.** Every callout made while a transaction is open holds that transaction's connection idle for its whole duration — a `SYNC`, `ASYNC_SAME_TX` or `ASYNC_NEW_TX` processor, a `function` criterion, and a `COMMIT_BEFORE_DISPATCH` processor with `startNewTxOnDispatch`, whose `TX_post` is open across the callout — and that duration is the callout's deadline, not one try's answer limit: the owner may try several compute members, and several nodes, under one deadline (§4.3). So the arithmetic that has to fit under `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT` is `tries × answer limit + patience + hand-over allowance`, which is 155s at the defaults and 275s with the answer limit at its configured upper bound. `responseTimeoutMs` is bounded at import by `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` but not against the idle ceiling, and the two are set independently: a deployment that raises the retry count or the allowances past the ceiling gets a transaction PostgreSQL aborts mid-callout, and the caller sees `503 STORAGE_UNAVAILABLE`. `COMMIT_BEFORE_DISPATCH` (§5.4) without `startNewTxOnDispatch` removes the constraint for a given processor by committing before the callout and holding no connection across it.
+**Callout timeouts must fit under the idle ceiling.** Every callout made while a transaction is open holds that transaction's connection idle for its whole duration — a `SYNC`, `ASYNC_SAME_TX` or `ASYNC_NEW_TX` processor, a `function` criterion, and a `COMMIT_BEFORE_DISPATCH` processor with `startNewTxOnDispatch`, whose `TX_post` is open across the callout — and that duration is the callout's deadline, not one try's answer limit: the owner may try several compute members, and several nodes, under one deadline (§4.3). So the arithmetic that has to fit under `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT` is `tries × answer limit + patience + hand-over allowance`, which is 155s at the defaults and 275s with the answer limit at its configured upper bound. A callout that an endpoint matches adds `ready timeout + pauses` (`callout.MaxDuration`): 176.75s and 296.75s, the second only just under the default ceiling of 5 minutes. `responseTimeoutMs` is bounded at import by `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` but not against the idle ceiling, and the two are set independently: a deployment that raises the retry count or the allowances past the ceiling gets a transaction PostgreSQL aborts mid-callout, and the caller sees `503 STORAGE_UNAVAILABLE`. `COMMIT_BEFORE_DISPATCH` (§5.4) without `startNewTxOnDispatch` removes the constraint for a given processor by committing before the callout and holding no connection across it.
 
 ### 3.5 `pgx.Tx` Single-Owner Property
 
@@ -1134,20 +1142,26 @@ gRPC routing forwards rather than redirecting. A `txRouteInterceptor` — unary 
 A **callout** is a call out to a compute member: an externalized processor, a
 `function` criterion, or the `function` that times a scheduled transition. The
 node that holds the operation's transaction — the owner — runs every callout, in
-single-node and cluster mode alike. Six parts:
+single-node and cluster mode alike. A compute member is one of two things: a
+**dial-in member**, which holds a `startStreaming` stream to a node (§6.2), or an
+**endpoint**, which the operator lists and the owner calls (§6.7). The parts:
 
 | Component | Type | Purpose |
 |-----------|------|---------|
-| Owner's loop | `callout.Coordinator`, implementing `contract.ExternalProcessingService` | Tries, hand-overs, waiting, the callout deadline. Built in both modes; its peer router is nil on a single node |
-| Local procedure | `grpc.ProcessorDispatcher.RunLocal` | Tries a callout on this node's own matching compute members |
+| Owner's loop | `callout.Coordinator`, implementing `contract.ExternalProcessingService` | Tries, hand-overs, waiting, pauses, the callout deadline. Built in both modes; its peer router is nil on a single node |
+| Local procedure | `grpc.ProcessorDispatcher.RunOwner`, `RunLocal` | One pass over this node's own matching compute members: the owner's includes the endpoints, a peer's (`RunLocal`) does not |
+| Endpoint client | `endpoint.Client`, implementing `grpc.EndpointDialer` | Opens the stream of one try to an endpoint |
 | Member selection | `grpc.MemberSelector` → `RoundRobinSelector` | Picks among the candidates not yet tried — never an evicted member (§6.3) |
 | Peers | `dispatch.PeerRouter` | The alive peers advertising the tag, and the hand-over to one of them |
 | Peer selection | `PeerSelector` → `RandomSelector` | The order in which peers are asked |
 | Coordination | `txcoord.Coordination` | The callout's registration with its scope, which passes are current (`fence.Fence`), and the waits (§3.8) |
 
 **A try** is one attempt to hand a callout's work to one compute member. **The
-hand-off** is `Member.Send` returning nil: before it the work provably never
-left this node; after it the member may be working on it. Every failed try
+hand-off** is the point after which the member may be working on it. For a dial-in
+member it is `Member.Send` returning nil. For an endpoint it is the first byte of
+the work sent on its stream, unless the endpoint then says `not_delivered` and the
+stream carried no callback: that proves that the application was not given the
+work. Before the hand-off the work provably never reached anyone. Every failed try
 carries a kind (`contract.CalloutFailureKind`), and the kind — together with
 whether the callout is repeat-safe, which a criterion and a function are by rule
 and a processor is only when its author declared it `idempotent` — decides
@@ -1155,10 +1169,10 @@ whether another compute member may be tried:
 
 | Kind | What happened | Repeat-safe callout | Processor, `idempotent` false |
 |---|---|---|---|
-| `NoHandOff` | The member was gone, or not draining, before the hand-off — or there was no matching member to try at all, in which case no try is used | another member is tried | another member is tried |
-| `NoAnswer` | Hand-off made, then no answer within the answer limit, or the stream dropped | another member is tried | **stop** |
+| `NoHandOff` | The member was gone, or not draining, before the hand-off; an endpoint could not be reached, was not ready in time, or did not deliver the work — or there was no matching member to try at all, in which case no try is used | another member is tried | another member is tried |
+| `NoAnswer` | Hand-off made, then no answer within the answer limit, or the stream dropped; or an endpoint's application answered 5xx or closed its connection | another member is tried | **stop** |
 | `MemberFailed` | The member answered `success: false` | stop | stop |
-| `Terminal` | This node could not build the request, mint the try's pass, or read the answer | stop | stop |
+| `Terminal` | This node could not build the request, mint the try's pass, or read the answer — an answer of another callout's kind is one it cannot read; the work is larger than 16 MiB, or the application's answer was neither JSON nor a 5xx (endpoints); or this node is stopping and broke the stream to an endpoint off | stop | stop |
 
 **The owner's loop (`internal/callout`).**
 
@@ -1167,12 +1181,13 @@ tries        = 1 for retryPolicy NONE, else 1 + CYODA_RETRY_FIXED_NUM_RETRIES
 answer limit = the callout's responseTimeoutMs, else CYODA_CALLOUT_RESPONSE_TIMEOUT_MS
 deadline     = now + tries × answer limit + CYODA_DISPATCH_WAIT_TIMEOUT
                    + CYODA_CALLOUT_HANDOVER_ALLOWANCE
+                   + CYODA_CALLOUT_READY_TIMEOUT_MS + pauses, if an endpoint matches
 one request id and one platform time for the whole callout; fence.Begin, ended on every exit path
 loop (one pass):
   take MemberRegistry.Changed() and NodeRegistry.Changed()  # before looking, so no signal is lost
-  RunLocal(call, tries left): the node's own matching members, one after
-    another, never the same one twice in a pass, chosen round robin. The
-    fencing number rises before each try.
+  RunOwner(call, tries left, ready budget): the node's own matching members and
+    the matching endpoints, one after another, never the same one twice in a
+    pass, chosen in one round robin. The fencing number rises before each try.
       answered → done
       a kind that forbids another member → stop
       tries used up → the attempts are reported
@@ -1181,9 +1196,22 @@ loop (one pass):
       the fencing number rises; PeerRouter.HandOver(peer, call, tries left)
       could not connect, or the peer gave the work to nobody → no try used, next peer
       answered → done · a kind that forbids another member → stop
-  nothing anywhere took the work → wait on either channel within the patience,
-  then start a new pass
+  an endpoint was tried in this pass → ready budget used up: the attempts are
+    reported; else pause (0.25 s, 0.5 s, 1 s, then 2 s), then start a new pass
+  otherwise → wait on either channel within the patience, then start a new pass
 ```
+
+**The ready budget** is `CYODA_CALLOUT_READY_TIMEOUT_MS`: the time one callout
+may spend, over all its tries, on connecting to endpoints and waiting for their
+`ready` frame. The answer limit of a try starts after that, because starting a
+compute node is not the application's work. With the budget used up no endpoint
+is tried again.
+
+**The pause.** An endpoint stands for any number of instances behind one
+address, so trying it again can succeed without any change this node could see,
+and a pass that tried one is followed by a pause instead of the wait for a
+change. The pause is not a try, and it ends within two seconds of the endpoint
+client's close, when the next try finds the client closed.
 
 **The patience** is `CYODA_DISPATCH_WAIT_TIMEOUT`: one allowance for the whole
 callout, counted in elapsed waiting time, `0` disables it. The wait is on the
@@ -1208,10 +1236,12 @@ caller's own context ending — the client went away, or its
 `transactionTimeoutMillis` fired — is returned as the caller's departure
 (`common.ClientGone`, which keeps the context error matchable). A callout made
 from inside a callback whose compute member was replaced is released by the
-fence and ends with `CALLOUT_SUPERSEDED` (§3.8). At the defaults the
-limit is 4 × 30 s + 5 s + 30 s = 155 s; with the answer limit at its configured
-upper bound, 275 s. Both sit inside PostgreSQL's idle-in-transaction ceiling
-(§3.4).
+fence and ends with `CALLOUT_SUPERSEDED` (§3.8). At the defaults the limit is 4
+× 30 s + 5 s + 30 s = 155 s; with the answer limit at its configured upper
+bound, 275 s. A callout that an endpoint matches when it starts has 20 s for the
+ready budget and 0.25 s + 0.5 s + 1 s for the pauses on top: 176.75 s, and
+296.75 s at the upper bound. All four sit inside PostgreSQL's
+idle-in-transaction ceiling (§3.4).
 
 **Fencing.** The callout's number rises before every try, which refuses the
 earlier compute member's callbacks, and the in-process coordination then
@@ -1222,9 +1252,10 @@ the scopes the checks sit in — is §3.8.
 
 **The hand-over** is a POST to `http://peer/internal/dispatch/callout` under the
 AES-256-GCM AEAD envelope of §4.2; the peer verifies the envelope, decrypts it,
-runs its own local procedure and seals the answer for that one request. The peer
-runs with the tries and the answer limit the owner sent, and never hands the
-callout on.
+runs its own local procedure and seals the answer for that one request. That
+procedure covers the peer's dial-in members only: every node has the same list
+of endpoints, and the owner has called them itself. The peer runs with the tries
+and the answer limit the owner sent, and never hands the callout on.
 
 Every hand-over opens its own connection (`DisableKeepAlives`), so that a node
 that cannot be connected to is told apart from one that took the work and then
@@ -1270,6 +1301,9 @@ POST /internal/dispatch/status
 
 The bullets below describe the callout route. The clock route carries a platform clock setting, and the status route a node's own status, under the same peer seal (§4.1, Platform clock and Cluster status).
 
+- All three routes take HTTP/1.1 only and answer `505` over HTTP/2 before they
+  read the body: the envelope is the whole body, so it is read before the sender
+  is known, and one HTTP/2 connection could have many read at a time
 - Single route for every callout kind (processor, criteria, function); `Kind` in
   the request body discriminates
 - Authenticated and encrypted with the AES-256-GCM AEAD envelope described in §4.2 — the answer too
@@ -1324,10 +1358,12 @@ and an error code this build does not define is dropped rather than minted.
 
 | Scenario | Behavior | Status, error code |
 |----------|----------|------------|
-| No matching member anywhere within the patience, no try made | Fail once the patience is spent | 503 `NO_COMPUTE_MEMBER_FOR_TAG` |
+| No matching dial-in member anywhere within the patience and no matching endpoint, no try made | Fail once the patience is spent | 503 `NO_COMPUTE_MEMBER_FOR_TAG` |
 | Exactly one attempt on record | That attempt's own error, not wrapped | 503 `DISPATCH_TIMEOUT`, `COMPUTE_MEMBER_DISCONNECTED` or `DISPATCH_FORWARD_FAILED` |
-| More than one attempt on record — tries used up, or the patience or the deadline spent with tries left | The attempts are listed: `… got N failures: [member<id>: cause], …`, identical entries collapsed | 503 `CALLOUT_FAILED` |
-| No answer after the hand-off, processor not `idempotent` | Stop after that try | 503, the try's own code |
+| More than one attempt on record — tries used up, or the patience, the ready budget or the deadline spent with tries left | The attempts are listed: `… got N failures: [member<id>: cause], …`, identical entries collapsed | 503 `CALLOUT_FAILED` |
+| No answer after the hand-off, processor not `idempotent` | Stop after that try | 503, the try's own code, however many tries came before it |
+| An endpoint's application answered with a status outside 200 and 500–599, with a body that is not JSON, or with too large a body | `Terminal`, saying so; an endpoint is a member in every other row | 400 `WORKFLOW_FAILED` |
+| This node is stopping while a callout to an endpoint is open | `Terminal`; the callout and its transaction end | 503 `COMPUTE_MEMBER_DISCONNECTED` |
 | A member answered `success: false` | Stop; its message reaches the client, retryable exactly when the member said so | 400 `WORKFLOW_FAILED` |
 | A peer cannot be connected to, or gave the work to nobody | No try used; the next peer is asked | — |
 | A hand-over's answer is lost | At least one try used, recorded as member `-`; the next peer only for a repeat-safe callout | 503 `DISPATCH_FORWARD_FAILED` when it is the only attempt |
@@ -1336,8 +1372,9 @@ and an error code this build does not define is dropped rather than minted.
 | A callback from a compute member that was replaced, or whose callout has ended, while the transaction is open | Refused; no store operation (§3.8) | 410 `CALLOUT_SUPERSEDED` |
 
 Member ids appear in client-visible text: they identify the tenant's own
-connections and are already given to the compute member in its greet. Node ids
-and peer addresses never do.
+connections and are already given to the compute member in its greet. An
+endpoint's member id is the name the operator gave it in the list. Node ids, peer
+addresses and the URLs of endpoints never do.
 
 ### 4.4 Transaction Flow -- Complete Swimlane
 
@@ -1602,7 +1639,7 @@ Same shape as L5 + home-node-crash above: stranded entity, possible external sid
 | **Consistency** | All partition scenarios lead to rollback or clean commit, except a `COMMIT_BEFORE_DISPATCH` cascade, whose committed segments stay durable (Phase 5). No split-brain possible because `pgx.Tx` is single-owner. PG `REPEATABLE READ` + commit-time read-set validation (SI+FCW, see §3.7) catches conflicting concurrent writes. | None (inherently safe) |
 | **Duplicate operations** | Client <-> Node A partition at any point can cause the client to retry, creating a second transaction for the same intent. Both may commit without conflicting. | Idempotency keys |
 | **Commit ambiguity** | L5 partition at COMMIT time: Node A cannot tell if PG committed or not. | Commit marker (write marker row before COMMIT; check on reconnect) |
-| **Timeout / liveness** | One try to a dead compute member is bounded by the callout's answer limit, and the callout as a whole by its deadline — tries × answer limit + the patience + the hand-over allowance, fixed when it starts and 155 s at the defaults (§4.3). Behind that sits `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT`: the connection is idle inside its transaction for the whole callout, not running a statement, so the statement ceiling does not apply (§3.4). No server-side deadline bounds an inbound request. A client may set one with `transactionTimeoutMillis` on the entity write routes: it bounds the request up to the commit, callouts included, and answers `408 TRANSACTION_TIMEOUT`. A COMMIT in flight is not interrupted (it runs on a 30 s budget of its own), and the deadline does not apply past a `COMMIT_BEFORE_DISPATCH` boundary. | None (no server-imposed request deadline, by design) |
+| **Timeout / liveness** | One try to a dead compute member is bounded by the callout's answer limit, and the callout as a whole by its deadline — tries × answer limit + the patience + the hand-over allowance, plus the ready budget and the pauses when an endpoint matches, fixed when it starts and 155 s (176.75 s) at the defaults (§4.3). Behind that sits `CYODA_POSTGRES_IDLE_IN_TX_TIMEOUT`: the connection is idle inside its transaction for the whole callout, not running a statement, so the statement ceiling does not apply (§3.4). No server-side deadline bounds an inbound request. A client may set one with `transactionTimeoutMillis` on the entity write routes: it bounds the request up to the commit, callouts included, and answers `408 TRANSACTION_TIMEOUT`. A COMMIT in flight is not interrupted (it runs on a 30 s budget of its own), and the deadline does not apply past a `COMMIT_BEFORE_DISPATCH` boundary. | None (no server-imposed request deadline, by design) |
 | **Resource exhaustion** | A transaction holds one PG connection for its lifetime; the idle-in-transaction ceiling caps each idle stretch inside it and the statement ceiling each statement. On a saturated pool an operation that opens a transaction waits at most `CYODA_POSTGRES_ACQUIRE_TIMEOUT` (default 10s) for a connection, then fails with `503 STORAGE_UNAVAILABLE` (§3.4). A statement outside a transaction waits for a free connection instead. | Covered by the DB-side ceilings |
 | **Observability** | No cluster-wide view of open transactions, their owners, or their age. Per-node transaction counts and durations are exported as `cyoda.tx.active` / `cyoda.tx.duration` when OTel is enabled (§11); PostgreSQL's `pg_stat_activity` is the cross-node view. | Cluster-wide transaction registry |
 
@@ -2063,8 +2100,9 @@ unsafe callout is in flight, waits for outcomes, gives back what ended without
 one, stops the heartbeat and, when no run still holds a claim, retires the
 owner. From the signal on, no run starts a new unsafe dispatch. When a server
 fails, the same sequence runs after the servers stop. The chart's
-`terminationGracePeriodSeconds` (390) covers the worst case at the defaults; see
-SHUTDOWN TIMING in `cmd/cyoda/help/content/run.md` for the bound.
+`terminationGracePeriodSeconds` (400) covers the worst case at the defaults,
+with a list of endpoints and with gRPC on the HTTP port. See SHUTDOWN TIMING in
+`cmd/cyoda/help/content/run.md` for the bound.
 
 **Storage clauses** every backend meets: C1 first-committer-wins on task rows;
 C2 a joining read sees the transaction's staged writes; C3 a mark and a claim
@@ -2171,7 +2209,7 @@ The engine records state machine events to `StateMachineAuditStore` throughout e
 
 Audit events are written in the operation's transaction (or the current `COMMIT_BEFORE_DISPATCH` segment's) and are kept only when it commits; the one exception is the record of a `COMMIT_BEFORE_DISPATCH` processor that fails after its segment boundary committed (below). A failed processor's `STATE_PROCESS_RESULT` therefore survives for an `ASYNC_NEW_TX` processor whose failure the operation goes on past and whose operation commits, for a processor in a callback that joined another operation's transaction when that callback's scope is kept and that operation commits, and for a `COMMIT_BEFORE_DISPATCH` processor that fails after its boundary committed. A failed `SYNC` or `ASYNC_SAME_TX` processor fails the operation, and its record is rolled back with it. A `COMMIT_BEFORE_DISPATCH` processor whose segment boundary failed leaves no record: its record is written in `TX_pre`, which the failed operation does not commit, or whose commit outcome is in doubt. A `COMMIT_BEFORE_DISPATCH` processor that fails after its boundary committed `TX_pre` — at the dispatch, beginning `TX_post`, re-reading the entity, applying the result, or its `CompareAndSave` — has its record written in a transaction of its own (`executeCommitBeforeDispatch` reports whether the boundary committed; `Engine.recordEventInOwnTx` writes the record). That transaction is begun from the request's context values — tenant and principal — without its transaction or its cancellation; the event goes through `Engine.recordEvent`, and the transaction commits shielded, or is rolled back when nothing was recorded. It is best effort: a failure is logged at WARN, and the operation's error is unchanged. The record carries the cascade-entry transaction id, as every event of the cascade does. On a callback that joined another operation's transaction, a `COMMIT_BEFORE_DISPATCH` processor is refused before its boundary (`executeCommitBeforeDispatch`), and its record is discarded with the callback's failed write (§3.8).
 
-No text a state-machine audit event carries holds U+0000: PostgreSQL refuses U+0000 in `jsonb` and the refused insert would abort the request's transaction, while memory and SQLite would store the event. Each such text is refused where it enters, with nothing recorded: a compute answer whose `reason` or `error` holds it is unreadable, so its callout fails as any unreadable answer does (`internal/grpc/dispatch.go`; a peer's relayed answer in `readAnswer`); workflow import and the collection update run `ingest.RejectUnstorable` on their raw bodies (`400 BAD_REQUEST`); and `refuseNULCallerText` refuses a transition name or If-Match value holding it at the start of `ManualTransition` and `Loopback` (`400 BAD_REQUEST`). A criterion's reason is copied into later events of the run (FINISH's stop reason, TRANSITION_MAKE's and WORKFLOW_FOUND's `functions`). Refusing each text at the entry gives every backend the same result: the request is refused, instead of PostgreSQL aborting the operation and memory and SQLite storing the event. The scheduler records `SCHEDULED_TRANSITION_FAIL` through the store directly (`scheduler.failWithAudit`); its text is the task's transition and state names, from a workflow import, and fixed values.
+No text a state-machine audit event carries holds U+0000: PostgreSQL refuses U+0000 in `jsonb` and the refused insert would abort the request's transaction, while memory and SQLite would store the event. Each such text is refused where it enters, with nothing recorded: a compute answer whose `reason` or `error` holds it is unreadable, so its callout fails as any unreadable answer does (`internal/grpc/answer.go`; a peer's relayed answer in `readAnswer`); workflow import and the collection update run `ingest.RejectUnstorable` on their raw bodies (`400 BAD_REQUEST`); and `refuseNULCallerText` refuses a transition name or If-Match value holding it at the start of `ManualTransition` and `Loopback` (`400 BAD_REQUEST`). A criterion's reason is copied into later events of the run (FINISH's stop reason, TRANSITION_MAKE's and WORKFLOW_FOUND's `functions`). Refusing each text at the entry gives every backend the same result: the request is refused, instead of PostgreSQL aborting the operation and memory and SQLite storing the event. The scheduler records `SCHEDULED_TRANSITION_FAIL` through the store directly (`scheduler.failWithAudit`); its text is the task's transition and state names, from a workflow import, and fixed values.
 
 **Segment-boundary placement for `COMMIT_BEFORE_DISPATCH`** (§5.4): when the engine segments a cascade around a `COMMIT_BEFORE_DISPATCH` processor, `SMEventProcessingPaused` is recorded in `TX_pre` (and durably committed at the segment boundary, surviving an engine crash before the dispatch returns), the `SMEventStateProcessResult` of a processor that succeeds is recorded in `TX_post`, and that of a processor that fails after the boundary committed in a transaction of its own (above). **No event spans both transactions, and the mode has no event types of its own.** `SMEventProcessingPaused` without a matching `SMEventStateProcessResult` for the same dispatch has one of three causes. The result was not recorded: recording is best effort, so `recordEvent` logs a `Record` that fails, and `recordEventInOwnTx` logs a transaction it cannot begin or commit; the operation's outcome does not change. Or the commit of `TX_pre` at the boundary was interrupted and its outcome is in doubt (`common.ErrCommitInterrupted`): the processor was not dispatched, the client is answered with a 5xx, and when that commit did land `SMEventProcessingPaused` is kept with no result after it. Or the operation did not complete after the segment boundary: the engine crashed between segments; or the processor succeeded and the operation then failed in `TX_post` — at a later processor, a criterion, a cascade limit, the arming or cancelling of the settled state's scheduled tasks (`reconcileScheduledTasks`) or the final save, or because the scheduled run it belongs to was cancelled — and the engine or the handler rolled back `TX_post`, the result with it.
 
@@ -2196,13 +2234,17 @@ service CloudEventsService {
 }
 ```
 
-`startStreaming` is the primary RPC — a bidirectional stream used for
-the full calculation-member lifecycle (join, greet, keep-alive, dispatch,
+`startStreaming` is a bidirectional stream used for the full calculation-member
+lifecycle of a compute node that dials in (join, greet, keep-alive, dispatch,
 response, leave). The unary and server-streaming RPCs carry the entity
-management, model management, and search CloudEvent types enumerated in
-§6.5.
+management, model management, and search CloudEvent types enumerated in §6.5. A
+compute node that cyoda calls uses the other direction: there the compute node
+is the server, of `CalloutService` (§6.7).
 
 ### 6.2 Member Lifecycle
+
+This is the life of a dial-in member. An endpoint has none: it is a candidate from
+startup to the end of the process, whether or not anything runs behind it.
 
 ```
 join --> greet --> keep-alive --> dispatch/response --> leave
@@ -2220,7 +2262,11 @@ join --> greet --> keep-alive --> dispatch/response --> leave
 
 `MemberRegistry.Candidates(tenantID, tagsCSV)` lists the tenant's members whose tags overlap the required tags (CSV comparison; every member of the tenant when `tagsCSV` is empty), ordered by `(ConnectedAt, ID)`. A `MemberSelector` picks one of them. `RoundRobinSelector` picks the member picked longest ago and stamps it from one counter on the registry; the stamp is a field on `Member`, so there is no per-tag state, and a member never picked goes before every member that has been picked. A member that has been evicted is not a candidate either, even before its registration is removed, and the tag lists the node publishes to its peers skip it too.
 
+The owner adds the endpoints of the tenant whose tags overlap (the same comparison) to the candidates, and picks among both in one round robin with stamps from the same counter. Endpoints are not in the published tag lists: every node has the operator's list.
+
 ### 6.4 Response Correlation
+
+This section is about dial-in members. The stream to an endpoint carries one try, so its answer needs no table; one that names another `requestId` cannot be read (`endpointAnswer`, `internal/grpc/run_owner.go`).
 
 A callout gets one `requestID` (TimeUUID), minted by the owner and sent on **every** try of that callout — so a compute member that already holds the request can recognise a repeat by it, and it is the key an application uses to make an outside effect safe to repeat. The CloudEvent envelope's own id stays unique per event. For each try the local procedure:
 
@@ -2260,6 +2306,103 @@ full-method name (`isUnauthenticatedMethod`, `internal/grpc/interceptor.go`).
 Recovery still wraps it. `Watch` and `List` stay unimplemented and are
 authenticated and role-checked like every other method, then answer
 `Unimplemented`.
+
+### 6.7 Endpoints and CalloutService
+
+An **endpoint** is a compute node that cyoda calls. The operator lists endpoints
+in the file `CYODA_CALLOUT_ENDPOINTS_FILE` names (`endpoint.Load`): name, tenant,
+tags, URL, and `login` (`google` or `none`). The list is read once, at startup, and
+any fault in it fails the start. A list that sends work to a wrong address would
+leak a tenant's data, which is why it is the operator's and has no API.
+
+`CalloutService` (`proto/cyoda/callout-service.proto`) has one method, a
+bidirectional stream that carries one try:
+
+| Frame | Direction | Meaning |
+|---|---|---|
+| `ready` | compute node → cyoda | It can take work. Nothing of the callout is sent before |
+| `work` | cyoda → compute node | The CloudEvent a dial-in member would get, `cyodatxtoken` included |
+| `answer` | compute node → cyoda | The response CloudEvent |
+| `not_delivered` | compute node → cyoda | The application was not given the work |
+| `app_failed` | compute node → cyoda | The application had the work and gave no answer; with a reason |
+| `tunnel` | both | Bytes of one HTTP/2 connection for callbacks, of which the compute node is the client |
+
+A message has at most 16 MiB, in both directions. The client
+(`internal/callout/endpoint/client.go`) keeps a connection for further tries as
+long as the other end was heard on it in the last 10 s, and closes an idle one
+after the same time, so that an instance that stops when idle can stop.
+
+**Who is calling.** With `CYODA_IAM_MODE=jwt` every stream carries a callout
+token (`internal/auth/callout_token.go`) in the metadata key
+`cyoda-callout-token`: a JWT with `typ: callout+jwt`, signed with the node's
+signing key, whose audience is the endpoint's URL and whose `tenant` is the
+entry's. It names no user and has no `caas_org_id`, so the API refuses it as a
+bearer token. With `login: google` the stream also carries a Google-signed ID
+token for the endpoint's URL, which the node gets from the metadata server of the
+Google Cloud machine it runs on. Mock IAM sends no callout token.
+
+**The callback door** (`internal/grpc/callback_door.go`). The bytes of the
+`tunnel` frames are a `net.Conn` (`internal/calloutstream`) on which the owner
+serves HTTP/2 with the handlers of its public doors, REST and gRPC, so
+authentication, the joined transaction, the limits and the error answers are
+theirs. In front of them stands one check: a request must carry exactly this
+try's pass, else it gets `403 FORBIDDEN`. A callback therefore reaches the owner
+without a load balancer and without the routing of §4.2. When the try ends the
+connection is closed; a request that has joined the transaction runs to its end,
+and the callout's end waits for it (§3.8).
+
+**Shutdown.** Callouts to endpoints go on while the servers drain. Then the
+client is closed, which breaks off every stream still open (`App.Close`). The
+callout fails as `Terminal`, so no other member is tried and its transaction is
+rolled back.
+
+### 6.8 The Sidecar
+
+`cyoda sidecar` (`internal/sidecar`) is a process beside one application. It
+opens no store and joins no cluster. On its callout port it serves
+`CalloutService`, checks the callout token against the server's published keys
+(its JWKS document), and gives each callout to the application as one HTTP
+`POST`. On its callback port, bound to `127.0.0.1` only, it takes the
+application's requests to cyoda. One that carries the transaction token of an
+open callout goes into that callout's stream; one with any other token is
+answered `410 CALLOUT_SUPERSEDED`; one without a token goes to cyoda's public
+address as a request of its own. It adds the access token of the compute node's
+M2M client when the request has no `Authorization`. Because anything on the
+machine can reach the callback port, a request whose host is not `localhost` or
+a loopback address, or that a browser sent, is refused. The contract is in
+`cyoda help callout-endpoints`, the settings in `cyoda help cli sidecar`.
+
+### 6.9 gRPC on the HTTP Port
+
+With `CYODA_HTTP_SERVE_GRPC=true` the HTTP port also answers `CloudEventsService`
+and the health check, for platforms that expose one port. The listener then takes
+HTTP/2 without TLS (prior knowledge) and at most 64 KiB of headers a request. A
+request with a gRPC content type is authenticated from its header, as the gRPC
+server's interceptors do it; without a valid token it is answered
+`Unauthenticated` and goes no further. The others are forwarded to the
+`grpc.Server` that serves the gRPC port, each over an in-memory connection of its
+own, so the interceptors are the same, the authentication included, and a graceful
+stop drains them. The callbacks on a callout's stream take the same way. The gRPC
+port stays open.
+
+An authenticated gRPC request is free of the HTTP server's read and write
+timeouts. The health `Check` needs no token, so its message must arrive within
+5 s and be at most 4 KiB before the call is forwarded, and the write timeout
+applies to it; a `Check` among a callout's callbacks has no such limits. `Watch`
+needs a token as any other method does.
+
+A client can leave the answers to all its requests on an HTTP/2 connection
+unread, and each holds what its request brought. `common.LimitUnverified` wraps
+the port's handler: over HTTP/2 the body of an answer must be taken within 5 s
+of its start, or the request is reset, unless the caller was verified. The
+authentication middleware and the gRPC bridge mark that, and so does cluster
+routing when it forwards a request with a valid transaction token. The answer to
+a `Check` is taken whole from the gRPC server before it is written to the
+client. The help and OpenAPI documents are built once and shared by the requests
+for them.
+
+The HTTP server's shutdown deadline is 12 s instead of 10 s, because the gRPC
+streams on it end when the gRPC server does.
 
 ---
 
@@ -2536,14 +2679,13 @@ so multi-line PEM keys and DSN strings both round-trip cleanly. If
 `<NAME>_FILE` is set to a path that cannot be read, the binary
 fails at startup with the path and error.
 
-Applies to: `CYODA_POSTGRES_URL`, `CYODA_JWT_SIGNING_KEY`,
-`CYODA_HMAC_SECRET`, `CYODA_METRICS_BEARER`. Plugin-scoped credentials are documented in
-the per-plugin reference.
+Applies to: `CYODA_POSTGRES_URL`, `CYODA_JWT_SIGNING_KEY`, `CYODA_HMAC_SECRET`,
+`CYODA_METRICS_BEARER`, and `CYODA_SIDECAR_CLIENT_SECRET` of `cyoda sidecar`.
+Plugin-scoped credentials are documented in the per-plugin reference.
 
-This is the canonical Docker / Kubernetes pattern for wiring
-credentials from Secrets into the process without exposing them in
-`env` output. Reference implementation: `app/config_secret_env.go`
-`ResolveSecretEnv`.
+This is the canonical Docker / Kubernetes pattern for wiring credentials from
+Secrets into the process without exposing them in `env` output. Reference
+implementation: `internal/common/secret_env.go` `ResolveSecretEnv`.
 
 ### Profiles
 
@@ -2561,6 +2703,7 @@ credentials from Secrets into the process without exposing them in
 | `CYODA_HTTP_READ_TIMEOUT` | `5m` | Time allowed to receive a whole request, body included. Does not limit handler execution. 0 disables. |
 | `CYODA_HTTP_WRITE_TIMEOUT` | `0s` | Time from the end of the request headers to the end of the response. Limits handler execution, so it ships disabled; set only if you want the server to cut off long-running requests. |
 | `CYODA_HTTP_IDLE_TIMEOUT` | `2m` | How long an idle keep-alive connection is held open between requests. 0 falls back to `CYODA_HTTP_READ_TIMEOUT`. |
+| `CYODA_HTTP_SERVE_GRPC` | `false` | The HTTP port answers gRPC requests as well (§6.9). The read and write timeouts above do not apply to them, except the write timeout to the health `Check`. |
 | `CYODA_CONTEXT_PATH` | `/api` | URL prefix for all API routes |
 | `CYODA_ERROR_RESPONSE_MODE` | `sanitized` | `sanitized` or `verbose` (dev only) |
 | `CYODA_MAX_STATE_VISITS` | `10` | Per-state visit limit for cascade loop protection |
@@ -2674,6 +2817,8 @@ Default `CYODA_SQLITE_PATH`: on Linux / macOS, `$XDG_DATA_HOME/cyoda/cyoda.db` w
 | `CYODA_RETRY_FIXED_NUM_RETRIES` | `3` | Retries after the first try when `retryPolicy` is `FIXED` or unset. |
 | `CYODA_CALLOUT_RESPONSE_TIMEOUT_MS` | `30000` | Answer limit when the callout sets no `responseTimeoutMs`. |
 | `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` | `60000` | Upper bound on `responseTimeoutMs`; workflow import refuses more. |
+| `CYODA_CALLOUT_ENDPOINTS_FILE` | (none) | YAML file with the operator's list of endpoints (§6.7), read once at startup; startup fails when it is missing, empty or wrong. Every node of a cluster needs the same list. |
+| `CYODA_CALLOUT_READY_TIMEOUT_MS` | `20000` | The ready budget: how long one callout waits, over all its tries, for endpoints to be ready (§4.3). Must be `>= 1`; startup fails otherwise. |
 | `CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES` | `10485760` | Ceiling on the answer to a compute member's callback, which is held in memory while the transaction is held. A larger answer fails the callback with `413 JOINED_RESPONSE_TOO_LARGE` and is never sent in part. Must be `> 0`; startup fails otherwise. |
 | `CYODA_CALLOUT_JOINED_MAX_WAITERS` | `128` | How many of a compute member's callbacks may queue for one transaction's gate behind the one holding it; past it a callback is refused with a retryable `503 TOO_MANY_JOINED_REQUESTS`. A paused callback resuming takes a place in the queue and is never refused. Must be `> 0`; startup fails otherwise. |
 
@@ -2693,7 +2838,7 @@ Default `CYODA_SQLITE_PATH`: on Linux / macOS, `$XDG_DATA_HOME/cyoda/cyoda.db` w
 | `CYODA_DISPATCH_WAIT_TIMEOUT` | `5s` | The patience: how long one callout waits, in total, for a compute member with matching tags to exist, on a single node as in a cluster. `0` disables waiting. Must not be negative; startup fails otherwise. |
 | `CYODA_DISPATCH_CONNECT_TIMEOUT` | `2s` | Time allowed to open the connection when a callout is handed over to another node; a node that cannot be connected to costs no try. Must be `> 0`; startup fails otherwise. |
 | `CYODA_CALLOUT_HANDOVER_ALLOWANCE` | `30s` | What the owning node allows a callout hand-over on top of `tries left × answer limit`; also the last term of a callout's overall deadline. Must be `> 0`; startup fails otherwise. |
-| `CYODA_CALLOUT_PASS_ALLOWANCE` | `30s` | How long the transaction token given to a compute member outlives its try's answer limit. Must be `> 0`; startup fails otherwise. |
+| `CYODA_CALLOUT_PASS_ALLOWANCE` | `30s` | How long the transaction token given to a compute member outlives its try's answer limit, and the callout token outlives the ready budget. Must be `> 0`; startup fails otherwise. |
 
 ### Platform clock
 
@@ -2976,7 +3121,7 @@ This section describes where Cyoda-Go is expected to encounter limits. These are
 | **Pool acquire timeout** | Default 10s (`CYODA_POSTGRES_ACQUIRE_TIMEOUT`) | An operation that cannot get a connection within it fails fast with `503 STORAGE_UNAVAILABLE` rather than queueing behind a saturated pool. Applies to an operation that opens a transaction — every entity create, update, patch and delete, a schema extension and a model unlock (on the model pool), and an async search's scan and result writes (whose job records `STORAGE_UNAVAILABLE`) — and to one needing a *second* connection while the caller's transaction holds one: a point-in-time read, a model read (on the model pool), an async-search job record or a key-value statement issued inside a transaction. A statement issued outside a transaction is not bounded — an entity read, list, search, statistics or change-history read, an audit read, and any other model, workflow, message or key-value read or write — so ordinary pool contention does not fail it; it waits until a connection is returned or the client disconnects. |
 | **Connection hold time** | Duration of entire flow chain (BEGIN → workflow → compute dispatch → callbacks → COMMIT) | Each in-flight transaction consumes one PG connection for its full lifetime. With 25 connections per node and 10 nodes, the cluster supports ~250 concurrent transactions. |
 | **Proxy timeout** | Default 30s (`CYODA_PROXY_TIMEOUT`) | A request forwarded to the transaction's owner fails with `503 TRANSACTION_NODE_UNAVAILABLE` when the owner's answer does not begin within it: the response headers on HTTP, the response of a unary gRPC call, the first message of a server-streaming gRPC call. Not retryable once the request may have been sent: the owner may have run it. |
-| **Callout deadline** | tries × answer limit + patience + hand-over allowance; 155s at the defaults | Fixed when the callout starts. No try or hand-over begins after it and one in progress is cut off at it, so the *time* a callout can take is bounded even though a lost hand-over answer can make the number of tries exceed the setting (§4.3). |
+| **Callout deadline** | tries × answer limit + patience + hand-over allowance, plus the ready budget and the pauses when an endpoint matches; 155s and 176.75s at the defaults | Fixed when the callout starts. No try or hand-over begins after it and one in progress is cut off at it, so the *time* a callout can take is bounded even though a lost hand-over answer can make the number of tries exceed the setting (§4.3). |
 | **Hand-over answer wait** | tries left × answer limit + `CYODA_CALLOUT_HANDOVER_ALLOWANCE`, never past the callout deadline | The owner's wait for a peer's sealed answer. `CYODA_DISPATCH_CONNECT_TIMEOUT` (2s) bounds opening the connection only. |
 | **Compute member response timeout** | Per-callout `responseTimeoutMs` (default `CYODA_CALLOUT_RESPONSE_TIMEOUT_MS`, 30s) | The answer limit of one try: a member that does not answer within it ends that try, and whether another member is tried depends on the failure kind (§4.3). Bounded at import by `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` (60s), but not against the idle-in-transaction ceiling — a callout deadline above it means PostgreSQL aborts the transaction first (§3.4). |
 

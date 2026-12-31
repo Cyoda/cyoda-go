@@ -518,6 +518,10 @@ Processors and criteria define required tags in their configuration. Calculation
 - **Keep-alive:** Server sends periodic keep-alive (configurable interval/timeout). Missed keep-alive marks member offline.
 - **Disconnect:** Member disconnects or times out. Pending dispatches fail with `COMPUTE_MEMBER_DISCONNECTED`.
 
+### Callout Endpoints and the Sidecar
+
+A compute node need not dial in. An operator can list addresses of compute nodes (`CYODA_CALLOUT_ENDPOINTS_FILE`), each with its tenant and tags; cyoda then opens a gRPC stream to such an address for each try of a callout, and callbacks come back on the same stream. `cyoda sidecar` serves such an address beside an application that is a plain HTTP service: it posts each callout to the application and takes the application's callbacks to cyoda.
+
 ### Transaction Context Propagation
 
 Before dispatching to a compute node, the engine mints a signed HMAC tx-token

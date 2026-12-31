@@ -115,8 +115,8 @@ type Callout struct {
 	// are routed there, except on a location-independent backend, whose passes
 	// name no owner.
 	OwnerNodeID string
-	// Number gives the fencing number of each try. RunLocal calls Next once
-	// before every try, before it mints that try's pass.
+	// Number gives the fencing number of each try. RunLocal and RunOwner
+	// call Next once before every try, before the try's pass is minted.
 	Number TryNumberer
 	// Outer names every enclosing callout, for a callout made from inside a
 	// callback; it is copied into every pass.
@@ -134,6 +134,7 @@ type Callout struct {
 	At time.Time
 
 	eventType    string
+	answerType   string // the event type of the callout's answer
 	buildRequest func(requestID string) any
 	mapResponse  func(resp *ProcessingResponse) (CalloutResult, error)
 }
@@ -153,6 +154,7 @@ func NewProcessorCallout(tenantID spi.TenantID, entity *spi.Entity, processor sp
 		EntityID:          entity.Meta.ID,
 		Source:            CalloutSource{Entity: entity, WorkflowName: workflowName, TransitionName: transitionName, Processor: &processor},
 		eventType:         EntityProcessorCalculationRequest,
+		answerType:        EntityProcessorCalculationResponse,
 		buildRequest: func(requestID string) any {
 			req := events.EntityProcessorCalculationRequestJson{
 				ID:            requestID,
@@ -230,7 +232,8 @@ func NewCriteriaCallout(tenantID spi.TenantID, entity *spi.Entity, criterion jso
 		RepeatSafe:        true,
 		Source: CalloutSource{Entity: entity, WorkflowName: workflowName, TransitionName: transitionName,
 			Criterion: criterion, Target: target, ProcessorName: processorName},
-		eventType: EntityCriteriaCalculationRequest,
+		eventType:  EntityCriteriaCalculationRequest,
+		answerType: EntityCriteriaCalculationResponse,
 		buildRequest: func(requestID string) any {
 			req := events.EntityCriteriaCalculationRequestJson{
 				ID:            requestID,
@@ -302,6 +305,7 @@ func NewFunctionCallout(tenantID spi.TenantID, entity *spi.Entity, fn spi.Schedu
 		RepeatSafe:        true,
 		Source:            CalloutSource{Entity: entity, WorkflowName: workflowName, TransitionName: transitionName, Function: &fn},
 		eventType:         EntityFunctionCalculationRequest,
+		answerType:        EntityFunctionCalculationResponse,
 		buildRequest: func(requestID string) any {
 			req := events.EntityFunctionCalculationRequestJson{
 				ID:            requestID,

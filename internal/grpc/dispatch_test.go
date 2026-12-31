@@ -141,6 +141,7 @@ func tryOnceAs(d *ProcessorDispatcher, ctx context.Context, member *Member, id C
 		OwnerNodeID: "node-test",
 		At:          testCalloutAt,
 		eventType:   EntityProcessorCalculationRequest,
+		answerType:  EntityProcessorCalculationResponse,
 		buildRequest: func(id string) any {
 			return map[string]any{"requestId": id}
 		},
@@ -286,8 +287,9 @@ func TestDispatchProcessor_HappyPath(t *testing.T) {
 
 		member := registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
-			Payload: json.RawMessage(`{"data":{"foo":"updated"}}`),
-			Success: true,
+			EventType: EntityProcessorCalculationResponse,
+			Payload:   json.RawMessage(`{"data":{"foo":"updated"}}`),
+			Success:   true,
 		})
 	}()
 
@@ -401,7 +403,8 @@ func TestDispatchProcessor_NoAttachEntity(t *testing.T) {
 
 		member := registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
-			Success: true,
+			EventType: EntityProcessorCalculationResponse,
+			Success:   true,
 		})
 	}()
 
@@ -446,8 +449,9 @@ func TestDispatchCriteria_MatchesTrue(t *testing.T) {
 		matchesTrue := true
 		member := registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
-			Success: true,
-			Matches: &matchesTrue,
+			EventType: EntityCriteriaCalculationResponse,
+			Success:   true,
+			Matches:   &matchesTrue,
 		})
 	}()
 
@@ -487,9 +491,10 @@ func TestDispatchCriteria_MatchesFalse(t *testing.T) {
 		matchesFalse := false
 		member := registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
-			Success: true,
-			Matches: &matchesFalse,
-			Reason:  "amount 5 below minimum 10",
+			EventType: EntityCriteriaCalculationResponse,
+			Success:   true,
+			Matches:   &matchesFalse,
+			Reason:    "amount 5 below minimum 10",
 		})
 	}()
 
@@ -581,7 +586,7 @@ func TestDispatchProcessor_ContextSurfacesAsParametersString(t *testing.T) {
 		}
 
 		member := registry.Get(memberID)
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true})
 	}()
 
 	if _, err := dispatchProcessor(dispatcher, ctx, entity, processor, "wf1", "t1", "tx-1"); err != nil {
@@ -620,7 +625,7 @@ func TestDispatchProcessor_EmptyContextOmitsParameters(t *testing.T) {
 			t.Error("expected parameters field to be omitted when Context is empty")
 		}
 		member := registry.Get(memberID)
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true})
 	}()
 
 	if _, err := dispatchProcessor(dispatcher, ctx, entity, processor, "wf1", "t1", "tx-1"); err != nil {
@@ -676,7 +681,7 @@ func TestDispatchCriteria_ContextSurfacesAsParametersString(t *testing.T) {
 
 		matchesTrue := true
 		member := registry.Get(memberID)
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true, Matches: &matchesTrue})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Matches: &matchesTrue})
 	}()
 
 	if _, _, err := dispatchCriteria(dispatcher, ctx, entity, criterion, "transition", "wf1", "t1", "proc1", "tx-1"); err != nil {
@@ -717,7 +722,7 @@ func TestDispatchCriteria_EmptyContextOmitsParameters(t *testing.T) {
 		}
 		matchesTrue := true
 		member := registry.Get(memberID)
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true, Matches: &matchesTrue})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Matches: &matchesTrue})
 	}()
 
 	if _, _, err := dispatchCriteria(dispatcher, ctx, entity, criterion, "transition", "wf1", "t1", "proc1", "tx-1"); err != nil {
@@ -768,7 +773,7 @@ func TestDispatchProcessor_AnnotationsNotSentToMember(t *testing.T) {
 			return
 		}
 		member := registry.Get(memberID)
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true})
 	}()
 
 	// Dispatch should succeed (no error path) despite the processor carrying annotations.
@@ -802,7 +807,7 @@ func TestDispatchCalloutToMember_SuccessAndTimeout(t *testing.T) {
 		if reqID != "req-success" {
 			t.Errorf("expected requestId=req-success, got %s", reqID)
 		}
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":{}}`)})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":{}}`)})
 	}()
 
 	resp, err := tryOnce(dispatcher, ctx, member, "req-success", "tx-1", 5000)
@@ -975,7 +980,7 @@ func TestDispatchCalloutToMember_KindDrivenAuthType(t *testing.T) {
 					t.Errorf("extractRequestID: %v", err)
 					return
 				}
-				member.CompleteRequest(reqID, &ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":{}}`)})
+				member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":{}}`)})
 			}()
 
 			resp, err := tryOnce(dispatcher, ctx, member, "req-kind-driven", "tx-1", 5000)
@@ -1017,8 +1022,9 @@ func TestDispatchProcessor_WarningPropagatesName(t *testing.T) {
 		}
 		member := registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
-			Success:  true,
-			Warnings: []string{"stock low"},
+			EventType: EntityProcessorCalculationResponse,
+			Success:   true,
+			Warnings:  []string{"stock low"},
 		})
 	}()
 
@@ -1078,6 +1084,7 @@ func TestDispatchFunction_HappyPath(t *testing.T) {
 		member := registry.Get(memberID)
 		result := json.RawMessage(`{"fireAfterMs":1000}`)
 		member.CompleteRequest(reqID, &ProcessingResponse{
+			EventType:  EntityFunctionCalculationResponse,
 			Success:    true,
 			Result:     result,
 			ResultKind: "Schedule",
@@ -1368,7 +1375,7 @@ func TestDispatchCalloutToMember_SendsTheCalloutsIdentity(t *testing.T) {
 			t.Errorf("extractRequestID: %v", err)
 			return
 		}
-		member.CompleteRequest(reqID, &ProcessingResponse{Success: true, Payload: json.RawMessage(`{"data":{}}`)})
+		member.CompleteRequest(reqID, &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Payload: json.RawMessage(`{"data":{}}`)})
 	}()
 
 	if _, err := tryOnceAs(dispatcher, peerCtx, member, id, "req-identity", "tx-1", 5000); err != nil {

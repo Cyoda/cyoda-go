@@ -26,7 +26,7 @@ func TestLocalDispatch_MemberText(t *testing.T) {
 			member := registry.Get(memberID)
 			go func() {
 				<-sentCh
-				member.CompleteRequest("r1", &ProcessingResponse{Success: false, Error: tt.memberErr})
+				member.CompleteRequest("r1", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: tt.memberErr})
 			}()
 			failure, ctxErr := kindOf(d, testContext(), member, rawCall(5*time.Second))
 			assertKindAndCode(t, failure, ctxErr, contract.MemberFailed, "")

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"syscall"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -201,9 +200,9 @@ func notConnectedReason(err error) string {
 		return "timeout"
 	}
 	switch {
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case errors.Is(err, common.ConnRefused):
 		return "refused"
-	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+	case errors.Is(err, common.HostUnreachable), errors.Is(err, common.NetUnreachable):
 		return "unreachable"
 	}
 	return "other"

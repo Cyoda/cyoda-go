@@ -245,10 +245,12 @@ func assertRefusedOnAllDoorsAs(t *testing.T, h *callbackHarness, bearer, pass, w
 }
 
 // grpcCtxAs is grpcCtx for an explicit bearer instead of the harness's own
-// cached one.
+// cached one. An empty bearer sends no authorization.
 func (h *callbackHarness) grpcCtxAs(bearer, joinTok string) context.Context {
 	ctx := context.Background()
-	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+bearer)
+	if bearer != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+bearer)
+	}
 	if joinTok != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, internalgrpcTxTokenKey, joinTok)
 	}

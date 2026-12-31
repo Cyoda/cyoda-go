@@ -74,6 +74,12 @@ type ProcessingResponse struct {
 	// member. dispatchCalloutToMember uses this to surface a distinguishable
 	// 503 COMPUTE_MEMBER_DISCONNECTED instead of a generic failure.
 	Disconnected bool
+	// EventType is the event type the answer arrived as. readAnswer refuses one
+	// that is not the callout's.
+	EventType string
+	// decodeErr is why the answer did not decode, for the log. Its text can
+	// quote the answer, so only its shape is ever written.
+	decodeErr error
 }
 
 // ErrMemberEvicted is returned by Send, TrySend and TrackRequest once the
@@ -109,8 +115,7 @@ type Member struct {
 	TenantID    spi.TenantID
 	Tags        []string
 	ConnectedAt time.Time
-	// pickStamp is the registry's pick counter at the moment this member was
-	// last chosen for a try; 0 means never. Guarded by MemberRegistry.pickMu.
+	// pickStamp: see Candidate.
 	pickStamp uint64
 
 	send       SendFunc // raw stream write; called ONLY by writeLoop
@@ -542,17 +547,17 @@ func (r *MemberRegistry) Candidates(tenantID spi.TenantID, tagsCSV string) []*Me
 
 // pickLeastRecent returns the candidate with the lowest pick stamp — the first
 // such in the order given — and stamps it with the next counter value.
-func (r *MemberRegistry) pickLeastRecent(candidates []*Member) *Member {
+func (r *MemberRegistry) pickLeastRecent(candidates []Candidate) Candidate {
 	r.pickMu.Lock()
 	defer r.pickMu.Unlock()
 	best := candidates[0]
-	for _, m := range candidates[1:] {
-		if m.pickStamp < best.pickStamp {
-			best = m
+	for _, c := range candidates[1:] {
+		if *c.pick() < *best.pick() {
+			best = c
 		}
 	}
 	r.pickCounter++
-	best.pickStamp = r.pickCounter
+	*best.pick() = r.pickCounter
 	return best
 }
 

@@ -27,6 +27,7 @@ func Auth(authService contract.AuthenticationService) func(http.Handler) http.Ha
 				common.WriteError(w, r, common.Operational(http.StatusUnauthorized, common.ErrCodeUnauthorized, "authentication failed"))
 				return
 			}
+			common.MarkVerified(ctx)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

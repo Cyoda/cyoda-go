@@ -22,6 +22,7 @@ see_also:
   - errors.MODEL_NOT_FOUND
   - errors.SCHEDULE_FUNCTION_INVALID_RESULT
   - config.grpc
+  - callout-endpoints
   - scheduled-tasks
   - config.scheduler
   - errors.CONFLICT
@@ -193,7 +194,7 @@ owning entity, so that a repeat after a failover leaves at most an orphan.
 
 **Processor `type` (execution-location axis):**
 
-- `"externalized"` — dispatched via gRPC to a compute member selected by `config.calculationNodesTags`. This is the only execution location; all the `executionMode` semantics below apply to it.
+- `"externalized"` — given to a compute member selected by `config.calculationNodesTags`: one that holds a stream to cyoda (`cyoda help grpc`), or one that cyoda calls at a listed address (`cyoda help callout-endpoints`). The workflow is the same for both. This is the only execution location; all the `executionMode` semantics below apply to it.
 
 Import accepts `"externalized"` only. An omitted or empty `type` is stored, and exported, as `"externalized"`. Any other value — `"internalized"` included — is refused at import with `VALIDATION_FAILED` (400), naming the processor and the value.
 
@@ -280,9 +281,9 @@ Import-time validation rejects any `executionMode` value not in the list above (
 **ProcessorConfig fields:**
 
 - `attachEntity` — boolean, optional, default `true` — when `true`, the full entity payload is sent to the processor; set `false` to omit it
-- `calculationNodesTags` — string — comma-separated tags that select the compute members this callout may go to. A member matches when it declares **at least one** of the tags; when the list is empty every compute member of the tenant matches. With no matching member attached anywhere in the cluster the callout waits for one (see **Tries, waiting and time** below) and then fails with `errors.NO_COMPUTE_MEMBER_FOR_TAG`
+- `calculationNodesTags` — string — comma-separated tags that select the compute members this callout may go to. A member matches when it declares **at least one** of the tags; when the list is empty every compute member of the tenant matches. With no matching member attached anywhere in the cluster, and no matching endpoint in the operator's list, the callout waits for one (see **Tries, waiting and time** below) and then fails with `errors.NO_COMPUTE_MEMBER_FOR_TAG`
 - `responseTimeoutMs` — int64 — how long to wait for the compute member's answer, in milliseconds; `0` or absent means the server's `CYODA_CALLOUT_RESPONSE_TIMEOUT_MS`; must not exceed `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS`
-- `retryPolicy` — string — whether the callout may be given to more than one compute member. `NONE`: one try. `FIXED`, or omitted: one try plus the server's `CYODA_RETRY_FIXED_NUM_RETRIES` (default `3`, so four tries). The number is configured on the server, not in the workflow, and it is the normal number, not a hard limit — see **Tries, waiting and time**. There is no pause between one member and the next, and no delay setting. Import rejects any other value with `400 VALIDATION_FAILED`.
+- `retryPolicy` — string — whether the callout may be given to more than one compute member. `NONE`: one try. `FIXED`, or omitted: one try plus the server's `CYODA_RETRY_FIXED_NUM_RETRIES` (default `3`, so four tries). The number is configured on the server, not in the workflow, and it is the normal number, not a hard limit — see **Tries, waiting and time**. There is no pause between one member and the next, and no delay setting. Only before an endpoint is tried again does the callout pause, see `cyoda help callout-endpoints`. Import rejects any other value with `400 VALIDATION_FAILED`.
 - `idempotent` — boolean, optional, default `false` — a declaration by the workflow author, not something cyoda can check. Setting it says: *this processor may be run more than once for the same callout — possibly only partly, possibly at the same time on two compute members — and the outcome is the same as running it once, in cyoda **and in every system the processor touches**.* See **Repeating a processor** below for what qualifies. The same declaration governs a scheduled run: the scheduler never runs a processor twice for one arm of the task unless it is `idempotent` (see **SCHEDULED TRANSITIONS**).
 - `context` — string — pass-through string forwarded **verbatim** as the `parameters` JSON node of the outgoing `EntityProcessorCalculationRequest` (and `EntityCriteriaCalculationRequest` when used on a `function`-typed criterion's `config`). Marshalling shape is **pass-as-string**: the value is encoded as a JSON string, not parsed as JSON. The receiver gets a JSON-quoted string in `parameters`. Empty `context` causes `parameters` to be omitted entirely. Use to distinguish multiple workflow roles served by a single externalized processor or criterion implementation without registering a separate name per role.
 - `asyncResult` — boolean (pointer; nil-default) — declared in the
@@ -299,16 +300,16 @@ Import-time validation rejects any `executionMode` value not in the list above (
 
 **Tries, waiting and time.** A processor, a `function`-type criterion and a `schedule.function` are all *callouts*, and the same rules apply to all three.
 
-- A **try** is one attempt to hand the callout's work to one compute member. A member is never tried twice in one run over a node's members, and every try of one callout carries the same `requestId` (see `cyoda help grpc`).
-- **Waiting for a member to exist is not a try.** When no matching member is attached anywhere, the callout waits up to `CYODA_DISPATCH_WAIT_TIMEOUT` (default `5s`, one allowance for the whole callout) and wakes the moment one attaches. This applies on a single node as in a cluster, and with `retryPolicy: NONE` too. `0` switches the wait off.
-- **Whether another member is tried depends on how far the first one got.** The work never reaching the member — it had gone, or was not taking data — always gets another member tried, whether or not a processor is `idempotent`.
+- A **try** is one attempt to hand the callout's work to one compute member. A member is never tried twice in one run over a node's members; an endpoint, which can stand for many instances, may be tried again in a further run. Every try of one callout carries the same `requestId` (see `cyoda help grpc`).
+- **Waiting for a member to exist is not a try.** When no matching member is attached anywhere and no listed endpoint matches, the callout waits up to `CYODA_DISPATCH_WAIT_TIMEOUT` (default `5s`, one allowance for the whole callout) and wakes the moment one attaches. This applies on a single node as in a cluster, and with `retryPolicy: NONE` too. `0` switches the wait off.
+- **Whether another member is tried depends on how far the first one got.** The work never reaching the member — it had gone, was not taking data, or could not be reached — gets another member tried while tries are left, whether or not a processor is `idempotent`.
 - The work reaching the member, then no answer within `responseTimeoutMs`, or its connection dropping: another member is tried for a criterion, a function, or an `idempotent: true` processor; for any other processor **nothing else is tried** and the callout fails.
 - The member answering `success: false`, or its answer being unreadable: nothing else is tried, whatever `idempotent` says. A `success: false` answer carries the member's own message and its `retryable` verdict to the client; an unreadable answer fails the callout with no message of the member's own.
-- **The number of tries is the normal number, not a hard limit.** In a cluster the node holding the transaction can hand the callout on to peers, one node after another, together with the tries that are left. If a peer's answer is lost, one try is counted although it may have made more. **Time is the hard limit:** a callout never runs longer than `tries × answer limit + CYODA_DISPATCH_WAIT_TIMEOUT + CYODA_CALLOUT_HANDOVER_ALLOWANCE`, fixed when it starts — 155 s at the defaults. A client's own deadline is separate: if it ends the request first, the client sees its own error, not a callout error. See `cyoda help config grpc`.
+- **The number of tries is the normal number, not a hard limit.** In a cluster the node holding the transaction can hand the callout on to peers, one node after another, together with the tries that are left. If a peer's answer is lost, one try is counted although it may have made more. **Time is the hard limit:** a callout never runs longer than `tries × answer limit + CYODA_DISPATCH_WAIT_TIMEOUT + CYODA_CALLOUT_HANDOVER_ALLOWANCE`, fixed when it starts — 155 s at the defaults. For a callout that a listed endpoint matches, the time to wait until one is ready (`CYODA_CALLOUT_READY_TIMEOUT_MS`) and the pauses are added: 176.75 s. A client's own deadline is separate: if it ends the request first, the client sees its own error, not a callout error. See `cyoda help config grpc`.
 
 **Repeating a processor.** A compute member that was given the work and then went quiet has not necessarily stopped, and what it has already done does not go away — inside cyoda or outside it.
 
-- *Inside cyoda.* A member that has been replaced is shut out: its callbacks are refused with `errors.CALLOUT_SUPERSEDED`, and one that was in progress is discarded (a schema extension it made stays) and answered the same — on the in-tree backends before the next member is given the work; on a backend with location-independent transactions nothing waits, and it is refused completion when it ends. "Set this field to X" is safe to repeat. "Add 10 to the balance" is not. **"Create an entity" is never safe to repeat as it stands:** without a composite unique key on the model the repeat stores a second entity; with one, no duplicate is stored, but cyoda refuses the second create and the whole operation fails with a uniqueness error — the data is safe, the operation is lost. A processor that creates entities is repeat-safe only if it first checks whether its entity already exists.
+- *Inside cyoda.* A member that has been replaced is shut out: its callbacks are refused with `errors.CALLOUT_SUPERSEDED`, and one that was in progress is discarded (a schema extension it made stays) and answered the same — on the in-tree backends before the next member is given the work; on a backend with location-independent transactions nothing waits, and it is refused completion when it ends. "Set this field to X" is safe to repeat. "Add 10 to the balance" is not. **"Create an entity" is never safe to repeat as it stands:** without a composite unique key on the model the repeat stores a second entity; with one, no duplicate is stored: a second create made with the transaction token succeeds, but cyoda then refuses the commit and the whole operation fails with `409 UNIQUE_VIOLATION` — the data is safe, the operation is lost. A processor that creates entities is repeat-safe only if it first checks whether its entity already exists.
 - *Outside cyoda.* A processor may charge a card, send a message, call another service. None of that is part of a cyoda transaction: **a rollback does not undo it, and a repeat does it again.** Making an outside action safe to repeat, or compensating for it when the operation fails — a saga, a compensating step, a key the other system uses to recognise a repeat — is the application's responsibility. The `requestId`, which is the same on every try of one callout, is a ready-made key for that. It does not cover the client running the whole operation again: that is a new callout with a new id.
 - A processor that only returns a changed entity — no callbacks, no outside systems — qualifies trivially; mark it `idempotent` so that it benefits.
 - Criteria and functions are treated as repeat-safe by rule. **They must have no effects, inside cyoda or outside it.** cyoda does not enforce this.
@@ -759,8 +760,8 @@ Per-state visit limit (default 10) and total cascade depth limit (100) are enfor
 - `errors.WORKFLOW_NOT_FOUND` — `404` — no workflows found for the model (export endpoint)
 - `errors.WORKFLOW_FAILED` — `400` — the engine could not complete the transition; for a compute member that answered `success: false`, carries the member's message (cut to 512 characters) and its `retryable` verdict
 - `errors.NO_COMPUTE_MEMBER_FOR_TAG` — `503` — no compute member matching `calculationNodesTags` appeared within `CYODA_DISPATCH_WAIT_TIMEOUT`
-- `errors.COMPUTE_MEMBER_DISCONNECTED` — `503` — the compute member's connection dropped after it was given the work
-- `errors.DISPATCH_TIMEOUT` — `503` — the compute member did not answer within `responseTimeoutMs`
+- `errors.COMPUTE_MEMBER_DISCONNECTED` — `503` — the compute member could not be reached, or its connection was lost before it answered
+- `errors.DISPATCH_TIMEOUT` — `503` — the compute member did not take the work in time, or did not answer within `responseTimeoutMs`
 - `errors.CALLOUT_FAILED` — `503` — every try of a callout failed; the message lists them
 - `errors.CALLOUT_SUPERSEDED` — `410` — seen by a compute member, not by the client: a callback from a member that was replaced, or whose callout has ended
 - `errors.COMMIT_IN_JOINED_TRANSACTION` — `409` — seen by a compute member, not by the client: a callback's write reached a `COMMIT_BEFORE_DISPATCH` processor, which would commit the transaction the callback joined
@@ -868,6 +869,7 @@ curl -s -X POST \
 - errors.MODEL_NOT_FOUND
 - errors.SCHEDULE_FUNCTION_INVALID_RESULT
 - config.grpc
+- callout-endpoints
 - scheduled-tasks
 - config.scheduler
 - errors.CONFLICT
