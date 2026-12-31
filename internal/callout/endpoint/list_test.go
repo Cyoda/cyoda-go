@@ -108,6 +108,10 @@ func TestLoad_Refuses(t *testing.T) {
 		{"empty tags", entryYAML("[orders, billing]", "[]"), []string{"endpoints[0] (orders)", "tags"}},
 		{"empty tag", entryYAML("[orders, billing]", `[orders, ""]`), []string{"endpoints[0] (orders)", "tags"}},
 		{"duplicate tag", entryYAML("[orders, billing]", "[orders, orders]"), []string{"endpoints[0] (orders)", "tags"}},
+		{"comma in a tag", entryYAML("[orders, billing]", `[orders, "billing,refunds"]`), []string{"endpoints[0] (orders)", "tags", `"billing,refunds" contains a comma`}},
+		{"tag begins with a space", entryYAML("[orders, billing]", `[orders, " billing"]`), []string{"endpoints[0] (orders)", "tags", `" billing" begins or ends with whitespace`}},
+		{"tag ends with a tab", entryYAML("[orders, billing]", `[orders, "billing\t"]`), []string{"endpoints[0] (orders)", "tags", `"billing\t" begins or ends with whitespace`}},
+		{"tag of a space", entryYAML("[orders, billing]", `[orders, " "]`), []string{"endpoints[0] (orders)", "tags", "begins or ends with whitespace"}},
 		{"invalid tenant id", entryYAML("tenant: acme", "tenant: a/b"), []string{"endpoints[0] (orders)", "tenant"}},
 		{"reserved tenant id", entryYAML("tenant: acme", "tenant: system"), []string{"endpoints[0] (orders)", "tenant"}},
 		{"invalid url", entryYAML("example.com", "example.com/"), []string{"endpoints[0] (orders)", "url"}},
@@ -157,6 +161,8 @@ func TestLoad_RefusalQuotesNoUserPart(t *testing.T) {
 		"comma at the top":     "{url: https://svcuser:x,hunter2,y@a.example.com}\n",
 		"comma in name":        "endpoints:\n  - {name: https://svcuser:hunter2,x@a.example.com}\n",
 		"comma in tag":         entryYAML("[orders, billing]", "[https://svcuser:hunter2,x@a, https://svcuser:hunter2,x@a]"),
+		"comma in quoted tag":  entryYAML("[orders, billing]", `["https://svcuser:hunter2,x@a"]`),
+		"space before a tag":   entryYAML("[orders, billing]", `[" https://svcuser:hunter2@a"]`),
 		"comma, then a star":   "endpoints:\n  - {url: https://svcuser:x,*hunter2}\n",
 	} {
 		t.Run(name, func(t *testing.T) {

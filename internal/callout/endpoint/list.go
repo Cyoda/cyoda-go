@@ -270,15 +270,25 @@ func parseEntry(item *yaml.Node) (Entry, *url.URL, error) {
 		return Entry{}, nil, fmt.Errorf("tenant: %w", err)
 	}
 	for i, tag := range e.Tags {
-		if tag == "" {
+		var fault string
+		switch {
+		case tag == "":
 			return Entry{}, nil, errors.New("tags: a tag is empty")
+		// A callout names its tags in one text, split at commas and trimmed, so
+		// none of them can be like the next two.
+		case strings.Contains(tag, ","):
+			fault = "contains a comma"
+		case strings.TrimSpace(tag) != tag:
+			fault = "begins or ends with whitespace"
+		case slices.Contains(e.Tags[:i], tag):
+			fault = "is listed twice"
+		default:
+			continue
 		}
-		if slices.Contains(e.Tags[:i], tag) {
-			if !quotable(tag) {
-				return Entry{}, nil, errors.New("tags: a tag is listed twice")
-			}
-			return Entry{}, nil, fmt.Errorf("tags: %q is listed twice", tag)
+		if !quotable(tag) {
+			return Entry{}, nil, fmt.Errorf("tags: a tag %s", fault)
 		}
+		return Entry{}, nil, fmt.Errorf("tags: %q %s", tag, fault)
 	}
 	u, err := ParseURL(e.URL)
 	if err != nil {
