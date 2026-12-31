@@ -287,6 +287,27 @@ func TestParseURL(t *testing.T) {
 	}
 }
 
+// The WARN names what someone on the way can read.
+func TestLoad_WarnsOfWhatIsSentInClear(t *testing.T) {
+	for _, login := range []string{endpoint.LoginNone, endpoint.LoginGoogle} {
+		t.Run(login, func(t *testing.T) {
+			logs := captureLogs(t)
+			entry := strings.Replace(entryYAML("https:", "http:"), "login: google", "login: "+login, 1)
+			if _, err := endpoint.Load(writeList(t, entry)); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			for named, want := range map[string]bool{
+				"entity data": true, "transaction token": true, "callout token": true,
+				"Google ID token": login == endpoint.LoginGoogle,
+			} {
+				if got := strings.Contains(logs.String(), named); got != want {
+					t.Errorf("names the %s: %v, want %v; log: %s", named, got, want, logs)
+				}
+			}
+		})
+	}
+}
+
 func TestSendsInClear(t *testing.T) {
 	for address, want := range map[string]bool{
 		"http://node.example":       true,

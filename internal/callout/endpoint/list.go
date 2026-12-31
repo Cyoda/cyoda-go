@@ -76,7 +76,11 @@ func parseList(data []byte) ([]Entry, error) {
 		seen[identity{e.Tenant, e.Name}] = true
 		entries = append(entries, e)
 		if SendsInClear(u) {
-			slog.Warn("callout endpoint is reached without TLS: entity data travels in clear",
+			sent := "entity data, the transaction token and the callout token"
+			if e.Login == LoginGoogle {
+				sent = "entity data, the transaction token, the callout token and the Google ID token"
+			}
+			slog.Warn("callout endpoint is reached without TLS: "+sent+" travel in clear",
 				"pkg", "callout", "tenantId", string(e.Tenant), "endpoint", e.Name)
 		}
 	}
