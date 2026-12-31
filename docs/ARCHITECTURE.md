@@ -88,8 +88,8 @@ internal/
   logging/                slog wrappers
   observability/          OpenTelemetry SDK init, tracing decorators
   auth/                   JWT (RS256, JWKS), M2M clients, OBO token exchange, trusted keys,
-                          callout tokens,
-                          signing-key management, admin and operator guards
+                          callout tokens, signing-key management, admin and
+                          operator guards
   iam/mock/               Mock authentication for development
   httpmw/                 Transaction-join middleware and the class (write, read,
                           outside) of every route a joined request can reach
@@ -124,8 +124,8 @@ internal/
                           check shared by paged endpoints
     txjoin/               Callback transaction-join: the pass, the tenant, and
                           the request's scope from entry to end
-  callout/                The owner's loop: tries, hand-overs, patience, pauses, the
-                          callout deadline
+  callout/                The owner's loop: tries, hand-overs, patience, pauses,
+                          the callout deadline
     endpoint/             The operator's list of endpoints and the client that opens
                           a callout's stream to one (§6.7)
   calloutstream/          What both ends of a callout stream share: the message limit
@@ -1236,12 +1236,12 @@ caller's own context ending — the client went away, or its
 `transactionTimeoutMillis` fired — is returned as the caller's departure
 (`common.ClientGone`, which keeps the context error matchable). A callout made
 from inside a callback whose compute member was replaced is released by the
-fence and ends with `CALLOUT_SUPERSEDED` (§3.8). At the defaults the
-limit is 4 × 30 s + 5 s + 30 s = 155 s; with the answer limit at its configured
-upper bound, 275 s. A callout that an endpoint matches when it starts has 20 s for
-the ready budget and 0.25 s + 0.5 s + 1 s for the pauses on top: 176.75 s, and
-296.75 s at the upper bound. All four sit inside PostgreSQL's idle-in-transaction
-ceiling (§3.4).
+fence and ends with `CALLOUT_SUPERSEDED` (§3.8). At the defaults the limit is 4
+× 30 s + 5 s + 30 s = 155 s; with the answer limit at its configured upper
+bound, 275 s. A callout that an endpoint matches when it starts has 20 s for the
+ready budget and 0.25 s + 0.5 s + 1 s for the pauses on top: 176.75 s, and
+296.75 s at the upper bound. All four sit inside PostgreSQL's
+idle-in-transaction ceiling (§3.4).
 
 **Fencing.** The callout's number rises before every try, which refuses the
 earlier compute member's callbacks, and the in-process coordination then
@@ -1253,9 +1253,9 @@ the scopes the checks sit in — is §3.8.
 **The hand-over** is a POST to `http://peer/internal/dispatch/callout` under the
 AES-256-GCM AEAD envelope of §4.2; the peer verifies the envelope, decrypts it,
 runs its own local procedure and seals the answer for that one request. That
-procedure covers the peer's dial-in members only: every node has the same list of
-endpoints, and the owner has called them itself. The peer runs with the tries and the answer limit the owner sent, and never hands the
-callout on.
+procedure covers the peer's dial-in members only: every node has the same list
+of endpoints, and the owner has called them itself. The peer runs with the tries
+and the answer limit the owner sent, and never hands the callout on.
 
 Every hand-over opens its own connection (`DisableKeepAlives`), so that a node
 that cannot be connected to is told apart from one that took the work and then
@@ -2101,8 +2101,8 @@ one, stops the heartbeat and, when no run still holds a claim, retires the
 owner. From the signal on, no run starts a new unsafe dispatch. When a server
 fails, the same sequence runs after the servers stop. The chart's
 `terminationGracePeriodSeconds` (400) covers the worst case at the defaults,
-with a list of endpoints and with gRPC on the HTTP port. See
-SHUTDOWN TIMING in `cmd/cyoda/help/content/run.md` for the bound.
+with a list of endpoints and with gRPC on the HTTP port. See SHUTDOWN TIMING in
+`cmd/cyoda/help/content/run.md` for the bound.
 
 **Storage clauses** every backend meets: C1 first-committer-wins on task rows;
 C2 a joining read sees the transaction's staged writes; C3 a mark and a claim
@@ -2234,12 +2234,12 @@ service CloudEventsService {
 }
 ```
 
-`startStreaming` is a bidirectional stream used for
-the full calculation-member lifecycle of a compute node that dials in (join, greet, keep-alive, dispatch,
+`startStreaming` is a bidirectional stream used for the full calculation-member
+lifecycle of a compute node that dials in (join, greet, keep-alive, dispatch,
 response, leave). The unary and server-streaming RPCs carry the entity
-management, model management, and search CloudEvent types enumerated in
-§6.5. A compute node that cyoda calls uses the other direction: there the compute
-node is the server, of `CalloutService` (§6.7).
+management, model management, and search CloudEvent types enumerated in §6.5. A
+compute node that cyoda calls uses the other direction: there the compute node
+is the server, of `CalloutService` (§6.7).
 
 ### 6.2 Member Lifecycle
 
@@ -2346,10 +2346,10 @@ Google Cloud machine it runs on. Mock IAM sends no callout token.
 serves HTTP/2 with the handlers of its public doors, REST and gRPC, so
 authentication, the joined transaction, the limits and the error answers are
 theirs. In front of them stands one check: a request must carry exactly this
-try's pass, else it gets `403 FORBIDDEN`. A callback therefore reaches the owner without a
-load balancer and without the routing of §4.2. When the try ends the connection is
-closed; a request that has joined the transaction runs to its end, and the
-callout's end waits for it (§3.8).
+try's pass, else it gets `403 FORBIDDEN`. A callback therefore reaches the owner
+without a load balancer and without the routing of §4.2. When the try ends the
+connection is closed; a request that has joined the transaction runs to its end,
+and the callout's end waits for it (§3.8).
 
 **Shutdown.** Callouts to endpoints go on while the servers drain. Then the
 client is closed, which breaks off every stream still open (`App.Close`). The
@@ -2358,18 +2358,19 @@ rolled back.
 
 ### 6.8 The Sidecar
 
-`cyoda sidecar` (`internal/sidecar`) is a process beside one application. It opens
-no store and joins no cluster. On its callout port it serves `CalloutService`,
-checks the callout token against the server's published keys (its JWKS document),
-and gives each callout to the application as one HTTP `POST`. On its callback port,
-bound to `127.0.0.1` only, it takes the application's requests to cyoda. One that
-carries the transaction token of an open callout goes into that callout's stream;
-one with any other token is answered `410 CALLOUT_SUPERSEDED`; one without a token
-goes to cyoda's public address as a request of its own. It adds the access token of
-the compute node's M2M client when the request has no `Authorization`. Because
-anything on the machine can reach the callback port, a request whose host is not
-`localhost` or a loopback address, or that a browser sent, is refused. The contract is in `cyoda help callout-endpoints`, the settings in
-`cyoda help cli sidecar`.
+`cyoda sidecar` (`internal/sidecar`) is a process beside one application. It
+opens no store and joins no cluster. On its callout port it serves
+`CalloutService`, checks the callout token against the server's published keys
+(its JWKS document), and gives each callout to the application as one HTTP
+`POST`. On its callback port, bound to `127.0.0.1` only, it takes the
+application's requests to cyoda. One that carries the transaction token of an
+open callout goes into that callout's stream; one with any other token is
+answered `410 CALLOUT_SUPERSEDED`; one without a token goes to cyoda's public
+address as a request of its own. It adds the access token of the compute node's
+M2M client when the request has no `Authorization`. Because anything on the
+machine can reach the callback port, a request whose host is not `localhost` or
+a loopback address, or that a browser sent, is refused. The contract is in
+`cyoda help callout-endpoints`, the settings in `cyoda help cli sidecar`.
 
 ### 6.9 gRPC on the HTTP Port
 
@@ -2390,17 +2391,18 @@ timeouts. The health `Check` needs no token, so its message must arrive within
 applies to it; a `Check` among a callout's callbacks has no such limits. `Watch`
 needs a token as any other method does.
 
-A client can leave the answers to all its requests on an HTTP/2 connection unread,
-and each holds what its request brought. `common.LimitUnverified` wraps the port's
-handler: over HTTP/2 an answer must be taken within 5 s of its start, or the
-request is reset, unless the caller was verified. The authentication middleware
-and the gRPC bridge mark that, and so does cluster routing when it forwards a
-request with a valid transaction token. The answer to a `Check` is taken whole from
-the gRPC server before it is written to the client. The help and OpenAPI documents
-are built once and shared by the requests for them.
+A client can leave the answers to all its requests on an HTTP/2 connection
+unread, and each holds what its request brought. `common.LimitUnverified` wraps
+the port's handler: over HTTP/2 the body of an answer must be taken within 5 s
+of its start, or the request is reset, unless the caller was verified. The
+authentication middleware and the gRPC bridge mark that, and so does cluster
+routing when it forwards a request with a valid transaction token. The answer to
+a `Check` is taken whole from the gRPC server before it is written to the
+client. The help and OpenAPI documents are built once and shared by the requests
+for them.
 
-The HTTP server's shutdown deadline is 12 s instead of 10 s, because the gRPC streams on it end when
-the gRPC server does.
+The HTTP server's shutdown deadline is 12 s instead of 10 s, because the gRPC
+streams on it end when the gRPC server does.
 
 ---
 
@@ -2677,15 +2679,13 @@ so multi-line PEM keys and DSN strings both round-trip cleanly. If
 `<NAME>_FILE` is set to a path that cannot be read, the binary
 fails at startup with the path and error.
 
-Applies to: `CYODA_POSTGRES_URL`, `CYODA_JWT_SIGNING_KEY`,
-`CYODA_HMAC_SECRET`, `CYODA_METRICS_BEARER`, and
-`CYODA_SIDECAR_CLIENT_SECRET` of `cyoda sidecar`. Plugin-scoped credentials are documented in
-the per-plugin reference.
+Applies to: `CYODA_POSTGRES_URL`, `CYODA_JWT_SIGNING_KEY`, `CYODA_HMAC_SECRET`,
+`CYODA_METRICS_BEARER`, and `CYODA_SIDECAR_CLIENT_SECRET` of `cyoda sidecar`.
+Plugin-scoped credentials are documented in the per-plugin reference.
 
-This is the canonical Docker / Kubernetes pattern for wiring
-credentials from Secrets into the process without exposing them in
-`env` output. Reference implementation: `internal/common/secret_env.go`
-`ResolveSecretEnv`.
+This is the canonical Docker / Kubernetes pattern for wiring credentials from
+Secrets into the process without exposing them in `env` output. Reference
+implementation: `internal/common/secret_env.go` `ResolveSecretEnv`.
 
 ### Profiles
 

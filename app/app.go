@@ -819,8 +819,7 @@ func New(cfg Config) *App {
 	// stream. It goes round every HTTP middleware: the bridge authenticates a gRPC
 	// request before it takes anything in, the gRPC server's own interceptors and
 	// stats handler do for it what recovery, tracing, cluster routing and auth do
-	// for a REST one, and CORS is for browsers, which
-	// cannot speak gRPC.
+	// for a REST one, and CORS is for browsers, which cannot speak gRPC.
 	restHandler := a.handler
 	if cfg.HTTP.ServeGRPC || endpoints != nil {
 		a.grpcOverHTTP, a.closeGRPCOverHTTP = internalgrpc.GRPCOverHTTP(a.grpcServer.GRPCServer(), a.authService)
