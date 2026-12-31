@@ -103,9 +103,11 @@ func TestClientToken_ExpiresWhileSuspended(t *testing.T) {
 	if got, err := c.Bearer(t.Context()); got != "tok-1" || err != nil {
 		t.Fatalf("Bearer = %q, %v", got, err)
 	}
-	c.mu.Lock()
-	wallBack(&c.asked, time.Hour)
-	c.mu.Unlock()
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		wallBack(&c.asked, time.Hour)
+	}()
 	if got, err := c.Bearer(t.Context()); got != "tok-2" || err != nil {
 		t.Errorf("Bearer after an hour of suspension = %q, %v; want tok-2", got, err)
 	}

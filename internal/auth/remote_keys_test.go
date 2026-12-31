@@ -28,10 +28,12 @@ type jwksServer struct {
 }
 
 func (s *jwksServer) RoundTrip(r *http.Request) (*http.Response, error) {
-	s.mu.Lock()
-	s.reads++
-	status, body, delay, err := s.status, s.body, s.delay, s.err
-	s.mu.Unlock()
+	status, body, delay, err := func() (int, string, time.Duration, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.reads++
+		return s.status, s.body, s.delay, s.err
+	}()
 	select {
 	case <-time.After(delay):
 	case <-r.Context().Done():

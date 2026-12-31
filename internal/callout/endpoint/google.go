@@ -53,9 +53,11 @@ func newGoogleLogin(server string) *googleLogin {
 
 // token returns an ID token for audience.
 func (g *googleLogin) token(ctx context.Context, audience string) (string, error) {
-	g.mu.Lock()
-	cached := g.tokens[audience]
-	g.mu.Unlock()
+	cached := func() googleToken {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.tokens[audience]
+	}()
 	if common.Elapsed(cached.asked) < cached.usable {
 		return cached.text, nil
 	}

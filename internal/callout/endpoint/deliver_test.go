@@ -359,9 +359,11 @@ func valve(t *testing.T, target string) (url string, shut func(), dropped <-chan
 				return
 			}
 			t.Cleanup(func() { in.Close(); out.Close() })
-			mu.Lock()
-			closed := current
-			mu.Unlock()
+			closed := func() chan struct{} {
+				mu.Lock()
+				defer mu.Unlock()
+				return current
+			}()
 			go io.Copy(in, out)
 			go func() {
 				buf := make([]byte, 4<<10)

@@ -167,14 +167,16 @@ func (s *epStack) serve(w http.ResponseWriter, r *http.Request, answer func(*epS
 		Type: r.Header.Get("ce-type"), Name: body.ProcessorName + body.CriteriaName + body.FunctionName,
 		RequestID: body.RequestID, Data: body.Payload.Data, Try: 1, pass: r.Header.Get("ce-cyodatxtoken"),
 	}
-	s.mu.Lock()
-	for _, earlier := range s.received {
-		if earlier.RequestID == work.RequestID {
-			work.Try++
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, earlier := range s.received {
+			if earlier.RequestID == work.RequestID {
+				work.Try++
+			}
 		}
-	}
-	s.received = append(s.received, work)
-	s.mu.Unlock()
+		s.received = append(s.received, work)
+	}()
 
 	reply := answer(s, work)
 	if reply.status != 0 && reply.status != http.StatusOK {

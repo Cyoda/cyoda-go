@@ -34,9 +34,11 @@ func (c *Client) LastHeard(d time.Duration) {
 	defer c.conns.mu.Unlock()
 	for _, conns := range c.conns.open {
 		for _, conn := range conns {
-			conn.heard.mu.Lock()
-			conn.heard.at = time.Now().Add(-d)
-			conn.heard.mu.Unlock()
+			func() {
+				conn.heard.mu.Lock()
+				defer conn.heard.mu.Unlock()
+				conn.heard.at = time.Now().Add(-d)
+			}()
 		}
 	}
 }

@@ -428,17 +428,19 @@ func TestApp_NewConnectionOverTLS(t *testing.T) {
 	opened := map[string]bool{} // by the address of the client's end
 	var got []*http.Request
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		got = append(got, r)
-		mu.Unlock()
+		func() {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, r)
+		}()
 		answerJSON(w, answerBody)
 	}))
 	srv.EnableHTTP2 = true
 	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
 		if state == http.StateNew {
 			mu.Lock()
+			defer mu.Unlock()
 			opened[c.RemoteAddr().String()] = true
-			mu.Unlock()
 		}
 	}
 	srv.StartTLS()
@@ -460,16 +462,20 @@ func TestApp_NewConnectionOverTLS(t *testing.T) {
 		}), callout(""))
 		cancel()
 
-		mu.Lock()
-		before := maps.Clone(opened)
-		got = nil
-		mu.Unlock()
+		before := func() map[string]bool {
+			mu.Lock()
+			defer mu.Unlock()
+			got = nil
+			return maps.Clone(opened)
+		}()
 		if f := app.Post(t.Context(), callout("")); f.GetAnswer() == nil {
 			t.Fatalf("post %d = %v, want an answer", i, f)
 		}
-		mu.Lock()
-		r := got[len(got)-1]
-		mu.Unlock()
+		r := func() *http.Request {
+			mu.Lock()
+			defer mu.Unlock()
+			return got[len(got)-1]
+		}()
 		if r.Proto != "HTTP/1.1" {
 			t.Errorf("post %d came by %s, want HTTP/1.1", i, r.Proto)
 		}

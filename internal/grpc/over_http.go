@@ -147,9 +147,11 @@ func (b *GRPCBridge) begin(client *http.ResponseController) (end func()) {
 // lastWrite more to write to its client and is then reset. Without that, a
 // client that does not read would hold it for as long as it stays connected.
 func (b *GRPCBridge) Finish(ctx context.Context) {
-	b.mu.Lock()
-	open := slices.Collect(maps.Keys(b.open))
-	b.mu.Unlock()
+	open := func() []*bridgeRequest {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return slices.Collect(maps.Keys(b.open))
+	}()
 	for _, r := range open {
 		select {
 		case <-r.ended:
