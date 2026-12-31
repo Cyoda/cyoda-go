@@ -61,7 +61,7 @@ jobs:
           go-version-file: go.mod
 
       # The root module goes through the Makefile rather than a hand-written
-      # `go test ./...`, so CI and a developer's pre-PR run are the same
+      # `go test ./...`, so CI and a developer's own run are the same
       # command, and the package lists and -must-run suites live in one place.
       # scripts/testreport FAILS when a package required to execute tests
       # executed none: `go test` reports a TestMain that calls os.Exit(0) as
@@ -76,7 +76,7 @@ jobs:
 
   # Race detector, parity suites included. Scoped via `make race` to exclude
   # `internal/e2e` — see Makefile and `.claude/rules/race-testing.md` for the
-  # rationale. The same target runs locally pre-PR, so local and CI agree.
+  # rationale. A local run uses the same target, so local and CI agree.
   race:
     runs-on: ubuntu-latest
     services:

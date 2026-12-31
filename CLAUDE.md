@@ -29,10 +29,9 @@ When adding or changing user-facing behavior (API responses, workflow semantics,
 add or update E2E tests in `internal/e2e/` to cover the change through the full HTTP stack.
 E2E tests are self-contained: `TestMain` starts a PostgreSQL container via testcontainers-go
 and an in-process `httptest.Server` with JWT auth — no external instance needed.
-CI's `test` job runs them on every PR push (see Gate 5). To iterate on
-E2E locally, `go test -timeout 30m ./internal/e2e/...` is fine (the package takes ~10 min,
-which is `go test`'s default timeout, and requires Docker) — but do not read a green from it
-as whole-suite verification, and do not add `-v`.
+CI's `test` job runs the whole package on every PR push (see Gate 5). Locally, run the
+tests you add or change: `go test -run 'TestFoo' ./internal/e2e/` (requires Docker). The whole
+package takes ~10 min; leave it to CI. Do not add `-v`.
 For API/gRPC features the bar is **full coverage** — happy path AND every documented
 status/error code on a running backend, plus a cross-backend parity scenario for
 backend-agnostic behavior. See `.claude/rules/test-coverage.md` (the spec's error table is
@@ -53,20 +52,29 @@ When changing the `WorkflowConfigurationDto` import surface — DTO shape, valid
 ### Gate 5: Verify before claiming done
 Use `superpowers:verification-before-completion` skill before claiming work is complete.
 
-- **Locally:** `make test` (unit + cross-backend parity) and the touched packages'
-  tests, plus `go vet ./...`. A raw `go test ./...` is not sufficient: it reports
-  `ok` for suites that never ran.
-- **CI is the full-suite gate.** Push and let CI run it: the `test` (root module,
-  E2E included), `plugins`, `race` and `smoke` jobs are the same targets as
-  `make test-full` and `make race`. **Do not also run `make test-full` or
-  `make race` locally.** Running the same suite twice only delays the work; CI
-  passes most of the time, and a CI failure is simply fixed and pushed again.
+**Run tests pragmatically.** Run what can tell you something about the change in
+hand, never a full suite as a matter of principle. A full run that nothing calls
+for inflates the implementation time for very little gain. This is the one test
+policy; every other place that names a test command follows it.
+
+- **While working:** the one test you are driving, then the tests of the packages
+  you touched, plus `go vet ./...`. `make test` (unit + cross-backend parity) when
+  the change reaches across packages or storage backends, not after every step.
+  A change of documents only needs no test run.
+- **The full run belongs to the PR.** CI's `test` (root module, E2E included),
+  `plugins`, `race` and `smoke` jobs run it on every push to a PR and to a
+  release branch. Do not run `make test-full` or `make race` locally before or
+  beside it. CI passes most of the time, and a CI failure is simply fixed and
+  pushed again.
+- **After a CI failure:** the narrowest run that shows it, fix, push.
+- **A full local run needs a reason you can name**, such as a failure that shows
+  only in the full run. "To be sure" and "before the push" are not reasons.
+- **Collect small fixes into one push,** because each push costs a full CI run.
+- **Subagents follow the same policy.** A task brief names the tests to run.
 - **Done means CI green on the exact PR head.** Read the printed check list, not
   the exit code of `gh pr checks`. Do not claim work is done while any check —
-  unit, integration, E2E, race — is failing.
-- Run `make test-full` or `make race` locally only to reproduce or debug a CI
-  failure, or before a change lands without a PR (a direct push to a release
-  branch), where CI would report only after it has landed.
+  unit, integration, E2E, race — is failing. Say which tests ran; a raw
+  `go test ./...` reports `ok` for suites that never ran.
 
 The race target excludes `internal/e2e` (timeout-driven carve-out; rationale in
 `.claude/rules/race-testing.md`), and CI runs the identical target.
@@ -159,7 +167,8 @@ each have their own `go.mod`; Go's `./...` recursion does **not** cross
 module boundaries, so root-module commands miss them. `make test-full` is the
 only target that covers the whole repo.
 
-**Use `make test` and `make test-full`. Do not hand-roll `go test ./...`.**
+**Which run, and when, is Gate 5. For more than a few packages use the make
+targets; do not hand-roll `go test ./...`.**
 A raw `go test` cannot tell you that a suite did not run: a `TestMain` that
 calls `os.Exit(0)` — how the parity suites and `internal/e2e` opt out of
 `-short` — prints `ok  pkg  2.80s` with zero tests executed, which is
@@ -167,20 +176,19 @@ indistinguishable from a pass. The make targets pipe through
 `scripts/testreport`, which fails the run when a required suite executed
 nothing and prints failures verbatim instead of burying them in `-v` output.
 
-- **Iteration: `make test`** — unit + cross-backend parity, ~115s cold and
+- **Across packages: `make test`** — unit + cross-backend parity, ~115s cold and
   ~85s warm against the test cache; the warm floor is the parity suites
   re-executing, which they always do. Excludes
   `internal/e2e` and the plugin submodules, and says so when it runs.
 - **Everything: `make test-full`** — root + all three plugin submodules,
-  ~15 min. CI runs the same on every PR push, so it is not a local gate; run it
-  only to reproduce a CI failure or before a direct push without a PR (Gate 5).
+  ~15 min. CI runs the same on every push, so it is not a local gate (Gate 5).
 - Race detector (CI-parity scope): `make race` — `go test -race` on every
   package except `internal/e2e`; the same target CI runs. Local use is for
-  debugging a race or reproducing a CI race failure. Use
-  `go test -race -timeout=20m ./internal/e2e/...` separately if you need race
-  coverage on E2E.
+  debugging a race or reproducing a CI race failure, on the package concerned
+  where that shows it. For race coverage on an E2E test, name the test:
+  `go test -race -run 'TestFoo' ./internal/e2e/`.
 - One package while iterating: `go test ./internal/domain/search/...` is fine
-  — the tiers are for verification, not for every edit.
+  and usually enough.
 
 **Do not add `-count=1`.** The targets deliberately leave Go's test cache
 enabled, so a re-run only re-executes packages whose inputs changed: measured
@@ -198,7 +206,7 @@ a cached parity pass can be replayed over a server built from the old code.
 fallback.** `make preflight` checks that the daemon responds, that the probe
 image is present, and that the VM disk can take a write — a full Docker disk
 otherwise surfaces only as `container exited with code 1`. If pre-flight
-fails, fix Docker and say so; do not drop to a narrower run.
+fails, fix Docker and say so; do not report a suite as passed that did not run.
 
 - Build: `go build -o bin/cyoda ./cmd/cyoda`
 - Tidy: `go mod tidy`

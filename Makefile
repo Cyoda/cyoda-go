@@ -119,7 +119,7 @@ PARITY_EXCLUDE := $(subst $(space),|,$(strip $(patsubst %,github.com/cyoda/cyoda
 preflight:             ## Verify Docker can actually serve the test suites
 	@./scripts/preflight-docker.sh
 
-test: preflight        ## Iteration tier: unit + cross-backend parity (~115s cold, ~85s warm — parity always re-runs). Excludes internal/e2e and plugin submodules.
+test: preflight        ## For a change across packages: unit + cross-backend parity (~115s cold, ~85s warm — parity always re-runs). Excludes internal/e2e and plugin submodules.
 	@echo "==> unit — NOT in this tier: internal/e2e, plugin submodules (see test-full)"
 	@pkgs=$$(go list ./... | grep -v '^github.com/cyoda/cyoda-go/internal/e2e$$' | grep -Ev '^($(PARITY_EXCLUDE))$$'); \
 	go test -json -timeout 20m $$pkgs | go run ./scripts/testreport
@@ -142,14 +142,14 @@ test-root-packages: preflight   ## Root packages including internal/e2e, without
 	@pkgs=$$(go list ./... | grep -Ev '^($(PARITY_EXCLUDE))$$'); \
 	go test -json -timeout 30m $$pkgs | go run ./scripts/testreport -must-run 'internal/e2e'
 
-test-full: test-root   ## End-of-deliverable: everything, root + every plugin submodule (~15 min)
+test-full: test-root   ## Everything, root + every plugin submodule (~15 min). CI runs the same on every push; locally only when something calls for it
 	@rpt=$$(mktemp -t testreport); go build -o "$$rpt" ./scripts/testreport; \
 	for m in $(PLUGIN_MODULES); do \
 	  echo "==> $$m"; \
 	  (cd $$m && go test -json -timeout 20m ./... | "$$rpt" -must-run "$$m") || { rm -f "$$rpt"; exit 1; }; \
 	done; rm -f "$$rpt"
 
-# Race detector — run once before opening a PR, not on every iteration.
+# Race detector — CI runs it on every push; locally only to chase a race.
 # Race instrumentation makes tests 2-10× slower (see .claude/rules/race-testing.md).
 # `internal/e2e` is excluded because under race it exceeds the default per-package
 # 10m timeout; the production paths it covers (engine, cluster, store mutexes) are

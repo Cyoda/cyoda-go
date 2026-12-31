@@ -104,7 +104,7 @@ when the check of the row before it passes.
 | 1 | SPI: apply pending Dependabot bumps, rename `CHANGELOG.md` `[Unreleased]` to `[X.Y.Z] - <date>`, push | Preparer | SPI `main`, or SPI `release/vX.Y.Z` for a patch while the next minor is open | — | SPI CI green on that commit | [Coordinated release](#coordinated-release-across-sibling-repos) 1 |
 | 2 | SPI tag | Key holder | the commit of row 1 | — | tag signed: `git cat-file -p <tag>` shows `BEGIN SSH SIGNATURE` | same |
 | 3 | SPI GitHub Release | Preparer | the SPI tag | — | the Go proxy and `sum.golang.org` serve the tag | same |
-| 4 | Release-prep commit: SPI pin, Dependabot bumps, tidy, `dependabot.yml` `target-branch` (minor only), `CHANGELOG.md`, release notes, `COMPATIBILITY.md` | Preparer | `release/vX.Y.Z` | — | `make check-spi-pin-sync`, `make test`, CI green | [Gate 0](#0-reconcile-dependencies-on-the-release-branch-gate), [6.5](#65-update-compatibilitymd) |
+| 4 | Release-prep commit: SPI pin, Dependabot bumps, tidy, `dependabot.yml` `target-branch` (minor only), `CHANGELOG.md`, release notes, `COMPATIBILITY.md` | Preparer | `release/vX.Y.Z` | — | `make check-spi-pin-sync`, CI green | [Gate 0](#0-reconcile-dependencies-on-the-release-branch-gate), [6.5](#65-update-compatibilitymd) |
 | 5 | Release PR `release/vX.Y.Z` → `main` | Preparer | PR | merge commit | CI green on the PR head | [Merging a release PR](#merging-a-release-pr) |
 | 6 | Three plugin tags | Key holder | the release merge commit on `main` | — | each tag signed | [1](#1-plugin-submodule-tags-first) |
 | 7 | Pin commit: root `go.mod` requires the plugin tags | Preparer | pushed to `main` | — | CI green on that commit | [3](#3-pin-plugin-module-versions-to-the-release-tags), [5](#5-verify-ci-is-green) |
@@ -272,9 +272,9 @@ Do this as a single consolidated **release-prep** commit on the release branch,
    the binary tag will be cut. If the tag lands on another day, correct both
    on the open release branch before the announcement
    ([9.5](#95-announce-the-release)).
-6. Verify: `make check-spi-pin-sync` and `make test` locally, then push.
-   CI runs on every push to `release/**` and is the full-suite gate (CLAUDE.md
-   Gate 5): do not also run `make test-full` or `make race` locally.
+6. Verify: `make check-spi-pin-sync` and `go build ./...` locally, then push.
+   CI runs the full suites on every push to `release/**` (CLAUDE.md Gate 5);
+   do not run them locally as well.
 
 After this commit the branch is at latest on everything, so Dependabot's next
 run finds nothing to raise — a clean release with no immediate follow-on churn.
@@ -582,7 +582,7 @@ release follows):
    git commit -m "chore: repin plugin modules to the branch head"
    git push origin "merge/$V"
    ```
-   Run `make test`, open a PR into `release/$V_NEXT`, and merge it with
+   Run `go build ./...`, open a PR into `release/$V_NEXT`, and merge it with
    `merge_method=merge` ([Merging a release PR](#merging-a-release-pr)).
 4. Close the Dependabot PRs that the merge superseded. Re-read each PR's
    current versions first.
@@ -610,7 +610,7 @@ When you bump cyoda-go-spi:
 1. Bump in `go.mod` (root).
 2. Bump identically in `plugins/memory/go.mod`, `plugins/postgres/go.mod`, `plugins/sqlite/go.mod`.
 3. Run `go mod tidy` in each module.
-4. Run `make check-spi-pin-sync` and `make test` locally to confirm green.
+4. Run `make check-spi-pin-sync` and `go build ./...` locally.
 5. Push; CI's `test`, `plugins`, `race` and `per-module-hygiene` jobs verify
    the cross-plugin interactions.
 
