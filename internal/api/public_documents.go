@@ -18,12 +18,10 @@ type documents struct {
 	built map[string][]byte
 }
 
-// serve answers with the document of name, which build makes. A failure of build
-// is answered with 500 and not kept.
+// serve answers with the document of name, which build makes.
 func (d *documents) serve(w http.ResponseWriter, r *http.Request, name, contentType string, build func() ([]byte, error)) {
-	body, err := d.get(name, build)
-	if err != nil {
-		common.WriteError(w, r, common.Internal("failed to build a public document", err))
+	body, ok := d.load(w, r, name, build)
+	if !ok {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
@@ -31,6 +29,17 @@ func (d *documents) serve(w http.ResponseWriter, r *http.Request, name, contentT
 	if _, err := w.Write(body); err != nil {
 		slog.Debug("client left a public document unread", "pkg", "api", "document", name, "err", err)
 	}
+}
+
+// load returns the document of name, which build makes. A failure of build is
+// answered with 500 and not kept.
+func (d *documents) load(w http.ResponseWriter, r *http.Request, name string, build func() ([]byte, error)) ([]byte, bool) {
+	body, err := d.get(name, build)
+	if err != nil {
+		common.WriteError(w, r, common.Internal("failed to build a public document", err))
+		return nil, false
+	}
+	return body, true
 }
 
 func (d *documents) get(name string, build func() ([]byte, error)) ([]byte, error) {

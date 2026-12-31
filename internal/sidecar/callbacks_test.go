@@ -1214,7 +1214,7 @@ func TestCallbacks_BrokenOffOnTheStream(t *testing.T) {
 	}
 	read := func(t *testing.T, o CallbackOptions, meanwhile func()) {
 		t.Helper()
-		resp := do(t, 1, http.MethodGet, "http://"+door(t, o)+"/", nil, http.Header{proxy.TxTokenHeader: {"the-pass"}})
+		resp := do(t, 1, http.MethodGet, "http://"+door(t, o)+"/"+strings.Repeat("x", 4<<10), nil, http.Header{proxy.TxTokenHeader: {"the-pass"}})
 		defer resp.Body.Close()
 		if _, err := io.ReadFull(resp.Body, make([]byte, 4)); err != nil {
 			t.Fatalf("the first part: %v", err)
@@ -1222,6 +1222,13 @@ func TestCallbacks_BrokenOffOnTheStream(t *testing.T) {
 		meanwhile()
 		if _, err := io.ReadAll(resp.Body); err == nil {
 			t.Error("the answer ended well")
+		}
+	}
+	// checkShort checks that the log does not have the whole path.
+	checkShort := func(t *testing.T, log string) {
+		t.Helper()
+		if len(log) > 2<<10 {
+			t.Errorf("%d bytes were logged: %.600q", len(log), log)
 		}
 	}
 	t.Run("dropped by cyoda", func(t *testing.T) {
@@ -1238,6 +1245,7 @@ func TestCallbacks_BrokenOffOnTheStream(t *testing.T) {
 		if s := log.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, "level=ERROR") {
 			t.Errorf("log = %q, want one ERROR line", s)
 		}
+		checkShort(t, log.String())
 	})
 	t.Run("callout ended", func(t *testing.T) {
 		log := captureLog(t)

@@ -286,7 +286,7 @@ func (b *cyodaAnswer) Read(p []byte) (int, error) {
 // passed on. why is what the application would have been told before that.
 func logBrokenAnswer(r *http.Request, why *common.AppError) {
 	slog.Log(r.Context(), why.OperationalLogLevel(), "an answer of cyoda broke off",
-		"pkg", "sidecar", "path", r.URL.Path, "code", why.Code, "err", why.Err)
+		"pkg", "sidecar", "path", common.ShortenPath(r.URL.Path), "code", why.Code, "err", why.Err)
 }
 
 func superseded(cause error) refusal {

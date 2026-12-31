@@ -234,7 +234,7 @@ func (b *GRPCBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // request with it. If that is not to be had it answers the call and returns nil.
 func receiveOpenCall(w http.ResponseWriter, r *http.Request) *http.Request {
 	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(common.UnverifiedTime)); err != nil { // realtime: I/O deadline
-		refuseWithoutLimits(w, err)
+		refuseWithoutLimits(w, r, err)
 		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxOpenCall+1))
@@ -255,9 +255,9 @@ func receiveOpenCall(w http.ResponseWriter, r *http.Request) *http.Request {
 }
 
 // refuseWithoutLimits answers a request whose time limits cannot be set.
-func refuseWithoutLimits(w http.ResponseWriter, err error) {
-	slog.Error("failed to set the time limits of a gRPC request", "pkg", "grpc", "err", err)
-	writeGRPCStatus(w, codes.Internal, "internal error")
+func refuseWithoutLimits(w http.ResponseWriter, r *http.Request, err error) {
+	writeInternal(withRequestEvent(r.Context(), rpcName(r.URL.Path), "", ""), w,
+		common.Internal("failed to set the time limits of a gRPC request", err))
 }
 
 // ServeCallback serves the requests of a compute node that has shown the pass of
@@ -275,7 +275,7 @@ func (b *GRPCBridge) ServeCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
-			refuseWithoutLimits(w, err)
+			refuseWithoutLimits(w, r, err)
 			return
 		}
 		common.MarkVerified(r.Context())

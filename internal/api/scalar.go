@@ -8,6 +8,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 
 	genapi "github.com/cyoda/cyoda-go/api"
+	"github.com/cyoda/cyoda-go/internal/common"
 )
 
 func RegisterDiscoveryRoutes(mux *http.ServeMux, contextPath string) {
@@ -38,7 +39,7 @@ func handleOpenAPISpec(contextPath string) http.HandlerFunc {
 	docs := &documents{}
 	return func(w http.ResponseWriter, r *http.Request) {
 		// The document without its servers.
-		doc, err := docs.get("openapi", func() ([]byte, error) {
+		doc, ok := docs.load(w, r, "openapi", func() ([]byte, error) {
 			swagger, err := genapi.GetSwagger()
 			if err != nil {
 				return nil, err
@@ -46,8 +47,7 @@ func handleOpenAPISpec(contextPath string) http.HandlerFunc {
 			swagger.Servers = nil
 			return json.Marshal(swagger)
 		})
-		if err != nil {
-			http.Error(w, "failed to load spec", http.StatusInternalServerError)
+		if !ok {
 			return
 		}
 
@@ -59,7 +59,7 @@ func handleOpenAPISpec(contextPath string) http.HandlerFunc {
 		}
 		servers, err := json.Marshal(openapi3.Servers{{URL: scheme + "://" + r.Host + contextPath}})
 		if err != nil {
-			http.Error(w, "failed to load spec", http.StatusInternalServerError)
+			common.WriteError(w, r, common.Internal("failed to name the servers of the API document", err))
 			return
 		}
 

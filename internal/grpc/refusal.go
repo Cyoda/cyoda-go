@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,8 +35,7 @@ func WriteRefusal(w http.ResponseWriter, r *http.Request, appErr *common.AppErro
 	}
 	message, err := envelopeMessage(ctx, envelope, appErr)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to answer a refusal", append(requestAttrs(ctx), "err", err)...)
-		writeGRPCStatus(w, codes.Internal, "internal error")
+		writeInternal(ctx, w, common.Internal("failed to answer a refusal", err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/grpc")
@@ -74,6 +72,12 @@ func envelopeMessage(ctx context.Context, envelope envelopeFn, err error) ([]byt
 		return nil, fmt.Errorf("failed to encode the error envelope: %w", err)
 	}
 	return append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(body))), body...), nil
+}
+
+// writeInternal answers with codes.Internal and logs appErr, both with the same
+// ticket.
+func writeInternal(ctx context.Context, w http.ResponseWriter, appErr *common.AppError) {
+	writeGRPCStatus(w, codes.Internal, common.ReportError(ctx, appErr, requestAttrs(ctx)...))
 }
 
 // writeGRPCStatus ends a gRPC answer with its status.

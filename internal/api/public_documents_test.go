@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cyoda/cyoda-go/cmd/cyoda/help"
@@ -69,5 +71,23 @@ func TestHelp_ClientThatLeavesIsNotAnError(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Errorf("logged %s", &logs)
+	}
+}
+
+// A document that cannot be built is answered with a ticket, not with the
+// reason, and is built anew for the next request.
+func TestPublicDocuments_BuildFails(t *testing.T) {
+	docs := &documents{}
+	broken := errors.New("the reason")
+	w := httptest.NewRecorder()
+	if doc, ok := docs.load(w, httptest.NewRequest(http.MethodGet, "/openapi.json", nil), "openapi", func() ([]byte, error) { return nil, broken }); ok {
+		t.Errorf("got %q", doc)
+	}
+	if body := w.Body.String(); w.Code != http.StatusInternalServerError || !strings.Contains(body, `"ticket"`) {
+		t.Errorf("answer %d %s, want 500 with a ticket", w.Code, body)
+	}
+	doc, ok := docs.load(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/openapi.json", nil), "openapi", func() ([]byte, error) { return []byte("{}"), nil })
+	if !ok || string(doc) != "{}" {
+		t.Errorf("then got %q, %v", doc, ok)
 	}
 }

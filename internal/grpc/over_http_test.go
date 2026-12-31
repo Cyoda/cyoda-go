@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -376,14 +377,26 @@ func TestGRPCOverHTTP_AuthenticatesFirst(t *testing.T) {
 }
 
 // A stream whose time limits cannot be lifted would be cut later, so it is
-// refused at once. A ResponseRecorder has no limits to lift.
+// refused at once. A ResponseRecorder has no limits to lift. The client gets the
+// ticket under which the reason is logged.
 func TestGRPCOverHTTP_RefusesWhenTheLimitsStay(t *testing.T) {
+	logs := captureLogs(t)
 	h, closeBridge := GRPCOverHTTP(newEchoServer(t), anyCaller)
 	t.Cleanup(closeBridge)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, cyodapb.CloudEventsService_EntityManage_FullMethodName, nil))
 	if got := w.Result().Trailer.Get("Grpc-Status"); got != "13" {
 		t.Errorf("status %q, want 13, Internal", got)
+	}
+	message, err := url.PathUnescape(w.Result().Trailer.Get("Grpc-Message"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ticket, _ := strings.Cut(message, "[ticket: ")
+	ticket = strings.TrimSuffix(ticket, "]")
+	lines := logs.lines("ERROR")
+	if len(ticket) != 36 || len(lines) != 1 || !strings.Contains(lines[0], ticket) {
+		t.Errorf("message %q, logged %q; want one line with the client's ticket", message, lines)
 	}
 }
 
