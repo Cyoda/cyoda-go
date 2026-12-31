@@ -607,7 +607,7 @@ gcloud sql backups create --instance=cyoda-db --description="before 0.10.1"
 gcloud sql backups list --instance=cyoda-db --format='table(id,enqueuedTime,type,status,description)'
 ```
 
-Write the number of the new version into the description. Go on when the list shows this backup as `SUCCESSFUL`, also if the connection broke.
+Write the number of the new version into the description. Go on when the list shows this backup as `SUCCESSFUL`, also if the connection broke. The list can come as a table, or as one block of lines per backup.
 
 **Install the new version.** Write its number in the first line. If a command fails, those after it do not run; correct the cause and run the block again.
 
@@ -634,7 +634,7 @@ A pnode has 30 s to connect and change the database (`CYODA_STARTUP_TIMEOUT`). F
 gcloud sql backups list --instance=cyoda-db --format='table(id,enqueuedTime,type,status,description)'
 ```
 
-Take the one that says `before` and the new version. If this upgrade was tried more than once, take the one made in the latest attempt, before the new version was started. Restore it once, while the pnode is stopped:
+Take the one whose description says `before` and the new version; you need its `ID`. If this upgrade was tried more than once, take the one made in the latest attempt, before the new version was started. Restore it once, while the pnode is stopped:
 
 ```bash
 BACKUP_ID=the-id-from-the-list
@@ -758,13 +758,20 @@ On 2026-12-30 the setup of this page ran on Cloud Run, in one region, with the e
 | | Result |
 |---|---|
 | Steps 1 to 9 of the setup, run by a script | about 5.5 minutes |
-| Time until the permission of step 9 worked | 85 s |
+| Time until the permission of step 9 worked | 85 s, and 82 s in a second try |
+| Time until callouts were refused after this permission was taken away | 122 s |
 | New revision of the pnode under load, 20 s per callout | 7 requests, none failed |
 | New version of the application under load, 20 s per callout | 14 requests, none failed; 3 were still open on the old version when the new one took over |
 | Pnode stopped while scheduled transitions ran, 20 s per callout | 12 entities, none lost and none `FAILED`; all done 44 s after the next pnode was started |
 | First request while neither the pnode nor the compute node had an instance | 13.9 s, of which 10 s are a wait that was built into the application for this test |
 | `check_callout` with the compute node stopped, the same application | 15 s, with the two tokens that the command makes |
 | HTTP/1.1 client of a pnode with `--use-http2` | works |
+| Idle pnode with a minimum of 0 instances | stopped by itself about 15 minutes after the last request |
+| Change of the signing key, until `check_callout` worked again | 35 s |
+| New version of cyoda: stop, backup, start, check | about 3.5 minutes, of which the backup about 1 minute |
+| Going back: stop, restore, start of the earlier version, check | about 5 minutes. The data from before the backup was there, the data written after it was gone. |
+
+The new version of cyoda was the same program under another tag. So a change of the database by a new version has not been tried on Google Cloud.
 
 An earlier prototype gave these numbers on the same day, with a very small Node.js application and instances of 1 vCPU:
 
