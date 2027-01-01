@@ -4,6 +4,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cyoda sidecar` stops using a refused token before it passes the refusal
+  on.** An application that tried again at once after a `401` could have its
+  request sent with the refused token a second time.
+
 ## [0.10.0] — 2027-01-01
 
 ### Breaking
