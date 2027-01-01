@@ -280,7 +280,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `OTEL_EXPORTER_OTLP_INSECURE` no longer changes it. **With an `http` endpoint
   and `OTEL_EXPORTER_OTLP_INSECURE=false`, traces, metrics and the headers, an
   API key among them, were sent over TLS and are now sent in plain text: change
-  the URL to `https` before the upgrade.** On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  the URL to `https` before the upgrade.** With a CA or client certificate set
+  for the exporter as well, the node does not start: `insecure HTTP endpoint
+  cannot use TLS client configuration`. The other way round, an `https` endpoint
+  with `OTEL_EXPORTER_OTLP_INSECURE=true` was sent plain text and now gets TLS:
+  for a collector without TLS, write `http`. On gRPC spans and metrics the attribute `rpc.response.status_code` is
   now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is now
   `rpc_status_code`), and the gRPC duration histogram has more and finer buckets,
   up to 100 s instead of 10 s. `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 s) now
