@@ -5,9 +5,9 @@ go 1.27.5
 require (
 	github.com/charmbracelet/glamour v1.0.1
 	github.com/cyoda/cyoda-go-spi v0.9.2-0.20270101061609-03b3f735ad72
-	github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20261230023422-688380d91d66
-	github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20261230023422-688380d91d66
-	github.com/cyoda/cyoda-go/plugins/sqlite v0.9.2-0.20261230023422-688380d91d66
+	github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20270101062146-01cdd973f563
+	github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20270101062146-01cdd973f563
+	github.com/cyoda/cyoda-go/plugins/sqlite v0.9.2-0.20270101062146-01cdd973f563
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
@@ -115,8 +115,8 @@ require (
 	github.com/moby/term v0.5.2 // indirect
 	github.com/muesli/reflow v0.3.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/ncruces/go-sqlite3 v0.39.0 // indirect
-	github.com/ncruces/go-sqlite3-wasm/v6 v6.8.35500 // indirect
+	github.com/ncruces/go-sqlite3 v0.39.1 // indirect
+	github.com/ncruces/go-sqlite3-wasm/v6 v6.9.35500 // indirect
 	github.com/ncruces/julianday v1.0.0 // indirect
 	github.com/oapi-codegen/oapi-codegen/v2 v2.9.0 // indirect
 	github.com/oasdiff/yaml v0.1.3 // indirect
@@ -149,10 +149,10 @@ require (
 	go.opentelemetry.io/proto/slim/otlp v1.11.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
-	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/tools v0.53.0 // indirect
+	golang.org/x/tools v0.54.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
 	lukechampine.com/uint128 v1.2.0 // indirect
