@@ -37,7 +37,7 @@ The primary consumer is the Helm chart's pre-install and pre-upgrade Job, which 
 
 ## OPTIONS
 
-- `--timeout <duration>` — Maximum duration for the migration run (default: 5 minutes). Accepts Go duration strings: `30s`, `2m`, `10m`, etc.
+- `--timeout <duration>` — Maximum duration for the migration run (default: 5 minutes). The run stops only between two migrations: one that is running finishes first, so the command can take longer. Do not kill it meanwhile. Accepts Go duration strings: `30s`, `2m`, `10m`, etc.
 
 ## ENVIRONMENT VARIABLES
 

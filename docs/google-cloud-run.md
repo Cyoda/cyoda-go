@@ -677,7 +677,7 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | store cyoda-signi
   restart_pnode
 ```
 
-If the connection breaks, run `restart_pnode`. Check with `check_callout`. If the old key may have leaked, find its version with `gcloud secrets versions list cyoda-signing-key` and end it with `gcloud secrets versions disable VERSION --secret=cyoda-signing-key`.
+If the connection breaks, run `restart_pnode`. Check with `check_callout`. If the old key may have leaked, find its version with `gcloud secrets versions list cyoda-signing-key` and end it with `gcloud secrets versions disable VERSION --secret=cyoda-signing-key`. Then clean up in every tenant: whoever held the key could create clients and trusted keys, and those keep working under the new one. Follow the clean-up and the review of *ADMIN-CLIENT LEAK* in `cyoda help auth integration`.
 
 Cyoda can also sign client tokens with a new key pair without ending those in use; the key in the secret then stays valid: `cyoda help config auth`, *JWT signing keypair rotation*.
 

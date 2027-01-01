@@ -427,9 +427,12 @@ new window has opened.
 - **If `CYODA_JWT_SIGNING_KEY` may be exposed:** generate a new key; update
   the secret for every node; restart every node. Tokens signed by the old key
   or by issued key pairs stop verifying; clients fetch new tokens. Issue new
-  key pairs if you use API rotation. Invalidating or deleting the bootstrap
-  key through the API does not protect stored key pairs: the key still
-  decrypts them. A rotation does not help either, for the same reason.
+  key pairs if you use API rotation. Then clean up in **every** tenant: the
+  key could sign an admin token for any of them, and a client or trusted key
+  created with one keeps working under the new signing key. Do the clean-up
+  and the review of *ADMIN-CLIENT LEAK* in `cyoda help auth integration`.
+  Invalidating or deleting the bootstrap key through the API does not
+  protect stored key pairs: the key still decrypts them. A rotation does not help either, for the same reason.
 - **Invalidating or deleting the bootstrap key** revokes the root key:
   tokens from `cyoda token` are refused after the grace period, if one was
   given, and the node that takes the call logs a WARN that says so. The
