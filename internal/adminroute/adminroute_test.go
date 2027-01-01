@@ -50,6 +50,13 @@ func TestIsAdministration(t *testing.T) {
 		{http.MethodDelete, "/model/%2E%2E/1", "", true},
 		{http.MethodPut, "/api/model/acme%3AOrder/1/lock", "/api", true},
 		{http.MethodGet, "/model/a%2Fb/1/workflow/export", "", false},
+		// a name that is a slash, and a raw path net/url would write otherwise
+		{http.MethodPut, "/model/%2F/1/lock", "", true},
+		{http.MethodDelete, "/api/model/%2F/1", "/api", true},
+		{http.MethodPost, "/api/model/import/JSON/SAMPLE_DATA/%2F/1", "/api", true},
+		{http.MethodPut, `/model/a"%2Fb/1/lock`, "", true},
+		{http.MethodDelete, `/api/model/a"%2Fb/1`, "/api", true},
+		{http.MethodPut, "/api/model/ä%2Fb/1/lock", "/api", true},
 		{http.MethodPut, "/api/entity/JSON%2Fx/1/lock", "/api", false},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, nil)

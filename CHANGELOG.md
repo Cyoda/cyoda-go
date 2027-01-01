@@ -279,7 +279,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   endpoint. On gRPC spans and metrics the attribute `rpc.response.status_code` is
   now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is now
   `rpc_status_code`), and the gRPC duration histogram has more and finer buckets,
-  up to 100 s instead of 10 s. Change alerts and dashboards that name them.
+  up to 100 s instead of 10 s. `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 s) now
+  limits one whole export with its retries, not each attempt: a collector that
+  asks for retries for longer loses the batch. Traces are now also sent again
+  after a refused or reset connection. Change alerts and dashboards that
+  name a renamed or removed metric or label.
   `OTEL_SEMCONV_STABILITY_OPT_IN` with `rpc/old` or `rpc/dup` has no effect any
   more.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**

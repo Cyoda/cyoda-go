@@ -61,7 +61,7 @@ func decodePathValues(next http.Handler) http.Handler {
 		if r.URL.RawPath != "" {
 			for _, key := range chi.RouteContext(r.Context()).URLParams.Keys {
 				value, err := url.PathUnescape(r.PathValue(key))
-				if err != nil {
+				if err != nil { // net/url keeps no malformed RawPath, so only a rewritten URL gets here
 					BindingErrorHandler(w, r, &genapi.InvalidParamFormatError{ParamName: key, Err: err})
 					return
 				}

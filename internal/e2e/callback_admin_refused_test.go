@@ -129,6 +129,8 @@ func TestCallback_ModelAdministration_RefusedUnderToken(t *testing.T) {
 		record("unlockEntityModel, encoded name", res, err)
 		res, err = rc.h.callback(http.MethodDelete, "/api/model/cb-adm%2Ftarget/1", "", rc.token)
 		record("deleteEntityModel, encoded name", res, err)
+		res, err = rc.h.callback(http.MethodPut, "/api/model/%2F/1/unlock", "", rc.token)
+		record("unlockEntityModel, a slash as the name", res, err)
 
 		model := map[string]any{"name": target, "version": 1}
 		for _, g := range []struct {
@@ -178,8 +180,8 @@ func TestCallback_ModelAdministration_RefusedUnderToken(t *testing.T) {
 		t.Fatal("timeout: the processor did not run")
 	}
 
-	if len(r.refused) != 13 {
-		t.Fatalf("outcomes = %d, want 13 (9 HTTP + 4 gRPC)", len(r.refused))
+	if len(r.refused) != 14 {
+		t.Fatalf("outcomes = %d, want 14 (10 HTTP + 4 gRPC)", len(r.refused))
 	}
 	for _, o := range r.refused {
 		if o.err != nil {
