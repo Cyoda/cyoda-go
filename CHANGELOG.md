@@ -4,6 +4,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ## [Unreleased]
 
+## [0.10.0] — 2027-01-01
+
 ### Breaking
 
 - **A cascade sees one value in `transitionForLatestSave`, on every door.**
@@ -561,8 +563,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - Bumped the Go toolchain `go 1.27.4` → `go 1.27.5` (root, all three plugin
   modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
   -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
-- Bumped `golang.org/x/net` `v0.62.0` → `v0.64.0` (with `golang.org/x/crypto`
-  `v0.59.0` → `v0.60.0`) to clear GO-2026-7051 in `idna`.
+- Bumped `golang.org/x/net` `v0.62.0` → `v0.65.0` (with `golang.org/x/crypto`
+  `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 in `idna`.
+- Bumped the OpenTelemetry modules `v1.47.0` → `v1.48.0`, which fixes the
+  published advisories for the OTLP HTTP trace and metric exporters.
 
 ## [0.9.1] — 2026-11-25
 
