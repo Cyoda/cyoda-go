@@ -10,15 +10,21 @@ import (
 // checkOTLPEndpoints refuses collector settings with which telemetry would go in
 // plain text although they ask for TLS: its headers can hold an API key. The
 // exporters let the URL's scheme decide, and only log a URL they cannot parse or
-// a certificate they cannot read and go on without it. So a URL that does not
-// parse is refused, and so is an http URL next to an INSECURE variable other
-// than true or to any certificate variable, whether its file can be read or not.
+// a certificate they cannot read and go on without it. So a value that is not an
+// http or https URL with a host is refused, and so is an http URL next to an
+// INSECURE variable other than true or to any certificate variable, whether its
+// file can be read or not.
 func checkOTLPEndpoints() error {
 	for _, signal := range []string{"", "TRACES_", "METRICS_"} {
 		// The error leaves out the URL, which can hold a password.
 		key := "OTEL_EXPORTER_OTLP_" + signal + "ENDPOINT"
-		if _, err := url.Parse(strings.TrimSpace(os.Getenv(key))); err != nil {
-			return fmt.Errorf("%s is not a valid URL", key)
+		value := strings.TrimSpace(os.Getenv(key))
+		if value == "" {
+			continue
+		}
+		u, err := url.Parse(value)
+		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("%s is not an http or https URL with a host", key)
 		}
 	}
 	for _, signal := range []string{"TRACES_", "METRICS_"} {

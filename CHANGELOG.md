@@ -234,9 +234,16 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   TLS. The node now refuses to start with these settings, and with an `http` URL
   and a CA or client certificate for the exporter, because telemetry and its
   headers, an API key among them, would go in plain text. It also refuses a
-  collector URL that is not valid, which was only logged before. An `https` URL with one of them set to `true` was sent plain text and now gets
-  TLS. Migration: before the upgrade, write `https` for a collector with TLS and
-  `http` for one without.
+  collector URL that is not `http` or `https` with a host, such as
+  `collector:4318`. An `https` URL with one of them set to `true` was sent plain
+  text and now gets TLS. Migration: before the upgrade, write `https` for a
+  collector with TLS and `http` for one without.
+
+- **A token with a time claim that is not a time is refused.** An `nbf` that is
+  not a number was ignored. It is now refused, and so is an `exp`, `iat` or `nbf`
+  below 0 or after the year 9999: an assertion gets `400 invalid_request`, a
+  bearer token `401`. Migration: write these claims as numbers, in seconds since
+  the Unix epoch.
 
 - **A name in a request path is decoded exactly once.** A path that a client
   encoded in the usual way was decoded twice. So a name with a percent sign, such

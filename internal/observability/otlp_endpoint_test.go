@@ -24,7 +24,12 @@ func TestCheckOTLPEndpoints(t *testing.T) {
 		{"http, TLS asked for", map[string]string{ep: "http://c:4318", ins: "false"}, ep + " " + ins},
 		{"scheme in capitals", map[string]string{ep: "HTTP://c:4318", ins: "0"}, ep + " " + ins},
 		{"https, TLS asked for", map[string]string{ep: "https://c:4318", ins: "false"}, ""},
-		{"no scheme that decides", map[string]string{ep: "c:4318", ins: "false"}, ""},
+		// The exporter finds no host in these, or would not speak HTTP.
+		{"no scheme", map[string]string{ep: "c:4318"}, ep},
+		{"no scheme, no port", map[string]string{ep: "collector.example.com"}, ep},
+		{"no host", map[string]string{ep: "https://"}, ep},
+		{"a port alone is this machine", map[string]string{ep: "http://:4318"}, ""},
+		{"another scheme", map[string]string{mep: "unix:///run/c.sock"}, mep},
 		{"traces variable", map[string]string{ep: "http://c:4318", tins: "false"}, ep + " " + tins},
 		{"metrics variable", map[string]string{ep: "http://c:4318", mins: "no"}, ep + " " + mins},
 		{"traces URL", map[string]string{ep: "https://c:4318", tep: "http://t:4318", ins: "false"}, tep + " " + ins},
