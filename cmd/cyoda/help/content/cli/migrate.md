@@ -85,7 +85,7 @@ cyoda migrate
 
 **`CYODA_POSTGRES_ENTITY_PERIODS=true, but this database was installed without the period table`**, or the reverse — the setting differs from the mode the database was installed in. The error names the value to set, on every node. To get the other mode, install a new database.
 
-**`N model(s) have a unique key from before v0.10.0: this database cannot be upgraded and was not changed`** — v0.9.x saved unique keys without the date types of their fields, and compared dates in them as text. They are not converted. The refusal comes before the first change: the schema version is as it was, not dirty, and the earlier version still runs on the database. To use the new version, follow MOVING TO A NEW DATABASE. SQLite refuses such a file in the same words when a node opens it.
+**`N model(s) have a unique key from before v0.10.0: this database cannot be upgraded and was not changed`** — v0.9.x saved unique keys without the date types of their fields, and compared dates in them as text. They are not converted. The refusal comes before the first change: the schema version is as it was, not dirty, and the earlier version still runs on the database. To use the new version, follow MOVING TO A NEW DATABASE. SQLite refuses such a file in the same words when a node with automatic migration opens it.
 
 **`N entities hold history from before v0.9.0: this database cannot answer a read at an instant and must be created anew`** — the database holds entity versions that v0.8.x wrote with dates that do not follow the order of the versions. There is no repair: create a new database, or restore the backup and keep running the earlier version.
 
@@ -137,12 +137,20 @@ If a criterion needs a correction, keep clients away during the upgrade and star
 
 For a database from v0.9.x that the new version refuses. Nothing is converted, and the new version cannot open the old database, so take out everything you need with the version that wrote it.
 
-1. With the earlier version running on the old database, export the workflows of every model (`GET /api/model/{entityName}/{modelVersion}/workflow/export`), and read out the entities and messages you want to keep. Note each model's change level and unique keys.
+1. With the earlier version running on the old database, export the workflows of every model (`GET /api/model/{entityName}/{modelVersion}/workflow/export`), and read out the entities and messages you want to keep. Note each model's unique keys, which its export carries (`GET /api/model/export/SIMPLE_VIEW/{entityName}/{modelVersion}`), and its change level, which no API returns. Read the levels from the database; an empty value means that none was set:
+
+```sql
+-- PostgreSQL
+SELECT tenant_id, model_name, model_version, doc->>'changeLevel' FROM models;
+-- SQLite
+SELECT tenant_id, model_name, model_version, json_extract(doc, '$.changeLevel') FROM models;
+```
+
 2. Correct the exported workflows. An export by v0.9.x leaves out `"attachEntity": false` of a processor, and an import reads a missing value as `true`: add it where it was set. Correct the criteria as CHECKING STORED CRITERIA says.
 3. Start the new version on an empty database. Create the M2M clients, signing key pairs and trusted keys again: they are in the old database only.
 4. For each model: import it from sample data, set its change level and its unique keys, and lock it.
 5. Import the workflows **before** you load any entity. An export cannot be posted back unchanged: see *Re-importing an export* in `cyoda help workflows`. Without a workflow, an entity runs the built-in default workflow: the write succeeds, with only a `Cyoda-Warning` header and a line in the log.
-6. Load the entities. Each one is created anew: it gets a new id, starts in the initial state of its workflow and has no earlier history.
+6. Load the entities. Each one is created anew: it gets a new id, starts in the initial state of its workflow and has no earlier history. Automated transitions and their processors run again, so an effect outside cyoda, such as a message sent, can repeat.
 
 ## ADDING AN INDEX MIGRATION
 
