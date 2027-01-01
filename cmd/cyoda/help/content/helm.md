@@ -215,7 +215,7 @@ Name of a Kubernetes Secret with a separate Postgres DSN for the migration Job: 
 Key within `migrate.postgres.existingSecret` whose value is the migration DSN. Used only when `migrate.postgres.existingSecret` is set.
 
 **`migrate.activeDeadlineSeconds`** — integer — default `600`
-`activeDeadlineSeconds` for the pre-upgrade migration Job.
+`activeDeadlineSeconds` for the pre-upgrade migration Job. Kubernetes kills the Job when it is over, in the middle of a migration if need be. Before an upgrade that converts large tables, set it above the time the conversion takes on a copy of the database. `cyoda migrate` in the Job also stops after 5 minutes, but only between two migrations, and the next try goes on from there (`migrate.backoffLimit`).
 
 **`migrate.backoffLimit`** — integer — default `2`
 `backoffLimit` for the migration Job.

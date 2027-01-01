@@ -63,7 +63,7 @@ The scope appears on OTLP-pushed traces and metrics only: the
 
 **Standard OTel env vars read by cyoda-go when `CYODA_OTEL_ENABLED=true`:**
 
-- `OTEL_EXPORTER_OTLP_ENDPOINT` — base URL of the OTLP HTTP collector (e.g. `http://localhost:4318`). Applies to both trace and metric exporters unless overridden by signal-specific vars. The scheme decides about TLS: `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and `OTEL_EXPORTER_OTLP_METRICS_INSECURE` do not change it for an `http` or `https` URL.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` — base URL of the OTLP HTTP collector (e.g. `http://localhost:4318`). Applies to both trace and metric exporters unless overridden by signal-specific vars. The scheme decides about TLS: `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and `OTEL_EXPORTER_OTLP_METRICS_INSECURE` do not change it for an `http` or `https` URL. An `http` URL with one of them set to anything but `true` is refused at startup.
 - `OTEL_EXPORTER_OTLP_CERTIFICATE` — file with the CA certificate the collector's certificate is checked against. `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY` — files with the client certificate and its key. They need an `https` URL: with an `http` URL the node does not start, `insecure HTTP endpoint cannot use TLS client configuration`. Each has a form for one signal, such as `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE`.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` — OTLP HTTP endpoint for traces. Overrides `OTEL_EXPORTER_OTLP_ENDPOINT` for the trace exporter.
 - `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` — OTLP HTTP endpoint for metrics. Overrides `OTEL_EXPORTER_OTLP_ENDPOINT` for the metric exporter.

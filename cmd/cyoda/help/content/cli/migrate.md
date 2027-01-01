@@ -97,6 +97,19 @@ SELECT to_regclass('entity_periods');
 
 Only if this returns `entity_periods`, set the version to 29 with `dirty = false`, and run again. If it returns NULL, migration 29 is not complete: do not set the version to 29.
 
+**A run that was killed during migrations 19 to 27** leaves the database marked dirty at that version N. PostgreSQL applies each of them completely or not at all, and it can complete one after the run was killed. With every node stopped, wait until no statement of the migration is running (`SELECT pid, state, query FROM pg_stat_activity WHERE datname = current_database();`). Then find out whether migration N is complete:
+
+- N is 19: it is complete if this returns a row:
+
+```sql
+SELECT 1 FROM information_schema.columns
+ WHERE table_schema = current_schema() AND table_name = 'entities' AND column_name = 'state';
+```
+
+- N is 20 to 27: reset the version to N-1 and run again. If the run reports that something the migration creates already exists, or that something it drops does not exist, migration N was complete.
+
+If it is complete, set the version to N with `dirty = false`, and run again. If it is not, set it to N-1 and run again. Do not repair rows after a run that was killed: on a converted database migration 19 reports `hold a document without a _meta block` for good data.
+
 ## ADDING AN INDEX MIGRATION
 
 An index on a table that already holds data must be built with `CREATE INDEX CONCURRENTLY`, alone in its own migration file. A plain `CREATE INDEX` takes a lock that conflicts with every insert, update and delete on that table for the whole build.

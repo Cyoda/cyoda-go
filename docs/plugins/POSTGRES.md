@@ -895,7 +895,9 @@ returned an error is closed instead of going back to the pool.
   is not a JSON object, or has no `_meta` object, makes the migration fail.
   The data and schema are then unchanged, but the migration version is left
   marked dirty at 19, and the next start or `cyoda migrate` refuses with
-  `database migration state is dirty at version 19`. The operator repairs the
+  `database migration state is dirty at version 19`. If the first run was
+  killed, the migration may be complete: check that first, as `cyoda help cli
+  migrate` describes, and change no row. Otherwise the operator repairs the
   row, sets the recorded version back to 18 with the dirty flag cleared, and
   runs the migration again (`cyoda help cli migrate`). The index is a plain
   `CREATE INDEX` for the reason given for `000013`. The migration analyzes both

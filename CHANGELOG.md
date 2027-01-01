@@ -117,6 +117,93 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   conditions on entity data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
   lists each change.
 
+- **A condition operand must have a type its field declares; nothing is
+  converted between types.** This holds on every surface that takes a
+  condition: direct and async search over HTTP and gRPC, conditional delete,
+  the grouped-statistics condition and workflow criteria. An operand keeps its
+  JSON type: a number has the field's numeric types, a boolean `BOOLEAN`, and
+  a string the date or time type it is written in, else `STRING`. An operand
+  with no type on its field that the operator applies to is refused with
+  `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
+  every operand was turned into text and parsed again: `EQUALS "7"` matched a
+  stored `7`, the number `2024` was read as a year, `EQUALS 7` and
+  `EQUALS true` were compared as text on a text field, the operand of a
+  string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
+  and a string operator matched a stored date as text. A positive operator
+  compares the operand only with stored values of its type, and a negative
+  operator is its complement over present values: `NOT_CONTAINS "2024"` on a
+  field of date-times and text returns every date-time. An async search job
+  checks its condition again when it runs, reading the model once more if its
+  node's copy refuses it, and fails with the refusal a direct search answers.
+  Migration: send each operand as the JSON type of the field (`7`, not `"7"`;
+  `true`, not `"true"`).
+
+- **Built-in fields are typed.** `state` and `transitionForLatestSave` are
+  text, `id` and `transactionId` are UUIDs, and `creationDate` and
+  `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
+  `id STARTS_WITH "ab"`, an ordering on `id` and
+  `creationDate LESS_THAN "2024"` are refused, in a search and at workflow
+  import (`400 VALIDATION_FAILED`). A UUID compares by value, so the same id
+  in upper case is equal. An empty built-in value is absent: while a create
+  runs, a criterion sees no `transitionForLatestSave`, so `IS_NULL` matches it
+  and `NOT_EQUAL "X"` no longer does.
+
+- **Dates and times are strict and compare at full precision.** A date or
+  time operand is written in the format of a type the field declares. A year,
+  a date or a date-time without an offset is no longer moved to an instant on
+  `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, and a
+  date-time with an offset is refused on a `LOCAL_DATE_TIME` field. Dates and
+  times compare to the nanosecond, in conditions and in search `orderBy`, and
+  are no longer cut to milliseconds; digits finer than a nanosecond are
+  dropped. A data field that declares one date or time type sorts
+  chronologically, a `ZONED_DATE_TIME` by its instant; it sorted by its text.
+
+- **Grouped-statistics keys are typed.** A key keeps its JSON type: the number
+  `5` and the string `"5"` are two buckets, `5`, `5.0` and `5e0` are one, and
+  a number key has one exact spelling; `true` and `false` are booleans; two
+  offsets of one instant are one bucket, keyed in UTC. Buckets of equal count
+  are ordered by key by meaning: numbers by value (`9` before `10`), dates and
+  times chronologically. Before, a key was the JSON text of the value, numbers
+  were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
+  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket
+  (on a node whose copy of the model is current).
+
+- **Grouped statistics check their paths against the model.** A `groupBy`
+  path the model declares only as an object or an array, or only as null, is
+  refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
+  aggregation `field` that declares no numeric type is refused with
+  `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
+  description now gives the default alias the server answers (`sum_amount`,
+  not `sum($.amount)`).
+
+- **A unique key compares values, not text.** Two spellings of one date or time
+  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`) on a key field
+  are now a duplicate (`409 UNIQUE_VIOLATION`).
+
+- **A write that would add a date or time type to a unique-key field is
+  refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its
+  fields' date and time types when it is defined; a model that holds entities
+  cannot gain one, since unlocking a model needs it to be empty. Once the field
+  declares `STRING`, such a value is accepted as text. Unlocking a model and
+  changing its unique keys are done only on an idle system, and operators
+  ensure it.
+
+- **A workflow export keeps a processor's `attachEntity: false`.** The export
+  left it out, and an import reads an absent `attachEntity` as `true`, so
+  importing an export again made the processor receive the entity payload it
+  was configured not to get. The export now always carries a processor's value.
+  An export made by an earlier version is still missing the `false`: export
+  the workflow again, or add `"attachEntity": false` to the file, before
+  importing it. Where such an export was already imported, the processor is
+  now set to `true`: import the workflow with `"attachEntity": false`.
+
+- **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
+  The function `cyoda_try_float8` catches an exception and is
+  `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
+  cyoda-go is built and tested on 18. The test, CI, example and dev images are
+  `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
+  so the compose files mount their volume there.
+
 - **PostgreSQL: the upgrade needs every node stopped, and refuses some history
   from before v0.9.0.** Migrations `000028` and `000029` prepare the database
   for the new reads at a `pointInTime`; a node of an earlier version must not
@@ -137,9 +224,9 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and
   `OTEL_EXPORTER_OTLP_METRICS_INSECURE` no longer change it for an `http` or
   `https` URL. An `http` URL with one of them set to anything but `true` used
-  TLS; its traces, metrics and headers, an API key among them, now go in plain
-  text, and with a CA or client certificate set for the exporter the node does
-  not start (`insecure HTTP endpoint cannot use TLS client configuration`). An
+  TLS. The node now refuses to start with these settings, and with an `http` URL
+  and a CA or client certificate for the exporter, because telemetry and its
+  headers, an API key among them, would go in plain text. An
   `https` URL with one of them set to `true` was sent plain text and now gets
   TLS. Migration: before the upgrade, write `https` for a collector with TLS and
   `http` for one without.
@@ -240,14 +327,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   endpoints, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. The new default
   covers all of these. See `cyoda help run` (SHUTDOWN TIMING).
 
-- **A write that would add a date or time type to a unique-key field is
-  refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its
-  fields' date and time types when it is defined; a model that holds entities
-  cannot gain one, since unlocking a model needs it to be empty. Once the field
-  declares `STRING`, such a value is accepted as text. Unlocking a model and
-  changing its unique keys are done only on an idle system, and operators
-  ensure it.
-
 - **The WARN for a rejected token names nothing of the token.** Its `detail` gives
   the reason and the issuer or audience that was expected, and no longer the
   token's own key id, issuer, audience or algorithm.
@@ -305,12 +384,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `OTEL_EXPORTER_OTLP_COMPRESSION` is read in any letter case, and a value other
   than `gzip` and `none` is ignored with a warning. Double slashes in the path of
   the collector URL are kept as written. See also Breaking.
-- **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
-  The function `cyoda_try_float8` catches an exception and is
-  `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
-  cyoda-go is built and tested on 18. The test, CI, example and dev images are
-  `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
-  so the compose files mount their volume there.
 - **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
   migration `000019` and SQLite migration `000015` move each entity's state,
   transition, change type, attribution and transaction id into columns, out
@@ -416,15 +489,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   A write costs about 0.1 ms more (at 200,000 versions), for a wider index.
   Migration `000017` rebuilds that index at the first start. No `ANALYZE` is needed.
 
-- **A workflow export keeps a processor's `attachEntity: false`.** The export
-  left it out, and an import reads an absent `attachEntity` as `true`, so
-  importing an export again made the processor receive the entity payload it
-  was configured not to get. The export now always carries a processor's value.
-  An export made by an earlier version is still missing the `false`: export
-  the workflow again, or add `"attachEntity": false` to the file, before
-  importing it. Where such an export was already imported, the processor is
-  now set to `true`: import the workflow with `"attachEntity": false`.
-
 - **PostgreSQL: a point read or write of a tenant that `ANALYZE` has not
   sampled no longer reads the whole tenant.** PostgreSQL estimated such a
   tenant (a new one, or one grown since the last `ANALYZE`) at one row, and
@@ -463,9 +527,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   another kind than the field's (a string on a number field). It sorts after
   the field's own values, grouped by kind. PostgreSQL failed a boolean sort
   over a stored string, and each backend ordered such values its own way.
-- **A unique key compares values, not text.** Two spellings of one date or time
-  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`) on a key field
-  are now a duplicate (`409 UNIQUE_VIOLATION`).
 - **A node with an out-of-date schema no longer refuses a write the current
   schema accepts.** A refusal that depends on the schema is decided again on a
   fresh read of the model, and only a refusal on the fresh schema stands.
@@ -531,60 +592,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **On PostgreSQL a position over a value that is no array is absent.**
   For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
   `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
-- **A condition operand must have a type its field declares; nothing is
-  converted between types.** This holds on every surface that takes a
-  condition: direct and async search over HTTP and gRPC, conditional delete,
-  the grouped-statistics condition and workflow criteria. An operand keeps its
-  JSON type: a number has the field's numeric types, a boolean `BOOLEAN`, and
-  a string the date or time type it is written in, else `STRING`. An operand
-  with no type on its field that the operator applies to is refused with
-  `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
-  every operand was turned into text and parsed again: `EQUALS "7"` matched a
-  stored `7`, the number `2024` was read as a year, `EQUALS 7` and
-  `EQUALS true` were compared as text on a text field, the operand of a
-  string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
-  and a string operator matched a stored date as text. A positive operator
-  compares the operand only with stored values of its type, and a negative
-  operator is its complement over present values: `NOT_CONTAINS "2024"` on a
-  field of date-times and text returns every date-time. An async search job
-  checks its condition again when it runs, reading the model once more if its
-  node's copy refuses it, and fails with the refusal a direct search answers.
-  Migration: send each operand as the JSON type of the field (`7`, not `"7"`;
-  `true`, not `"true"`).
-- **Built-in fields are typed.** `state` and `transitionForLatestSave` are
-  text, `id` and `transactionId` are UUIDs, and `creationDate` and
-  `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
-  `id STARTS_WITH "ab"`, an ordering on `id` and
-  `creationDate LESS_THAN "2024"` are refused, in a search and at workflow
-  import (`400 VALIDATION_FAILED`). A UUID compares by value, so the same id
-  in upper case is equal. An empty built-in value is absent: while a create
-  runs, a criterion sees no `transitionForLatestSave`, so `IS_NULL` matches it
-  and `NOT_EQUAL "X"` no longer does.
-- **Dates and times are strict and compare at full precision.** A date or
-  time operand is written in the format of a type the field declares. A year,
-  a date or a date-time without an offset is no longer moved to an instant on
-  `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, and a
-  date-time with an offset is refused on a `LOCAL_DATE_TIME` field. Dates and
-  times compare to the nanosecond, in conditions and in search `orderBy`, and
-  are no longer cut to milliseconds; digits finer than a nanosecond are
-  dropped. A data field that declares one date or time type sorts
-  chronologically, a `ZONED_DATE_TIME` by its instant; it sorted by its text.
-- **Grouped-statistics keys are typed.** A key keeps its JSON type: the number
-  `5` and the string `"5"` are two buckets, `5`, `5.0` and `5e0` are one, and
-  a number key has one exact spelling; `true` and `false` are booleans; two
-  offsets of one instant are one bucket, keyed in UTC. Buckets of equal count
-  are ordered by key by meaning: numbers by value (`9` before `10`), dates and
-  times chronologically. Before, a key was the JSON text of the value, numbers
-  were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
-  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket
-  (on a node whose copy of the model is current).
-- **Grouped statistics check their paths against the model.** A `groupBy`
-  path the model declares only as an object or an array, or only as null, is
-  refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
-  aggregation `field` that declares no numeric type is refused with
-  `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
-  description now gives the default alias the server answers (`sum_amount`,
-  not `sum($.amount)`).
 - **An async search's `failureReason` follows the engine's rule on every
   storage backend.** A backend that runs async searches itself recorded a
   text of its own, which the status read replaced with `search failed

@@ -79,6 +79,10 @@ func Init(ctx context.Context, serviceName, nodeID string, otelEnabled bool) (fu
 
 		// --- Gated OTLP push + tracing (fatal on error, BEFORE provider publish) ---
 		if otelEnabled {
+			if err := checkOTLPEndpoints(); err != nil {
+				initErr = err
+				return
+			}
 			metricExporter, err := otlpmetrichttp.New(ctx)
 			if err != nil {
 				initErr = fmt.Errorf("create metric exporter: %w", err)

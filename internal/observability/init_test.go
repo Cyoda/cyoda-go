@@ -109,3 +109,13 @@ func TestMetricsHandler_ResolvesLiveRegistryAcrossReset(t *testing.T) {
 		t.Fatal("handler wired before Init did not resolve the live registry")
 	}
 }
+
+func TestInit_RefusesPlainTextWhereTLSIsAskedFor(t *testing.T) {
+	observability.ResetInit()
+	t.Cleanup(observability.ResetInit)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.invalid:4318")
+	t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "false")
+	if _, err := observability.Init(context.Background(), "test", "node", true); err == nil {
+		t.Fatal("Init accepted an http collector URL with INSECURE=false")
+	}
+}
