@@ -126,7 +126,7 @@ A request body spells its member names exactly as the spec declares them, each o
 
 ## PATH VALUES
 
-A value in a request path (a model name, a transition, an id) is the path segment, percent-decoded exactly once. Encode each value once, with every `/` and `%` in it: the model `a/b` is `a%2Fb`, and the model `100%` is `100%25`. An encoded slash does not separate segments.
+A value in a request path (a model name, a transition, an id) is the path segment, percent-decoded exactly once. Encode each value once, with every `/` and `%` in it: the model `a/b` is `a%2Fb`, and the model `100%` is `100%25`. An encoded slash does not separate segments. The tenant in the token URL `/tenants/{tenant}/oauth/token` is the exception: it is never encoded, and a path with an encoded character there is refused with `400 invalid_request` (see `cyoda help config auth`).
 
 ## QUERY PARAMETERS
 

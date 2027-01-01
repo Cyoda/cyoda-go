@@ -144,6 +144,12 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   TLS. Migration: before the upgrade, write `https` for a collector with TLS and
   `http` for one without.
 
+- **A name in a request path is decoded exactly once.** A path that a client
+  encoded in the usual way was decoded twice. So a name with a percent sign, such
+  as the model `100%` sent as `100%25`, was refused or taken for another name,
+  and `a%252Fb` named `a/b`; it now names `a%2Fb`. Migration: encode each name
+  once. A client that encoded twice to get around this must stop.
+
 - **PostgreSQL: the extension `btree_gist` is needed by default.** The
   migration installs it when its role has `CREATE` on the database. Otherwise
   have an administrator run `CREATE EXTENSION btree_gist`, or set
@@ -284,7 +290,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 - **OpenTelemetry: metrics and attributes that changed.** With
   `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
-  `http.server.response.body.size` are no longer recorded, and the HTTP server
+  `http.server.response.body.size` are no longer recorded by default, and the HTTP server
   metrics carry no `server.address` and `server.port`, which a caller could
   choose. On gRPC spans and metrics the attribute `rpc.response.status_code` is
   now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is
@@ -297,7 +303,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   a collector that asks for retries for longer loses the batch. Traces are now
   also sent again after a refused or reset connection.
   `OTEL_EXPORTER_OTLP_COMPRESSION` is read in any letter case, and a value other
-  than `gzip` and `none` is ignored with a warning. See also Breaking.
+  than `gzip` and `none` is ignored with a warning. Double slashes in the path of
+  the collector URL are kept as written. See also Breaking.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
@@ -354,11 +361,6 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   that answered a processor callout with a criterion's or a function's response was
   taken to have succeeded with no data, and the operation went on. The callout now
   fails with `400 WORKFLOW_FAILED`, not retryable.
-- **A name in a request path is decoded exactly once.** A name that holds a
-  percent sign, such as the model `100%` sent as `100%25`, was refused or taken
-  for another name, because a path that a client encoded in the usual way was
-  decoded twice: `a%252Fb` named `a/b` and now names `a%2Fb`. Encode each name
-  once; a client that encoded twice to get around this must stop.
 - **A model whose name holds a slash is protected inside a transaction too.** A
   request with a transaction token that changes a model is refused with
   `400 MODEL_ADMIN_IN_JOINED_TRANSACTION`. With an encoded slash in the name

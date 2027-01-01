@@ -6,6 +6,10 @@ A value in a request path (a model name, a transition, an id) is the
 percent-decoded path segment, decoded exactly once, however the client encoded
 it. An encoded slash does not separate segments.
 
+The `{tenant}` segment of the token URL `/tenants/{tenant}/oauth/token` is the
+exception: it is taken as written, never decoded, and a path that needs encoding
+is refused there with `400 invalid_request`.
+
 | Segment | Value |
 |---|---|
 | `acme:Order`, `acme%3AOrder` | `acme:Order` |
