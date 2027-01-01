@@ -5,9 +5,9 @@ go 1.27.5
 require (
 	github.com/charmbracelet/glamour v1.0.1
 	github.com/cyoda/cyoda-go-spi v0.10.0
-	github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20270101062146-01cdd973f563
-	github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20270101062146-01cdd973f563
-	github.com/cyoda/cyoda-go/plugins/sqlite v0.9.2-0.20270101062146-01cdd973f563
+	github.com/cyoda/cyoda-go/plugins/memory v0.9.2-0.20270101064757-8c9b74759d2b
+	github.com/cyoda/cyoda-go/plugins/postgres v0.9.2-0.20270101064757-8c9b74759d2b
+	github.com/cyoda/cyoda-go/plugins/sqlite v0.9.2-0.20270101064757-8c9b74759d2b
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
