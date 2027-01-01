@@ -112,15 +112,36 @@ SELECT 1 FROM information_schema.columns
 
 If it is complete, set the version to N with `dirty = false`, and run again. If it is not, set it to N-1 and run again. Do not repair rows after a run that was killed: on a converted database migration 19 reports `hold a document without a _meta block` for good data.
 
+## CHECKING STORED CRITERIA
+
+Version 0.10.0 decides conditions by type, and neither the migration nor a workflow import checks the operands on data fields. So go through the criteria of every stored workflow, pre-checks of `function` conditions included, before the upgrade.
+
+These are refused when the criterion is evaluated. The save fails with `400 WORKFLOW_FAILED`, and a scheduled transition can fail for good:
+
+- **an operand that is not the JSON type of its field**: `"5"` on a number, `"true"` on a boolean, `7` on text, or a number or boolean with a text operator (`CONTAINS 7`);
+- **a date or time not written in the format of a type its field declares**, whether shorter or longer: `"2024"` or `"2024-01-01"` on `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, a date-time on a `LOCAL_DATE`, `YEAR`, `YEAR_MONTH` or `LOCAL_TIME` field, a date-time with an offset on a `LOCAL_DATE_TIME` field;
+- **a range whose two bounds have no type in common** on the field;
+- **a text or ordering operator on `id` or `transactionId`**, such as `STARTS_WITH` or `GREATER_THAN`, or an operand there that is not a UUID.
+
+These give another result **without an error**:
+
+- **a field that declares several types**, such as `INTEGER` and `STRING`, or `LOCAL_DATE` and `STRING`. An operand matches only stored values of its own type: `EQUALS "7"` no longer matches the number `7`, `EQUALS 7` no longer matches the text `"7"`, and `STARTS_WITH "2024"` no longer matches a date. A negative operator, such as `NOT_EQUAL` or `NOT_CONTAINS`, matches those values instead;
+- **`transitionForLatestSave`** (alias `previousTransition`). It is the transition of the version the request started from, no longer the one the request names. On a create it is absent: `IS_NULL` matches it, and `NOT_EQUAL "X"` does not;
+- **dates and times that differ by less than a millisecond**. They are compared to the nanosecond, so `EQUALS` no longer matches them.
+
+To find the refused ones, send each condition without its `function` parts as a direct search for the model (`cyoda help search`) to a server of the new version that has the same model. It applies the same checks and answers `400` with the reason. The second list needs reading.
+
+If a criterion needs a correction, keep clients away during the upgrade and start every node with `CYODA_SCHEDULER_ENABLED=false`. Otherwise scheduled transitions that fell due during the upgrade run on the old criteria at once. Import the corrected workflows, then restart the nodes with the scheduler on and let clients write again.
+
 ## MOVING TO A NEW DATABASE
 
 For a database from v0.9.x that the new version refuses. Nothing is converted, and the new version cannot open the old database, so take out everything you need with the version that wrote it.
 
 1. With the earlier version running on the old database, export the workflows of every model (`GET /api/model/{entityName}/{modelVersion}/workflow/export`), and read out the entities and messages you want to keep. Note each model's change level and unique keys.
-2. Correct the exported workflows. An export by v0.9.x leaves out `"attachEntity": false` of a processor, and an import reads a missing value as `true`: add it where it was set. Correct the criteria that the new version refuses; the release notes list them.
+2. Correct the exported workflows. An export by v0.9.x leaves out `"attachEntity": false` of a processor, and an import reads a missing value as `true`: add it where it was set. Correct the criteria as CHECKING STORED CRITERIA says.
 3. Start the new version on an empty database. Create the M2M clients, signing key pairs and trusted keys again: they are in the old database only.
 4. For each model: import it from sample data, set its change level and its unique keys, and lock it.
-5. Import the workflows **before** you load any entity. Without one, an entity runs the built-in default workflow: the write succeeds, with only a `Cyoda-Warning` header and a line in the log.
+5. Import the workflows **before** you load any entity. An export cannot be posted back unchanged: see *Re-importing an export* in `cyoda help workflows`. Without a workflow, an entity runs the built-in default workflow: the write succeeds, with only a `Cyoda-Warning` header and a line in the log.
 6. Load the entities. Each one is created anew: it gets a new id, starts in the initial state of its workflow and has no earlier history.
 
 ## ADDING AN INDEX MIGRATION
