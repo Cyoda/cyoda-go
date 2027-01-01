@@ -212,6 +212,10 @@ func (s *entityStore) classifyScanError(err error) error {
 // runSearch is ever reached, so the LIMIT pushdown and the overflow checks
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
+	opts, err := s.withStoredKeys(ctx, q, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
+	}
 	written := func() ([]string, bool) { return s.ownWrites(ctx) }
 	baseQuery, baseArgs, residual, err := s.searchQuery(s.currentRoot(), filter, opts, written)
 	if err != nil {

@@ -133,6 +133,42 @@ func TestKeyLookup_UsesClaimsIndex(t *testing.T) {
 	}
 }
 
+// TestKeyLookup_StaleDefinitions: a node that missed a change of the model's
+// unique keys gives the definitions it has cached. The claims are those of the
+// stored definitions, so the search uses these and finds every match.
+func TestKeyLookup_StaleDefinitions(t *testing.T) {
+	stale := oneKey("a")
+	for name, stored := range map[string][]spi.UniqueKey{
+		"SameIDOtherField": {oneKey("b")},
+		"KeyRemoved":       nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			factory := setupEntityTest(t)
+			ctx := ctxWithTenant("key-stale-tenant")
+			mref := spi.ModelRef{EntityName: "key-stale", ModelVersion: "1"}
+			spitest.EnsureLockedModel(t, factory, ctx, mref, stored...)
+			store, err := factory.EntityStore(ctx)
+			if err != nil {
+				t.Fatalf("EntityStore: %v", err)
+			}
+			if _, err := store.Save(ctx, &spi.Entity{
+				Meta: spi.EntityMeta{ID: "e", ModelRef: mref},
+				Data: []byte(`{"a":"x","b":"y"}`),
+			}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			got, err := store.Search(ctx, keyEq("a", "x", spi.String), spi.SearchOptions{
+				ModelName: mref.EntityName, ModelVersion: mref.ModelVersion, Limit: 10, UniqueKeys: []spi.UniqueKey{stale}})
+			if err != nil {
+				t.Fatalf("Search: %v", err)
+			}
+			if ids := orderedIDs(got); !reflect.DeepEqual(ids, []string{"e"}) {
+				t.Errorf("Search found %v, want [e]", ids)
+			}
+		})
+	}
+}
+
 // orderedIDs are the ids of es in their order.
 func orderedIDs(es []*spi.Entity) []string {
 	out := make([]string, 0, len(es))

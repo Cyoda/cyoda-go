@@ -207,9 +207,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **PostgreSQL and SQLite: a database with a unique key from before v0.10.0 is
   refused.** v0.9.x saved unique keys without the date types of their fields,
   which every write now needs, and compared dates in them as text. Migration:
-  create a new database, import the models, set their unique keys and load the
-  data again. The refusal comes before the first change, so the earlier version
-  still runs on the old database.
+  create a new database and follow MOVING TO A NEW DATABASE in `cyoda help cli
+  migrate`: export the workflows with the earlier version first, and import them
+  before loading any entity. The refusal comes before the first change, so the
+  earlier version still runs on the old database.
 
 - **PostgreSQL: the upgrade needs every node stopped, and refuses some history
   from before v0.9.0.** Migrations `000028` and `000029` prepare the database
@@ -584,7 +585,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   PostgreSQL a date operand on a field that is both date and text. Each now
   returns what the memory backend returns. (The quoted numbers and booleans,
   coarse dates and mismatched string operators these backends also answered
-  wrongly are now refused; see the entry on condition operands below.)
+  wrongly are now refused; see the entry on condition operands above.)
 - **SQLite grouped statistics key buckets and select the values they
   aggregate as the other backends do.**
   Outside a transaction, a boolean was keyed `"1"` or `"0"` and aggregated as

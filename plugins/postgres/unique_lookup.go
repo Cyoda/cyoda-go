@@ -38,6 +38,26 @@ func (s *entityStore) searchPlan(root docRoot, filter spi.Filter, opts spi.Searc
 	return plan, nil
 }
 
+// withStoredKeys is opts with the unique keys of the stored model in place of
+// the caller's, when the search would use one of the caller's. Those can come
+// from a node's model cache that missed a change of the keys, and the claims are
+// of the stored keys: a lookup by another definition would leave out matches.
+func (s *entityStore) withStoredKeys(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) (spi.SearchOptions, error) {
+	if opts.PointInTime != nil {
+		return opts, nil
+	}
+	if _, ok := spi.PlanKeyLookup(filter, opts.UniqueKeys); !ok {
+		return opts, nil
+	}
+	ref := spi.ModelRef{EntityName: opts.ModelName, ModelVersion: opts.ModelVersion}
+	keys, err := modelKeys(ctx, q, s.tenantID, []spi.ModelRef{ref})
+	if err != nil {
+		return opts, err
+	}
+	opts.UniqueKeys = keys[ref]
+	return opts, nil
+}
+
 // keyLookup is the key lookup a search with filter and opts uses, and the ids
 // the transaction wrote (searchPlan); false when it uses none.
 func (s *entityStore) keyLookup(filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (spi.KeyLookup, []string, bool) {

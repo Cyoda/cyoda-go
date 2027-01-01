@@ -3,7 +3,9 @@
 // still change.
 //
 // A LOCKED schema only grows (by ExtendSchema), so a stale entry can only miss
-// fields, never claim one. The cache keeps that window short:
+// fields, never claim one. Its unique keys can be out of date after an unlock, a
+// change of the keys and a relock: a store reads the stored ones where a result
+// depends on them. The cache keeps that window short:
 //
 //   - every invalidation — a local model mutation or extension, or a
 //     "model.invalidate" broadcast from a peer — evicts the entry and bumps the
