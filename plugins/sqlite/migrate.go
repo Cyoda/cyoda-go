@@ -46,6 +46,10 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create migrator: %w", err)
 	}
 
+	if err := refuseOldUniqueKeys(ctx, db, m); err != nil {
+		return err
+	}
+
 	done := make(chan error, 1)
 	go func() {
 		err := m.Up()

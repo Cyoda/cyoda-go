@@ -204,6 +204,13 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
   so the compose files mount their volume there.
 
+- **PostgreSQL and SQLite: a database with a unique key from before v0.10.0 is
+  refused.** v0.9.x saved unique keys without the date types of their fields,
+  which every write now needs, and compared dates in them as text. Migration:
+  create a new database, import the models, set their unique keys and load the
+  data again. The refusal comes before the first change, so the earlier version
+  still runs on the old database.
+
 - **PostgreSQL: the upgrade needs every node stopped, and refuses some history
   from before v0.9.0.** Migrations `000028` and `000029` prepare the database
   for the new reads at a `pointInTime`; a node of an earlier version must not

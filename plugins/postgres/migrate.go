@@ -226,6 +226,9 @@ func runMigrationsWith(ctx context.Context, pool *pgxpool.Pool, lockTimeout time
 	if afterMigratorBuilt != nil {
 		afterMigratorBuilt()
 	}
+	if err := refuseOldUniqueKeys(ctx, db, driver, m); err != nil {
+		return err
+	}
 	if periods {
 		if err := prepareEntityPeriods(ctx, db, driver, m); err != nil {
 			return err
