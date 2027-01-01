@@ -124,6 +124,11 @@ func TestCallback_ModelAdministration_RefusedUnderToken(t *testing.T) {
 		record("setEntityModelUniqueKeys", res, err)
 		res, err = rc.h.callback(http.MethodPost, base+"/workflow/import", secondaryWorkflow, rc.token)
 		record("importEntityModelWorkflow", res, err)
+		// a name with an encoded slash is still one name
+		res, err = rc.h.callback(http.MethodPut, "/api/model/cb-adm%2Ftarget/1/unlock", "", rc.token)
+		record("unlockEntityModel, encoded name", res, err)
+		res, err = rc.h.callback(http.MethodDelete, "/api/model/cb-adm%2Ftarget/1", "", rc.token)
+		record("deleteEntityModel, encoded name", res, err)
 
 		model := map[string]any{"name": target, "version": 1}
 		for _, g := range []struct {
@@ -173,8 +178,8 @@ func TestCallback_ModelAdministration_RefusedUnderToken(t *testing.T) {
 		t.Fatal("timeout: the processor did not run")
 	}
 
-	if len(r.refused) != 11 {
-		t.Fatalf("outcomes = %d, want 11 (7 HTTP + 4 gRPC)", len(r.refused))
+	if len(r.refused) != 13 {
+		t.Fatalf("outcomes = %d, want 13 (9 HTTP + 4 gRPC)", len(r.refused))
 	}
 	for _, o := range r.refused {
 		if o.err != nil {

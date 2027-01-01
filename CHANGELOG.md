@@ -128,6 +128,11 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   up the database before the upgrade: the earlier version cannot start on an
   upgraded one.
 
+- **PostgreSQL: `sslmode=verify-ca` without a root certificate also checks the
+  host name.** A database whose certificate names another host is refused.
+  Migration: set `sslrootcert` to the server's root certificate, or connect by
+  the name in the certificate.
+
 - **PostgreSQL: the extension `btree_gist` is needed by default.** The
   migration installs it when its role has `CREATE` on the database. Otherwise
   have an administrator run `CREATE EXTENSION btree_gist`, or set
@@ -264,14 +269,19 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   that such a read would misread: the data is unchanged, the migration version
   is left marked dirty at 18, and the database must be created anew.
 
-- **OpenTelemetry: what the HTTP instrumentation emits.** With
+- **OpenTelemetry: what the HTTP and gRPC instrumentation emits.** With
   `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
   `http.server.response.body.size` are no longer recorded, and the HTTP server
   metrics carry no `server.address` and `server.port`, which a caller could
   choose. An `http` or `https` scheme in `OTEL_EXPORTER_OTLP_ENDPOINT`, or in
   the variable of one signal, decides about TLS:
   `OTEL_EXPORTER_OTLP_INSECURE=true` no longer turns it off for an `https`
-  endpoint. `OTEL_SEMCONV_STABILITY_OPT_IN=rpc/old` has no effect any more.
+  endpoint. On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is now
+  `rpc_status_code`), and the gRPC duration histogram has more and finer buckets,
+  up to 100 s instead of 10 s. Change alerts and dashboards that name them.
+  `OTEL_SEMCONV_STABILITY_OPT_IN` with `rpc/old` or `rpc/dup` has no effect any
+  more.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
@@ -332,6 +342,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   percent sign, such as the model `100%` sent as `100%25`, was refused or taken
   for another name, because a path that a client encoded in the usual way was
   decoded twice.
+- **A model whose name holds a slash is protected inside a transaction too.** A
+  request with a transaction token that changes a model is refused with
+  `400 MODEL_ADMIN_IN_JOINED_TRANSACTION`. With an encoded slash in the name
+  (`/model/a%2Fb/1/unlock`) it was carried out instead, outside the transaction.
 - **A long request path is cut in the log.** The log line of a refused request held
   its whole path, up to about 1 MiB, also before authentication.
 - **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
@@ -576,16 +590,14 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
   -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
 - Bumped `golang.org/x/net` `v0.62.0` → `v0.65.0` (with `golang.org/x/crypto`
-  `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 in `idna`.
+  `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 and GO-2026-7052.
 - Bumped the OpenTelemetry modules `v1.47.0` → `v1.48.0`, which fixes the
   published advisories for the OTLP HTTP trace and metric exporters.
 - Bumped `jackc/pgx` `v5.13.0` → `v5.14.1`, which fixes GHSA-w722-7wvf-5whx,
   GHSA-xj8m-whmx-jxhc, GHSA-6h54-xp68-7vc5 and GHSA-m6r9-8553-h4xj. With
   `sslmode=verify-ca` and no root certificate, a server certificate of any
-  publicly trusted host was accepted; the host name is now checked too. A
-  database whose certificate names another host is then refused: set
-  `sslrootcert` to the server's root certificate, or connect by the name in the
-  certificate.
+  publicly trusted host was accepted; the host name is now checked too (see
+  Breaking).
 
 ## [0.9.1] — 2026-11-25
 

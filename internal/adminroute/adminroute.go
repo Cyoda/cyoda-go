@@ -40,6 +40,9 @@ var routes = func() *http.ServeMux {
 // the asking layer, with no trailing slash ("/api" above the strip, "" below
 // it); a path outside it is not an API request and is not administration.
 //
+// The path is read as the routers read it, in its escaped form, so a name with
+// an encoded slash (/model/a%2Fb/1/lock) is one segment.
+//
 // A path in non-canonical form — an empty segment (/model//1/lock), a dot
 // segment (/model/x/1/../1/lock) — is not administration. The API router (chi)
 // would route such a path, but it never sees one: the ServeMux mounted above
@@ -49,17 +52,24 @@ var routes = func() *http.ServeMux {
 // reports the pattern the CLEANED path matches together with its redirect. A
 // method no route registers is an empty pattern.
 func IsAdministration(r *http.Request, contextPath string) bool {
-	path := r.URL.Path
+	u := &url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath}
 	if contextPath != "" {
-		if !strings.HasPrefix(path, contextPath+"/") {
+		if !strings.HasPrefix(u.Path, contextPath+"/") {
 			return false
 		}
-		path = strings.TrimPrefix(path, contextPath)
+		u.Path = strings.TrimPrefix(u.Path, contextPath)
+		if u.RawPath != "" {
+			// As http.StripPrefix, which serves no path whose prefix is encoded.
+			if !strings.HasPrefix(u.RawPath, contextPath+"/") {
+				return false
+			}
+			u.RawPath = strings.TrimPrefix(u.RawPath, contextPath)
+		}
 	}
-	if cleanPath(path) != path {
+	if path := u.EscapedPath(); cleanPath(path) != path {
 		return false
 	}
-	probe := &http.Request{Method: r.Method, Host: r.Host, URL: &url.URL{Path: path}}
+	probe := &http.Request{Method: r.Method, Host: r.Host, URL: u}
 	_, pattern := routes.Handler(probe)
 	return pattern != ""
 }

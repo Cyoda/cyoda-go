@@ -43,6 +43,14 @@ func TestIsAdministration(t *testing.T) {
 		{http.MethodPut, "/model//1/lock", "", false},
 		{http.MethodPut, "/api/model//1/lock", "/api", false},
 		{http.MethodPut, "/model/order/1/../1/lock", "", false},
+		// an encoded name is one segment, as the router reads it
+		{http.MethodPut, "/model/a%2Fb/1/unlock", "", true},
+		{http.MethodDelete, "/api/model/a%2Fb/1", "/api", true},
+		{http.MethodPut, "/api/model/a%2F%2Fb/1/lock", "/api", true},
+		{http.MethodDelete, "/model/%2E%2E/1", "", true},
+		{http.MethodPut, "/api/model/acme%3AOrder/1/lock", "/api", true},
+		{http.MethodGet, "/model/a%2Fb/1/workflow/export", "", false},
+		{http.MethodPut, "/api/entity/JSON%2Fx/1/lock", "/api", false},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, nil)
 		if got := IsAdministration(r, tc.contextPath); got != tc.want {
