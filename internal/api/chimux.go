@@ -37,6 +37,9 @@ func (c *ChiMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *h
 	if !ok {
 		panic("api: route pattern without a method: " + pattern)
 	}
+	// The generator ends an exact trailing-slash path in net/http's "{$}". A chi
+	// path is exact already, and chi would read the marker as a parameter.
+	path = strings.TrimSuffix(path, "{$}")
 	h := c.query.Route(method, path)(http.HandlerFunc(handler))
 	for i := len(c.inner) - 1; i >= 0; i-- {
 		h = c.inner[i](h)
