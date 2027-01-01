@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package org.cyoda.cloud.api.grpc;
+
+option go_package = "github.com/cyoda/cyoda-go/api/grpc/cyoda";
+
+import "cloudevents/cloudevents.proto";
+
+// Served by a compute node. Cyoda is the client, and one stream is one try of
+// one callout.
+service CalloutService {
+  rpc callout(stream CalloutFrame) returns (stream CalloutFrame);
+}
+
+message CalloutFrame {
+  oneof frame {
+    // Compute node to Cyoda, always first: the compute node can take the work.
+    Ready ready = 1;
+    // Cyoda to compute node: the callout.
+    io.cloudevents.v1.CloudEvent work = 2;
+    // Compute node to Cyoda: the response. Ends the try.
+    io.cloudevents.v1.CloudEvent answer = 3;
+    // Compute node to Cyoda: the application was not reached. Ends the try.
+    NotDelivered not_delivered = 4;
+    // Compute node to Cyoda: what the application returned is not an answer.
+    // Ends the try.
+    AppFailed app_failed = 5;
+    // Both ways: the bytes of one HTTP/2 connection that carries the callbacks.
+    // The compute node is its client, Cyoda its server.
+    bytes tunnel = 6;
+  }
+}
+
+message Ready {}
+
+message NotDelivered {}
+
+message AppFailed {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // The application answered with an HTTP status that is not a success.
+    STATUS = 1;
+    // The connection to the application was lost after it was opened.
+    CONNECTION_LOST = 2;
+    NOT_JSON = 3;
+    TOO_LARGE = 4;
+  }
+  Reason reason = 1;
+  int32 status = 2; // the application's HTTP status, for STATUS
+}

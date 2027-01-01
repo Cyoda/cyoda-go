@@ -36,6 +36,7 @@ var rootConfigVars = []ConfigVar{
 	{Name: "CYODA_HTTP_READ_TIMEOUT", Topic: "server", Type: "duration", Default: "5m", Description: "Time allowed to receive a whole request, body included. Does not limit handler execution. 0 disables."},
 	{Name: "CYODA_HTTP_WRITE_TIMEOUT", Topic: "server", Type: "duration", Default: "0s", Description: "Time from the end of the request headers to the end of the response. Limits handler execution, so it ships disabled; set only if you want the server to cut off long-running requests."},
 	{Name: "CYODA_HTTP_IDLE_TIMEOUT", Topic: "server", Type: "duration", Default: "2m", Description: "How long an idle keep-alive connection is held open between requests. 0 falls back to CYODA_HTTP_READ_TIMEOUT."},
+	{Name: "CYODA_HTTP_SERVE_GRPC", Topic: "server", Type: "bool", Default: "false", Description: "Serve gRPC on the HTTP listener as well as HTTP."},
 	{Name: "CYODA_CONTEXT_PATH", Topic: "server", Type: "string", Default: "/api", Description: "URL prefix for all routes."},
 	{Name: "CYODA_ERROR_RESPONSE_MODE", Topic: "server", Type: "string", Default: "sanitized", Description: "Error detail level: sanitized (generic message + ticket UUID for an unexpected server error) or verbose (internal detail included; development only)."},
 	{Name: "CYODA_LOG_LEVEL", Topic: "server", Type: "string", Default: "info", Description: "Log level: debug|info|warn|error."},
@@ -112,6 +113,8 @@ var rootConfigVars = []ConfigVar{
 	{Name: "CYODA_RETRY_FIXED_NUM_RETRIES", Topic: "grpc", Type: "int", Default: "3", Description: "Retries after the first try of a compute-node callout whose retryPolicy is FIXED or unset; the normal number of tries is this plus one. Must be >= 0; startup fails otherwise."},
 	{Name: "CYODA_CALLOUT_RESPONSE_TIMEOUT_MS", Topic: "grpc", Type: "int", Default: "30000", Description: "How long a node waits for one compute member's answer when the callout sets no responseTimeoutMs of its own. Must be >= 1 and <= CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS; startup fails otherwise."},
 	{Name: "CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS", Topic: "grpc", Type: "int", Default: "60000", Description: "Upper bound on responseTimeoutMs for processors, criterion functions and scheduled-transition functions; workflow import refuses a larger value. Must be >= 1; startup fails otherwise."},
+	{Name: "CYODA_CALLOUT_ENDPOINTS_FILE", Topic: "grpc", Type: "string", Default: "", Description: "Path of the YAML file that lists the compute-node endpoints. Unset: no endpoints."},
+	{Name: "CYODA_CALLOUT_READY_TIMEOUT_MS", Topic: "grpc", Type: "int", Default: "20000", Description: "How long one callout waits, over all its tries of configured endpoints, for an endpoint to say it is ready. Must be >= 1; startup fails otherwise."},
 	{Name: "CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES", Topic: "grpc", Type: "int", Default: "10485760", Description: "Ceiling on the answer to a compute member's callback, which is held in memory while the transaction is held. A larger answer fails the callback with 413 JOINED_RESPONSE_TOO_LARGE and is never sent in part. Must be > 0; startup fails otherwise."},
 	{Name: "CYODA_CALLOUT_JOINED_MAX_WAITERS", Topic: "grpc", Type: "int", Default: "128", Description: "How many of a compute member's callbacks may queue for one transaction behind the one holding it. Past the cap a callback is refused with a retryable 503 TOO_MANY_JOINED_REQUESTS rather than parked holding its request. Must be > 0; startup fails otherwise."},
 	{Name: "CYODA_COMPUTE_GRPC_ENDPOINT", Topic: "grpc", Type: "string", Default: "", Description: "gRPC endpoint for a compute node to connect to (compute-client side)."},
@@ -119,6 +122,19 @@ var rootConfigVars = []ConfigVar{
 	{Name: "CYODA_COMPUTE_TENANT_ID", Topic: "grpc", Type: "string", Default: "", Description: "Tenant of the M2M client a compute node authenticates as; its token comes from {CYODA_COMPUTE_HTTP_BASE}/api/tenants/{tenant}/oauth/token (compute-client side)."},
 	{Name: "CYODA_COMPUTE_CLIENT_SECRET", Topic: "grpc", Type: "string", Default: "", Description: "Secret of the M2M client a compute node authenticates as (compute-client side). Never logged."},
 	{Name: "CYODA_COMPUTE_HTTP_BASE", Topic: "grpc", Type: "string", Default: "", Description: "HTTP base URL of the cyoda instance a compute node gets its token from and calls back into (compute-client side)."},
+
+	// --- sidecar (read by `cyoda sidecar`, not by the server) ---
+	{Name: "CYODA_SIDECAR_APP_URL", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "URL of the application to which cyoda sidecar posts callouts, path included."},
+	{Name: "CYODA_SIDECAR_CYODA_URL", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "Cyoda's public address with its context path."},
+	{Name: "CYODA_SIDECAR_CYODA_GRPC_URL", Topic: "sidecar", Type: "string", Default: "", Description: "Cyoda's public gRPC address, with http:// or https:// and without a path. Unset: the scheme and host of CYODA_SIDECAR_CYODA_URL."},
+	{Name: "CYODA_SIDECAR_AUDIENCE", Topic: "sidecar", Type: "string", Default: "", Description: "This compute node's URL exactly as in the operator's list of endpoints; required when CYODA_SIDECAR_CALLER_CHECK is token."},
+	{Name: "CYODA_SIDECAR_TENANT_ID", Topic: "sidecar", Type: "string", Default: "", Required: true, Description: "The tenant of this compute node and of its M2M client. With the caller check token the sidecar takes callouts of this tenant only; with none it takes every tenant's."},
+	{Name: "CYODA_SIDECAR_CLIENT_ID", Topic: "sidecar", Type: "string", Default: "", Description: "Id of the sidecar's M2M client. Set it together with CYODA_SIDECAR_CLIENT_SECRET, or neither; with the caller check none, neither."},
+	{Name: "CYODA_SIDECAR_CLIENT_SECRET", Topic: "sidecar", Type: "string", Default: "", Description: "Secret of the sidecar's M2M client. Supports _FILE suffix."},
+	{Name: "CYODA_SIDECAR_BIND_ADDRESS", Topic: "sidecar", Type: "string", Default: "127.0.0.1", Description: "Bind address of the port for callouts: a bare host, IPv4 or IPv6, without brackets. The port for callbacks is always on loopback."},
+	{Name: "CYODA_SIDECAR_PORT", Topic: "sidecar", Type: "int", Default: "8090", Description: "Port on which the sidecar takes callouts."},
+	{Name: "CYODA_SIDECAR_CALLBACK_PORT", Topic: "sidecar", Type: "int", Default: "8091", Description: "Port on 127.0.0.1 on which the sidecar takes the application's requests to cyoda."},
+	{Name: "CYODA_SIDECAR_CALLER_CHECK", Topic: "sidecar", Type: "string", Default: "token", Description: "Who may send callouts: token (only the cyoda at CYODA_SIDECAR_CYODA_URL) or none (every caller; for a cyoda in mock IAM mode; refused together with a client)."},
 
 	// --- scheduler ---
 	{Name: "CYODA_SCHEDULER_ENABLED", Topic: "scheduler", Type: "bool", Default: "true", Description: "Kill switch: a node with false claims no scheduled task."},

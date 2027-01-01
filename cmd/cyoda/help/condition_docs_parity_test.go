@@ -5,26 +5,20 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 
 	"github.com/cyoda/cyoda-go/internal/common/commontest"
 )
 
 // The `workflows` CRITERIA section and the `search` Condition-DSL section
-// describe the same evaluation kernel (predicate.ParseCondition ->
-// match.Prepare -> (Prepared).Match). These guards pin both topics to what
-// that kernel accepts, so the two cannot drift apart, or away from the code,
-// again.
-//
-// The lifecycle-field vocabulary is taken from match.Prepare's
-// prepareLifecycle because that is the evaluator the topics describe. Its
-// agreement with search.sortableMetaFields — the allowlist the API boundary
-// and workflow-criterion import validate against, and the documented source
-// of truth for the vocabulary — is pinned separately by
-// TestMetaVocabulary_EvaluatorMatchesAllowlist.
+// describe the same conditions and one evaluation kernel. These guards pin
+// both topics to what the code accepts, so the two cannot drift apart, or away
+// from the code.
 
 var (
 	// backticked captures each `token` in a markdown span.
@@ -71,19 +65,21 @@ func readTopic(t *testing.T, root, name string) string {
 
 // TestHelpTopics_LifecycleFieldParity asserts that the lifecycle-field list in
 // the `workflows` CRITERIA section and in the `search` LifecycleCondition
-// section both match the field vocabulary prepareLifecycle actually accepts.
+// section both match the built-in fields a condition can name: the SPI's
+// vocabulary and the previousTransition alias.
 // A criterion and a search filter share one evaluator, so a reader of either
 // topic must see the same six fields plus the previousTransition alias.
 func TestHelpTopics_LifecycleFieldParity(t *testing.T) {
 	root := repoRoot(t)
-	accepted := commontest.MatchLifecycleFields(t)
+	accepted := append(spi.MetaFieldNames(), "previousTransition")
+	sort.Strings(accepted)
 
 	workflows := topicSentence(t,
 		readTopic(t, root, "workflows.md"),
 		"`lifecycle` criteria match entity metadata fields:",
 		"workflows.md")
 	if !reflect.DeepEqual(workflows, accepted) {
-		t.Errorf("workflows.md documents lifecycle fields %v; prepareLifecycle accepts %v", workflows, accepted)
+		t.Errorf("workflows.md documents lifecycle fields %v; the code accepts %v", workflows, accepted)
 	}
 
 	search := topicSentence(t,
@@ -91,7 +87,7 @@ func TestHelpTopics_LifecycleFieldParity(t *testing.T) {
 		"- `field`:",
 		"search.md")
 	if !reflect.DeepEqual(search, accepted) {
-		t.Errorf("search.md documents lifecycle fields %v; prepareLifecycle accepts %v", search, accepted)
+		t.Errorf("search.md documents lifecycle fields %v; the code accepts %v", search, accepted)
 	}
 }
 

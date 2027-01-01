@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
 )
 
@@ -86,18 +87,17 @@ func (a *DelegatingAuthenticator) Authenticate(ctx context.Context, r *http.Requ
 
 // logAuthFailure emits exactly one structured slog.Warn record describing the
 // authentication failure. The detail err (if any) is the validator's
-// description of *why* the token failed. It may quote, with %q, the token's
-// kid, iss, aud or alg value (see internal/auth/validator.go and
-// EnsureAlgRS256). It never carries the tenant or user claim: a rejection of
-// either gives only the reason and, for a rejected byte or character, its
-// position (common.ValidateTenantID, common.ValidateUserID).
+// description of *why* the token failed. It carries no value of the token: a
+// rejection gives the reason, the expected issuer or audience, and, for a
+// rejected byte or character of the tenant or user claim, its position
+// (common.ValidateTenantID, common.ValidateUserID).
 func logAuthFailure(r *http.Request, reason string, detail error) {
 	attrs := []any{
 		"pkg", "auth",
 		"reason", reason,
 		"remote_addr", r.RemoteAddr,
 		"method", r.Method,
-		"path", r.URL.Path,
+		"path", common.ShortenPath(r.URL.Path),
 	}
 	if detail != nil {
 		attrs = append(attrs, "detail", detail.Error())

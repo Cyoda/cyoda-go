@@ -30,8 +30,9 @@ func (storeStaleError) Error() string {
 	return "signing-key store stale: no successful re-read within the bound"
 }
 
-// StorageUnavailable marks the error for common.Internal: 503, retryable.
-func (storeStaleError) StorageUnavailable() bool { return true }
+// Is reports spi.ErrStorageUnavailable, which common.Internal answers with a
+// retryable 503.
+func (storeStaleError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // ErrStoreStale: the node copy has had no successful re-read for the
 // fail-closed bound.
@@ -257,7 +258,7 @@ func (s *KVKeyStore) VerificationKey(kid string) (*rsa.PublicKey, error) {
 	if stale {
 		why = " (store stale)"
 	}
-	return nil, fmt.Errorf("%w: %q%s", ErrKeyPairNotFound, kid, why)
+	return nil, fmt.Errorf("%w%s", ErrKeyPairNotFound, why)
 }
 
 // publishable reports whether a key pair belongs in JWKS: its window has not

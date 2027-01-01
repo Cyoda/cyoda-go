@@ -81,6 +81,23 @@ func (e *criterionNotMatchedError) Is(target error) bool {
 // ErrProcessorOutputInfra already makes for its missing-descriptor case.
 var ErrCriterionTypingInfra = errors.New("criterion typing failed")
 
+// ErrCriterionRefused marks a criterion the entity's model refuses: a path it
+// does not declare, or an operand with no type of its field. The workflow is at
+// fault, so the text is for the client. An outage never carries it.
+var ErrCriterionRefused = errors.New("criterion refused")
+
+// criterionRefusedError keeps the refusal's own text while satisfying
+// errors.Is(err, ErrCriterionRefused).
+type criterionRefusedError struct {
+	err error
+}
+
+func (e *criterionRefusedError) Error() string { return e.err.Error() }
+
+func (e *criterionRefusedError) Unwrap() error { return e.err }
+
+func (e *criterionRefusedError) Is(target error) bool { return target == ErrCriterionRefused }
+
 // scheduledReason is the human-readable cause emitted by both the audit
 // event Details and the wrapped error message when an explicit fire of a
 // scheduled transition is rejected: a scheduled transition fires
@@ -305,6 +322,8 @@ func (e *Engine) Execute(ctx context.Context, entity *spi.Entity) (*EngineResult
 		observability.AttrEntityModel.String(entity.Meta.ModelRef.String()),
 	))
 	defer span.End()
+	// A create names no transition.
+	ctx = withSaveTransition(ctx, LoopbackTransition)
 
 	auditStore, err := e.factory.StateMachineAuditStore(ctx)
 	if err != nil {
@@ -401,6 +420,7 @@ func (e *Engine) ManualTransition(ctx context.Context, entity *spi.Entity, trans
 	if err := refuseNULCallerText(transitionName, ifMatch); err != nil {
 		return nil, err
 	}
+	ctx = withSaveTransition(ctx, transitionName)
 
 	auditStore, err := e.factory.StateMachineAuditStore(ctx)
 	if err != nil {
@@ -484,6 +504,7 @@ func (e *Engine) Loopback(ctx context.Context, entity *spi.Entity, ifMatch IfMat
 	if err := refuseNULCallerText("", ifMatch); err != nil {
 		return nil, err
 	}
+	ctx = withSaveTransition(ctx, LoopbackTransition)
 
 	auditStore, err := e.factory.StateMachineAuditStore(ctx)
 	if err != nil {
@@ -998,7 +1019,7 @@ type criterionContext struct {
 	txID           string
 	workflowName   string
 	transitionName string
-	target         string // "WORKFLOW", "TRANSITION", "PROCESSOR"
+	target         string // "WORKFLOW" or "TRANSITION"
 }
 
 // evaluateCriterion evaluates a criterion against the entity in two phases.

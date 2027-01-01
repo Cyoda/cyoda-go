@@ -69,12 +69,15 @@ func (e *Engine) applyProcessorData(ctx context.Context, entity *spi.Entity, des
 	if err != nil {
 		if errors.Is(err, ingest.ErrInternalSchema) {
 			// Kept with %w: the store's own classification (such as
-			// storage unavailable) must reach the handler's answer.
+			// storage unavailable), and that of a failed fresh read of the
+			// model, must reach the handler's answer.
 			return fmt.Errorf("%w: %w", ErrProcessorOutputInfra, err)
 		}
 		return fmt.Errorf("%w: %s", ErrProcessorOutputRejected, err)
 	}
-	// The next processor of the pipeline checks against the extended schema.
+	// The next processor of the pipeline checks against the descriptor this
+	// output was decided on: the extended one, or the one read fresh after the
+	// cached schema refused it.
 	desc.adopt(extended)
 
 	entity.Data = data
@@ -89,9 +92,10 @@ func (e *Engine) applyProcessorData(ctx context.Context, entity *spi.Entity, des
 // does not ask for.
 //
 // At most once, because the descriptor ValidateOrExtend returns after an
-// extension already carries the extended schema: the memo adopts it, so every
-// later processor checks against the schema the earlier ones extended, and a
-// field an earlier processor added is not extended again. Re-reading the model
+// extension already carries the extended schema, and after a fresh read the
+// schema read: the memo adopts it, so every later processor checks against the
+// schema the earlier ones extended or read, and a field an earlier processor
+// added is not extended again. Re-reading the model
 // per processor would add a model read per processor for no gain — after an
 // extension, a storage read, since every extension evicts the cache entry.
 type modelDescMemo struct {

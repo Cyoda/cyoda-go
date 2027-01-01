@@ -443,3 +443,75 @@ func TestToolchainFailFraming_IsNotDuplicated(t *testing.T) {
 		t.Errorf("the substance must survive; got:\n%s", out)
 	}
 }
+
+// -must-pass names top-level tests. A package can satisfy -must-run while a
+// named test never ran: a renamed test drops out of a -run selection without
+// a sound. Each named test must report pass.
+func TestMustPass_NamedTestAbsent_IsAFailure(t *testing.T) {
+	stream := eventStream(
+		runEvent(pkgSearch, "TestA"),
+		testEvent("pass", pkgSearch, "TestA"),
+		pkgEvent("pass", pkgSearch, 1.5),
+	)
+
+	res, err := analyse(strings.NewReader(stream), nil)
+	if err != nil {
+		t.Fatalf("analyse: %v", err)
+	}
+	res.requirePassed([]string{"TestA", "TestB"})
+	if res.ExitCode == 0 {
+		t.Fatalf("TestB never ran; want a failure\n%s", res.Render())
+	}
+	if out := res.Render(); !strings.Contains(out, "TestB") || strings.Contains(out, "  TestA\n") {
+		t.Errorf("report must name TestB, and only TestB; got:\n%s", out)
+	}
+}
+
+func TestMustPass_EveryNamedTestPassed_IsClean(t *testing.T) {
+	stream := eventStream(
+		runEvent(pkgSearch, "TestA"),
+		testEvent("pass", pkgSearch, "TestA"),
+		runEvent(pkgParity, "TestB"),
+		testEvent("pass", pkgParity, "TestB"),
+		pkgEvent("pass", pkgSearch, 1.5),
+		pkgEvent("pass", pkgParity, 1.5),
+	)
+
+	res, err := analyse(strings.NewReader(stream), nil)
+	if err != nil {
+		t.Fatalf("analyse: %v", err)
+	}
+	res.requirePassed([]string{"TestA", "TestB"})
+	if res.ExitCode != 0 {
+		t.Fatalf("both named tests passed; want exit 0, got %d\n%s", res.ExitCode, res.Render())
+	}
+}
+
+// A skipped test did not pass, and a subtest of the same name is not the
+// top-level test.
+func TestMustPass_SkippedOrSubtestOfTheName_IsAFailure(t *testing.T) {
+	for name, stream := range map[string]string{
+		"skipped": eventStream(
+			runEvent(pkgSearch, "TestA"),
+			testEvent("skip", pkgSearch, "TestA"),
+			pkgEvent("pass", pkgSearch, 1.5),
+		),
+		"subtest": eventStream(
+			runEvent(pkgSearch, "TestOther/TestA"),
+			testEvent("pass", pkgSearch, "TestOther/TestA"),
+			testEvent("pass", pkgSearch, "TestOther"),
+			pkgEvent("pass", pkgSearch, 1.5),
+		),
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := analyse(strings.NewReader(stream), nil)
+			if err != nil {
+				t.Fatalf("analyse: %v", err)
+			}
+			res.requirePassed([]string{"TestA"})
+			if res.ExitCode == 0 {
+				t.Fatalf("TestA did not pass; want a failure\n%s", res.Render())
+			}
+		})
+	}
+}

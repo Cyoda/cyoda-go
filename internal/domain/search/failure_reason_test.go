@@ -83,37 +83,37 @@ func TestAsyncStatus_FailureReason(t *testing.T) {
 	}
 }
 
-// selfExecutingStatusStore marks a real store as one that executes its own
-// searches, so the reason on its job records was written by the plugin.
+// selfExecutingStatusStore marks a real store as one that runs its own jobs
+// through the engine's runner.
 type selfExecutingStatusStore struct{ spi.AsyncSearchStore }
 
-func (selfExecutingStatusStore) SelfExecuting() {}
+func (selfExecutingStatusStore) UsesAsyncSearchRunner() {}
 
-// A store that executes its own searches writes its own failure text, which
-// cyoda-go has not sanitised and may carry driver or internal detail. The
-// served reason is then the fixed fallback, never the plugin's text.
-func TestAsyncStatus_SelfExecutingStoreReasonIsNotServedVerbatim(t *testing.T) {
+// A store that runs its own jobs records each failure's reason from the
+// engine's runner (spi.AsyncSearchRunner.FailureReason), so the status read
+// serves the recorded reason as it is, as for every other store.
+func TestAsyncStatus_SelfExecutingStoreServesRecordedReason(t *testing.T) {
 	factory := memory.NewStoreFactory()
 	defer factory.Close()
 	inner, _ := factory.AsyncSearchStore(context.Background())
 	svc := search.NewSearchService(cachedFactory(factory), common.NewTestUUIDGenerator(), selfExecutingStatusStore{inner}, newTestConsistency(t, factory), platformclock.Real())
 	ctx := tenantCtx("tenant-failure-reason-self")
 
-	const leak = "write pages: gocql: no hosts available in the pool (10.0.0.7:9042)"
-	settledJob(t, ctx, inner, "55555555-5555-5555-5555-555555555555", "FAILED", leak)
+	const reason = "CONDITION_TYPE_MISMATCH: field \"$.n\", operator \"EQUALS\": operand is a string; the field declares INTEGER"
+	settledJob(t, ctx, inner, "55555555-5555-5555-5555-555555555555", "FAILED", reason)
 
 	st, err := svc.GetAsyncStatus(ctx, "55555555-5555-5555-5555-555555555555")
 	if err != nil {
 		t.Fatalf("GetAsyncStatus: %v", err)
 	}
-	if st.FailureReason == "" || st.FailureReason == leak {
-		t.Fatalf("FailureReason = %q, want the fixed fallback, not the plugin's text", st.FailureReason)
+	if st.FailureReason != reason {
+		t.Fatalf("FailureReason = %q, want the recorded reason %q", st.FailureReason, reason)
 	}
 	snap, err := svc.GetAsyncSearchStatus(ctx, "55555555-5555-5555-5555-555555555555")
 	if err != nil {
 		t.Fatalf("GetAsyncSearchStatus: %v", err)
 	}
-	if snap.FailureReason != st.FailureReason {
-		t.Fatalf("snapshot reason %q differs from status reason %q", snap.FailureReason, st.FailureReason)
+	if snap.FailureReason != reason {
+		t.Fatalf("snapshot reason %q, want the recorded reason %q", snap.FailureReason, reason)
 	}
 }

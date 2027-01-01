@@ -17,10 +17,13 @@ import (
 // runServers is handed, so every test starts from one wiring. The sockets are
 // bound here and stay bound until a server closes them: no port is ever
 // released and claimed again, so no neighbouring test can take it in between.
-func newRunServersFixture(t *testing.T) (*app.App, app.Config, serverListeners) {
+func newRunServersFixture(t *testing.T, configure ...func(*app.Config)) (*app.App, app.Config, serverListeners) {
 	t.Helper()
 	cfg := app.DefaultConfig()
 	cfg.ContextPath = ""
+	for _, c := range configure {
+		c(&cfg)
+	}
 	a := app.New(cfg)
 
 	listen := func(name string) net.Listener {

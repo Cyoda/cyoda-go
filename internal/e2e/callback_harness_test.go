@@ -60,12 +60,13 @@ import (
 // It carries the per-request tx-token (echoed on callbacks) and the attached
 // (uncommitted) primary-entity snapshot the engine shipped with the calc request.
 type reqCtx struct {
-	token      string         // cyodatxtoken from the calc request; echoed as X-Tx-Token
-	txID       string         // the calc request's transactionId
-	requestID  string         // calc request id (echoed on the response)
-	entityID   string         // primary (cascade-anchor) entity id
-	entityData map[string]any // attached primary data (uncommitted, from the dispatch payload)
-	entityMeta map[string]any // attached primary meta (state, transactionId, ...)
+	token         string          // cyodatxtoken from the calc request; echoed as X-Tx-Token
+	txID          string          // the calc request's transactionId
+	requestID     string          // calc request id (echoed on the response)
+	entityID      string          // primary (cascade-anchor) entity id
+	entityDataRaw json.RawMessage // the payload data bytes, undecoded (exact numbers)
+	entityData    map[string]any  // attached primary data (uncommitted, from the dispatch payload)
+	entityMeta    map[string]any  // attached primary meta (state, transactionId, ...)
 	// attrs are the calc request's CloudEvent attributes other than the pass
 	// (authid, authtype, authexecid, authexectype, authclaims, ...).
 	attrs map[string]string
@@ -151,6 +152,8 @@ type callbackHarness struct {
 	// EntitySearch, …). It belongs to no cnode, so it works on a stack with no
 	// cnode attached and survives a cnode closing its stream.
 	apiConn *grpc.ClientConn
+	// client makes the HTTP callbacks; nil is http.DefaultClient.
+	client *http.Client
 	// member is the default cnode; nil on a harness built by newCalloutHarness.
 	member *computeMember
 
@@ -176,7 +179,8 @@ type callbackHarness struct {
 
 	// bearerVal caches the client-credentials JWT for this stack (ROLE_ADMIN,ROLE_M2M).
 	// atomic.Value synchronises the writer (test goroutine, bearerOnce.Do) and the
-	// reader (member goroutine, callback()), keeping go test -race clean.
+	// reader (member goroutine, callback()), keeping go test -race clean. While it
+	// is empty, callbacks carry no Authorization.
 	bearerOnce sync.Once
 	bearerVal  atomic.Value // stores string
 
@@ -456,27 +460,8 @@ func (h *callbackHarness) ownerCtx() context.Context {
 // callback is the goroutine-safe HTTP call issued from inside a processor. It
 // does not take *testing.T (it runs off the test goroutine).
 func (h *callbackHarness) callback(method, path, body, txToken string) (callbackResult, error) {
-	var r io.Reader
-	if body != "" {
-		r = strings.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(h.ownerCtx(), method, h.baseURL+path, r)
-	if err != nil {
-		return callbackResult{}, err
-	}
 	tok, _ := h.bearerVal.Load().(string)
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
-	if txToken != "" {
-		req.Header.Set("X-Tx-Token", txToken)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return callbackResult{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	return callbackResult{StatusCode: resp.StatusCode, Body: string(raw)}, nil
+	return h.callbackBearer(method, path, body, txToken, tok)
 }
 
 // --- HTTP API convenience (against this stack) ---
@@ -715,6 +700,7 @@ func (h *callbackHarness) parseCalcRequest(evtType string, ce *cepb.CloudEvent, 
 	}
 	if body.Payload != nil {
 		req.rc.entityMeta = body.Payload.Meta
+		req.rc.entityDataRaw = body.Payload.Data
 		var d map[string]any
 		if json.Unmarshal(body.Payload.Data, &d) == nil {
 			req.rc.entityData = d
@@ -757,6 +743,9 @@ type cnodeReply struct {
 	nullData bool // replyOK, processor
 	// warnings is the answer's `warnings` array; nil leaves it off the wire.
 	warnings []string // replyOK
+	// asKind sends the reply as the answer to a callout of another kind; ""
+	// means the kind of the callout.
+	asKind string
 }
 
 // answerOK answers success: a processor leaves the entity unchanged, a
@@ -816,6 +805,9 @@ func answerMalformedPayload() cnodeReply { return cnodeReply{kind: replyMalforme
 func (r cnodeReply) cloudEvent(req calcRequest) (*cepb.CloudEvent, error) {
 	if r.kind == replySilent || r.kind == replyCloseStream {
 		return nil, nil
+	}
+	if r.asKind != "" {
+		req.kind = r.asKind
 	}
 	respType := internalgrpc.EntityProcessorCalculationResponse
 	switch req.kind {

@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -13,8 +12,8 @@ import (
 )
 
 // entityStore implements spi.EntityStore backed by SQLite.
-// Transactional reads use snapshot isolation against entity_versions;
-// non-transactional reads query the entities table (current state).
+// A transaction reads the entities at its snapshot (pit_read.go) with its own
+// writes over them; other reads query the entities table (current state).
 type entityStore struct {
 	db       *sql.DB
 	readDB   *sql.DB
@@ -36,94 +35,6 @@ func timeToMicro(t time.Time) int64 {
 	return t.UnixMicro()
 }
 
-// entityMetaDB is the serialized form of EntityMeta stored in the meta BLOB column.
-//
-// ChangeUserKind/ChangeExecutorID/ChangeExecutorKind carry the follow-on-action
-// attribution fields (spi.EntityMeta.ChangeUserKind/ChangeExecutor). They are
-// flat rather than a nested Principal struct so a tombstone-only meta blob
-// (see marshalTombstoneMeta) stays a trivial subset of the same shape. Absent
-// on legacy rows written before this field existed — omitempty means an old
-// blob simply lacks the keys, and unmarshalEntityMeta's zero-value fallback
-// (via json.Unmarshal leaving the struct fields at their zero value) makes
-// that indistinguishable from an explicit zero Principal, which is the
-// correct legacy semantics (empty AttributedKind, zero Executor).
-type entityMetaDB struct {
-	ID                      string `json:"id"`
-	TenantID                string `json:"tenant_id"`
-	ModelName               string `json:"model_name"`
-	ModelVersion            string `json:"model_version"`
-	State                   string `json:"state,omitempty"`
-	Version                 int64  `json:"version"`
-	CreationDate            int64  `json:"creation_date"`
-	LastModifiedDate        int64  `json:"last_modified_date"`
-	TransactionID           string `json:"transaction_id,omitempty"`
-	ChangeType              string `json:"change_type,omitempty"`
-	ChangeUser              string `json:"change_user,omitempty"`
-	ChangeUserKind          string `json:"change_user_kind,omitempty"`
-	ChangeExecutorID        string `json:"change_executor_id,omitempty"`
-	ChangeExecutorKind      string `json:"change_executor_kind,omitempty"`
-	TransitionForLatestSave string `json:"transition_for_latest_save,omitempty"`
-}
-
-func marshalEntityMeta(m *spi.EntityMeta) ([]byte, error) {
-	db := entityMetaDB{
-		ID:                      m.ID,
-		TenantID:                string(m.TenantID),
-		ModelName:               m.ModelRef.EntityName,
-		ModelVersion:            m.ModelRef.ModelVersion,
-		State:                   m.State,
-		Version:                 m.Version,
-		CreationDate:            timeToMicro(m.CreationDate),
-		LastModifiedDate:        timeToMicro(m.LastModifiedDate),
-		TransactionID:           m.TransactionID,
-		ChangeType:              m.ChangeType,
-		ChangeUser:              m.ChangeUser,
-		ChangeUserKind:          string(m.ChangeUserKind),
-		ChangeExecutorID:        m.ChangeExecutor.ID,
-		ChangeExecutorKind:      string(m.ChangeExecutor.Kind),
-		TransitionForLatestSave: m.TransitionForLatestSave,
-	}
-	return json.Marshal(db)
-}
-
-// marshalTombstoneMeta serializes just the attribution fields carried by a
-// DELETED entity_versions row's meta BLOB: the attributed ChangeUser's kind
-// (the ChangeUser ID itself already lives in the user_id COLUMN) and the
-// full Executor principal. A tombstone has no other EntityMeta fields to
-// carry, so this is a minimal entityMetaDB rather than a full marshalEntityMeta
-// call — unmarshalEntityMeta reads it back with the same function used for
-// full entity meta blobs, since it is a strict subset of the same shape.
-func marshalTombstoneMeta(changeUserKind spi.PrincipalKind, executor spi.Principal) ([]byte, error) {
-	db := entityMetaDB{
-		ChangeUserKind:     string(changeUserKind),
-		ChangeExecutorID:   executor.ID,
-		ChangeExecutorKind: string(executor.Kind),
-	}
-	return json.Marshal(db)
-}
-
-func unmarshalEntityMeta(data []byte) (spi.EntityMeta, error) {
-	var db entityMetaDB
-	if err := json.Unmarshal(data, &db); err != nil {
-		return spi.EntityMeta{}, fmt.Errorf("unmarshal entity meta: %w", err)
-	}
-	return spi.EntityMeta{
-		ID:                      db.ID,
-		TenantID:                spi.TenantID(db.TenantID),
-		ModelRef:                spi.ModelRef{EntityName: db.ModelName, ModelVersion: db.ModelVersion},
-		State:                   db.State,
-		Version:                 db.Version,
-		CreationDate:            microToTime(db.CreationDate),
-		LastModifiedDate:        microToTime(db.LastModifiedDate),
-		TransactionID:           db.TransactionID,
-		ChangeType:              db.ChangeType,
-		ChangeUser:              db.ChangeUser,
-		ChangeUserKind:          spi.PrincipalKind(db.ChangeUserKind),
-		ChangeExecutor:          spi.Principal{ID: db.ChangeExecutorID, Kind: spi.PrincipalKind(db.ChangeExecutorKind)},
-		TransitionForLatestSave: db.TransitionForLatestSave,
-	}, nil
-}
-
 // copyEntity creates a deep copy of an entity (ownership rule 4).
 func copyEntity(e *spi.Entity) *spi.Entity {
 	cp := &spi.Entity{Meta: e.Meta, Data: make([]byte, len(e.Data))}
@@ -138,101 +49,6 @@ func copyEntity(e *spi.Entity) *spi.Entity {
 func unstageDelete(tx *spi.TransactionState, id string) {
 	delete(tx.Deletes, id)
 	delete(tx.DeleteAttribution, id)
-}
-
-// scanEntityFromRow scans a single entity from a query result row.
-// Expected columns: entity_id, model_name, model_version, version, json(data), json(meta), created_at, updated_at
-func scanEntityFromRow(row interface{ Scan(...any) error }) (*spi.Entity, error) {
-	var (
-		entityID, modelName, modelVersion string
-		version                           int64
-		dataJSON                          []byte
-		metaJSON                          sql.NullString
-		createdAt, updatedAt              int64
-	)
-	if err := row.Scan(&entityID, &modelName, &modelVersion, &version,
-		&dataJSON, &metaJSON, &createdAt, &updatedAt); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, spi.ErrNotFound
-		}
-		return nil, fmt.Errorf("scan entity: %w", err)
-	}
-
-	meta := spi.EntityMeta{
-		ID:               entityID,
-		ModelRef:         spi.ModelRef{EntityName: modelName, ModelVersion: modelVersion},
-		Version:          version,
-		CreationDate:     microToTime(createdAt),
-		LastModifiedDate: microToTime(updatedAt),
-	}
-
-	// Populate additional meta from the stored meta BLOB.
-	if metaJSON.Valid && metaJSON.String != "" {
-		parsed, err := unmarshalEntityMeta([]byte(metaJSON.String))
-		if err == nil {
-			meta.TenantID = parsed.TenantID
-			meta.State = parsed.State
-			meta.TransactionID = parsed.TransactionID
-			meta.ChangeType = parsed.ChangeType
-			meta.ChangeUser = parsed.ChangeUser
-			meta.ChangeUserKind = parsed.ChangeUserKind
-			meta.ChangeExecutor = parsed.ChangeExecutor
-			meta.TransitionForLatestSave = parsed.TransitionForLatestSave
-		}
-	}
-
-	return &spi.Entity{Meta: meta, Data: dataJSON}, nil
-}
-
-// scanVersionEntity scans a versioned entity from entity_versions.
-// Expected columns: entity_id, model_name, model_version, version, json(data), json(meta), submit_time
-func scanVersionEntity(row interface{ Scan(...any) error }) (*spi.Entity, error) {
-	var (
-		entityID, modelName, modelVersion string
-		version                           int64
-		dataJSON                          sql.NullString
-		metaJSON                          sql.NullString
-		submitTimeMicro                   int64
-	)
-	if err := row.Scan(&entityID, &modelName, &modelVersion, &version,
-		&dataJSON, &metaJSON, &submitTimeMicro); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, spi.ErrNotFound
-		}
-		return nil, fmt.Errorf("scan version entity: %w", err)
-	}
-
-	meta := spi.EntityMeta{
-		ID:               entityID,
-		ModelRef:         spi.ModelRef{EntityName: modelName, ModelVersion: modelVersion},
-		Version:          version,
-		CreationDate:     microToTime(submitTimeMicro),
-		LastModifiedDate: microToTime(submitTimeMicro),
-	}
-
-	// Populate additional meta from the stored meta BLOB.
-	if metaJSON.Valid && metaJSON.String != "" {
-		parsed, err := unmarshalEntityMeta([]byte(metaJSON.String))
-		if err == nil {
-			meta.TenantID = parsed.TenantID
-			meta.State = parsed.State
-			meta.TransactionID = parsed.TransactionID
-			meta.ChangeType = parsed.ChangeType
-			meta.ChangeUser = parsed.ChangeUser
-			meta.ChangeUserKind = parsed.ChangeUserKind
-			meta.ChangeExecutor = parsed.ChangeExecutor
-			meta.TransitionForLatestSave = parsed.TransitionForLatestSave
-			meta.CreationDate = parsed.CreationDate
-			meta.LastModifiedDate = parsed.LastModifiedDate
-		}
-	}
-
-	var data []byte
-	if dataJSON.Valid {
-		data = []byte(dataJSON.String)
-	}
-
-	return &spi.Entity{Meta: meta, Data: data}, nil
 }
 
 // pendingBase is the part of a transactional write's pending version that
@@ -465,19 +281,14 @@ func (s *entityStore) saveDirectlyLocked(ctx context.Context, entity *spi.Entity
 	cp.Meta.LastModifiedDate = now
 	cp.Meta.ChangeType = deriveChangeType(isNew)
 	// A write outside a transaction is its own transaction and records no
-	// transaction id (see spi.EntityStore.CompareAndSave) — in the meta
-	// document as in the entity_versions column — whatever the caller left on
-	// the entity.
+	// transaction id (see spi.EntityStore.CompareAndSave) — in the entities
+	// and the entity_versions column alike — whatever the caller left on the
+	// entity.
 	cp.Meta.TransactionID = ""
 	if isNew {
 		cp.Meta.CreationDate = now
 	} else {
 		cp.Meta.CreationDate = microToTime(createdAtMicro)
-	}
-
-	metaJSON, err := marshalEntityMeta(&cp.Meta)
-	if err != nil {
-		return 0, fmt.Errorf("marshal meta: %w", err)
 	}
 
 	sqlTx, err := s.db.BeginTx(ctx, nil)
@@ -492,25 +303,11 @@ func (s *entityStore) saveDirectlyLocked(ctx context.Context, entity *spi.Entity
 		return 0, err
 	}
 
-	_, err = sqlTx.ExecContext(ctx,
-		`INSERT OR REPLACE INTO entities
-		 (tenant_id, entity_id, model_name, model_version, version, data, meta, deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, jsonb(?), jsonb(?), 0, ?, ?)`,
-		tid, cp.Meta.ID, cp.Meta.ModelRef.EntityName, cp.Meta.ModelRef.ModelVersion,
-		nextVersion, string(cp.Data), string(metaJSON),
-		createdAtMicro, timeToMicro(now))
-	if err != nil {
+	if err := upsertEntityRow(ctx, sqlTx, tid, cp, createdAtMicro, timeToMicro(now)); err != nil {
 		return 0, fmt.Errorf("upsert entity: %w", classifyError(err))
 	}
-
-	_, err = sqlTx.ExecContext(ctx,
-		`INSERT INTO entity_versions
-		 (tenant_id, entity_id, model_name, model_version, version, data, meta, change_type, transaction_id, submit_time, user_id)
-		 VALUES (?, ?, ?, ?, ?, jsonb(?), jsonb(?), ?, '', ?, ?)`,
-		tid, cp.Meta.ID, cp.Meta.ModelRef.EntityName, cp.Meta.ModelRef.ModelVersion,
-		nextVersion, string(cp.Data), string(metaJSON), cp.Meta.ChangeType, timeToMicro(now),
-		cp.Meta.ChangeUser)
-	if err != nil {
+	if err := insertVersionRow(ctx, sqlTx, tid, cp.Meta.ID, cp.Meta.ModelRef, nextVersion,
+		cp.Data, metaColumnsOf(cp.Meta), createdAtMicro, timeToMicro(now)); err != nil {
 		return 0, fmt.Errorf("insert version: %w", classifyError(err))
 	}
 
@@ -622,17 +419,17 @@ func (s *entityStore) CompareAndSave(ctx context.Context, entity *spi.Entity, ex
 // CompareAndSave rejects an empty expectedTxID rather than letting it match
 // either.
 func (s *entityStore) committedTxID(ctx context.Context, entityID string) (string, error) {
-	var txID sql.NullString
+	var txID string
 	err := s.db.QueryRowContext(ctx,
-		"SELECT json_extract(json(meta), '$.transaction_id') FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted",
+		"SELECT transaction_id FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0",
 		string(s.tenantID), entityID).Scan(&txID)
-	if err != nil && err != sql.ErrNoRows {
-		return "", fmt.Errorf("check transaction ID: %w", classifyError(err))
-	}
-	if err != nil || !txID.Valid {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
-	return txID.String, nil
+	if err != nil {
+		return "", fmt.Errorf("check transaction ID: %w", classifyError(err))
+	}
+	return txID, nil
 }
 
 func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, error) {
@@ -670,12 +467,11 @@ func (s *entityStore) Get(ctx context.Context, entityID string) (*spi.Entity, er
 
 func (s *entityStore) getDirect(ctx context.Context, entityID string) (*spi.Entity, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT entity_id, model_name, model_version, version,
-		        json(data), json(meta), created_at, updated_at
+		`SELECT `+entityColumnList+`
 		 FROM entities
-		 WHERE tenant_id = ? AND entity_id = ? AND NOT deleted`,
+		 WHERE tenant_id = ? AND entity_id = ? AND deleted = 0`,
 		string(s.tenantID), entityID)
-	e, err := scanEntityFromRow(row)
+	e, err := scanEntity(row)
 	if err != nil {
 		if err == spi.ErrNotFound {
 			return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
@@ -685,28 +481,48 @@ func (s *entityStore) getDirect(ctx context.Context, entityID string) (*spi.Enti
 	return e, nil
 }
 
+// getSnapshotQuery selects the entity's latest live version at a snapshot
+// time; it binds tenant, entity id, snapshot time, tenant.
+var getSnapshotQuery = latestVersionBase() +
+	" WHERE ev.change_type != 'DELETED'"
+
+// liveAtSnapshotQuery returns a row when the entity is live at a snapshot
+// time, and reads no document: in-transaction Delete and Exists need only
+// that answer. Same base and binds as getSnapshotQuery.
+var liveAtSnapshotQuery = latestVersionMetaBase("1") +
+	" WHERE ev.change_type != 'DELETED'"
+
+// getAsAtQuery selects the entity's latest version at an instant, a deleted one
+// included; it binds tenant, entity id, instant, tenant.
+var getAsAtQuery = latestVersionBase()
+
+// liveAtSnapshot reports whether the entity is live at snapshotTime.
+func (s *entityStore) liveAtSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, liveAtSnapshotQuery,
+		string(s.tenantID), entityID, timeToMicro(snapshotTime),
+		string(s.tenantID)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, classifyError(err)
+	}
+	return true, nil
+}
+
 // getSnapshot reads the entity from entity_versions at the given snapshot time.
 //
 // Snapshot-time convention: submit_time <= snapshotTime (non-strict).
 // This matches the memory plugin's !v.submitTime.After(snapshotTime) and is
 // used consistently across getSnapshot, the tx overlay (tx_overlay.go),
-// DeleteAll tx, searchPointInTimeBase, GetAsAt, and getPageAsAt.
+// DeleteAll tx, the model-wide reads at an instant (pit_read.go), and GetAsAt.
 func (s *entityStore) getSnapshot(ctx context.Context, entityID string, snapshotTime time.Time) (*spi.Entity, error) {
 	snapshotMicro := timeToMicro(snapshotTime)
-	row := s.db.QueryRowContext(ctx,
-		`SELECT ev.entity_id, ev.model_name, ev.model_version, ev.version,
-		        json(ev.data), json(ev.meta), ev.submit_time
-		 FROM entity_versions ev
-		 INNER JOIN (
-		     SELECT entity_id, MAX(version) AS max_ver
-		     FROM entity_versions
-		     WHERE tenant_id = ? AND entity_id = ? AND submit_time <= ?
-		     GROUP BY entity_id
-		 ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-		 WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`,
+	row := s.db.QueryRowContext(ctx, getSnapshotQuery,
 		string(s.tenantID), entityID, snapshotMicro,
 		string(s.tenantID))
-	e, err := scanVersionEntity(row)
+	e, err := scanEntity(row)
 	if err != nil {
 		if err == spi.ErrNotFound {
 			return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
@@ -730,33 +546,22 @@ func (s *entityStore) GetAsAt(ctx context.Context, entityID string, asAt time.Ti
 		tx.ReadSet[entityID] = true
 	}
 
+	// The latest version at asAt decides. A DELETED version means the
+	// entity did not exist then: not found.
 	asAtMicro := timeToMicro(asAt)
-	row := s.db.QueryRowContext(ctx,
-		`SELECT ev.entity_id, ev.model_name, ev.model_version, ev.version,
-		        json(ev.data), json(ev.meta), ev.submit_time
-		 FROM entity_versions ev
-		 INNER JOIN (
-		     SELECT entity_id, MAX(version) AS max_ver
-		     FROM entity_versions
-		     WHERE tenant_id = ? AND entity_id = ? AND submit_time <= ?
-		     GROUP BY entity_id
-		 ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-		 WHERE ev.tenant_id = ?`,
+	row := s.db.QueryRowContext(ctx, getAsAtQuery,
 		string(s.tenantID), entityID, asAtMicro,
 		string(s.tenantID))
-	e, err := scanVersionEntity(row)
+	e, err := scanEntity(row)
 	if err != nil {
 		if err == spi.ErrNotFound {
 			return nil, fmt.Errorf("no version of entity %s exists at %v: %w", entityID, asAt, spi.ErrNotFound)
 		}
 		return nil, err
 	}
-
-	// Check if the found version is a delete.
 	if e.Meta.ChangeType == "DELETED" {
 		return nil, fmt.Errorf("entity %s was deleted at requested time: %w", entityID, spi.ErrNotFound)
 	}
-
 	return e, nil
 }
 func (s *entityStore) Delete(ctx context.Context, entityID string) error {
@@ -779,8 +584,12 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 		if buffered, inBuffer := tx.Buffer[entityID]; !inBuffer {
 			// Check snapshot visibility. Only an absent entity is "not
 			// found"; any other read failure is reported as it is.
-			if _, err := s.getSnapshot(ctx, entityID, tx.SnapshotTime); err != nil {
+			live, err := s.liveAtSnapshot(ctx, entityID, tx.SnapshotTime)
+			if err != nil {
 				return fmt.Errorf("Delete %s: %w", entityID, err)
+			}
+			if !live {
+				return fmt.Errorf("Delete %s: entity %s: %w", entityID, entityID, spi.ErrNotFound)
 			}
 		} else {
 			// entityID is a write this transaction buffered. Delete
@@ -828,11 +637,12 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	}
 	defer sqlTx.Rollback()
 
-	var curVersion int64
-	var modelName, modelVersion string
+	var curVersion, createdAt int64
+	var model spi.ModelRef
+	var state string
 	err = sqlTx.QueryRowContext(ctx,
-		"SELECT version, model_name, model_version FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted",
-		tid, entityID).Scan(&curVersion, &modelName, &modelVersion)
+		"SELECT version, model_name, model_version, state, created_at FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0",
+		tid, entityID).Scan(&curVersion, &model.EntityName, &model.ModelVersion, &state, &createdAt)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
@@ -841,27 +651,15 @@ func (s *entityStore) Delete(ctx context.Context, entityID string) error {
 	}
 
 	nextVersion := curVersion + 1
-
-	_, err = sqlTx.ExecContext(ctx,
-		"UPDATE entities SET deleted = 1, updated_at = ?, version = ? WHERE tenant_id = ? AND entity_id = ?",
-		nowMicro, nextVersion, tid, entityID)
-	if err != nil {
-		return fmt.Errorf("soft delete entity: %w", err)
-	}
-
+	// A delete outside a transaction records no transaction id, as a save
+	// outside one does.
 	attributed, executor := spi.AttributionFor(ctx)
-	tombstoneMeta, err := marshalTombstoneMeta(attributed.Kind, executor)
-	if err != nil {
-		return fmt.Errorf("marshal tombstone meta: %w", err)
-	}
+	cols := tombstoneColumns(state, "", spi.WriteAttribution{Attributed: attributed, Executor: executor})
 
-	_, err = sqlTx.ExecContext(ctx,
-		`INSERT INTO entity_versions
-		 (tenant_id, entity_id, model_name, model_version, version, data, meta, change_type, transaction_id, submit_time, user_id)
-		 VALUES (?, ?, ?, ?, ?, NULL, jsonb(?), 'DELETED', '', ?, ?)`,
-		tid, entityID, modelName, modelVersion,
-		nextVersion, string(tombstoneMeta), nowMicro, attributed.ID)
-	if err != nil {
+	if err := markEntityRowDeleted(ctx, sqlTx, tid, entityID, nextVersion, cols, nowMicro); err != nil {
+		return fmt.Errorf("soft delete entity: %w", classifyError(err))
+	}
+	if err := insertVersionRow(ctx, sqlTx, tid, entityID, model, nextVersion, nil, cols, createdAt, nowMicro); err != nil {
 		return fmt.Errorf("insert delete version: %w", classifyError(err))
 	}
 
@@ -890,19 +688,9 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 		// Stage every committed id of the model visible at the snapshot —
 		// ids only, no payload bytes. Reads on readDB (see tx_overlay.go
 		// for why an in-tx snapshot read on readDB is correct).
-		snapshotMicro := timeToMicro(tx.SnapshotTime)
-		rows, err := s.readDB.QueryContext(ctx,
-			`SELECT ev.entity_id
-			 FROM entity_versions ev
-			 INNER JOIN (
-			     SELECT entity_id, MAX(version) AS max_ver
-			     FROM entity_versions
-			     WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?
-			     GROUP BY entity_id
-			 ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-			 WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`,
-			string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, snapshotMicro,
-			string(s.tenantID))
+		ids := s.snapshotRows(spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion},
+			timeToMicro(tx.SnapshotTime), sqlPlan{})
+		rows, err := s.readDB.QueryContext(ctx, ids.union(same("entity_id"), -1), ids.args...)
 		if err != nil {
 			return fmt.Errorf("query snapshot ids for deleteAll: %w", err)
 		}
@@ -969,7 +757,7 @@ func (s *entityStore) DeleteAll(ctx context.Context, modelRef spi.ModelRef) erro
 	// non-reentrant gate and would gate nothing extra.
 	tid := string(s.tenantID)
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT entity_id FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted",
+		"SELECT entity_id FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0",
 		tid, modelRef.EntityName, modelRef.ModelVersion)
 	if err != nil {
 		return fmt.Errorf("query entities for deleteAll: %w", err)
@@ -1017,20 +805,17 @@ func (s *entityStore) Exists(ctx context.Context, entityID string) (bool, error)
 		}
 		// Fall back to snapshot. Only an absent entity does not exist; any
 		// other read failure is reported as it is.
-		_, err := s.getSnapshot(ctx, entityID, tx.SnapshotTime)
-		if errors.Is(err, spi.ErrNotFound) {
-			return false, nil
-		}
+		live, err := s.liveAtSnapshot(ctx, entityID, tx.SnapshotTime)
 		if err != nil {
 			return false, fmt.Errorf("Exists %s: %w", entityID, err)
 		}
-		return true, nil
+		return live, nil
 	}
 
 	// Non-transaction.
 	var exists bool
 	err := s.db.QueryRowContext(ctx,
-		"SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = ? AND entity_id = ? AND NOT deleted)",
+		"SELECT EXISTS(SELECT 1 FROM entities WHERE tenant_id = ? AND entity_id = ? AND deleted = 0)",
 		string(s.tenantID), entityID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check existence: %w", err)
@@ -1043,9 +828,9 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 		// An instant reads committed history only and ignores any ambient
 		// transaction, on the committed read pool.
 		var count int64
-		base, args := s.snapshotIDStateBase(
-			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(*asAt))
-		err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+base+")", args...).Scan(&count)
+		live := s.snapshotRows(
+			spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(*asAt), sqlPlan{})
+		err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+live.union(same("1"), -1)+")", live.args...).Scan(&count)
 		if err != nil {
 			return 0, fmt.Errorf("count entities as at: %w", err)
 		}
@@ -1071,7 +856,7 @@ func (s *entityStore) Count(ctx context.Context, modelRef spi.ModelRef, asAt *ti
 	// Non-transaction.
 	var count int64
 	err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted",
+		"SELECT COUNT(*) FROM entities WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0",
 		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count entities: %w", err)
@@ -1124,12 +909,26 @@ func inPlaceholders(n int) string {
 	return string(buf)
 }
 
+// countByStateSQL is the non-transactional CountByState statement, with a
+// state filter of nStates bound values (none when nStates is 0). It reads
+// idx_entities_state alone: its deletion predicate is spelled as the index's
+// WHERE is. The plan test runs EXPLAIN QUERY PLAN on what this returns.
+//
+// The IN list is built from `?` markers only — no state value ever enters the
+// query text; the values are bound as parameters. Its size is bounded by
+// MaxStateFilterSize (sqliteMaxVariableNumber minus countByStateBaseParams).
+func countByStateSQL(nStates int) string {
+	q := `SELECT state, COUNT(*)
+	      FROM entities
+	      WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted = 0`
+	if nStates > 0 {
+		q += ` AND state IN (` + inPlaceholders(nStates) + `)`
+	}
+	return q + ` GROUP BY state`
+}
+
 // CountByState returns counts of non-deleted entities grouped by state for the
 // given model. See SPI godoc on EntityStore.CountByState for filter semantics.
-//
-// The state value is stored inside the meta BLOB as JSON; we extract it via
-// json_extract(json(meta), '$.state'). An indexed expression on this extraction is
-// a future optimization (out of scope for this issue).
 //
 // In-tx callers tally the overlay cursor with an id/state projection
 // (tx_overlay.go).
@@ -1189,25 +988,10 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 		return nil, fmt.Errorf("count by state: base param count drift (got %d, want %d)",
 			len(args), countByStateBaseParams)
 	}
-	// Entities with no $._meta.state are bucketed under "" rather than dropped,
-	// preserving them for diagnostic visibility. This matches the in-tx Go path
-	// which reads e.Meta.State (also "" if unset).
-	q := `SELECT COALESCE(json_extract(json(meta), '$.state'), '') AS state, COUNT(*)
-	      FROM entities
-	      WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted`
-
-	if states != nil {
-		// Build IN (?, ?, ...) placeholder list. The string is built from
-		// `?` markers only — no state value ever enters the query text.
-		// State values are bound as SQL parameters below. Size is bounded
-		// by MaxStateFilterSize above (derived from sqliteMaxVariableNumber
-		// minus countByStateBaseParams).
-		q += ` AND COALESCE(json_extract(json(meta), '$.state'), '') IN (` + inPlaceholders(len(states)) + `)`
-		for _, st := range states {
-			args = append(args, st)
-		}
+	q := countByStateSQL(len(states))
+	for _, st := range states {
+		args = append(args, st)
 	}
-	q += ` GROUP BY state`
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -1236,10 +1020,9 @@ func (s *entityStore) CountByState(ctx context.Context, modelRef spi.ModelRef, s
 // larger base parameter list cannot push a full-size filter past the
 // bound-variable cap.
 func (s *entityStore) countByStateAsAt(ctx context.Context, modelRef spi.ModelRef, states []string, asAt time.Time) (map[string]int64, error) {
-	base, args := s.snapshotIDStateBase(
+	query, args := s.snapshotCountByStateQuery(
 		spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}, timeToMicro(asAt))
-	rows, err := s.readDB.QueryContext(ctx,
-		"SELECT COALESCE(state, '') AS st, COUNT(*) FROM ("+base+") GROUP BY st", args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("count entities by state as at: %w", err)
 	}
@@ -1303,14 +1086,13 @@ func (s *entityStore) GetPage(ctx context.Context, modelRef spi.ModelRef, limit,
 	return s.getPageTx(ctx, tx, modelRef, limit, offset)
 }
 
-// getPageDirectQuery is the SQL getPageDirect executes. Declared as a const
-// so the EXPLAIN QUERY PLAN coverage in entity_page_plan_test.go asserts the
-// plan of THIS query — a hand-copied transcription there would keep passing
+// getPageDirectQuery is the SQL getPageDirect executes. Declared once so the
+// EXPLAIN QUERY PLAN coverage in entity_page_plan_test.go asserts the plan of
+// THIS query — a hand-copied transcription there would keep passing
 // against a stale plan after the production query drifted.
-const getPageDirectQuery = `SELECT entity_id, model_name, model_version, version,
-		        json(data), json(meta), created_at, updated_at
+const getPageDirectQuery = `SELECT ` + entityColumnList + `
 		 FROM entities
-		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND NOT deleted
+		 WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND deleted + 0 = 0
 		 ORDER BY entity_id
 		 LIMIT ? OFFSET ?`
 
@@ -1328,7 +1110,7 @@ func (s *entityStore) getPageDirect(ctx context.Context, modelRef spi.ModelRef, 
 
 	page := []*spi.Entity{}
 	for rows.Next() {
-		e, err := scanEntityFromRow(rows)
+		e, err := scanEntity(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1340,17 +1122,12 @@ func (s *entityStore) getPageDirect(ctx context.Context, modelRef spi.ModelRef, 
 	return page, nil
 }
 
-// getPageAsAt is the asAt!=nil path: a committed-only snapshot join
-// (searchSnapshotBase — the same base query getSnapshot/the tx overlay
-// (tx_overlay.go) use), paged via ORDER BY ev.entity_id
-// LIMIT/OFFSET. Ignores any ambient transaction, reading committed-only state.
+// getPageAsAt is the asAt!=nil path: a walk of the model in entity_id order
+// that stops at the page's end (getPageAsAtQuery, which the in-tx page also
+// runs). Ignores any ambient transaction, reading committed-only state.
 func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, limit, offset int, asAt time.Time) ([]*spi.Entity, error) {
-	searchOpts := spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}
-	query, args := s.searchSnapshotBase(searchOpts, timeToMicro(asAt))
-	query += " ORDER BY ev.entity_id LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, getPageAsAtQuery,
+		string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, timeToMicro(asAt), limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: asAt query: %w", err)
 	}
@@ -1358,7 +1135,7 @@ func (s *entityStore) getPageAsAt(ctx context.Context, modelRef spi.ModelRef, li
 
 	page := []*spi.Entity{}
 	for rows.Next() {
-		e, err := scanVersionEntity(rows)
+		e, err := scanEntity(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1385,7 +1162,7 @@ func (s *entityStore) getPageTx(ctx context.Context, tx *spi.TransactionState, m
 	if tx.Closed {
 		return nil, fmt.Errorf("GetPage: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
-	overlay, err := s.openTxOverlay(ctx, tx, modelRef, spi.Filter{}, projectFull)
+	overlay, err := s.openTxOverlay(ctx, tx, modelRef, spi.Filter{}, projectPage)
 	if err != nil {
 		return nil, fmt.Errorf("GetPage: %w", err)
 	}
@@ -1418,15 +1195,14 @@ func (s *entityStore) getPageTx(ctx context.Context, tx *spi.TransactionState, m
 }
 
 // getVersionByTransactionQuery is the SQL GetVersionByTransaction executes.
-// Declared as a const for the same reason as getPageDirectQuery: the EXPLAIN
+// Declared once for the same reason as getPageDirectQuery: the EXPLAIN
 // QUERY PLAN coverage asserts the plan of THIS query, not a copy of it.
-const getVersionByTransactionQuery = `SELECT ev.entity_id, ev.model_name, ev.model_version, ev.version,
-		        json(ev.data), json(ev.meta), ev.submit_time,
-		        ev.change_type, ev.user_id, ev.transaction_id
-		 FROM entity_versions ev
-		 WHERE ev.tenant_id = ? AND ev.entity_id = ? AND ev.transaction_id = ?
-		   AND ev.change_type != 'DELETED'
-		 LIMIT 1`
+const getVersionByTransactionQuery = `SELECT ` + evEntityColumnList + `
+		 FROM (SELECT ` + versionAsEntity + `
+		       FROM entity_versions ev
+		       WHERE ev.tenant_id = ? AND ev.entity_id = ? AND ev.transaction_id = ?
+		         AND ev.change_type != 'DELETED'
+		       LIMIT 1) ev`
 
 // GetVersionByTransaction returns the version of entityID that transaction
 // txID wrote (a transaction records at most one version per entity). DELETED
@@ -1446,72 +1222,23 @@ func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 		return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 	}
 
-	row := s.readDB.QueryRowContext(ctx, getVersionByTransactionQuery,
-		string(s.tenantID), entityID, txID)
-
-	var (
-		eid, modelName, modelVersion    string
-		version                         int64
-		dataJSON                        sql.NullString
-		metaJSON                        sql.NullString
-		submitTimeMicro                 int64
-		changeType, userID, transaction string
-	)
-	if err := row.Scan(&eid, &modelName, &modelVersion, &version,
-		&dataJSON, &metaJSON, &submitTimeMicro,
-		&changeType, &userID, &transaction); err != nil {
-		if err == sql.ErrNoRows {
+	e, err := scanEntity(s.readDB.QueryRowContext(ctx, getVersionByTransactionQuery,
+		string(s.tenantID), entityID, txID))
+	if err != nil {
+		if err == spi.ErrNotFound {
 			return nil, fmt.Errorf("entity %s: %w", entityID, spi.ErrNotFound)
 		}
-		return nil, fmt.Errorf("GetVersionByTransaction: scan: %w", classifyError(err))
+		return nil, fmt.Errorf("GetVersionByTransaction: %w", classifyError(err))
 	}
-
-	ev := &spi.EntityVersion{
-		ChangeType: changeType,
-		User:       userID,
-		Timestamp:  microToTime(submitTimeMicro),
-		Version:    version,
-	}
-
-	var parsedMeta spi.EntityMeta
-	var haveMeta bool
-	if metaJSON.Valid && metaJSON.String != "" {
-		if parsed, parseErr := unmarshalEntityMeta([]byte(metaJSON.String)); parseErr == nil {
-			parsedMeta = parsed
-			haveMeta = true
-		}
-	}
-	if haveMeta {
-		ev.AttributedKind = parsedMeta.ChangeUserKind
-		ev.Executor = parsedMeta.ChangeExecutor
-	}
-
-	meta := spi.EntityMeta{
-		ID:               eid,
-		ModelRef:         spi.ModelRef{EntityName: modelName, ModelVersion: modelVersion},
-		Version:          version,
-		CreationDate:     microToTime(submitTimeMicro),
-		LastModifiedDate: microToTime(submitTimeMicro),
-		TransactionID:    transaction,
-		ChangeType:       changeType,
-		ChangeUser:       userID,
-	}
-	if haveMeta {
-		meta.TenantID = parsedMeta.TenantID
-		meta.State = parsedMeta.State
-		meta.CreationDate = parsedMeta.CreationDate
-		meta.LastModifiedDate = parsedMeta.LastModifiedDate
-		meta.TransitionForLatestSave = parsedMeta.TransitionForLatestSave
-		meta.ChangeUserKind = parsedMeta.ChangeUserKind
-		meta.ChangeExecutor = parsedMeta.ChangeExecutor
-	}
-	var data []byte
-	if dataJSON.Valid {
-		data = []byte(dataJSON.String)
-	}
-	ev.Entity = &spi.Entity{Meta: meta, Data: data}
-
-	return ev, nil
+	return &spi.EntityVersion{
+		Entity:         e,
+		ChangeType:     e.Meta.ChangeType,
+		User:           e.Meta.ChangeUser,
+		AttributedKind: e.Meta.ChangeUserKind,
+		Executor:       e.Meta.ChangeExecutor,
+		Timestamp:      e.Meta.LastModifiedDate,
+		Version:        e.Meta.Version,
+	}, nil
 }
 
 // GetVersionMetadata returns entityID's version metadata — no entity
@@ -1534,7 +1261,8 @@ func (s *entityStore) GetVersionByTransaction(ctx context.Context, entityID, txI
 // GetVersionByTransaction for why an audit read never needs the writer's
 // single connection.
 func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, opts spi.VersionMetadataOptions) ([]spi.EntityVersionMeta, error) {
-	query := `SELECT version, change_type, submit_time, json(meta), user_id, transaction_id
+	query := `SELECT version, change_type, submit_time, user_id, transaction_id,
+	                 change_user_kind, change_executor_id, change_executor_kind, transition
 	          FROM entity_versions
 	          WHERE tenant_id = ? AND entity_id = ?`
 	args := []any{string(s.tenantID), entityID}
@@ -1562,31 +1290,18 @@ func (s *entityStore) GetVersionMetadata(ctx context.Context, entityID string, o
 	var result []spi.EntityVersionMeta
 	for rows.Next() {
 		var (
-			version         int64
-			changeType      string
-			submitTimeMicro int64
-			metaJSON        sql.NullString
-			userID          string
-			transactionID   string
+			m                          spi.EntityVersionMeta
+			submitTimeMicro            int64
+			userKind, execID, execKind string
 		)
-		if err := rows.Scan(&version, &changeType, &submitTimeMicro, &metaJSON, &userID, &transactionID); err != nil {
+		if err := rows.Scan(&m.Version, &m.ChangeType, &submitTimeMicro, &m.User, &m.TransactionID,
+			&userKind, &execID, &execKind, &m.Transition); err != nil {
 			return nil, fmt.Errorf("GetVersionMetadata: scan: %w", err)
 		}
-
-		m := spi.EntityVersionMeta{
-			Version:       version,
-			ChangeType:    changeType,
-			Timestamp:     microToTime(submitTimeMicro),
-			User:          userID,
-			TransactionID: transactionID,
-			Deleted:       changeType == "DELETED",
-		}
-		if metaJSON.Valid && metaJSON.String != "" {
-			if parsed, parseErr := unmarshalEntityMeta([]byte(metaJSON.String)); parseErr == nil {
-				m.AttributedKind = parsed.ChangeUserKind
-				m.Executor = parsed.ChangeExecutor
-			}
-		}
+		m.Timestamp = microToTime(submitTimeMicro)
+		m.Deleted = m.ChangeType == "DELETED"
+		m.AttributedKind = spi.PrincipalKind(userKind)
+		m.Executor = spi.Principal{ID: execID, Kind: spi.PrincipalKind(execKind)}
 		result = append(result, m)
 	}
 	if err := rows.Err(); err != nil {

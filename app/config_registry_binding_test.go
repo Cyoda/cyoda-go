@@ -93,6 +93,7 @@ func defaultFor(c app.Config) map[string]string {
 		"CYODA_HTTP_READ_TIMEOUT":        renderDuration(c.HTTP.ReadTimeout),
 		"CYODA_HTTP_WRITE_TIMEOUT":       renderDuration(c.HTTP.WriteTimeout),
 		"CYODA_HTTP_IDLE_TIMEOUT":        renderDuration(c.HTTP.IdleTimeout),
+		"CYODA_HTTP_SERVE_GRPC":          strconv.FormatBool(c.HTTP.ServeGRPC),
 		"CYODA_CONTEXT_PATH":             c.ContextPath,
 		"CYODA_ERROR_RESPONSE_MODE":      c.ErrorResponseMode,
 		"CYODA_LOG_LEVEL":                c.LogLevel,
@@ -170,6 +171,8 @@ func defaultFor(c app.Config) map[string]string {
 		"CYODA_CALLOUT_JOINED_MAX_WAITERS":        strconv.Itoa(c.Callout.JoinedMaxWaiters),
 		"CYODA_CALLOUT_HANDOVER_ALLOWANCE":        renderDuration(c.Callout.HandoverAllowance),
 		"CYODA_CALLOUT_PASS_ALLOWANCE":            renderDuration(c.Callout.PassAllowance),
+		"CYODA_CALLOUT_ENDPOINTS_FILE":            c.Callout.EndpointsFile,
+		"CYODA_CALLOUT_READY_TIMEOUT_MS":          renderMillis(c.Callout.ReadyTimeout),
 
 		// --- scheduler ---
 		"CYODA_SCHEDULER_ENABLED":             strconv.FormatBool(c.Scheduler.Enabled),
@@ -198,7 +201,9 @@ func TestRootConfigVars_MatchDefaults(t *testing.T) {
 	cfg := app.DefaultConfig()
 	got := defaultFor(cfg)
 	for _, v := range help.RootConfigVars() {
-		if preConfigVars[v.Name] {
+		// The sidecar's settings are read by another command and bound to their
+		// defaults in package main.
+		if preConfigVars[v.Name] || v.Topic == "sidecar" {
 			continue
 		}
 		want, ok := got[v.Name]

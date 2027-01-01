@@ -173,12 +173,20 @@ func (q schedulerQuerier) pool() (*pgxpool.Pool, error) {
 	return work, nil
 }
 
+// owner names the pool whose fixed wait applied, for an acquire-timeout error.
+func (q schedulerQuerier) owner() string {
+	if q.heartbeat {
+		return "scheduler heartbeat pool"
+	}
+	return "scheduler pool"
+}
+
 func (q schedulerQuerier) acquire(ctx context.Context, verb string) (*pgxpool.Conn, error) {
 	p, err := q.pool()
 	if err != nil {
 		return nil, err
 	}
-	acquireCtx, cancel := newAcquireContext(ctx, schedulerAcquireTimeout)
+	acquireCtx, cancel := newFixedAcquireContext(ctx, schedulerAcquireTimeout, q.owner())
 	defer cancel()
 	conn, err := p.Acquire(acquireCtx)
 	if err != nil {
@@ -194,7 +202,7 @@ func (q schedulerQuerier) begin(ctx context.Context) (pgx.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	acquireCtx, cancel := newAcquireContext(ctx, schedulerAcquireTimeout)
+	acquireCtx, cancel := newFixedAcquireContext(ctx, schedulerAcquireTimeout, q.owner())
 	defer cancel()
 	tx, err := p.BeginTx(acquireCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {

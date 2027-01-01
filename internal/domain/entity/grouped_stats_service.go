@@ -3,18 +3,15 @@ package entity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
-	"sort"
-
-	"github.com/tidwall/gjson"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/consistency"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
-	"github.com/cyoda/cyoda-go/internal/match"
 )
 
 // GroupedStatsService is the per-request dispatcher described in spec §4.
@@ -41,55 +38,99 @@ func NewGroupedStatsService(maxBuckets int, cons *consistency.Service) *GroupedS
 // documented status without a per-handler switch. Unknown storage/driver
 // errors are returned unchanged and surface as 500 via the transport's
 // Internal fallback.
+//
+// fields are the model's fields the request was validated on; they type the
+// condition and the group keys. refresh is the one read of the model the
+// request has left ([search.ValidateRequestForModel]), nil when it has none.
+// A stored value that fields cannot key (spi.ErrStaleSchema) was written
+// under a newer schema: the query runs again on the schema refresh reads, and
+// a value that schema cannot key either fails the request as an internal
+// error. It is never keyed null.
 func (s *GroupedStatsService) QueryGroupedStats(
 	ctx context.Context,
 	store spi.EntityStore,
 	model spi.ModelRef,
 	fields map[string]schema.FieldDescriptor,
 	req *ValidatedGroupedStatsRequest,
+	refresh search.FieldsLoader,
 ) ([]GroupedStatsBucket, error) {
 	buckets, err := s.queryGroupedStatsInner(ctx, store, model, fields, req)
+	if errors.Is(err, spi.ErrStaleSchema) && refresh != nil {
+		fresh, rErr := refresh()
+		switch {
+		case rErr != nil:
+			err = rErr
+		case fresh != nil:
+			buckets, err = s.queryGroupedStatsInner(ctx, store, model, fresh, req)
+		}
+	}
 	if err != nil {
 		return nil, classifyGroupedStatsError(err)
 	}
+	unsignZeros(buckets)
 	return buckets, nil
 }
 
-// classifyGroupedStatsError maps the known sentinels to operational
-// AppErrors (each wrapping the sentinel via WithCause so errors.Is still
-// holds); any other error is returned unchanged (surfaces as 500 at the
-// transport).
+// unsignZeros answers every zero aggregate as 0. Which of -0 and 0 a minimum
+// or a maximum keeps depends on the order its numbers are read in, and that
+// order differs between backends and the tally, so the sign of a zero is not
+// part of a result.
+func unsignZeros(buckets []GroupedStatsBucket) {
+	for _, b := range buckets {
+		for alias, v := range b.Aggregations {
+			if f, ok := v.(float64); ok && f == 0 {
+				b.Aggregations[alias] = 0.0
+			}
+		}
+	}
+}
+
+// nonFiniteAggregate reports the first aggregate in aggs that is not a finite
+// number.
+func nonFiniteAggregate(aggs map[string]any) (alias string, value float64, found bool) {
+	for alias, v := range aggs {
+		if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+			return alias, f, true
+		}
+	}
+	return "", 0, false
+}
+
+// requireFiniteAggregates fails a tally result holding an aggregate that is
+// not a finite number — a sum or a standard deviation beyond float64. The
+// tally answers a finite number whenever the true result is one, so such a
+// value is the result itself; it has no JSON form, and no other value may
+// stand in for it, so the request fails as an internal error before anything
+// is written.
+func requireFiniteAggregates(buckets []GroupedStatsBucket) error {
+	for _, b := range buckets {
+		if alias, f, found := nonFiniteAggregate(b.Aggregations); found {
+			return fmt.Errorf("grouped statistics: aggregation %q is %v, not a finite number", alias, f)
+		}
+	}
+	return nil
+}
+
+// classifyGroupedStatsError maps the known sentinels to AppErrors, each of
+// which still matches its sentinel with errors.Is: a stored value no schema the
+// request read can key is a 500, the others are operational. Any other error
+// is returned unchanged (surfaces as 500 at the transport).
 func classifyGroupedStatsError(err error) error {
-	switch {
-	case errors.Is(err, spi.ErrGroupCardinalityExceeded):
+	if errors.Is(err, spi.ErrStaleSchema) {
+		// The detail names the path and its declared types; it is logged
+		// with the ticket and not answered.
+		return common.Internal("grouped statistics could not key a stored value", err)
+	}
+	if errors.Is(err, spi.ErrGroupCardinalityExceeded) {
 		return common.Operational(http.StatusUnprocessableEntity, common.ErrCodeGroupCardinalityExceeded,
 			"group cardinality exceeds the configured maximum").WithCause(err)
-	case errors.Is(err, spi.ErrInvalidFilterPath),
-		errors.Is(err, spi.ErrUnevaluableLeaf),
-		errors.Is(err, spi.ErrInvalidPattern),
-		errors.Is(err, match.ErrUnevaluableLeaf),
-		errors.Is(err, match.ErrUnsupportedOperator):
-		// spi.ErrInvalidFilterPath is a backend's own backstop rejecting a path
-		// outside the model's syntax; request validation has already refused
-		// such a path, so it surfaces here only from a backend.
-		//
-		// spi.ErrUnevaluableLeaf / spi.ErrInvalidPattern reach here from the
-		// streaming tally's own store.Iterate call (tallyStreaming passes it
-		// the pushdown Filter — with Declared possibly empty for a
-		// bare-typeless field), or from a GroupedAggregator pushdown attempt.
-		//
-		// match.ErrUnevaluableLeaf / match.ErrUnsupportedOperator reach here
-		// from the criterion evaluator this package shares, not from grouped
-		// stats itself: the streaming tally has no in-process predicate of
-		// its own any more.
-		//
-		// All five used to propagate raw, with no case here to catch them, so
-		// they fell through to the generic 500 below — the identical defect
-		// SearchService.Search's own match.Prepare/Iterate call sites had
-		// before search.ClassifyStoreQueryError learned these sentinels (see
-		// that function's doc). Delegating keeps one mapping table instead of
-		// several.
-		return search.ClassifyStoreQueryError(err)
+	}
+	// A backend refusing the filter it is handed is a request error, by the
+	// one table search uses. Request validation has refused such a filter
+	// already, so it comes only from a backend or from a schema that changed
+	// in between.
+	if appErr := search.ClassifyStoreQueryError(err); appErr != nil {
+		return appErr
 	}
 	return err
 }
@@ -106,9 +147,12 @@ func classifyGroupedStatsError(err error) error {
 //  2. Otherwise stream Iterate with the translated filter and tally.
 //
 // A condition that will not translate is refused before either branch, so
-// neither ever sees a filter that does not match the request. Spec §4's D15
-// — pass a zero-value filter and re-apply the predicate per yielded entity —
-// is retired with the whole-model-scan family it belonged to.
+// neither ever sees a filter that does not match the request, and neither
+// scans the whole model to re-match a predicate in this process.
+//
+// A native result holding an aggregate that is not a finite number falls
+// through to the tally: a native aggregate may keep a running sum or square
+// that leaves float64 on the way to a finite result, and the tally answers it.
 func (s *GroupedStatsService) queryGroupedStatsInner(
 	ctx context.Context,
 	store spi.EntityStore,
@@ -136,8 +180,8 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 	// costs no valid request.
 	//
 	// Translating is not the same as pushing down: a wildcard leaf still has
-	// no SQL form on either backend (each SQL planner's isLeafPushable
-	// routes it to that backend's own residual, see
+	// no SQL form on either backend (the split both SQL backends share,
+	// spi.PlanPushdown, leaves it to that backend's own residual, see
 	// spi.ErrAggregationNotPushdownable below), so a
 	// successfully-translated wildcard Filter can still fall through to the
 	// streaming branch below. That residual is the backend's, applied to a
@@ -169,34 +213,50 @@ func (s *GroupedStatsService) queryGroupedStatsInner(
 
 	// 1. Native pushdown branch.
 	if ga, ok := store.(spi.GroupedAggregator); ok && !inTx {
-		spiGroups := translateGroupBy(req.GroupBy)
+		spiGroups := translateGroupBy(req.GroupBy, fields)
 		spiAggs := translateAggregations(req.Aggregations)
 		out, err := ga.GroupedAggregate(ctx, model, spiGroups, pushFilter, spi.GroupedAggregationsOptions{
 			PointInTime:  req.PointInTime,
 			MaxBuckets:   s.maxBuckets,
 			Aggregations: spiAggs,
 		})
-		if err == nil {
-			return postProcessPushdown(out, req), nil
-		}
-		if !errors.Is(err, spi.ErrAggregationNotPushdownable) {
+		switch {
+		case err == nil && !anyNonFinite(out):
+			return postProcessPushdown(out, req, spiGroups), nil
+		case err == nil:
+			// A native aggregate is not a finite number; the tally answers.
+		case !errors.Is(err, spi.ErrAggregationNotPushdownable):
 			return nil, err
 		}
 		// Plugin declined this shape; fall through to streaming.
 	}
 
 	// 2. Stream and tally.
-	return s.tallyStreaming(ctx, store, model, fields, req, pushFilter)
+	buckets, err := s.tallyStreaming(ctx, store, model, fields, req, pushFilter)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireFiniteAggregates(buckets); err != nil {
+		return nil, err
+	}
+	return buckets, nil
 }
 
-// tallyStreaming implements the spec §4 streaming branch: iterate the
-// translated filter, group, accumulate, materialize.
-//
-// It used to carry a residual of its own: when the condition would not
-// translate, it passed a zero-value filter and re-applied the predicate per
-// yielded entity — a whole-model scan matched in this process. The caller
-// refuses a translation failure now, so pushFilter is always what the
-// condition translated to and every yielded entity already matches.
+// anyNonFinite reports whether a native result holds an aggregate that is not
+// a finite number.
+func anyNonFinite(out []spi.GroupedAggregateBucket) bool {
+	for _, b := range out {
+		if _, _, found := nonFiniteAggregate(b.Aggregations); found {
+			return true
+		}
+	}
+	return false
+}
+
+// tallyStreaming implements the streaming branch: iterate the translated
+// filter, group, accumulate, materialize. pushFilter is what the condition
+// translated to, so every yielded entity matches the request; the tally has
+// no residual of its own.
 func (s *GroupedStatsService) tallyStreaming(
 	ctx context.Context,
 	store spi.EntityStore,
@@ -210,20 +270,17 @@ func (s *GroupedStatsService) tallyStreaming(
 		return nil, err
 	}
 
-	acc := newAccumulators(req)
-	// bucketErr (a definitive business-logic stop, not a scan fault) takes
-	// priority over scanErr when both are set — it mirrors the pre-fix
-	// code's immediate `return nil, spi.ErrGroupCardinalityExceeded`, which
-	// never consulted iter.Err() at all.
-	var bucketErr, scanErr error
+	exprs := translateGroupBy(req.GroupBy, fields)
+	acc := newAccumulators(req, exprs)
+	// stopErr (a definitive stop, not a scan fault: the bucket cap, or a value
+	// with no group key) takes priority over scanErr when both are set: it
+	// answers the request whatever the scan reports.
+	var stopErr, scanErr error
 	func() {
 		// Close() before Err(), inside a defer so both run even on the
-		// early return below (bucketErr) — the trap this reorders away
-		// from: some iterator implementations only surface a sticky scan
-		// error at Close, not at the last Next(), so reading Err() before
-		// Close() runs (the previous shape here, with a bare
-		// `defer iter.Close()` registered ahead of a same-function
-		// `iter.Err()` call that executed first) can miss it. Err() is
+		// early returns below (stopErr): some iterator implementations
+		// surface a sticky scan error only at Close, not at the last
+		// Next(), so reading Err() before Close() can miss it. Err() is
 		// read after Close() everywhere an iterator is drained.
 		defer func() {
 			if closeErr := iter.Close(); closeErr != nil {
@@ -235,18 +292,21 @@ func (s *GroupedStatsService) tallyStreaming(
 		}()
 		for iter.Next() {
 			e := iter.Entity()
-			keyValues, groupKey := buildGroupKeyFromEntity(req.GroupBy, e)
-			k := buildGroupKey(keyValues)
-			if !acc.has(k) && acc.len() >= s.maxBuckets {
-				bucketErr = spi.ErrGroupCardinalityExceeded
+			key, groupKey, err := groupKeyOf(req.GroupBy, exprs, e)
+			if err != nil {
+				stopErr = err
 				return
 			}
-			numerics := extractNumerics(req.Aggregations, e.Data)
-			acc.observe(k, groupKey, numerics)
+			k := spi.EncodeGroupKey(key)
+			if !acc.has(k) && acc.len() >= s.maxBuckets {
+				stopErr = spi.ErrGroupCardinalityExceeded
+				return
+			}
+			acc.observe(k, groupKey, e.Data)
 		}
 	}()
-	if bucketErr != nil {
-		return nil, bucketErr
+	if stopErr != nil {
+		return nil, stopErr
 	}
 	if scanErr != nil {
 		return nil, scanErr
@@ -254,96 +314,25 @@ func (s *GroupedStatsService) tallyStreaming(
 	return acc.materialize(), nil
 }
 
-// buildGroupKeyFromEntity extracts the per-entry values for both the map
-// key (raw any slice) and the response groupKey ([]GroupKeyEntryWire).
-//
-// Per spec D4, only object/array runtime values (non-scalar) coerce to
-// null; scalar strings, numbers, and booleans become real key values.
-// Numbers and booleans use their JSON text representation (res.Raw),
-// matching the postgres equivalent `doc->>'field'` which returns the
-// canonical text form ("1", "true"). Missing fields and explicit JSON
-// null also coerce to nil.
-func buildGroupKeyFromEntity(groups []GroupExprValidated, e *spi.Entity) ([]any, []GroupKeyEntryWire) {
-	rawVals := make([]any, len(groups))
-	keys := make([]GroupKeyEntryWire, len(groups))
+// groupKeyOf returns e's group key, for spi.EncodeGroupKey, and its
+// response group-key entries. exprs is translateGroupBy of groups; every value
+// is spi.GroupKeyValue's, the rule the memory plugin keys its buckets by too.
+func groupKeyOf(groups []GroupExprValidated, exprs []spi.GroupExpr, e *spi.Entity) ([]spi.GroupKeyEntry, []GroupKeyEntryWire, error) {
+	key := make([]spi.GroupKeyEntry, len(groups))
+	wire := make([]GroupKeyEntryWire, len(groups))
 	for i, g := range groups {
-		var path string
-		var val any
+		path := g.Path
 		if g.IsState {
 			path = "state"
-			if e.Meta.State != "" {
-				val = e.Meta.State
-			}
-		} else {
-			path = g.Path
-			res := resolveScalarPath(e.Data, g.Path)
-			switch {
-			case !res.Exists():
-				val = nil
-			case res.Type == gjson.String:
-				val = res.String()
-			case res.Type == gjson.Number:
-				// Canonical text form of the JSON number — matches
-				// postgres's `doc->>'field'` behaviour for cross-backend
-				// consistency.
-				val = res.Raw
-			case res.Type == gjson.True || res.Type == gjson.False:
-				// "true" / "false" verbatim.
-				val = res.Raw
-			default:
-				// gjson.Null, gjson.JSON (object/array) — coerce to nil
-				// per spec D4 (non-scalar runtime values).
-				val = nil
-			}
 		}
-		rawVals[i] = val
-		keys[i] = GroupKeyEntryWire{Path: path, Value: val}
-	}
-	return rawVals, keys
-}
-
-// extractNumerics returns one float64 per aggregation. NaN signals
-// "skip" (non-numeric, missing, null) — observe() in the accumulator
-// drops NaN/Inf samples per D4.
-func extractNumerics(aggs []AggregationExprValidated, data []byte) []float64 {
-	out := make([]float64, len(aggs))
-	for i, a := range aggs {
-		res := resolveScalarPath(data, a.Field)
-		if !res.Exists() || res.Type != gjson.Number {
-			out[i] = math.NaN()
-			continue
+		value, err := spi.GroupKeyValue(exprs[i], e)
+		if err != nil {
+			return nil, nil, err
 		}
-		out[i] = res.Float()
+		key[i] = spi.GroupKeyEntry{Path: exprs[i].Path, Value: value}
+		wire[i] = GroupKeyEntryWire{Path: path, Value: value}
 	}
-	return out
-}
-
-// resolveScalarPath resolves a normalized groupBy/aggregation JSONPath
-// ("$.foo.bar" or "foo.bar") against data through [spi.ParseFilterPath] and
-// [spi.ResolvePath] — the same addressing rule every other resolver in the
-// stack applies — rather than gjson's own path syntax, which resolves an
-// all-digit segment against an ARRAY receiver as a positional index. That
-// divergence let "$.obj.0" over {"obj":["X","Y"]} return "X" here while
-// spi.ResolvePath, and both SQL backends, correctly report it absent (a
-// field literally named "0" is not the same address as element 0).
-//
-// ValidateScalarJSONPath has already rejected any subscript on this surface,
-// so this is always a 0-or-1-value resolution: absent, or the single value
-// the path names. The reserved token "state" is handled by callers via
-// IsState and never reaches here.
-func resolveScalarPath(data []byte, p string) gjson.Result {
-	if len(p) >= 2 && p[0] == '$' && p[1] == '.' {
-		p = p[2:]
-	}
-	hops, err := spi.ParseFilterPath(p)
-	if err != nil {
-		return gjson.Result{}
-	}
-	results := spi.ResolvePath(data, hops)
-	if len(results) != 1 {
-		return gjson.Result{}
-	}
-	return results[0]
+	return key, wire, nil
 }
 
 // translateGroupBy maps the validation-layer types to the SPI types used
@@ -351,15 +340,17 @@ func resolveScalarPath(data []byte, p string) gjson.Result {
 // for the wire-shape group-key Path) is stripped here because every
 // plugin's validateJSONPath rejects "$" as a disallowed character — the
 // SPI contract is a bare dotted-identifier path ("foo.bar"), and the
-// "$." prefix lives only at the public surface (response GroupKeyEntry.Path
-// and the in-process resolveScalarPath call, which strips it the same way).
-func translateGroupBy(groups []GroupExprValidated) []spi.GroupExpr {
+// "$." prefix lives only at the public surface (response GroupKeyEntry.Path).
+//
+// fields is the model's declared fields, keyed by the wire-form path. Declared
+// is what types a stored string at the path, and so decides its key.
+func translateGroupBy(groups []GroupExprValidated, fields map[string]schema.FieldDescriptor) []spi.GroupExpr {
 	out := make([]spi.GroupExpr, len(groups))
 	for i, g := range groups {
 		if g.IsState {
 			out[i] = spi.GroupExpr{Kind: spi.GroupExprState}
 		} else {
-			out[i] = spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: stripJSONPathPrefix(g.Path)}
+			out[i] = spi.GroupExpr{Kind: spi.GroupExprDataPath, Path: stripJSONPathPrefix(g.Path), Declared: fields[g.Path].Types}
 		}
 	}
 	return out
@@ -381,15 +372,10 @@ func translateAggregations(aggs []AggregationExprValidated) []spi.AggregateExpr 
 }
 
 // stripJSONPathPrefix removes the leading "$." that normalizeScalarPath
-// preserves for the wire-shape group-key. Plugins (memory's own
-// resolveScalarPath helper in plugins/memory/grouped_stats.go, sqlite/
-// postgres's validateJSONPath) all expect bare dotted-identifier paths —
-// plugins/memory is a separate Go module with no dependency on the root
-// module, so it cannot import internal/match at all; its group-by path
-// handling is entirely local (built on spi.ParseFilterPath/spi.ResolvePath,
-// the same SPI both this package and plugins/memory already depend on). A
-// path without the prefix is returned unchanged so the helper is idempotent
-// — re-applying it is safe.
+// preserves for the wire-shape group-key. The plugins' validateJSONPath,
+// spi.GroupKeyValue and spi.AggregateSample all take bare dotted-identifier
+// paths. A path without the prefix is returned unchanged so the helper is
+// idempotent — re-applying it is safe.
 func stripJSONPathPrefix(p string) string {
 	if len(p) >= 2 && p[0] == '$' && p[1] == '.' {
 		return p[2:]
@@ -425,7 +411,7 @@ func restoreJSONPathPrefix(pluginPath string, groups []GroupExprValidated, i int
 // so that the response matches what the streaming branch produces. The
 // reserved token "state" is preserved verbatim — IsState entries never
 // carry the "$." prefix.
-func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGroupedStatsRequest) []GroupedStatsBucket {
+func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGroupedStatsRequest, dims []spi.GroupExpr) []GroupedStatsBucket {
 	out := make([]GroupedStatsBucket, 0, len(buckets))
 	for _, b := range buckets {
 		keys := make([]GroupKeyEntryWire, len(b.GroupKey))
@@ -448,12 +434,7 @@ func postProcessPushdown(buckets []spi.GroupedAggregateBucket, req *ValidatedGro
 		}
 		out = append(out, bucket)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		return compareGroupKey(out[i].GroupKey, out[j].GroupKey) < 0
-	})
+	sortBuckets(dims, out)
 	if req.Limit != nil && *req.Limit < len(out) {
 		out = out[:*req.Limit]
 	}

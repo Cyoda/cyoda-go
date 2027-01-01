@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	spi "github.com/cyoda/cyoda-go-spi"
 )
 
 func TestRecordOutcome_FirstFailureWins(t *testing.T) {
@@ -113,6 +116,61 @@ func TestLogAnswer_HeldUntilTheScopeEnds(t *testing.T) {
 	WriteHeldLine(ctx)
 	if n := strings.Count(logs.String(), `"msg":"internal error"`); n != 1 || !strings.Contains(logs.String(), `"ticket":"`+ticket+`"`) {
 		t.Fatalf("held line written %d times, or not under ticket %s: %s", n, ticket, logs.String())
+	}
+}
+
+// The handler's own line is never written, so the line of the answer that
+// replaces it carries the cause of the handler's failure, whatever the two
+// answers are. No client is told that cause, in the verbose mode either.
+func TestFoldHeldLine_LogsTheHandlersCause(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		detail string
+		answer *AppError
+	}{
+		{"no detail", "", Operational(http.StatusGone, ErrCodeCalloutSuperseded, "superseded")},
+		{"detail without the cause", "entity e1", Operational(http.StatusGone, ErrCodeCalloutSuperseded, "superseded")},
+		{"replaced by an internal error", "", Internal("failed to discard", errors.New("rollback failed"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(prev)
+			ctx, _ := WithOutcome(context.Background())
+			outage := StorageUnavailable(fmt.Errorf("%w: connection refused", spi.ErrStorageUnavailable))
+			outage.Detail = tc.detail
+			RecordOutcome(ctx, outage)
+			LogAnswer(ctx, outage)
+			FoldHeldLine(ctx, tc.answer)
+			LogError(context.Background(), tc.answer)
+			if got := logs.String(); strings.Count(got, "level=") != 1 || !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "connection refused") {
+				t.Errorf("log = %q; want one ERROR line with the outage's cause", got)
+			}
+			if text := clientText(tc.answer, "t", true); strings.Contains(text, "connection refused") {
+				t.Errorf("client text = %q; carries the cause", text)
+			}
+		})
+	}
+}
+
+// An internal error whose cause is attached without a Detail keeps that cause
+// out of the log on purpose (it can quote payload bytes or an address), and
+// folding its line does not write it either.
+func TestFoldHeldLine_KeepsAWithheldCauseOutOfTheLog(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	ctx, _ := WithOutcome(context.Background())
+	withheld := Internal("internal error", nil).WithCause(errors.New("payload byte q"))
+	RecordOutcome(ctx, withheld)
+	LogAnswer(ctx, withheld)
+	answer := Operational(http.StatusGone, ErrCodeCalloutSuperseded, "superseded")
+	FoldHeldLine(ctx, answer)
+	LogError(context.Background(), answer)
+	if got := logs.String(); !strings.Contains(got, "level=ERROR") || strings.Contains(got, "payload byte") {
+		t.Errorf("log = %q; want an ERROR line without the withheld cause", got)
 	}
 }
 

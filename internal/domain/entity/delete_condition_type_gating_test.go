@@ -11,14 +11,13 @@ import (
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
-	"github.com/cyoda/cyoda-go/internal/match"
 )
 
 // delete_condition_type_gating_test.go pins conditional delete's
 // type-soundness check: it runs against the fields map the condition's paths
 // were validated against, and it always runs — with no fields at all, its
-// model-independent half still refuses a string or pattern operator on a
-// temporal meta field (creationDate/lastUpdateTime). A NOT wrapping such a
+// model-independent half still refuses an operator or an operand that does not
+// fit a built-in field. A NOT wrapping such a
 // leaf selects every entity the leaf does not match — on conditional delete,
 // a mass delete.
 
@@ -50,36 +49,6 @@ func TestDeleteConditionValidation_NotWrappedTemporalTextOperator_NoDataPath_Ref
 	}
 	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeConditionTypeMismatch {
 		t.Errorf("got %d %s, want 400 %s", appErr.Status, appErr.Code, common.ErrCodeConditionTypeMismatch)
-	}
-}
-
-// TestDeleteConditionValidation_TemporalTextRefusal_PreventsMassDelete demonstrates
-// the consequence the refusal prevents: match.Prepare, reached unvalidated
-// with the same condition, matches every entity — none of them holds a
-// creationDate the inner leaf could match, and NOT selects them all.
-func TestDeleteConditionValidation_TemporalTextRefusal_PreventsMassDelete(t *testing.T) {
-	cond := notCreationDateContains2024()
-	if err := noPathCondition(cond); err == nil {
-		t.Fatal("expected the shared condition validation to refuse this condition")
-	}
-
-	prepared, err := match.Prepare(cond, nil)
-	if err != nil {
-		t.Fatalf("match.Prepare: %v", err)
-	}
-	entities := []struct {
-		data []byte
-		meta spi.EntityMeta
-	}{
-		{[]byte(`{}`), spi.EntityMeta{}},
-		{[]byte(`{"anything":"at all"}`), spi.EntityMeta{State: "active"}},
-		{[]byte(`{"nested":{"x":1}}`), spi.EntityMeta{State: "closed"}},
-	}
-	for i, e := range entities {
-		if !prepared.Match(e.data, e.meta) {
-			t.Errorf("entity %d: match.Prepare(NOT(creationDate CONTAINS \"2024\")).Match() = false, "+
-				"want true — this is the mass delete the refusal above prevents", i)
-		}
 	}
 }
 
@@ -136,7 +105,7 @@ func TestPlanDeleteSelection_PathAddedByAPeer_OperatorTypeChecked(t *testing.T) 
 
 	cond := &predicate.SimpleCondition{JsonPath: "$.n", OperatorType: "NOT_CONTAINS", Value: "7"}
 	_, planErr := h.planDeleteSelection(context.Background(), ms, ref, cond)
-	if !errors.Is(planErr, search.ErrConditionTypeMismatch) {
+	if !errors.Is(planErr, spi.ErrOperandTypeMismatch) {
 		var appErr *common.AppError
 		if !errors.As(planErr, &appErr) || appErr.Code != common.ErrCodeConditionTypeMismatch {
 			t.Fatalf("got %v, want 400 %s", planErr, common.ErrCodeConditionTypeMismatch)

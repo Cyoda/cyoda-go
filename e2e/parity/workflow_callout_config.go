@@ -181,6 +181,91 @@ func RunWorkflowCalloutFieldsRoundTrip(t *testing.T, fixture BackendFixture) {
 	}
 }
 
+// RunWorkflowAttachEntityFalseSurvivesReimport: attachEntity false on a
+// processor, a function criterion and a schedule function is in the export,
+// and importing that export again keeps it. An absent attachEntity means true,
+// so an export that leaves the false out would turn the payload on.
+func RunWorkflowAttachEntityFalseSurvivesReimport(t *testing.T, fixture BackendFixture) {
+	tenant := fixture.NewTenant(t)
+	c := client.NewClient(fixture.BaseURL(), tenant.Token)
+	const modelName = "parity-attach-entity-reimport"
+	calloutConfigModel(t, c, modelName)
+
+	body := calloutConfigWorkflow("attach-entity-wf",
+		criterionWithConfig(`{"calculationNodesTags":"pricing","attachEntity":false}`),
+		`{"calculationNodesTags":"workers","attachEntity":false}`,
+		scheduleWithFunction(`,"attachEntity":false`))
+	for _, pass := range []string{"first import", "re-import of the export"} {
+		if err := c.ImportWorkflow(t, modelName, 1, body); err != nil {
+			t.Fatalf("%s: ImportWorkflow: %v", pass, err)
+		}
+		raw, err := c.ExportWorkflow(t, modelName, 1)
+		if err != nil {
+			t.Fatalf("%s: ExportWorkflow: %v", pass, err)
+		}
+		checkAttachEntityFalse(t, pass, raw)
+
+		var export map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &export); err != nil {
+			t.Fatalf("%s: parse export: %v", pass, err)
+		}
+		body = fmt.Sprintf(`{"importMode":"REPLACE","workflows":%s}`, export["workflows"])
+	}
+}
+
+// checkAttachEntityFalse reports each callout of a calloutConfigWorkflow
+// export whose attachEntity is not an explicit false.
+func checkAttachEntityFalse(t *testing.T, pass string, raw []byte) {
+	t.Helper()
+	type config struct {
+		AttachEntity *bool `json:"attachEntity"`
+	}
+	var export struct {
+		Workflows []struct {
+			States map[string]struct {
+				Transitions []struct {
+					Criterion *struct {
+						Function struct {
+							Config config `json:"config"`
+						} `json:"function"`
+					} `json:"criterion"`
+					Processors []struct {
+						Config config `json:"config"`
+					} `json:"processors"`
+					Schedule *struct {
+						Function config `json:"function"`
+					} `json:"schedule"`
+				} `json:"transitions"`
+			} `json:"states"`
+		} `json:"workflows"`
+	}
+	if err := json.Unmarshal(raw, &export); err != nil {
+		t.Fatalf("%s: parse export: %v", pass, err)
+	}
+	got := map[string]*bool{}
+	for _, wf := range export.Workflows {
+		for _, tr := range wf.States["OPEN"].Transitions {
+			if tr.Criterion != nil {
+				got["criterion"] = tr.Criterion.Function.Config.AttachEntity
+			}
+			for _, p := range tr.Processors {
+				got["processor"] = p.Config.AttachEntity
+			}
+			if tr.Schedule != nil {
+				got["schedule function"] = tr.Schedule.Function.AttachEntity
+			}
+		}
+	}
+	for _, kind := range []string{"processor", "criterion", "schedule function"} {
+		switch v := got[kind]; {
+		case v == nil:
+			t.Errorf("%s: %s: attachEntity false is missing from the export: %s", pass, kind, raw)
+		case *v:
+			t.Errorf("%s: %s: attachEntity = true in the export, want false", pass, kind)
+		}
+	}
+}
+
 func compactJSON(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer

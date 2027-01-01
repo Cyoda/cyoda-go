@@ -21,12 +21,12 @@ import (
 // covers the difference. The action must still come promptly once that pnode
 // is allowed.
 
-// heartbeatFailureLine matches the two WARN lines with which a pnode's
+// heartbeatFailureLine matches the two lines, WARN and ERROR, with which a pnode's
 // scheduler ends its clean run of heartbeats (internal/scheduler/service.go,
 // heartbeatDone and selfCancel). Each is written after the run is cleared.
 // The next heartbeat starts within one interval, and a clean run starts with
 // the first one that succeeds.
-var heartbeatFailureLine = regexp.MustCompile(`\btime=(\S+) level=WARN msg="scheduler (?:heartbeat failed|heartbeats failed for the whole watchdog window)`)
+var heartbeatFailureLine = regexp.MustCompile(`\btime=(\S+) level=(?:WARN msg="scheduler heartbeat failed|ERROR msg="scheduler heartbeats failed for the whole watchdog window)`)
 
 // heartbeatPostponeMax bounds how far failed heartbeats may move a gate's
 // deadline. Pnodes whose heartbeats keep failing never act, and the scenario

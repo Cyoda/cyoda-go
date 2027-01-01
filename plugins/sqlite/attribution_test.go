@@ -278,7 +278,7 @@ func TestDeleteAll_NonTx_Attribution(t *testing.T) {
 // TestSave_NonTx_StampsUserIDColumn verifies that a non-transactional Save
 // writes Entity.Meta.ChangeUser into the version row's user_id COLUMN — the
 // path GetVersionMetadata reads EntityVersionMeta.User from — distinct from
-// AttributedKind/Executor, which are sourced from the meta BLOB and already
+// AttributedKind/Executor, which are sourced from their own columns and already
 // covered by TestSaveAndDelete_ExecutorRoundTrip. Regression test for
 // saveDirectly having hardcoded user_id to the empty string instead of
 // cp.Meta.ChangeUser.

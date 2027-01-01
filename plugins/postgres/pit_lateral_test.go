@@ -27,8 +27,8 @@ func readbackInstant(ctx context.Context, t *testing.T, store spi.EntityStore, i
 	return metas[0].Timestamp
 }
 
-// TestPIT_DeletedSinceInstant_StillReturned pins the case the lateral form
-// must not lose: an entity deleted AFTER the instant is still part of the
+// TestPIT_DeletedSinceInstant_StillReturned pins a case of the changed
+// part: an entity deleted AFTER the instant is still part of the
 // snapshot at that instant.
 func TestPIT_DeletedSinceInstant_StillReturned(t *testing.T) {
 	factory := setupEntityTest(t)
@@ -65,16 +65,21 @@ func TestPIT_DeletedSinceInstant_StillReturned(t *testing.T) {
 		t.Fatalf("entity deleted after the instant must still appear in the snapshot at it: got %d results", len(got))
 	}
 
-	now := time.Now()
+	// The delete's own stamp, not this process's clock: the database's clock
+	// can run ahead of it.
+	deleted := readbackInstant(ctx, t, store, id)
+	if !deleted.After(instant) {
+		t.Fatalf("precondition: the newest version is not the delete: %s, created %s", deleted, instant)
+	}
 	after, err := store.Search(ctx, spi.Filter{}, spi.SearchOptions{
 		ModelName: mref.EntityName, ModelVersion: mref.ModelVersion,
-		Limit: 10, PointInTime: &now,
+		Limit: 10, PointInTime: &deleted,
 	})
 	if err != nil {
-		t.Fatalf("Search now: %v", err)
+		t.Fatalf("Search at the delete: %v", err)
 	}
 	if len(after) != 0 {
-		t.Fatalf("deleted entity must be absent at now: got %d results", len(after))
+		t.Fatalf("deleted entity must be absent from its delete on: got %d results", len(after))
 	}
 }
 
@@ -125,7 +130,7 @@ func TestPIT_CreatedAfterInstant_Absent(t *testing.T) {
 // entity: the delete's tombstone is its pending version, and the save
 // replaces that row in place with the recreated content. A point-in-time read
 // at that version's instant must therefore find the recreated content, on
-// both instant-resolving paths: the PIT base query (Search) and GetAsAt.
+// both instant-resolving paths: the history probe of Search and GetAsAt.
 //
 // The spitest case PointInTime/DeleteRecreateSameTxResolvesToRecreate covers a
 // create, delete and recreate of a NEW entity, read after the commit instant;

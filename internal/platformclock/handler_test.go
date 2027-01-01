@@ -34,8 +34,8 @@ func (f *fakeController) Change(_ context.Context, ch platformclock.Change) (pla
 
 type storeDown struct{}
 
-func (storeDown) Error() string            { return "dial tcp 10.0.0.1:5432: refused" }
-func (storeDown) StorageUnavailable() bool { return true }
+func (storeDown) Error() string        { return "dial tcp 10.0.0.1:5432: refused" }
+func (storeDown) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func operatorReq(method, body string) *http.Request {
 	r := httptest.NewRequest(method, "/platform/clock", strings.NewReader(body))

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 )
 
@@ -117,12 +118,6 @@ func TestWriteAsyncFailure_ReleasedJobRendersNoReason(t *testing.T) {
 	}
 }
 
-// ceilingFault stands for a backend's async search ceiling breach.
-type ceilingFault struct{}
-
-func (ceilingFault) Error() string               { return "statement exceeded the async search ceiling" }
-func (ceilingFault) SearchCeilingExceeded() bool { return true }
-
 // A ceiling breach behind a job that ended unrecorded is the request's own
 // outcome, as recorded (INFO), not a server-side fault: nothing is logged for
 // it as discarded.
@@ -132,7 +127,7 @@ func TestLogUnrecordedJobFailure_CeilingIsNotAFault(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	logUnrecordedJobFailure("job-c", fmt.Errorf("scan: %w", ceilingFault{}))
+	logUnrecordedJobFailure("job-c", fmt.Errorf("scan: %w", spi.ErrSearchCeilingExceeded))
 	if buf.Len() != 0 {
 		t.Errorf("a ceiling breach was logged as a fault: %s", buf.String())
 	}

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	spi "github.com/cyoda/cyoda-go-spi"
 	"strings"
 	"testing"
 	"time"
@@ -171,8 +172,7 @@ func TestModelPool_FailedAcquireFreesSlot(t *testing.T) {
 	if err == nil {
 		t.Fatal("acquireExtension succeeded on an exhausted pool")
 	}
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(err, &su) || !su.StorageUnavailable() {
+	if !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Errorf("err = %v, want the retryable storage-unavailable answer", err)
 	}
 	for _, c := range holders {

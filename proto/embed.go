@@ -7,5 +7,8 @@ import _ "embed"
 //go:embed cyoda/cyoda-cloud-api.proto
 var CyodaCloudAPIProto string
 
+//go:embed cyoda/callout-service.proto
+var CalloutServiceProto string
+
 //go:embed cloudevents/cloudevents.proto
 var CloudEventsProto string

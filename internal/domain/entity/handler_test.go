@@ -2324,7 +2324,7 @@ func TestCreateEntity_IncompatibleType_ReturnsSpecificCode(t *testing.T) {
 	if got := pd.Properties["entityName"]; got != "IncompatibleTypeTest" {
 		t.Errorf("properties.entityName: got %v, want %q", got, "IncompatibleTypeTest")
 	}
-	if got := pd.Properties["entityVersion"]; got != "1" {
-		t.Errorf("properties.entityVersion: got %v, want %q", got, "1")
+	if got := pd.Properties["entityVersion"]; got != float64(1) {
+		t.Errorf("properties.entityVersion: got %#v, want the number 1", got)
 	}
 }

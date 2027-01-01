@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
+	cepb "github.com/cyoda/cyoda-go/api/grpc/cloudevents"
 	events "github.com/cyoda/cyoda-go/api/grpc/events"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
@@ -1320,5 +1322,200 @@ func TestEntitySearch_SnapshotGetStatus_ExpirationDate(t *testing.T) {
 	}
 	if want := finish.Add(time.Hour); !typed.Status.ExpirationDate.Equal(want) {
 		t.Fatalf("status.expirationDate = %s; want finish + 1h = %s", typed.Status.ExpirationDate, want)
+	}
+}
+
+// A condition reaches gRPC as JSON inside a CloudEvent. Its numbers reach the
+// kernel as the client wrote them, as json.Number: an integer beyond 2^53 and
+// the spelling 42.0 are not rounded or respelled through a float64 on the way.
+
+// exactNumber is beyond 2^53 and beyond int64. Its float64 neighbour,
+// 1.2345678901234568e22, is also the float64 of nextNumber, so a float round
+// trip would match both stored entities, or neither.
+const (
+	exactNumber = "12345678901234567890123"
+	nextNumber  = "12345678901234567890124"
+)
+
+// seedExactNumbers imports and locks a model whose n is a big integer, and
+// stores one entity per value of n.
+func seedExactNumbers(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, model string) {
+	t.Helper()
+	importAndLockModel(t, svc, ctx, model, "1", map[string]any{"name": "x", "n": json.Number(exactNumber)})
+	for i, n := range []string{exactNumber, nextNumber} {
+		resp, err := svc.EntityManage(ctx, makeCE(EntityCreateRequest, map[string]any{
+			"id": fmt.Sprintf("c-exact-%d", i), "dataFormat": "JSON",
+			"payload": map[string]any{
+				"model": map[string]any{"name": model, "version": 1},
+				"data":  map[string]any{"name": "x", "n": json.Number(n)},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("create n=%s: %v", n, err)
+		}
+		var typed events.EntityTransactionResponseJson
+		validateResponse(t, resp, &typed)
+		if !typed.Success {
+			t.Fatalf("create n=%s: %v", n, typed.Error)
+		}
+	}
+}
+
+// exactNumberCondition is n EQUALS exactNumber, with the operand a JSON number.
+func exactNumberCondition() map[string]any {
+	return map[string]any{"type": "simple", "jsonPath": "$.n", "operatorType": "EQUALS", "value": json.Number(exactNumber)}
+}
+
+// storedNs returns the n of every entity the responses carry, as written.
+func storedNs(t *testing.T, sent []*cepb.CloudEvent) []string {
+	t.Helper()
+	var ns []string
+	for i, ce := range sent {
+		var typed events.EntityResponseJson
+		validateResponse(t, ce, &typed)
+		if !typed.Success {
+			t.Fatalf("result %d: success=false; error: %v", i, typed.Error)
+		}
+		data, ok := typed.Payload.Data.(map[string]any)
+		if !ok {
+			t.Fatalf("result %d: Payload.Data is %T, want an object", i, typed.Payload.Data)
+		}
+		ns = append(ns, fmt.Sprint(data["n"]))
+	}
+	return ns
+}
+
+func TestEntitySearch_DirectSearch_ExactNumberOperand(t *testing.T) {
+	svc, ctx := newTestEnv(t)
+	seedExactNumbers(t, svc, ctx, "exact-direct")
+
+	stream := &mockEntityStream{ctx: ctx}
+	if err := svc.EntitySearchCollection(makeCE(EntitySearchRequest, map[string]any{
+		"id":        "s-exact",
+		"model":     map[string]any{"name": "exact-direct", "version": 1},
+		"condition": exactNumberCondition(),
+	}), stream); err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	if got := storedNs(t, stream.sent); len(got) != 1 || got[0] != exactNumber {
+		t.Fatalf("matched n = %v, want exactly [%s]", got, exactNumber)
+	}
+}
+
+func TestEntitySearch_SnapshotSearch_ExactNumberOperand(t *testing.T) {
+	svc, ctx := newTestEnv(t)
+	seedExactNumbers(t, svc, ctx, "exact-snapshot")
+
+	resp, err := svc.EntitySearch(ctx, makeCE(EntitySnapshotSearchRequest, map[string]any{
+		"id":        "snap-exact",
+		"model":     map[string]any{"name": "exact-snapshot", "version": 1},
+		"condition": exactNumberCondition(),
+	}))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	var submitted events.EntitySnapshotSearchResponseJson
+	validateResponse(t, resp, &submitted)
+	if !submitted.Success {
+		t.Fatalf("submit: success=false; error: %v", submitted.Error)
+	}
+	snapshotID := submitted.Status.SnapshotID
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		statusResp, err := svc.EntitySearch(ctx, makeCE(SnapshotGetStatusRequest, map[string]any{
+			"id": "snap-exact", "snapshotId": snapshotID,
+		}))
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		var st events.EntitySnapshotSearchResponseJson
+		validateResponse(t, statusResp, &st)
+		if !st.Success {
+			t.Fatalf("status: success=false; error: %v", st.Error)
+		}
+		if s := string(st.Status.Status); s == "SUCCESSFUL" {
+			break
+		} else if s != "RUNNING" {
+			t.Fatalf("snapshot settled %s, want SUCCESSFUL", s)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("snapshot did not settle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stream := &mockEntityStream{ctx: ctx}
+	if err := svc.EntitySearchCollection(makeCE(SnapshotGetRequest, map[string]any{
+		"id": "snap-exact", "snapshotId": snapshotID, "pageNumber": 0, "pageSize": 100,
+	}), stream); err != nil {
+		t.Fatalf("results: unexpected transport error: %v", err)
+	}
+	if got := storedNs(t, stream.sent); len(got) != 1 || got[0] != exactNumber {
+		t.Fatalf("matched n = %v, want exactly [%s]", got, exactNumber)
+	}
+}
+
+// A number operand on a text field is refused on both search doors, and the
+// refusal echoes the operand as the client wrote it.
+func TestEntitySearch_NumberOperandOnTextField_ConditionTypeMismatch(t *testing.T) {
+	for _, literal := range []string{exactNumber, "42.0"} {
+		cond := map[string]any{"type": "simple", "jsonPath": "$.name", "operatorType": "EQUALS", "value": json.Number(literal)}
+		assertRefusal := func(t *testing.T, code, message string) {
+			t.Helper()
+			if code != "CLIENT_ERROR" {
+				t.Errorf("envelope code %s, want CLIENT_ERROR", code)
+			}
+			if !strings.HasPrefix(message, common.ErrCodeConditionTypeMismatch+":") {
+				t.Errorf("message %q, want the %s refusal", message, common.ErrCodeConditionTypeMismatch)
+			}
+			if !strings.Contains(message, "operand "+literal+" ") {
+				t.Errorf("message %q does not echo the operand %s as written", message, literal)
+			}
+		}
+
+		t.Run("direct/"+literal, func(t *testing.T) {
+			svc, ctx := newTestEnv(t)
+			seedExactNumbers(t, svc, ctx, "refuse-direct")
+			stream := &mockEntityStream{ctx: ctx}
+			if err := svc.EntitySearchCollection(makeCE(EntitySearchRequest, map[string]any{
+				"id":        "s-refuse",
+				"model":     map[string]any{"name": "refuse-direct", "version": 1},
+				"condition": cond,
+			}), stream); err != nil {
+				t.Fatalf("unexpected transport error: %v", err)
+			}
+			if len(stream.sent) != 1 {
+				t.Fatalf("%d responses, want exactly 1 error envelope", len(stream.sent))
+			}
+			var typed events.EntityResponseJson
+			validateResponse(t, stream.sent[0], &typed)
+			if typed.Success || typed.Error == nil {
+				t.Fatalf("success=%v error=%v, want the refusal", typed.Success, typed.Error)
+			}
+			assertRefusal(t, typed.Error.Code, typed.Error.Message)
+		})
+
+		t.Run("snapshot/"+literal, func(t *testing.T) {
+			svc, ctx := newTestEnv(t)
+			seedExactNumbers(t, svc, ctx, "refuse-snapshot")
+			resp, err := svc.EntitySearch(ctx, makeCE(EntitySnapshotSearchRequest, map[string]any{
+				"id":        "snap-refuse",
+				"model":     map[string]any{"name": "refuse-snapshot", "version": 1},
+				"condition": cond,
+			}))
+			if err != nil {
+				t.Fatalf("unexpected transport error: %v", err)
+			}
+			var typed events.EntitySnapshotSearchResponseJson
+			validateResponse(t, resp, &typed)
+			if typed.Success || typed.Error == nil {
+				t.Fatalf("success=%v error=%v, want the refusal", typed.Success, typed.Error)
+			}
+			assertRefusal(t, typed.Error.Code, typed.Error.Message)
+			if typed.Status.SnapshotID != nilUUID {
+				t.Errorf("a snapshot job was created: %s", typed.Status.SnapshotID)
+			}
+		})
 	}
 }

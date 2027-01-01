@@ -17,7 +17,7 @@ func setupWorkflowTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	return postgres.NewStoreFactory(pool)
+	return postgres.NewStoreFactoryForTest(t, pool)
 }
 
 func sampleWorkflows() []spi.WorkflowDefinition {

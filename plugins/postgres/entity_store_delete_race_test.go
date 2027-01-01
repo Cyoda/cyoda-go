@@ -94,7 +94,7 @@ func TestPostgres_DeleteConcurrent_NonTx_OneWinner(t *testing.T) {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	const tenant spi.TenantID = "tenant-delete-race"
 	ctx := ctxWithTenant(tenant)
 	ref := spi.ModelRef{EntityName: "m-delete-race", ModelVersion: "1"}
@@ -152,7 +152,7 @@ func TestPostgres_DeleteConcurrent_TxJoined_OneWinner(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
 	tm := postgres.NewTransactionManager(pool, newTestUUIDGenerator())
-	factory := postgres.NewStoreFactoryWithTMForTest(pool, tm)
+	factory := postgres.NewStoreFactoryWithTMForTest(t, pool, tm)
 	const tenant spi.TenantID = "tenant-delete-race-tx"
 	ctx := ctxWithTenant(tenant)
 	ref := spi.ModelRef{EntityName: "m-delete-race-tx", ModelVersion: "1"}

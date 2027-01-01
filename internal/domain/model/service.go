@@ -22,13 +22,13 @@ import (
 )
 
 // classifyGetErr maps ModelStore.Get errors to AppError: genuine not-found
-// → 404 MODEL_NOT_FOUND (via modelNotFound), everything else → 5xx with
+// → 404 MODEL_NOT_FOUND (common.ModelNotFound), everything else → 5xx with
 // the original error preserved in the chain for ticket-correlated logging.
 // Callers pass the per-operation verb (e.g. "export model") for the 5xx
 // message so operators can identify the failing path from the ticket log.
 func classifyGetErr(verb string, entityName string, ver int32, err error) *common.AppError {
 	if errors.Is(err, spi.ErrNotFound) {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 	return common.Internal(fmt.Sprintf("failed to %s", verb), err)
 }
@@ -88,8 +88,7 @@ type ImportModelResult struct {
 
 // ExportModelResult carries the result of a model export.
 type ExportModelResult struct {
-	Payload    json.RawMessage
-	UniqueKeys []spi.UniqueKey
+	Payload json.RawMessage
 }
 
 // ModelTransitionResult carries the result of a model state transition.
@@ -220,6 +219,9 @@ func (h *Handler) ImportModel(ctx context.Context, input ImportModelInput) (*Imp
 				}
 				return nil, common.Internal("failed to validate existing unique key definitions against new schema", valErr)
 			}
+			// The merged schema can declare new date and time types on a keyed
+			// field; the keys are saved with the record of this schema.
+			desc.UniqueKeys = schema.RecordUniqueKeys(finalNode, desc.UniqueKeys)
 		}
 	}
 
@@ -264,12 +266,11 @@ func (h *Handler) ExportModel(ctx context.Context, entityName, modelVersion, con
 		return nil, common.Internal("export failed", err)
 	}
 
-	// Inject uniqueKeys into the exported payload as a sibling field, but ONLY
-	// when the model actually declares composite keys (omitempty semantics). A
-	// model with no keys exports byte-identically to a pre-feature model — the
-	// change is purely additive, and it matches the omitempty convention the
-	// descriptor storage DTOs already use. The export response is free-form
-	// (OpenAPI: additionalProperties), so absence is the natural "no keys".
+	// A model that declares unique keys exports them as a uniqueKeys member
+	// beside the schema; a model with none has no uniqueKeys member. The export
+	// response is free-form (OpenAPI: additionalProperties). A key is exported
+	// as its id and fields: the record of its fields' date and time types is
+	// computed by the server and is not part of the export.
 	uks := desc.UniqueKeys
 	if len(uks) > 0 {
 		type uniqueKeyExport struct {
@@ -292,7 +293,7 @@ func (h *Handler) ExportModel(ctx context.Context, entityName, modelVersion, con
 		exported = b
 	}
 
-	return &ExportModelResult{Payload: exported, UniqueKeys: uks}, nil
+	return &ExportModelResult{Payload: exported}, nil
 }
 
 // LockModel locks a model, preventing further imports.
@@ -312,7 +313,7 @@ func (h *Handler) LockModel(ctx context.Context, entityName, modelVersion string
 		return nil, classifyGetErr("lock model", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
@@ -346,7 +347,7 @@ func (h *Handler) UnlockModel(ctx context.Context, entityName, modelVersion stri
 		return nil, classifyGetErr("unlock model", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State != spi.ModelLocked {
@@ -414,7 +415,7 @@ func (h *Handler) DeleteModel(ctx context.Context, entityName, modelVersion stri
 		return classifyGetErr("delete model", entityName, ver, err)
 	}
 	if desc == nil {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
@@ -532,7 +533,7 @@ func (h *Handler) SetChangeLevel(ctx context.Context, entityName, modelVersion, 
 		return classifyGetErr("set change level", entityName, ver, err)
 	}
 	if desc == nil {
-		return modelNotFound(entityName, ver)
+		return common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	cl, err := spi.ValidateChangeLevel(changeLevel)
@@ -586,7 +587,7 @@ func (h *Handler) SetUniqueKeys(ctx context.Context, entityName, modelVersion st
 		return nil, classifyGetErr("set unique keys", entityName, ver, err)
 	}
 	if desc == nil {
-		return nil, modelNotFound(entityName, ver)
+		return nil, common.ModelNotFound(modelRef(entityName, ver))
 	}
 
 	if desc.State == spi.ModelLocked {
@@ -615,9 +616,11 @@ func (h *Handler) SetUniqueKeys(ctx context.Context, entityName, modelVersion st
 	}
 
 	// The read descriptor can be shared with other readers of this model (one
-	// coalesced storage read), so the change goes into a copy.
+	// coalesced storage read), so the change goes into a copy. Each key is
+	// saved with the date and time types its fields declare in this schema;
+	// a record the caller put on a key is not used.
 	updated := *desc
-	updated.UniqueKeys = keys
+	updated.UniqueKeys = schema.RecordUniqueKeys(node, keys)
 	if err := store.Save(ctx, &updated); err != nil {
 		return nil, common.Internal("failed to save model", err)
 	}

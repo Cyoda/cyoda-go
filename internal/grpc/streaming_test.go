@@ -1235,7 +1235,11 @@ func TestRecheckClient(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newServiceForTest()
 			svc.m2mStore = tc.store
+			logs := captureLogs(t)
 			err := svc.recheckClient(context.Background(), ct, "tenant-1")
+			if got := len(logs.lines("ERROR")); (got == 1) != (tc.want == codes.Unavailable) {
+				t.Errorf("%d ERROR lines; want one exactly when the store cannot be read", got)
+			}
 			if got := status.Code(err); got != tc.want {
 				t.Fatalf("recheckClient = %v (%v), want %v", got, err, tc.want)
 			}
@@ -1243,6 +1247,20 @@ func TestRecheckClient(t *testing.T) {
 				t.Errorf("status message leaks the store error: %q", status.Convert(err).Message())
 			}
 		})
+	}
+}
+
+// A client-store read cut short because the stream itself ended is not a
+// failure of the store.
+func TestRecheckClient_EndedStreamLogsNothing(t *testing.T) {
+	svc := newServiceForTest()
+	svc.m2mStore = &lookupStore{err: context.Canceled}
+	logs := captureLogs(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = svc.recheckClient(ctx, contract.ClientToken{ClientID: "C1", Gen: 3}, "tenant-1")
+	if got := logs.lines("ERROR"); len(got) != 0 {
+		t.Errorf("ERROR lines = %q, want none", got)
 	}
 }
 

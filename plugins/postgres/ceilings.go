@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"syscall"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -99,25 +98,56 @@ func applyCeiling(params map[string]string, name string, d time.Duration, explic
 // A zero timeout disables the deadline, matching the convention the GUC ceilings
 // use.
 func newAcquireContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout <= 0 {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout})
+}
+
+// newFixedAcquireContext is newAcquireContext for a wait that is not an
+// operator setting: the scheduler and heartbeat pools wait a fixed limit that
+// CYODA_POSTGRES_ACQUIRE_TIMEOUT does not change, and an expiry says so.
+func newFixedAcquireContext(ctx context.Context, timeout time.Duration, owner string) (context.Context, context.CancelFunc) {
+	return newLimitedAcquireContext(ctx, acquireLimit{timeout: timeout, fixedOwner: owner})
+}
+
+// acquireLimit is what bounded one acquire. It travels on the acquire context,
+// so classifyAcquireErr names the limit that applied and not one that merely
+// sounds right: the context that expired is the one that says what its limit was.
+type acquireLimit struct {
+	timeout    time.Duration
+	fixedOwner string // non-empty: not an operator setting; the pool that fixes it
+}
+
+type acquireLimitKey struct{}
+
+func newLimitedAcquireContext(ctx context.Context, l acquireLimit) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, acquireLimitKey{}, l)
+	if l.timeout <= 0 {
 		return context.WithCancel(ctx)
 	}
-	return context.WithTimeout(ctx, timeout)
+	return context.WithTimeout(ctx, l.timeout)
+}
+
+// describe names the limit in the words an operator can act on.
+func (l acquireLimit) describe() string {
+	if l.fixedOwner != "" {
+		return fmt.Sprintf("the %s's fixed %s connection wait (not an operator setting)", l.fixedOwner, l.timeout)
+	}
+	return fmt.Sprintf("CYODA_POSTGRES_ACQUIRE_TIMEOUT (%s)", l.timeout)
 }
 
 // acquireTimeoutError marks a failure caused by this plugin's own
 // connection-acquire deadline expiring: the pool could not supply a connection
-// in time. It carries the StorageUnavailable marker the application layer
-// matches with errors.As — an interface, not a concrete type, so no
-// cyoda-go-spi change and therefore no coordinated cross-repo release. Another
-// backend can opt in by returning the same shape.
-type acquireTimeoutError struct{ cause error }
+// in time. It reports spi.ErrStorageUnavailable, which the application layer
+// matches with errors.Is.
+type acquireTimeoutError struct {
+	cause error
+	limit acquireLimit
+}
 
 func (e *acquireTimeoutError) Error() string {
-	return "could not acquire a database connection within CYODA_POSTGRES_ACQUIRE_TIMEOUT: " + e.cause.Error()
+	return "could not acquire a database connection within " + e.limit.describe() + ": " + e.cause.Error()
 }
-func (e *acquireTimeoutError) Unwrap() error            { return e.cause }
-func (e *acquireTimeoutError) StorageUnavailable() bool { return true }
+func (e *acquireTimeoutError) Unwrap() error        { return e.cause }
+func (e *acquireTimeoutError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // classifyAcquireErr distinguishes "our acquire deadline expired" from "the
 // caller's request context expired". The pool surfaces a context error for both,
@@ -133,44 +163,115 @@ func (e *acquireTimeoutError) StorageUnavailable() bool { return true }
 // them. When only Begin classified, a saturated pool answered a
 // retryable 503 through the write doors and a ticketed 500 through the
 // schema-extension path, for one condition.
-// An acquire fails for two transient reasons, not one, so the non-deadline
+//
+// An acquire also fails for transient reasons other than the deadline, so that
 // branch is not a bare wrap: it runs classifyError, the same classifier every
-// other statement in this plugin runs. A socket torn out from under pgx while it
-// opens the transaction carries no SQLSTATE — the session was gone before the
-// server could send one — and would otherwise degrade to a ticketed 500 for a
-// condition a retry clears. classifyError leaves context errors alone
-// (isConnectionTorn excludes them), so a caller that cancelled still never reads
-// as a server-side outage.
+// other statement in this plugin runs. The server may be down or out of
+// connection slots (isUnavailable), or the socket may be torn while pgx opens
+// the transaction (isConnectionTorn). classifyError does not mark a caller's
+// own context error, so a caller that cancelled still never reads as a
+// server-side outage.
 func classifyAcquireErr(callerCtx, acquireCtx context.Context, what string, err error) error {
 	if callerCtx.Err() == nil && errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err})
+		// Only newLimitedAcquireContext gives an acquire context its own
+		// deadline, and it always sets the limit; a deadline without one is
+		// a programming error, and the assertion panics rather than name a
+		// limit that did not apply.
+		limit := acquireCtx.Value(acquireLimitKey{}).(acquireLimit)
+		return fmt.Errorf("%s: %w", what, &acquireTimeoutError{cause: err, limit: limit})
 	}
 	return fmt.Errorf("%s: %w", what, classifyError(err))
 }
 
-// idleInTxAbortError marks an operation that found its transaction already gone
-// — the shape idle_in_transaction_session_timeout produces when it reclaims a
-// transaction that sat idle past the ceiling. Transient contention, like pool
-// exhaustion: the transaction is lost, but the same request on a fresh one may
-// well succeed, so it carries the same StorageUnavailable marker.
+// sessionEndedError marks a statement whose database session is gone: the
+// server reclaimed a transaction that sat idle past the ceiling, ended the
+// session for a shutdown, or the connection was lost. Transient, like pool
+// exhaustion: the same request on a new session may well succeed, so it
+// reports spi.ErrStorageUnavailable too.
 //
-// The message does not name the ceiling, because one of the two shapes below is
-// a bare torn socket that a network fault produces identically. Whenever the
-// server did say why, the wrapped cause carries its SQLSTATE, and classifyError
-// logs the setting by name.
-type idleInTxAbortError struct{ cause error }
+// It says nothing about a transaction, because the session may be one that
+// held none, such as a pool statement's. classifyTxError and the commit know
+// that it was the transaction's own, and add that (txGoneError).
+//
+// The message does not name the ceiling, because a bare torn socket is
+// produced identically by a network fault. Whenever the server did say why,
+// the wrapped cause carries its SQLSTATE, and classifyError logs the setting
+// by name.
+type sessionEndedError struct{ cause error }
 
-func (e *idleInTxAbortError) Error() string {
-	return "the transaction was reclaimed before the operation completed: " + e.cause.Error()
+func (e *sessionEndedError) Error() string {
+	return "the database session ended before the operation completed: " + e.cause.Error()
 }
-func (e *idleInTxAbortError) Unwrap() error            { return e.cause }
-func (e *idleInTxAbortError) StorageUnavailable() bool { return true }
+func (e *sessionEndedError) Unwrap() error        { return e.cause }
+func (e *sessionEndedError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
-// Is makes a reclaimed transaction read as a transaction that no longer exists.
-func (e *idleInTxAbortError) Is(target error) bool { return target == spi.ErrTxNotFound }
+// txGoneError adds to a sessionEndedError that the session was the
+// transaction's own, so the transaction no longer exists.
+type txGoneError struct{ error }
 
-// isIdleInTxAbort reports whether err is PostgreSQL reclaiming a transaction
-// that sat idle past the ceiling.
+func (e *txGoneError) Unwrap() error        { return e.error }
+func (e *txGoneError) Is(target error) bool { return target == spi.ErrTxNotFound }
+
+// withTxGone marks err, a classified error of a transaction's own session, as
+// that transaction's end when it is one, and returns any other err unchanged.
+func withTxGone(err error) error {
+	var ended *sessionEndedError
+	if errors.As(err, &ended) {
+		return &txGoneError{err}
+	}
+	return err
+}
+
+// unavailableError marks a connection PostgreSQL could not supply: it is down,
+// starting up, shutting down, in recovery, or out of connection slots. No
+// session was lost.
+type unavailableError struct{ cause error }
+
+func (e *unavailableError) Error() string        { return "the database is unavailable: " + e.cause.Error() }
+func (e *unavailableError) Unwrap() error        { return e.cause }
+func (e *unavailableError) Is(target error) bool { return target == spi.ErrStorageUnavailable }
+
+// isUnavailable reports whether err is PostgreSQL unable to supply a
+// connection for a reason that clears by itself.
+//
+// When the server answered, its SQLSTATE decides: 57P03 (starting up, shutting
+// down, in recovery) and 53300 (no connection slot left), and 57P01 or 57P02
+// met while connecting. Any other answer, such as a rejected password or a
+// pg_hba rule, lasts until an operator changes something. When it did not
+// answer, the network's failure to reach it decides: a dial, name lookup or
+// connect timeout failure, or a socket closed during startup. A TLS or
+// authentication failure on our side is none of these. The pool connects on a
+// context of its own, so a deadline here is the connect timeout, never the
+// caller's; a cancellation is the pool closing.
+func isUnavailable(err error) bool {
+	var connErr *pgconn.ConnectError
+	connecting := errors.As(err, &connErr)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == pgerrcode.CannotConnectNow || pgErr.Code == pgerrcode.TooManyConnections ||
+			connecting && isShutdownCode(pgErr.Code)
+	}
+	if !connecting || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	return errors.As(err, &opErr) && opErr.Op == "dial" ||
+		errors.As(err, &dnsErr) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || // closed before or during the TLS handshake
+		isSocketFault(err)
+}
+
+// isShutdownCode reports the two SQLSTATEs with which PostgreSQL ends a
+// session because the server, or the session, is being shut down.
+func isShutdownCode(code string) bool {
+	return code == pgerrcode.AdminShutdown || code == pgerrcode.CrashShutdown
+}
+
+// isSessionEnded reports whether err is a session that ended: PostgreSQL
+// reclaiming a transaction that sat idle past the ceiling, or a shutdown
+// (57P01, 57P02) met on a live session, or a lost connection.
 //
 // Two shapes, because 25P03 terminates the SESSION rather than merely aborting
 // the transaction: pgx may read the buffered ErrorResponse and surface a
@@ -180,14 +281,20 @@ func (e *idleInTxAbortError) Is(target error) bool { return target == spi.ErrTxN
 // It also recognises the marker classifyError mints, so the predicate and that
 // marker are each other's inverse: classifying an already-classified error must
 // not change the answer.
-func isIdleInTxAbort(err error) bool {
-	var already *idleInTxAbortError
+func isSessionEnded(err error) bool {
+	var already *sessionEndedError
 	if errors.As(err, &already) {
 		return true
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
-		return true
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
+			return true
+		}
+		var connErr *pgconn.ConnectError
+		if isShutdownCode(pgErr.Code) && !errors.As(err, &connErr) {
+			return true
+		}
 	}
 	return isConnectionTorn(err)
 }
@@ -225,26 +332,6 @@ func searchScanCeiling(ctx context.Context) (time.Duration, bool) {
 	return d, ok
 }
 
-// searchCeilingError marks a scan cancelled by the async-search path's own
-// statement ceiling.
-//
-// It carries a marker method rather than a sentinel value so the domain can
-// recognise the condition with errors.As on a locally-declared interface — the
-// same shape as StorageUnavailable, and for the same reason: no cyoda-go-spi
-// change, so no coordinated cross-repo release, and any backend that bounds its
-// async scan can opt in by returning the same shape.
-//
-// Deliberately NOT the storage-unavailable marker. Re-running a scan that just
-// exceeded its ceiling will exceed it again, so nothing here may advertise a
-// retry.
-type searchCeilingError struct{ cause error }
-
-func (e *searchCeilingError) Error() string {
-	return "the async search exceeded the search statement ceiling: " + e.cause.Error()
-}
-func (e *searchCeilingError) Unwrap() error               { return e.cause }
-func (e *searchCeilingError) SearchCeilingExceeded() bool { return true }
-
 // isConnectionTorn reports whether the session behind err went away underneath
 // the operation.
 //
@@ -276,7 +363,7 @@ func (e *searchCeilingError) SearchCeilingExceeded() bool { return true }
 //     not that a live session went away. Its causes include ones no retry clears
 //     (a rejected password, a pg_hba rule), and treating it as a torn session
 //     would have discardTx roll back and de-register a transaction that is
-//     perfectly alive. A failed acquire is acquireTimeoutError's territory.
+//     perfectly alive. A failed connect is isUnavailable's territory.
 func isConnectionTorn(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -285,9 +372,19 @@ func isConnectionTorn(err error) bool {
 	if errors.As(err, &connErr) {
 		return false
 	}
+	return isSocketFault(err)
+}
+
+// isSocketFault reports the transport faults of a connection that is gone.
+func isSocketFault(err error) bool {
 	return errors.Is(err, pgconn.ErrConnClosed) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET)
+		errors.Is(err, brokenPipe) ||
+		errors.Is(err, connReset) ||
+		errors.Is(err, connAborted) ||
+		errors.Is(err, connTimedOut) ||
+		errors.Is(err, hostUnreachable) ||
+		errors.Is(err, netUnreachable) ||
+		errors.Is(err, netDown)
 }

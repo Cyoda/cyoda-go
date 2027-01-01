@@ -61,7 +61,7 @@ func releaseClaims(ctx context.Context, q Querier, tenantID spi.TenantID, ids []
 		return nil
 	}
 	if _, err := q.Exec(ctx,
-		`DELETE FROM unique_claims WHERE tenant_id = $1 AND entity_id = ANY($2::text[])`,
+		`DELETE FROM unique_claims WHERE tenant_id = `+tenantParam("$1")+` AND entity_id = ANY($2::text[])`,
 		string(tenantID), ids); err != nil {
 		return fmt.Errorf("failed to release unique claims: %w", err)
 	}
@@ -188,7 +188,7 @@ func modelKeys(ctx context.Context, q Querier, tenantID spi.TenantID, models []s
 		   FROM models m
 		   JOIN unnest($2::text[], $3::text[]) AS r(model_name, model_version)
 		     ON m.model_name = r.model_name AND m.model_version = r.model_version
-		  WHERE m.tenant_id = $1`,
+		  WHERE m.tenant_id = `+tenantParam("$1"),
 		string(tenantID), names, versions)
 	if err != nil {
 		return nil, fmt.Errorf("read the unique-key definitions of the models: %w", err)

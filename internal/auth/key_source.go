@@ -8,7 +8,8 @@ import (
 
 // KeySource retrieves RSA public keys by KID for JWT signature verification.
 // The server's implementation reads the in-process key store
-// (NewLocalKeySource).
+// (NewLocalKeySource). No error carries the kid: it comes from a token that is
+// not verified yet, and errors reach the log.
 type KeySource interface {
 	GetKey(kid string) (*rsa.PublicKey, error)
 }
@@ -37,7 +38,7 @@ func (s *localKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 	pub, err := s.ks.VerificationKey(kid)
 	if err != nil {
 		// Double %w: callers match ErrKeyNotFound; the store error is diagnostic.
-		return nil, fmt.Errorf("%w (kid=%q): %w", ErrKeyNotFound, kid, err)
+		return nil, fmt.Errorf("%w: %w", ErrKeyNotFound, err)
 	}
 	return pub, nil
 }

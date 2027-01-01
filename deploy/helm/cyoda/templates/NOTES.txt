@@ -57,7 +57,12 @@ credentials and the cluster identity / tuning vars:
   CYODA_HTTP_BIND_ADDRESS, CYODA_GRPC_BIND_ADDRESS
   CYODA_NODE_ID, CYODA_NODE_ADDR, CYODA_GOSSIP_ADDR, CYODA_SEED_NODES
   CYODA_STORAGE_BACKEND, CYODA_POSTGRES_AUTO_MIGRATE
+  CYODA_POSTGRES_ENTITY_PERIODS
   CYODA_IAM_MODE, CYODA_REQUIRE_JWT
+
+To install without the period table, set postgres.entityPeriods=false.
+Do not use extraEnv for it: extraEnv does not reach the migration Job, so
+the Job would install the table and the pods would refuse to start.
 
 To override credentials, change the referenced existingSecret — do not
 add an extraEnv entry. extraEnv is for operator-owned additions like

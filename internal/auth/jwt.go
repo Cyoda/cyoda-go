@@ -16,7 +16,12 @@ import (
 
 // Sign creates a signed RS256 JWT with signer.
 func Sign(ctx context.Context, claims map[string]any, signer Signer, kid string) (string, error) {
-	header := map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid}
+	return sign(ctx, "JWT", claims, signer, kid)
+}
+
+// sign is Sign with the header's typ as a parameter.
+func sign(ctx context.Context, typ string, claims map[string]any, signer Signer, kid string) (string, error) {
+	header := map[string]string{"alg": "RS256", "typ": typ, "kid": kid}
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal header: %w", err)
@@ -43,7 +48,8 @@ type ParsedToken struct {
 	SigningInput string
 }
 
-// Parse splits and decodes a JWT without verifying.
+// Parse splits and decodes a JWT without verifying. No error carries a part of
+// the token; the JSON decoder's own error would, so it is left out.
 func Parse(tokenString string) (*ParsedToken, error) {
 	parts := strings.SplitN(tokenString, ".", 3)
 	if len(parts) != 3 {
@@ -65,11 +71,11 @@ func Parse(tokenString string) (*ParsedToken, error) {
 
 	var header map[string]any
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return nil, fmt.Errorf("invalid header JSON: %w", err)
+		return nil, fmt.Errorf("invalid header JSON")
 	}
 	var claims map[string]any
 	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
-		return nil, fmt.Errorf("invalid claims JSON: %w", err)
+		return nil, fmt.Errorf("invalid claims JSON")
 	}
 
 	return &ParsedToken{
@@ -99,46 +105,64 @@ func Verify(signingInput string, signature []byte, publicKey *rsa.PublicKey) err
 // so the attacks do not succeed today; this guard fails fast with a clear
 // message and prevents future refactors from accidentally introducing
 // alg-driven dispatch.
+//
+// The error does not repeat the alg: it is attacker-chosen and reaches the log.
 func EnsureAlgRS256(header map[string]any) error {
 	alg, ok := header["alg"].(string)
 	if !ok {
 		return fmt.Errorf("missing alg in token header")
 	}
 	if alg != "RS256" {
-		return fmt.Errorf("unsupported alg %q: only RS256 is accepted", alg)
+		return fmt.Errorf("unsupported alg: only RS256 is accepted")
 	}
 	return nil
 }
 
-// ValidateClaims checks exp and iat claims.
+// ValidateClaims checks the exp and iat claims, which must be present, and nbf
+// if present.
 func ValidateClaims(claims map[string]any, clockSkew time.Duration) error {
 	now := time.Now() // realtime: auth key and token validity
-	if exp, ok := claims["exp"].(float64); ok {
-		expTime := time.Unix(int64(exp), 0)
-		if now.After(expTime.Add(clockSkew)) {
-			return fmt.Errorf("token expired")
-		}
-	} else {
-		return fmt.Errorf("missing exp claim")
+	exp, err := timeClaim(claims, "exp")
+	if err != nil {
+		return err
 	}
-	iat, ok := claims["iat"].(float64)
-	if !ok {
-		return fmt.Errorf("missing iat claim")
+	if now.After(exp.Add(clockSkew)) {
+		return fmt.Errorf("token expired")
 	}
-	iatTime := time.Unix(int64(iat), 0)
-	if iatTime.After(now.Add(clockSkew)) {
+	iat, err := timeClaim(claims, "iat")
+	if err != nil {
+		return err
+	}
+	if iat.After(now.Add(clockSkew)) {
 		return fmt.Errorf("iat is in the future")
 	}
-
-	// Validate nbf (not before) if present.
-	if nbf, ok := claims["nbf"].(float64); ok {
-		nbfTime := time.Unix(int64(nbf), 0)
-		if now.Before(nbfTime.Add(-clockSkew)) {
+	if _, present := claims["nbf"]; present {
+		nbf, err := timeClaim(claims, "nbf")
+		if err != nil {
+			return err
+		}
+		if now.Before(nbf.Add(-clockSkew)) {
 			return fmt.Errorf("token not yet valid (nbf)")
 		}
 	}
-
 	return nil
+}
+
+// maxTimeClaim is the last second of the year 9999. A larger number is no
+// date, and one beyond int64 would convert to some other time.
+const maxTimeClaim = 253402300799
+
+// timeClaim returns a claim that holds seconds since the Unix epoch.
+func timeClaim(claims map[string]any, name string) (time.Time, error) {
+	raw, present := claims[name]
+	if !present {
+		return time.Time{}, fmt.Errorf("missing %s claim", name)
+	}
+	seconds, ok := raw.(float64)
+	if !ok || seconds < 0 || seconds > maxTimeClaim {
+		return time.Time{}, fmt.Errorf("%s claim is not a time", name)
+	}
+	return time.Unix(int64(seconds), 0), nil
 }
 
 // decodeBase64URL decodes a base64url string, tolerating trailing '=' padding.

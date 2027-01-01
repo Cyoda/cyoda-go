@@ -11,8 +11,8 @@ import (
 const defaultValidateChunkSize = 1000
 
 // validateInChunks issues SELECT entity_id, version FROM entities WHERE
-// tenant_id=$1 AND entity_id=ANY($2::text[]) FOR SHARE over sortedIDs,
-// chunked at chunkSize.
+// tenant_id = tenantParam($1) AND entity_id = ANY($2::text[]) FOR SHARE over
+// sortedIDs, chunked at chunkSize.
 //
 // Returns map of entity_id → current committed version. Entities absent
 // from the DB are absent from the returned map.
@@ -39,7 +39,7 @@ func (tm *TransactionManager) validateInChunks(
 		rows, err := tx.Query(ctx, `
 			SELECT entity_id, version
 			  FROM entities
-			 WHERE tenant_id = $1
+			 WHERE tenant_id = `+tenantParam("$1")+`
 			   AND entity_id = ANY($2::text[])
 			 FOR SHARE
 		`, string(tenantID), chunk)

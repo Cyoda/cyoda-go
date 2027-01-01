@@ -69,8 +69,9 @@ const shutdownTail = 15 * time.Second
 const warnEvery = time.Minute
 
 var (
-	errHeartbeatLate      = errors.New("the heartbeat succeeded after its watchdog window")
-	errBookkeepingStopped = errors.New("the scheduler stopped before the outcome was recorded")
+	errHeartbeatLate       = errors.New("the heartbeat succeeded after its watchdog window")
+	errHeartbeatUnanswered = errors.New("the heartbeat has had no answer")
+	errBookkeepingStopped  = errors.New("the scheduler stopped before the outcome was recorded")
 )
 
 type cancelReason int
@@ -124,6 +125,7 @@ type Service struct {
 	runs         map[uuid.UUID]*liveRun // by claim token
 	perTenant    map[spi.TenantID]int
 	healthy      bool      // the last heartbeat succeeded in time and the watchdog has not fired since
+	hbErr        error     // the last heartbeat's error; nil after one succeeded
 	healthySince time.Time // start of the current run of clean heartbeats
 	wdDeadline   time.Time // the last in-time heartbeat's recorded start + W
 	latched      bool
@@ -435,6 +437,7 @@ func (s *Service) heartbeatDone(started time.Time, err error) {
 	defer s.mu.Unlock()
 	if err != nil {
 		s.healthy, s.healthySince = false, time.Time{}
+		s.hbErr = err
 		s.m.heartbeatFailed()
 		slog.Warn("scheduler heartbeat failed; no claims until one succeeds", "pkg", "scheduler", "err", err)
 		return
@@ -442,6 +445,7 @@ func (s *Service) heartbeatDone(started time.Time, err error) {
 	if !s.healthy {
 		s.healthy, s.healthySince = true, started
 	}
+	s.hbErr = nil
 	s.wdDeadline = started.Add(s.window)
 	select {
 	case <-s.wdArm:
@@ -496,8 +500,19 @@ func (s *Service) selfCancel() {
 		r.cancel()
 		n++
 	}
-	slog.Warn("scheduler heartbeats failed for the whole watchdog window; cancelled every run in progress",
-		"pkg", "scheduler", "runs", n)
+	err := s.hbErr
+	if err == nil {
+		select {
+		case <-s.stopHB:
+			// The drain stopped the heartbeat; it did not fail.
+			slog.Warn("scheduler stopped; cancelled the runs still in progress", "pkg", "scheduler", "runs", n)
+			return
+		default:
+		}
+		err = errHeartbeatUnanswered
+	}
+	slog.Error("scheduler heartbeats failed for the whole watchdog window; cancelled every run in progress",
+		"pkg", "scheduler", "runs", n, "err", err)
 }
 
 func (s *Service) isHealthy() bool {
@@ -721,6 +736,15 @@ func (s *Service) run(r *liveRun) {
 		if !warnOnly {
 			slog.Error("scheduled run failed with an internal error", "pkg", "scheduler",
 				"taskId", r.task.ID, "tenant", string(r.task.TenantID), "ticket", ticket.String(), "err", rep.Err)
+		} else if errors.Is(rep.Err, spi.ErrStorageUnavailable) && !errors.Is(rep.Err, context.Canceled) {
+			// Logged here, not with the outcome: recording the outcome needs
+			// the store that is down.
+			cause := rep.Err
+			if c := operationalCause(rep.Err); c != nil {
+				cause = c
+			}
+			slog.Error("scheduled run failed: storage unavailable", "pkg", "scheduler",
+				"taskId", r.task.ID, "tenant", string(r.task.TenantID), "cause", cause)
 		}
 	}
 	bk := decideBookkeeping(rep, r.task, cut, panicked, nowMs, s.cfg, errText)

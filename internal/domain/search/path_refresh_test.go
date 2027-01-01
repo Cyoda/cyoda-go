@@ -195,10 +195,10 @@ func TestRefusal_NamesOnlyPathsTheRefreshedSchemaLacks(t *testing.T) {
 		}
 	})
 
-	t.Run("ValidateKnownPaths", func(t *testing.T) {
+	t.Run("paths alone", func(t *testing.T) {
 		_, ms := newSvc(t)
 		fields := map[string]schema.FieldDescriptor{}
-		_, err := search.ValidateKnownPaths(context.Background(), ms, ref, []string{"$.x", "$.y"}, fields)
+		_, err := checkPaths(context.Background(), ms, ref, []string{"$.x", "$.y"}, fields)
 		msg := refusal(t, err)
 		if !strings.Contains(msg, "$.y") || strings.Contains(msg, "$.x") {
 			t.Errorf("refusal must name $.y only, got %q", msg)
@@ -245,9 +245,9 @@ func TestRefresh_ReadsStorageOnce(t *testing.T) {
 		t.Fatalf("ModelStore: %v", err)
 	}
 
-	fresh, err := search.ValidateKnownPaths(ctx, ms, ref, []string{"$.x"}, map[string]schema.FieldDescriptor{})
+	fresh, err := checkPaths(ctx, ms, ref, []string{"$.x"}, map[string]schema.FieldDescriptor{})
 	if err != nil {
-		t.Fatalf("ValidateKnownPaths: %v", err)
+		t.Fatalf("checkPaths: %v", err)
 	}
 	if _, ok := fresh["$.x"]; !ok {
 		t.Fatalf("refreshed fields lack $.x: %v", fresh)
@@ -255,4 +255,11 @@ func TestRefresh_ReadsStorageOnce(t *testing.T) {
 	if n := inner.reads(); n != 1 {
 		t.Errorf("the refresh read storage %d times, want 1", n)
 	}
+}
+
+// checkPaths runs the path step of the shared validation sequence on paths,
+// for a node that has read fields.
+func checkPaths(ctx context.Context, ms spi.ModelStore, ref spi.ModelRef, paths []string, fields map[string]schema.FieldDescriptor) (map[string]schema.FieldDescriptor, error) {
+	return search.ValidateConditionForModel(ctx, ms, ref, nil, paths,
+		func() (map[string]schema.FieldDescriptor, error) { return fields, nil })
 }

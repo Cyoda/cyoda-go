@@ -25,7 +25,7 @@ func TestRPC_SnapshotGetStatus_FailureReason(t *testing.T) {
 	svc := &CloudEventsServiceImpl{searchService: search.NewSearchService(cachedFactory(factory), common.NewDefaultUUIDGenerator(), store, newTestConsistency(t, factory), platformclock.Real())}
 	ctx := grpcTenantCtx()
 
-	const reason = "search failed unexpectedly"
+	const reason = "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit"
 	const failedID = "aaaaaaaa-0000-0000-0000-000000000001"
 	const okID = "aaaaaaaa-0000-0000-0000-000000000002"
 	for id, terminal := range map[string]struct{ status, msg string }{
@@ -86,7 +86,7 @@ func TestRPC_SnapshotCancel_FailedSnapshotKeepsFailureReason(t *testing.T) {
 	svc := &CloudEventsServiceImpl{searchService: search.NewSearchService(cachedFactory(factory), common.NewDefaultUUIDGenerator(), store, newTestConsistency(t, factory), platformclock.Real())}
 	ctx := grpcTenantCtx()
 
-	const reason = "search failed unexpectedly"
+	const reason = "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit"
 	const id = "aaaaaaaa-0000-0000-0000-000000000003"
 	if err := store.CreateJob(ctx, &spi.SearchJob{
 		ID: id, TenantID: "test-tenant", Status: "RUNNING",

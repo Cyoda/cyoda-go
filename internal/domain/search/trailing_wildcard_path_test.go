@@ -182,9 +182,9 @@ func TestKnownPaths_TrailingWildcardIsKnown(t *testing.T) {
 	for _, path := range []string{"$.arr[*]", "$.mixed[*]", "$.items[*]", "$.items[*].name"} {
 		t.Run(path, func(t *testing.T) {
 			paths := ConditionFieldPaths(&predicate.SimpleCondition{JsonPath: path, OperatorType: "NOT_NULL"})
-			if _, err := ValidateKnownPaths(context.Background(), nil,
+			if _, err := checkPaths(context.Background(), nil,
 				spi.ModelRef{EntityName: "m", ModelVersion: "1"}, paths, fm); err != nil {
-				t.Errorf("ValidateKnownPaths(%q) = %v, want the path known", path, err)
+				t.Errorf("checkPaths(%q) = %v, want the path known", path, err)
 			}
 		})
 	}

@@ -19,7 +19,6 @@ import (
 	"log/slog"
 	"net"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,13 +29,11 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 )
 
-// hasStorageUnavailableMarker reports whether err carries the marker the
-// application layer matches with errors.As to produce a retryable 503. Declared
-// here rather than imported: the marker is an interface by design, so that no
-// package has to own the type.
+// hasStorageUnavailableMarker reports whether err reports
+// spi.ErrStorageUnavailable, which the application layer turns into a
+// retryable 503.
 func hasStorageUnavailableMarker(err error) bool {
-	var su interface{ StorageUnavailable() bool }
-	return errors.As(err, &su) && su.StorageUnavailable()
+	return errors.Is(err, spi.ErrStorageUnavailable)
 }
 
 // TestClassifyError_IdleInTxAbort_BothShapes — 25P03 terminates the SESSION, not
@@ -58,9 +55,14 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 		{"driver closed it under pgx's own wrapping", fmt.Errorf(
 			"failed to deallocate cached statement(s): %w", pgconn.ErrConnClosed)},
 		{"unexpected EOF", io.ErrUnexpectedEOF},
-		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
-		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+		{"broken pipe", &net.OpError{Op: "write", Err: brokenPipe}},
+		{"connection reset", &net.OpError{Op: "read", Err: connReset}},
 		{"socket already closed", net.ErrClosed},
+		{"server host gone", &net.OpError{Op: "read", Err: connTimedOut}},
+		{"host unreachable", &net.OpError{Op: "read", Err: hostUnreachable}},
+		{"network unreachable", &net.OpError{Op: "write", Err: netUnreachable}},
+		{"network down", &net.OpError{Op: "write", Err: netDown}},
+		{"connection aborted", &net.OpError{Op: "read", Err: connAborted}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,7 +70,7 @@ func TestClassifyError_IdleInTxAbort_BothShapes(t *testing.T) {
 			// classifier runs.
 			wrapped := fmt.Errorf("failed to get DB timestamps: %w", tc.err)
 
-			if !isIdleInTxAbort(wrapped) {
+			if !isSessionEnded(wrapped) {
 				t.Fatalf("not classified as an idle-in-transaction abort: %v", tc.err)
 			}
 			if !hasStorageUnavailableMarker(classifyError(wrapped)) {
@@ -92,7 +94,7 @@ func TestClassifyError_CallerGoingAwayIsNotAnIdleAbort(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := fmt.Errorf("query failed: %w", tc.err)
-			if isIdleInTxAbort(err) {
+			if isSessionEnded(err) {
 				t.Fatalf("a caller going away was classified as an idle-in-transaction abort: %v", err)
 			}
 			if hasStorageUnavailableMarker(classifyError(err)) {
@@ -185,8 +187,8 @@ func TestClassifyCommitError_TornSocketStaysNonRetryable(t *testing.T) {
 		err  error
 	}{
 		{"unexpected EOF", io.ErrUnexpectedEOF},
-		{"broken pipe", &net.OpError{Op: "write", Err: syscall.EPIPE}},
-		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+		{"broken pipe", &net.OpError{Op: "write", Err: brokenPipe}},
+		{"connection reset", &net.OpError{Op: "read", Err: connReset}},
 		{"driver closed the connection", pgconn.ErrConnClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,20 +235,20 @@ func TestIsConnectionTorn_ExcludesAFailedConnect(t *testing.T) {
 	if isConnectionTorn(err) {
 		t.Fatal("a failed connect was classified as a torn session")
 	}
-	if isIdleInTxAbort(err) {
+	if isSessionEnded(err) {
 		t.Fatal("a failed connect was classified as an idle-in-transaction abort")
 	}
 }
 
-// TestIsIdleInTxAbort_RecognisesItsOwnType — the predicate and the marker it
+// TestIsSessionEnded_RecognisesItsOwnType — the predicate and the marker it
 // mints must be each other's inverse, or a caller that classifies twice gets a
 // different answer the second time.
-func TestIsIdleInTxAbort_RecognisesItsOwnType(t *testing.T) {
+func TestIsSessionEnded_RecognisesItsOwnType(t *testing.T) {
 	minted := classifyError(&pgconn.PgError{Code: pgerrcode.IdleInTransactionSessionTimeout})
-	if !isIdleInTxAbort(minted) {
+	if !isSessionEnded(minted) {
 		t.Fatalf("classifyError minted a marker its own predicate does not recognise: %#v", minted)
 	}
-	if !isIdleInTxAbort(fmt.Errorf("wrapped: %w", minted)) {
+	if !isSessionEnded(fmt.Errorf("wrapped: %w", minted)) {
 		t.Fatal("the marker stops being recognised once wrapped")
 	}
 }
@@ -264,7 +266,7 @@ func TestDeadTxError_DoesNotClaimTheCeilingReclaimedIt(t *testing.T) {
 	if strings.Contains(err.Error(), "reclaimed") {
 		t.Fatalf("the message asserts a cause it cannot know: %v", err)
 	}
-	var idle *idleInTxAbortError
+	var idle *sessionEndedError
 	if errors.As(err, &idle) {
 		t.Fatal("a registry miss reuses the idle-ceiling type, so the log blames a ceiling that may not have fired")
 	}
@@ -287,7 +289,7 @@ func newAbortFixture(t *testing.T, idle time.Duration) *abortFixture {
 	}))
 	migrateSharedSchema(t)
 	tm := NewTransactionManager(pool, newTestUUIDGenerator())
-	f := newStoreFactoryWithKeys(pool, defaultStoreConfig(), tm.keys)
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), tm.keys)
 	f.setTransactionManager(tm)
 	return &abortFixture{tm: tm, q: f.querier(), pool: pool}
 }
@@ -303,7 +305,7 @@ func newStatementCeilingFixture(t *testing.T, limit time.Duration) *abortFixture
 	}))
 	migrateSharedSchema(t)
 	tm := NewTransactionManager(pool, newTestUUIDGenerator())
-	f := newStoreFactoryWithKeys(pool, defaultStoreConfig(), tm.keys)
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), tm.keys)
 	f.setTransactionManager(tm)
 	return &abortFixture{tm: tm, q: f.querier(), pool: pool}
 }
@@ -322,7 +324,7 @@ func migrateSharedSchema(t *testing.T) {
 		t.Fatalf("open migration pool: %v", err)
 	}
 	defer pool.Close()
-	if err := runMigrations(ctx, pool, defaultMigrateLockTimeout); err != nil {
+	if err := runMigrations(ctx, pool, defaultMigrateLockTimeout, true); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 }
@@ -381,7 +383,7 @@ func TestLive_IdleInTxCeiling_ErrorShape(t *testing.T) {
 		t.Fatal("the transaction survived an idle gap past the ceiling; there is nothing to classify")
 	}
 	t.Logf("first operation after the ceiling fired: %[1]T %#[1]v\n  Error() = %[1]v", first)
-	if !isIdleInTxAbort(first) {
+	if !isSessionEnded(first) {
 		t.Fatalf("first shape not classified: %v", first)
 	}
 
@@ -390,7 +392,7 @@ func TestLive_IdleInTxCeiling_ErrorShape(t *testing.T) {
 		t.Fatal("a second operation succeeded on a terminated session")
 	}
 	t.Logf("second operation on the dead session: %[1]T %#[1]v\n  Error() = %[1]v", second)
-	if !isIdleInTxAbort(second) {
+	if !isSessionEnded(second) {
 		t.Fatalf("second shape not classified: %v", second)
 	}
 }
@@ -701,17 +703,44 @@ func TestClassifyAcquireErr_CallerCancelledStaysUnmarked(t *testing.T) {
 	}
 }
 
-// An acquire that ran out of its own deadline names the setting that bounds
-// it, so the log says which ceiling fired, as the statement and
-// idle-in-transaction ceilings do.
-func TestClassifyAcquireErr_DeadlineNamesTheSetting(t *testing.T) {
-	callerCtx := context.Background()
-	acquireCtx, cancel := context.WithTimeout(callerCtx, time.Nanosecond)
-	defer cancel()
-	<-acquireCtx.Done()
+// An acquire that ran out of its own deadline names the limit that applied,
+// so the log says which ceiling fired — and an operator is never pointed at a
+// setting that changes nothing for the pool that failed.
+func TestClassifyAcquireErr_DeadlineNamesTheLimitThatApplied(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mk   func(context.Context) (context.Context, context.CancelFunc)
+		want []string
+		not  string
+	}{
+		{"main pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newAcquireContext(c, time.Nanosecond)
+		}, []string{"CYODA_POSTGRES_ACQUIRE_TIMEOUT", "1ns"}, ""},
+		{"scheduler work pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newFixedAcquireContext(c, time.Nanosecond, schedulerQuerier{}.owner())
+		}, []string{"scheduler pool's fixed 1ns connection wait"}, "CYODA_POSTGRES_ACQUIRE_TIMEOUT"},
+		{"scheduler heartbeat pool", func(c context.Context) (context.Context, context.CancelFunc) {
+			return newFixedAcquireContext(c, time.Nanosecond, schedulerQuerier{heartbeat: true}.owner())
+		}, []string{"scheduler heartbeat pool's fixed 1ns connection wait"}, "CYODA_POSTGRES_ACQUIRE_TIMEOUT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callerCtx := context.Background()
+			acquireCtx, cancel := tc.mk(callerCtx)
+			defer cancel()
+			<-acquireCtx.Done()
 
-	err := classifyAcquireErr(callerCtx, acquireCtx, "begin", context.DeadlineExceeded)
-	if !strings.Contains(err.Error(), "CYODA_POSTGRES_ACQUIRE_TIMEOUT") {
-		t.Fatalf("the acquire-deadline error does not name its setting: %v", err)
+			err := classifyAcquireErr(callerCtx, acquireCtx, "begin", context.DeadlineExceeded)
+			if !errors.Is(err, spi.ErrStorageUnavailable) {
+				t.Fatalf("not classified as an outage: %v", err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error does not contain %q: %v", w, err)
+				}
+			}
+			if tc.not != "" && strings.Contains(err.Error(), tc.not) {
+				t.Errorf("error names %q, which does not apply to this pool: %v", tc.not, err)
+			}
+		})
 	}
 }

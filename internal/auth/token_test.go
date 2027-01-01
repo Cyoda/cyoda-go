@@ -287,6 +287,10 @@ func TestToken_ClientStoreUnavailable_503(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := routed(auth.NewTokenHandler(env.keyStore, env.trustedKeyStore, c.store, testIssuer, "", testExpiry, 0, 0))
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(prev)
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, makeTokenRequest(env.tenantID, "client_credentials", basicAuth(env.clientID, env.clientSecret), nil))
 			if rr.Code != c.status {
@@ -304,6 +308,9 @@ func TestToken_ClientStoreUnavailable_503(t *testing.T) {
 			}
 			if c.status == http.StatusInternalServerError && !strings.HasPrefix(fmt.Sprint(resp["error_description"]), "server_error [ticket: ") {
 				t.Errorf("error_description = %v, want a ticket", resp["error_description"])
+			}
+			if strings.Count(logs.String(), "level=ERROR") != 1 {
+				t.Errorf("log = %q, want one ERROR line", logs.String())
 			}
 		})
 	}

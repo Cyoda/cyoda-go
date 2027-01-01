@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -218,8 +219,13 @@ func classify(err error) error {
 	// detached from every caller's context, so no caller's cancel or timeout
 	// can produce it. The store gave no answer in time; retrying is correct.
 	if errors.Is(err, spi.ErrConsistencyTimeUnavailable) || errors.Is(err, context.DeadlineExceeded) {
-		return common.Operational(http.StatusServiceUnavailable, common.ErrCodeConsistencyTimeUnavailable,
+		appErr := common.Operational(http.StatusServiceUnavailable, common.ErrCodeConsistencyTimeUnavailable,
 			"the consistency time could not be certified in time — retry").AsRetryable().WithCause(err)
+		// A store that is down or gives no answer is the server failing.
+		if errors.Is(err, spi.ErrStorageUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+			appErr.WithLogLevel(slog.LevelError)
+		}
+		return appErr
 	}
 	// common.Internal maps the storage-unavailable marker to its retryable 503.
 	return common.Internal("failed to obtain the consistency time", err)

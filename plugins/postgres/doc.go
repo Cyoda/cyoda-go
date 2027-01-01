@@ -14,6 +14,7 @@
 //	CYODA_POSTGRES_MIN_CONNS          default 5
 //	CYODA_POSTGRES_MAX_CONN_IDLE_TIME default 5m
 //	CYODA_POSTGRES_AUTO_MIGRATE       default true  (runs embedded SQL migrations at startup)
+//	CYODA_POSTGRES_ENTITY_PERIODS     default true  (installs the period table; fixed at installation)
 //	CYODA_POSTGRES_SCHEDULER_CONNS    default 10    (scheduler's own pool; at least 2)
 //	CYODA_POSTGRES_MODEL_CONNS        default 8     (model store's own pool; extensions use at most half; at least 2)
 //
@@ -35,8 +36,8 @@
 //
 // The search ceiling is neither. It applies only to async-search scans
 // (see AsyncScanContext), which have no HTTP response to carry a status:
-// classifyScanError returns a searchCeilingError, and the domain records
-// the job FAILED with a fixed message that GetJob serves back verbatim.
+// classifyScanError wraps spi.ErrSearchCeilingExceeded, and the domain records
+// the job FAILED with a fixed message that the status read serves as it is.
 //
 // In every case the server log names the setting that fired.
 //
@@ -84,6 +85,30 @@
 // idle_in_transaction_session_timeout 10s, lock_timeout 2s, and a 5s acquire.
 // The scheduler heartbeat has one more connection of its own. See
 // scheduler_pool.go.
+//
+// # Tenant predicates and indexes
+//
+// All tenants share the tables, and PostgreSQL estimates a tenant's rows
+// from the most-common-values list of tenant_id. When every tenant the last
+// ANALYZE sampled is in that list, a tenant that is not (a new one, or one
+// that has grown since) is estimated at one row, and every index that leads
+// with tenant_id looks equally cheap for it. A statement that finds one row
+// can then be planned through an index that reads all of the tenant's rows.
+//
+// Two forms keep a point statement on its own key:
+//
+//   - The point indexes of entity_versions and sm_audit_events lead with
+//     entity_id or transaction_id, which the planner estimates without the
+//     tenant (migrations 000024 and 000025).
+//   - The statements on entities, unique_claims, scheduled_tasks and models
+//     that address rows by a key below the tenant write the tenant with
+//     tenantParam, as an uncorrelated subquery. tenantParam's documentation
+//     states the rule, which statements it covers, and why.
+//
+// tenant_index_plan_test.go runs the plugin's point operations, and the
+// listings of a small model, for a tenant ANALYZE has not sampled, and fails a
+// statement that reads many more rows than it returns (a listing: than the
+// model holds) or a scan that touches many more buffers than its rows need.
 //
 // Registration:
 //

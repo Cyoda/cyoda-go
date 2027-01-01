@@ -36,6 +36,17 @@ type StoreFactory struct {
 	// for their non-transactional writes, and InitTransactionManager hands
 	// the same cache to the manager it builds.
 	keys *tenantKeys
+	// indexes is the answer of which expressions the indexes on entities
+	// serve (indexLookup), shared by the factory's entity stores.
+	// stopIndexRefresh stops its refresh, which every factory runs from its
+	// creation (newStoreFactoryWithKeys) until Close.
+	indexes          *indexLookup
+	stopIndexRefresh func()
+	// periods is the database's installation mode: whether it has the table
+	// entity_periods. Read from the database at construction, never from the
+	// configuration; the entity stores and the transaction manager get it from
+	// here.
+	periods bool
 	// clock is the business clock given by spi.WithClock: the time of commit
 	// stamps, consistency times, placeholder dates and the retention and
 	// reaping cutoffs. nil — production — leaves those on the database clock
@@ -55,8 +66,11 @@ type ApplyFunc func(base []byte, deltas []spi.SchemaDelta) ([]byte, error)
 // factory is configured with defaults equivalent to parseConfig on an
 // empty environment — callers that need non-default config (e.g. a
 // custom SchemaSavepointInterval) should use newStoreFactoryWithConfig.
-func NewStoreFactory(pool *pgxpool.Pool) *StoreFactory {
-	return newStoreFactoryWithKeys(pool, defaultStoreConfig(), newTenantKeys())
+// Like every constructor it reads which expressions the indexes on entities
+// serve, so pool's schema must be migrated, and reads them again every 60
+// seconds until Close (newStoreFactoryWithKeys). Close also closes pool.
+func NewStoreFactory(ctx context.Context, pool *pgxpool.Pool) (*StoreFactory, error) {
+	return newStoreFactoryWithKeys(ctx, pool, defaultStoreConfig(), newTenantKeys())
 }
 
 // newStoreFactoryWithConfig is the config-aware constructor used by
@@ -66,16 +80,31 @@ func NewStoreFactory(pool *pgxpool.Pool) *StoreFactory {
 // through parseConfig → plugin → here, and test packages import the
 // same internal-test helpers; no external caller needs to synthesize
 // a full config.
-func newStoreFactoryWithConfig(pool *pgxpool.Pool, cfg config) *StoreFactory {
-	return newStoreFactoryWithKeys(pool, cfg, newTenantKeys())
+func newStoreFactoryWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg config) (*StoreFactory, error) {
+	return newStoreFactoryWithKeys(ctx, pool, cfg, newTenantKeys())
 }
 
 // newStoreFactoryWithKeys builds a factory around an existing tenant-key
 // cache. Every constructor goes through it, so a factory has exactly one
 // cache from the start. A test that pairs a factory with a transaction
 // manager it built on its own passes the manager's cache here.
-func newStoreFactoryWithKeys(pool *pgxpool.Pool, cfg config, keys *tenantKeys) *StoreFactory {
-	return &StoreFactory{pool: pool, cfg: cfg, keys: keys}
+//
+// It reads which expressions the indexes on entities serve (loadIndexLookup)
+// and the installation mode (hasEntityPeriods) through pool, and fails when a
+// read fails. Then it starts the refresh of the indexes, which Close stops.
+func newStoreFactoryWithKeys(ctx context.Context, pool *pgxpool.Pool, cfg config, keys *tenantKeys) (*StoreFactory, error) {
+	indexes, err := loadIndexLookup(ctx, pool)
+	if err != nil {
+		return nil, fmt.Errorf("create the store factory: %w", err)
+	}
+	periods, err := hasEntityPeriods(ctx, pool)
+	if err != nil {
+		return nil, fmt.Errorf("create the store factory: %w", err)
+	}
+	return &StoreFactory{
+		pool: pool, cfg: cfg, keys: keys, periods: periods,
+		indexes: indexes, stopIndexRefresh: indexes.refresh(pool),
+	}, nil
 }
 
 // defaultStoreConfig returns the config values produced by parseConfig
@@ -98,6 +127,7 @@ func defaultStoreConfig() config {
 		SearchStatementTimeout: defaultSearchStatementTimeout,
 		SchedulerConns:         defaultSchedulerConns,
 		ModelConns:             defaultModelConns,
+		EntityPeriods:          defaultEntityPeriods,
 	}
 }
 
@@ -121,7 +151,8 @@ func (f *StoreFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDelt
 
 // setTransactionManager wires tm into the factory, setting both tm and
 // uuids (mirrored from tm.uuids so StateMachineAuditStore.Record can read
-// the generator without going through the TransactionManager). Called by
+// the generator without going through the TransactionManager), and gives tm
+// the factory's installation mode. Called by
 // InitTransactionManager at construction time, and by test helpers that wire
 // a TM of their own (e.g. NewStoreFactoryWithTMForTest); each call fully
 // replaces both fields. tm must use this factory's tenant-key cache:
@@ -132,6 +163,7 @@ func (f *StoreFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDelt
 func (f *StoreFactory) setTransactionManager(tm *TransactionManager) {
 	f.tm = tm
 	f.uuids = tm.uuids
+	tm.periods = f.periods
 }
 
 // Pool returns the underlying connection pool.
@@ -248,7 +280,9 @@ func (f *StoreFactory) EntityStore(ctx context.Context) (spi.EntityStore, error)
 		pool:           f.pool,
 		acquireTimeout: f.cfg.AcquireTimeout,
 		keys:           f.keys,
+		indexes:        f.indexes,
 		clock:          f.clock,
+		periods:        f.periods,
 	}, nil
 }
 
@@ -346,6 +380,7 @@ func (f *StoreFactory) Ping(ctx context.Context) error {
 }
 
 func (f *StoreFactory) Close() error {
+	f.stopIndexRefresh()
 	if f.unregisterMetrics != nil {
 		f.unregisterMetrics()
 	}
@@ -367,10 +402,13 @@ func (f *StoreFactory) TransactionManager(ctx context.Context) (spi.TransactionM
 // newStoreFactory is the unexported constructor called by Plugin.NewFactory.
 // clock is the business clock from spi.WithClock, nil when none was given; set
 // before InitTransactionManager, which hands it to the manager.
-func newStoreFactory(pool *pgxpool.Pool, cfg config, clock spi.Clock) *StoreFactory {
-	f := newStoreFactoryWithConfig(pool, cfg)
+func newStoreFactory(ctx context.Context, pool *pgxpool.Pool, cfg config, clock spi.Clock) (*StoreFactory, error) {
+	f, err := newStoreFactoryWithConfig(ctx, pool, cfg)
+	if err != nil {
+		return nil, err
+	}
 	f.clock = clock
-	return f
+	return f, nil
 }
 
 // InitTransactionManager installs a TransactionManager on the factory using

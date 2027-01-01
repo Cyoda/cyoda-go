@@ -133,7 +133,7 @@ func TestOwner_AChangeWhileThePassLooks_IsNotLostToTheWait(t *testing.T) {
 	// for the answer that never comes, so the cnode it attaches from there — for
 	// a tag this callout does not want, which helps no pass — is a change that
 	// falls inside the pass.
-	only := e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string) {
+	only := e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string, string) {
 		e.attach(t, fmt.Sprintf("other-%d", attached.Add(1)), tenantA, "other", nil)
 	})
 	start := time.Now()
@@ -186,7 +186,7 @@ func TestOwner_PatienceSpentWithAnAttemptOnRecord_ReportsTheAttempt(t *testing.T
 // gone: the client would be told of two attempts where one was made.
 func TestOwner_AWokenPass_DoesNotTryACnodeItAlreadyKnowsIsGone(t *testing.T) {
 	e := newEnv(t, Config{FixedNumRetries: 3, Patience: 80 * time.Millisecond})
-	only := e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, _ string) {
+	only := e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, _, _ string) {
 		// The stream dropped: evicted, still listed.
 		m.Evict(errors.New("stream dropped"))
 		// And some other cnode attaches, for a tag this callout does not want:

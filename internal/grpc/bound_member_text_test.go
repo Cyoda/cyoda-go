@@ -79,7 +79,7 @@ func TestTryKind_MemberWarnings_AreBoundedInCountAndLength(t *testing.T) {
 	member := registry.Get(memberID)
 	go func() {
 		<-sentCh
-		member.CompleteRequest("r1", &ProcessingResponse{Success: true, Warnings: warnings})
+		member.CompleteRequest("r1", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Warnings: warnings})
 	}()
 	ctx := common.WithDiagnostics(testContext())
 	if _, ctxErr := kindOf(d, ctx, member, rawCall(5*time.Second)); ctxErr != nil {
@@ -112,7 +112,7 @@ func TestTryKind_MemberWarnings_ExactlyAtTheCountBound(t *testing.T) {
 	member := registry.Get(memberID)
 	go func() {
 		<-sentCh
-		member.CompleteRequest("r1", &ProcessingResponse{Success: true, Warnings: warnings})
+		member.CompleteRequest("r1", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Warnings: warnings})
 	}()
 	ctx := common.WithDiagnostics(testContext())
 	if _, ctxErr := kindOf(d, ctx, member, rawCall(5*time.Second)); ctxErr != nil {
@@ -135,7 +135,7 @@ func TestTryKind_MemberAnsweredFailure_MessageIsBounded(t *testing.T) {
 	member := registry.Get(memberID)
 	go func() {
 		<-sentCh
-		member.CompleteRequest("r1", &ProcessingResponse{Success: false, Error: full})
+		member.CompleteRequest("r1", &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: full})
 	}()
 	failure, ctxErr := kindOf(d, testContext(), member, rawCall(5*time.Second))
 	if ctxErr != nil {

@@ -616,6 +616,33 @@ func TestMemorySearch_RejectsUnevaluableFilter(t *testing.T) {
 	}
 }
 
+// TestMemorySearch_RejectsUnknownMetaPath: a meta filter path outside the
+// canonical meta vocabulary (a storage column name, here) is refused by
+// spi.Prepare with ErrUnevaluableLeaf — the same class on every backend.
+func TestMemorySearch_RejectsUnknownMetaPath(t *testing.T) {
+	for _, path := range []string{"version", "entity_id"} {
+		t.Run(path, func(t *testing.T) {
+			factory := memory.NewStoreFactory()
+			defer factory.Close()
+			ctx := ctxWithTenant("tenant-A")
+			store, _ := factory.EntityStore(ctx)
+			modelRef := spi.ModelRef{EntityName: "Order", ModelVersion: "1"}
+			store.Save(ctx, mkEntity("e-1", "ACTIVE", `{"name": "a"}`, modelRef))
+
+			_, err := store.Search(ctx, spi.Filter{
+				Op: spi.FilterEq, Source: spi.SourceMeta, Path: path,
+				Value: "1", Declared: []spi.DataType{spi.String},
+			}, spi.SearchOptions{ModelName: "Order", ModelVersion: "1", Limit: 100})
+			if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
+			}
+			if errors.Is(err, spi.ErrInvalidFilterPath) {
+				t.Errorf("err = %v, want the unevaluable-leaf class, not ErrInvalidFilterPath", err)
+			}
+		})
+	}
+}
+
 // TestMemorySearch_TxOverlayOverLimitFails: the in-tx RYW overlay must apply
 // the same bound as the non-tx path — committed rows plus the transaction's
 // own buffered writes together must fit within Limit.
@@ -692,17 +719,9 @@ func TestSearch_PreExpiredCtxAborts(t *testing.T) {
 		t.Errorf("Search with pre-expired ctx: got %d results, want 0", len(got))
 	}
 
-	it, err := store.Iterate(deadCtx, modelRef, spi.Filter{}, spi.IterateOptions{})
-	if err != nil {
-		t.Fatalf("Iterate with pre-expired ctx: unexpected error opening iterator: %v", err)
+	if _, err := store.Iterate(deadCtx, modelRef, spi.Filter{}, spi.IterateOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Iterate with pre-expired ctx: err = %v, want chain containing context.DeadlineExceeded", err)
 	}
-	if it.Next() {
-		t.Fatalf("Iterate with pre-expired ctx: Next() = true, want false")
-	}
-	if !errors.Is(it.Err(), context.DeadlineExceeded) {
-		t.Errorf("Iterate with pre-expired ctx: Err() = %v, want chain containing context.DeadlineExceeded", it.Err())
-	}
-	_ = it.Close()
 }
 
 // TestSearch_PreExpiredCtxAborts_InTx: the read-your-own-writes overlay path

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -341,12 +342,33 @@ func TestErrors_UnavailableIsRetryable503(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, appErr.Status)
 	require.Equal(t, common.ErrCodeConsistencyTimeUnavailable, appErr.Code)
 	require.True(t, appErr.Retryable)
+	// The store answered; a write in progress held the time back.
+	require.Equal(t, slog.LevelInfo, appErr.OperationalLogLevel())
 }
 
 type suErr struct{}
 
-func (suErr) Error() string            { return "down" }
-func (suErr) StorageUnavailable() bool { return true }
+func (suErr) Error() string        { return "down" }
+func (suErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
+
+// A store that cannot be reached or gives no answer is the server failing:
+// the refusal keeps its code and is logged at ERROR.
+func TestErrors_StoreWithoutAnAnswerIsLoggedAtError(t *testing.T) {
+	for name, cause := range map[string]error{
+		"acquire timeout":      fmt.Errorf("%w: %w", suErr{}, context.DeadlineExceeded),
+		"shared call deadline": fmt.Errorf("x: %w", context.DeadlineExceeded),
+		"outage while waiting": fmt.Errorf("%w: %w", spi.ErrConsistencyTimeUnavailable, suErr{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := New(&fakeTM{next: func(int64) (time.Time, error) { return time.Time{}, cause }})
+			_, err := s.Fresh(tctx("a"))
+			var appErr *common.AppError
+			require.ErrorAs(t, err, &appErr)
+			require.Equal(t, common.ErrCodeConsistencyTimeUnavailable, appErr.Code)
+			require.Equal(t, slog.LevelError, appErr.OperationalLogLevel())
+		})
+	}
+}
 
 func TestErrors_StorageUnavailableMarker(t *testing.T) {
 	s := New(&fakeTM{next: func(int64) (time.Time, error) { return time.Time{}, suErr{} }})

@@ -83,9 +83,9 @@ func TestCyodaTryFloat8(t *testing.T) {
 	}
 }
 
-// TestEntitiesStateIdx confirms the partial expression index from D19
-// exists after migration and references the canonical
-// doc->'_meta'->>'state' expression with the NOT deleted predicate.
+// TestEntitiesStateIdx confirms the partial state index exists after
+// migration, on the state column with the NOT deleted predicate, and reads
+// no document.
 func TestEntitiesStateIdx(t *testing.T) {
 	pool := newTestPool(t)
 
@@ -107,20 +107,19 @@ func TestEntitiesStateIdx(t *testing.T) {
 		t.Fatalf("query pg_indexes: %v", err)
 	}
 	// We assert on substrings rather than the exact serialized form because
-	// pg_indexes normalizes the expression (e.g. quoting, casts) per server
-	// version. The substrings prove the canonical expression and partial
-	// predicate are present.
+	// pg_indexes normalizes the definition (e.g. schema qualification) per
+	// server version. The substrings prove the key columns, in order, and the
+	// partial predicate are present.
 	wantSubstrs := []string{
-		"tenant_id",
-		"model_name",
-		"model_version",
-		"_meta",
-		"state",
+		"(tenant_id, model_name, model_version, state)",
 		"NOT deleted",
 	}
 	for _, s := range wantSubstrs {
 		if !strings.Contains(indexDef, s) {
 			t.Errorf("indexdef missing %q: %s", s, indexDef)
 		}
+	}
+	if strings.Contains(indexDef, "doc") {
+		t.Errorf("indexdef reads the document: %s", indexDef)
 	}
 }

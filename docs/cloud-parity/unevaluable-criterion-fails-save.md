@@ -21,9 +21,9 @@ imports cleanly even though the model declares `amount`, not `amonut`.
 The criterion evaluator checks the whole condition tree against the current
 model before it evaluates any leaf against data. If any leaf names a field the
 model does not declare, compares a scalar with a path the model declares only
-as a container, applies an operator that none of the field's declared types
-supports (such as `CONTAINS` on a number), or carries a comparison or range
-operand that fits none of the declared types the operator applies to, the save
+as a container, or carries an operand that has no type on its field that the
+operator applies to (`operator-semantics.md` section 1: `CONTAINS` on a
+number, `GREATER_THAN "5"` on a number, `EQUALS 7` on text), the save
 that triggered evaluation fails with **400 `WORKFLOW_FAILED`** and the
 transaction is rolled back — no entity write, no state transition, no partial
 effect. This holds for an entity
@@ -54,8 +54,8 @@ criterion on such a field is supported once the field is declared.
 A criterion that cannot be evaluated must never be read as "condition not
 met". If any operator anywhere in the condition tree is unrecognised, names a
 field the model does not declare, or is otherwise structurally unevaluable
-(a comparison or range operand fitting none of the declared types its
-operator applies to, an uncompilable pattern), the transition attempt must
+(an operand with no type on its field that the operator applies to, an
+uncompilable pattern), the transition attempt must
 fail loudly and roll back, regardless of whether the
 entity's own data would have short-circuited past that leaf under a lazy
 walk. Evaluability is a property of the criterion's shape checked against the
@@ -71,9 +71,10 @@ after a function condition — fails with `400 WORKFLOW_FAILED` and makes no
 callout. A pre-check that cannot be evaluated is never read as "pre-check did
 not match".
 
-The model-membership check applies one bounded schema refresh before it
-refuses, so a field a peer node has just declared is not falsely refused by a
-node holding an older cached schema (`path-grammar.md` § 6).
+The model-membership and operand-type checks apply one bounded schema refresh
+before they refuse, so a field or a type a peer node has just declared is not
+falsely refused by a node holding an older cached schema (`path-grammar.md`
+§ 6).
 
 ## Wire impact
 
@@ -83,8 +84,9 @@ node holding an older cached schema (`path-grammar.md` § 6).
   attempted transition, with no schema change and no partial write.
 - Scope: this is an evaluation-time check, not an import-time one. Import
   refuses an unrecognised operator, a malformed operand, a malformed path,
-  an unsound lifecycle condition and an uncompilable pattern, but it does not
-  check the model; a field the model does not declare is accepted at import
+  a `lifecycle` clause whose operand has no type on its built-in field
+  (`state EQUALS 5`, `creationDate GREATER_THAN "2024"`) and an
+  uncompilable pattern, but it does not check data fields against the model; a field the model does not declare is accepted at import
   and surfaces the first time a transition guarded by it is attempted. See
   `docs/workflow-schema-versioning.md` for why this is not a schema-version
   bump.

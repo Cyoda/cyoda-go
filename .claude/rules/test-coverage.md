@@ -8,3 +8,4 @@ Full coverage = happy path AND every documented status/error code, on a running 
 - HTTP and gRPC are separate entry points — cover both.
 - Concurrency/race: isolated single-backend e2e, never the shared parity suite. Assert consistency (one winner, loser 409/412, no torn write), not a precise interleave.
 - The spec's error table is the checklist; a missing cell blocks merge unless waived with a one-line reason.
+- Coverage says which tests must exist, not how often to run them: that is CLAUDE.md Gate 5.

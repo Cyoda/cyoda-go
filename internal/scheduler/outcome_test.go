@@ -526,11 +526,58 @@ func TestService_FailEventCarriesTheArmingPrincipalAndSystemExecutor(t *testing.
 	}
 }
 
-// storageDown is a plugin's transient-unavailability marker.
+// storageDown is a plugin's storage outage: it reports spi.ErrStorageUnavailable.
 type storageDown struct{}
 
-func (storageDown) Error() string            { return "dial tcp db.internal:5432: connect: connection refused" }
-func (storageDown) StorageUnavailable() bool { return true }
+func (storageDown) Error() string        { return "dial tcp db.internal:5432: connect: connection refused" }
+func (storageDown) Is(target error) bool { return target == spi.ErrStorageUnavailable }
+
+// A run a storage outage fails is one ERROR line with the cause, whether or
+// not the engine classified the outage, and it does not wait for the outcome
+// to be recorded, which needs the same store.
+func TestService_StorageOutageIsOneErrorLine(t *testing.T) {
+	for name, runErr := range map[string]error{
+		"classified": fmt.Errorf("failed to read entity: %w", common.Internal("read entity", storageDown{})),
+		"raw":        fmt.Errorf("failed to begin: %w", storageDown{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			h := newHarness(t, testConfig(), reportFirer(workflow.RunReport{Outcome: workflow.OutcomeFailed, Err: runErr}))
+			h.fs.with(func() {
+				h.fs.outcomeErrs = []error{storageDown{}}
+				h.fs.due = []spi.ScheduledTask{dueTask("t1", "task-1")}
+			})
+			h.start(t)
+			eventually(t, "the outcome line", func() bool { return strings.Contains(logs.String(), "the task waits for its next attempt") })
+			if e, w := strings.Index(logs.String(), `"level":"ERROR"`), strings.Index(logs.String(), retryWarn); e < 0 || w < 0 || e > w {
+				t.Errorf("want the ERROR line before the refused outcome write:\n%s", logs.String())
+			}
+			var lines []string
+			for l := range strings.SplitSeq(logs.String(), "\n") {
+				if strings.Contains(l, `"level":"ERROR"`) {
+					lines = append(lines, l)
+				}
+			}
+			if len(lines) != 1 || !strings.Contains(lines[0], "db.internal:5432") {
+				t.Errorf("ERROR lines = %q, want one carrying the cause", lines)
+			}
+		})
+	}
+}
+
+// A run that was cancelled did not fail on the store, even when its error also
+// names the outage: whatever cancelled it reports why.
+func TestService_CancelledRunIsNoOutageLine(t *testing.T) {
+	logs := captureLogs(t)
+	h := newHarness(t, testConfig(), reportFirer(workflow.RunReport{Outcome: workflow.OutcomeFailed,
+		Err: fmt.Errorf("%w: %w", storageDown{}, context.Canceled)}))
+	h.fs.with(func() { h.fs.due = []spi.ScheduledTask{dueTask("t1", "task-1")} })
+	h.start(t)
+	eventually(t, "the outcome line", func() bool { return strings.Contains(logs.String(), "the task waits for its next attempt") })
+	if strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("want no ERROR line:\n%s", logs.String())
+	}
+}
 
 func TestService_StorageUnavailableWarnLogsItsCause(t *testing.T) {
 	logs := captureLogs(t)
@@ -570,7 +617,7 @@ func TestService_RefusedAtCommitWarnLogsItsCause(t *testing.T) {
 	h.fs.with(func() { h.fs.due = []spi.ScheduledTask{dueTask("t1", "task-1")} })
 	h.start(t)
 	eventually(t, "the attempt recorded", func() bool { return len(h.fs.attemptsRecorded()) == 1 })
-	if a := h.fs.attemptsRecorded()[0]; a.Error != "UNIQUE_VIOLATION: a composite unique key constraint was violated" {
+	if a := h.fs.attemptsRecorded()[0]; a.Error != "UNIQUE_VIOLATION: a unique key constraint was violated" {
 		t.Errorf("lastError = %q, want the UNIQUE_VIOLATION text without the store's detail", a.Error)
 	}
 	eventually(t, "the WARN line", func() bool { return strings.Contains(logs.String(), "the task waits for its next attempt") })

@@ -25,12 +25,11 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// storageUnavailable reports whether err carries the marker the application
-// layer turns into a retryable 503. Matched on the interface, exactly as
-// common.StorageUnavailable does.
+// storageUnavailable reports whether err reports spi.ErrStorageUnavailable,
+// which the application layer turns into a retryable 503, matched as
+// common.StorageUnavailable matches it.
 func storageUnavailable(err error) bool {
-	var su interface{ StorageUnavailable() bool }
-	return errors.As(err, &su) && su.StorageUnavailable()
+	return errors.Is(err, spi.ErrStorageUnavailable)
 }
 
 // newSaturatedFactory returns a factory on a one-connection pool with a short
@@ -40,13 +39,16 @@ func newSaturatedFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFa
 	t.Helper()
 	tm, pool := newTestTxManager(t, withMaxConns(1), withAcquireTimeout(acquire))
 	ctx := ctxWithTenant("self-wrap-tenant")
+	// Created before the only connection is taken: the factory reads the
+	// indexes on entities when it is created.
+	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(t, pool, acquire)
 
 	// The guard hands the only connection back before the fixture's schema
 	// cleanup runs; that cleanup acquires from this same pool and would
 	// otherwise block.
 	_, _ = beginGuarded(t, tm, ctx)
 
-	return postgres.NewStoreFactoryWithAcquireTimeoutForTest(pool, acquire), ctx
+	return f, ctx
 }
 
 // --- a schema extension's connection from the model pool ---------------------
@@ -56,7 +58,7 @@ func newSaturatedFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFa
 // slot but no connection.
 func newSaturatedModelPoolFactory(t *testing.T, acquire time.Duration) (*postgres.StoreFactory, context.Context) {
 	t.Helper()
-	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(newTestPool(t), acquire)
+	f := postgres.NewStoreFactoryWithAcquireTimeoutForTest(t, newMigratedTestPool(t), acquire)
 	f.SetApplyFunc(func(base []byte, _ []spi.SchemaDelta) ([]byte, error) { return base, nil })
 	t.Cleanup(func() { postgres.CloseModelPoolForTest(f) })
 

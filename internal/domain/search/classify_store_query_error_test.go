@@ -9,68 +9,35 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go-spi/predicate"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 	"github.com/cyoda/cyoda-go/internal/domain/search"
-	"github.com/cyoda/cyoda-go/internal/match"
 	"github.com/cyoda/cyoda-go/internal/platformclock"
 	"github.com/cyoda/cyoda-go/plugins/memory"
 )
 
-// classify_store_query_error_test.go pins Task 5's classification of the two
-// sentinel classes an unevaluable leaf can surface as, once Tasks 1-4 made
-// both evaluators fail closed instead of silently never-matching:
+// classify_store_query_error_test.go pins how the sentinels of a filter that a
+// backend cannot evaluate reach the client. spi.Prepare refuses such a filter,
+// in every backend:
 //
-//   - spi.ErrUnevaluableLeaf / spi.ErrInvalidPattern — the SPI kernel's own
-//     Prepare (spi.Filter side), reached through a plugin's Searcher.Search /
-//     Iterable.Iterate. Maps to 400 INVALID_CONDITION (brief's own contract).
-//   - match.ErrUnevaluableLeaf / match.ErrUnsupportedOperator —
-//     internal/match's OWN Prepare (predicate.Condition side), reached
-//     through entity's conditional-delete planner and grouped-stats'
-//     streaming tally. Maps to
-//     400 INVALID_CONDITION — the SAME code as the SPI-side sentinels above,
-//     not a dedicated CONDITION_TYPE_MISMATCH: match.ErrUnevaluableLeaf
-//     itself wraps three distinct causes and only one is ever a type
-//     mismatch, and a NOT condition can route the identical leaf through
-//     either evaluator depending on translatability alone — the client-
-//     visible status must not depend on which one ran. See
-//     ClassifyStoreQueryError's own doc for the full rationale.
+//   - spi.ErrOperandTypeMismatch: an operand with no type on its field. 400
+//     CONDITION_TYPE_MISMATCH, the code the request boundary gives the same
+//     leaf. spi.Prepare wraps spi.ErrUnevaluableLeaf beside it.
+//   - spi.ErrUnevaluableLeaf / spi.ErrInvalidPattern: any other leaf that
+//     cannot be evaluated. 400 INVALID_CONDITION.
 //
-// Before this task both classes classified as nil — an unrecognised store
-// error — which the transport layer defaults to 500 SERVER_ERROR plus a
-// support ticket for what is, in every case here, a malformed CLIENT INPUT.
+// Unclassified, each would default to 500 SERVER_ERROR with a ticket, for what
+// is a malformed request.
 //
-// This classifier is a BACKSTOP, exactly like the pre-existing
-// spi.ErrInvalidFilterPath case it sits beside — not a client-reachable
-// path through this repo's own API. Every trigger in this file goes through
-// the ModelStore backdoor (a hand-built bare {"kind":"LEAF"} schema node), not
-// through ImportModel: ImportModel accepts only the SAMPLE_DATA converter,
-// and a null-only sample field yields declared types ["NULL"] (model_schema.go's
-// own doc: "a node observed only as null declares NULL at its own path"), not
-// an empty set — a comparison against a NULL-typed field is rejected 400 by
-// the condition-type boundary before any store is ever reached. The bare-leaf
-// shape this file constructs directly is nonetheless a real, spec-anticipated
-// one (model_schema.go: "A node declaring ONLY an empty scalar branch still
-// emits it, which is what a bare {"kind":"LEAF"} has always meant") that a
-// backend genuinely disagrees with the boundary about — precisely the
-// commercial-backend obligation (spec §14.4) this classifier exists for.
-//
-// PARITY WAIVER (test-coverage.md: "a missing cell blocks merge unless
-// waived with a one-line reason"): there is no cross-backend e2e/parity
-// scenario for this class. e2e/parity.BackendFixture exposes only
-// BaseURL/GRPCEndpoint/NewTenant/ComputeTenant — no storage handle
-// ("verification is API-only", fixture.go's own doc) — so a parity scenario
-// cannot reach the ModelStore backdoor this file uses, and the trigger
-// cannot be produced over HTTP at all (the paragraph above). Coverage here
-// is instead: the real memory plugin (this file), the real postgres plugin
-// (internal/e2e), and internal/match's own evaluator (this file's
-// MatchFallback test) — three of the backends the parity suite would have
-// covered, exercised individually because the harness that runs them
-// together cannot construct the input.
+// The boundary runs the same admission as the kernel, so on one schema a leaf
+// that clears it also prepares. The classifier answers for the cases where
+// the two do not see the same schema (an async job runs later than its submit)
+// and for a backend that executes a search itself. Neither can be produced
+// over HTTP on demand, so there is no cross-backend parity scenario for it;
+// the stubbed stores below produce the errors.
 
 // TestClassifyStoreQueryError_UnrelatedError_ReturnsNil pins the "does not
 // swallow everything" half of the classifier's contract: an error with no
@@ -120,37 +87,33 @@ func TestClassifyStoreQueryError_SPIInvalidPattern_MapsTo400InvalidCondition(t *
 	}
 }
 
-func TestClassifyStoreQueryError_MatchUnevaluableLeaf_MapsTo400InvalidCondition(t *testing.T) {
-	err := fmt.Errorf("predicate match failed: %w", match.ErrUnevaluableLeaf)
-	appErr := search.ClassifyStoreQueryError(err)
+// TestClassifyStoreQueryError_OperandTypeMismatch: the error is the one
+// spi.Prepare returns, which wraps spi.ErrUnevaluableLeaf too; the mismatch
+// decides the code, and its detail reaches the client.
+func TestClassifyStoreQueryError_OperandTypeMismatch(t *testing.T) {
+	_, prepErr := spi.Prepare(spi.Filter{
+		Op: spi.FilterEq, Source: spi.SourceData, Path: "price", Value: "7", Declared: []spi.DataType{spi.Double},
+	})
+	if !errors.Is(prepErr, spi.ErrUnevaluableLeaf) || !errors.Is(prepErr, spi.ErrOperandTypeMismatch) {
+		t.Fatalf("spi.Prepare = %v, want both sentinels", prepErr)
+	}
+	appErr := search.ClassifyStoreQueryError(fmt.Errorf("plugin detail: %w", prepErr))
 	if appErr == nil {
-		t.Fatal("ClassifyStoreQueryError(match.ErrUnevaluableLeaf) = nil, want a classified AppError")
+		t.Fatal("got nil, want a classified AppError")
 	}
-	// Same code as the SPI-side spi.ErrUnevaluableLeaf, not a dedicated
-	// CONDITION_TYPE_MISMATCH — see ClassifyStoreQueryError's own doc: this
-	// sentinel bundles three causes (only one a type mismatch), and a NOT
-	// condition can route the identical leaf through either evaluator
-	// depending on translatability, so the status must not depend on which
-	// evaluator ran.
-	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeInvalidCondition {
-		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeInvalidCondition)
+	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeConditionTypeMismatch {
+		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeConditionTypeMismatch)
 	}
-	if !errors.Is(appErr, match.ErrUnevaluableLeaf) {
-		t.Error("errors.Is(appErr, match.ErrUnevaluableLeaf) = false; WithCause must preserve the sentinel")
+	if !errors.Is(appErr, spi.ErrOperandTypeMismatch) {
+		t.Error("the sentinel must stay reachable through the cause")
 	}
-}
-
-func TestClassifyStoreQueryError_MatchUnsupportedOperator_MapsTo400InvalidCondition(t *testing.T) {
-	err := fmt.Errorf("predicate match failed: %w", match.ErrUnsupportedOperator)
-	appErr := search.ClassifyStoreQueryError(err)
-	if appErr == nil {
-		t.Fatal("ClassifyStoreQueryError(match.ErrUnsupportedOperator) = nil, want a classified AppError")
+	for _, want := range []string{`"price"`, "string operand", "[DOUBLE]"} {
+		if !strings.Contains(appErr.Message, want) {
+			t.Errorf("message %q does not contain %q", appErr.Message, want)
+		}
 	}
-	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeInvalidCondition {
-		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeInvalidCondition)
-	}
-	if !errors.Is(appErr, match.ErrUnsupportedOperator) {
-		t.Error("errors.Is(appErr, match.ErrUnsupportedOperator) = false; WithCause must preserve the sentinel")
+	if strings.Contains(appErr.Message, "plugin detail") {
+		t.Errorf("message %q carries the backend's own wrapping", appErr.Message)
 	}
 }
 
@@ -192,18 +155,7 @@ func TestSearch_SearcherSPISentinels_MapTo400(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Real (non-stub) propagation: a bare, typeless leaf ({"kind":"LEAF"}, no
-// "types") is a genuine, spec-anticipated schema shape (model_schema.go's
-// own FieldsMap doc: "A node declaring ONLY an empty scalar branch still
-// emits it") that the condition-type boundary explicitly treats as "no
-// constraint; accept" (condition_type_validate.go), yet the type-directed
-// leaf kernel cannot evaluate a comparison operator against zero declared
-// types (spi.ErrUnevaluableLeaf's own doc: "including an empty/nil declared
-// set"). This is not a contrived stub — it is the real disagreement between
-// the boundary and the evaluator that ClassifyStoreQueryError exists to
-// paper over with a 400 instead of a 500. The memory plugin calls
-// spi.Prepare on the WHOLE filter unconditionally (plugins/memory/searcher.go),
-// so this reproduces through the REAL plugin, no error-injection needed.
+// A field with no declared type: a bare leaf ({"kind":"LEAF"}, no "types").
 // ---------------------------------------------------------------------------
 
 // saveBareLeafModel registers a model whose single field is a bare
@@ -232,7 +184,10 @@ func saveBareLeafModel(t *testing.T, ctx context.Context, factory *memory.StoreF
 	}
 }
 
-func TestSearch_BareLeafField_RealMemoryPlugin_Bounded_MapsTo400(t *testing.T) {
+// TestSearch_FieldWithoutDeclaredType_Refused: no operand has a type on a field
+// that declares none, so both search surfaces refuse the leaf, and no job is
+// created for it.
+func TestSearch_FieldWithoutDeclaredType_Refused(t *testing.T) {
 	base := memory.NewStoreFactory()
 	defer base.Close()
 	ctx := tenantCtx("tenant-1")
@@ -241,86 +196,20 @@ func TestSearch_BareLeafField_RealMemoryPlugin_Bounded_MapsTo400(t *testing.T) {
 
 	searchStore, _ := base.AsyncSearchStore(context.Background())
 	svc := search.NewSearchService(cachedFactory(base), common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, base), platformclock.Real())
-
 	cond := &predicate.SimpleCondition{JsonPath: "$.score", OperatorType: "EQUALS", Value: float64(5)}
+
 	_, err := svc.Search(ctx, ref, cond, search.SearchOptions{Limit: 10})
+	assertAppErrorCode(t, err, common.ErrCodeConditionTypeMismatch)
 
-	var appErr *common.AppError
-	if !errors.As(err, &appErr) {
-		t.Fatalf("want *common.AppError, got %T: %v", err, err)
-	}
-	if appErr.Status != http.StatusBadRequest || appErr.Code != common.ErrCodeInvalidCondition {
-		t.Errorf("got %d/%q, want 400/%s", appErr.Status, appErr.Code, common.ErrCodeInvalidCondition)
-	}
-	if !errors.Is(err, spi.ErrUnevaluableLeaf) {
-		t.Errorf("errors.Is(err, spi.ErrUnevaluableLeaf) = false, err = %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// The async search endpoint: an HTTP-reachable unbounded route.
-// ---------------------------------------------------------------------------
-//
-// POST /search/async leaves SearchOptions.Limit at zero (search/handler.go
-// never resolves a default for the async submit path the way /search/direct
-// does), so it is the client-reachable way to drive an unbounded (Iterate)
-// search. It inherits this task's classifier fix for free (runAsyncJob's
-// own Iterate call already routed through ClassifyStoreQueryError before this
-// task, exactly like TestAsyncSearchJob_StoreSentinelIsClassified above pins
-// for spi.ErrInvalidFilterPath), but nothing exercised it end to end for the
-// new sentinels — including how the domain code renders the classified error
-// into the job record, which is the only report an async caller ever gets
-// (jobFailureMessage's own doc: "AppError.Error() returns the client-safe
-// Message alone").
-
-// TestAsyncSearchJob_BareLeafField_RendersInvalidConditionMessage mirrors
-// TestAsyncSearchJob_StoreSentinelIsClassified's shape exactly, but drives
-// the REAL memory plugin (no stub) with the same bare-leaf-no-types schema
-// this file's other tests use, through the full SubmitAsync -> runAsyncJob
-// -> writeAsyncFailure -> searchStore.GetJob round trip.
-func TestAsyncSearchJob_BareLeafField_RendersInvalidConditionMessage(t *testing.T) {
-	base := memory.NewStoreFactory()
-	defer base.Close()
-	ctx := tenantCtx("tenant-async-bare-leaf")
-	ref := spi.ModelRef{EntityName: "widget", ModelVersion: "1"}
-	saveBareLeafModel(t, ctx, base, ref, "score")
-
-	searchStore, _ := base.AsyncSearchStore(context.Background())
-	svc := search.NewSearchService(cachedFactory(base), common.NewTestUUIDGenerator(), searchStore, newTestConsistency(t, base), platformclock.Real())
-
-	cond := &predicate.SimpleCondition{JsonPath: "$.score", OperatorType: "EQUALS", Value: float64(5)}
 	jobID, err := svc.SubmitAsync(ctx, ref, cond, search.SearchOptions{Limit: 10})
-	if err != nil {
-		t.Fatalf("SubmitAsync: %v", err)
+	assertAppErrorCode(t, err, common.ErrCodeConditionTypeMismatch)
+	if jobID != "" {
+		t.Errorf("jobID = %q, want no job", jobID)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	var status search.SearchJobStatus
-	for time.Now().Before(deadline) {
-		status, err = svc.GetAsyncStatus(ctx, jobID)
-		if err != nil {
-			t.Fatalf("GetAsyncStatus: %v", err)
-		}
-		if status.Status == "FAILED" || status.Status == "SUCCESSFUL" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if status.Status != "FAILED" {
-		t.Fatalf("status = %q, want FAILED", status.Status)
-	}
-
-	job, err := searchStore.GetJob(ctx, jobID)
-	if err != nil {
-		t.Fatalf("GetJob: %v", err)
-	}
-	if !strings.Contains(job.Error, "INVALID_CONDITION") {
-		t.Errorf("job error = %q, want it to carry INVALID_CONDITION — an async caller's ONLY report of why the job failed", job.Error)
-	}
-	// Gate 3 / jobFailureMessage's own contract: the classified message is the
-	// client-safe one (AppError.Error()), never the store's internal detail.
-	if strings.Contains(job.Error, "ExpandLeaf") || strings.Contains(job.Error, "parses into no declared type") {
-		t.Errorf("job error leaks internal detail: %q", job.Error)
+	presence := &predicate.SimpleCondition{JsonPath: "$.score", OperatorType: "IS_NULL"}
+	if _, err := svc.Search(ctx, ref, presence, search.SearchOptions{Limit: 10}); err != nil {
+		t.Errorf("IS_NULL: %v, want accepted", err)
 	}
 }
 
@@ -337,20 +226,10 @@ func captureSlog(t *testing.T, f func()) string {
 	return buf.String()
 }
 
-// TestClassifyStoreQueryError_UnevaluableLeafLogSeverity pins the
-// security-review fix: spi.ErrUnevaluableLeaf's and match.ErrUnevaluableLeaf's
-// single most common cause, by far, is a field with NO declared type —
-// condition_type_validate.go's boundary deliberately treats that as "no
-// constraint; accept" rather than rejecting it, so the SPI/match kernels
-// refusing to evaluate it is the DESIGNED interaction between an
-// intentionally permissive boundary and a kernel that must have a type to
-// compare against — not a boundary/backend disagreement worth an
-// investigate-me WARN. TestSearch_BareLeafField_Postgres_DirectSearch_
-// 400InvalidCondition (internal/e2e) pins this exact case as a documented,
-// ordinary 400. spi.ErrInvalidPattern is different: ValidatePatterns
-// pre-validates with the SAME derivation before a query ever reaches a
-// backend, so reaching it there IS a genuine inconsistency and must stay a
-// WARN.
+// TestClassifyStoreQueryError_UnevaluableLeafLogSeverity: a leaf the kernel
+// refuses is a client error and is logged as one. spi.ErrInvalidPattern is
+// different: the boundary runs the kernel's own pattern check before any query
+// reaches a backend, so reaching it there is a genuine inconsistency.
 func TestClassifyStoreQueryError_UnevaluableLeafLogSeverity(t *testing.T) {
 	// The classifier logs nothing itself; the level it puts on the error is
 	// the level the door's funnel writes the refusal's one line at.
@@ -366,16 +245,15 @@ func TestClassifyStoreQueryError_UnevaluableLeafLogSeverity(t *testing.T) {
 		return appErr.OperationalLogLevel()
 	}
 	t.Run("spi.ErrUnevaluableLeaf is not logged as an alarm", func(t *testing.T) {
-		err := fmt.Errorf("%w: operand %q for op %q: %v", spi.ErrUnevaluableLeaf, "abc", "GT",
-			errors.New(`ExpandLeaf: operand "abc" parses into no declared type`))
+		err := fmt.Errorf("plugin detail: %w", spi.ErrUnevaluableLeaf)
 		if got := level(t, err); got != slog.LevelInfo {
-			t.Errorf("level = %v, want INFO for the documented-normal no-declared-type case", got)
+			t.Errorf("level = %v, want INFO for a client error", got)
 		}
 	})
 
-	t.Run("match.ErrUnevaluableLeaf is not logged as an alarm", func(t *testing.T) {
-		if got := level(t, fmt.Errorf("predicate match failed: %w", match.ErrUnevaluableLeaf)); got != slog.LevelInfo {
-			t.Errorf("level = %v, want INFO for the documented-normal no-declared-type case", got)
+	t.Run("spi.ErrOperandTypeMismatch is not logged as an alarm", func(t *testing.T) {
+		if got := level(t, fmt.Errorf("plugin detail: %w", spi.ErrOperandTypeMismatch)); got != slog.LevelInfo {
+			t.Errorf("level = %v, want INFO for a client error", got)
 		}
 	})
 

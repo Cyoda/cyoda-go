@@ -115,9 +115,9 @@ func TestEntity_StorableTextStillAccepted(t *testing.T) {
 // wrote successfully and then made itself — and every list of its model —
 // permanently unreadable.
 //
-// postgres merges _meta into the domain data, so `{}` was stored as
-// `{"_meta":...}`; on read, _meta was removed and nothing remained, so the
-// entity's Data came back empty. Decoding an empty slice is io.EOF, which
+// postgres then kept the entity's metadata in its stored document, so `{}`
+// was stored as `{"_meta":...}`; on read, the metadata was removed and
+// nothing remained, so the entity's Data came back empty. Decoding an empty slice is io.EOF, which
 // surfaced as 500 SERVER_ERROR. memory and sqlite always round-tripped `{}`.
 func TestEntity_EmptyDocument_RoundTrips(t *testing.T) {
 	const model = "e2e-empty-doc"

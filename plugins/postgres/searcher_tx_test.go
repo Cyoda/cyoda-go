@@ -390,18 +390,7 @@ func TestSearchTxPIT_CommittedOnlyMatchesIterateAsAt(t *testing.T) {
 
 	// Pin v1 before, v2 after the pit we will query at.
 	pool := factory.Pool()
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=1`,
-		baseTS, tenant, "pit-e1"); err != nil {
-		t.Fatalf("pin v1: %v", err)
-	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=2`,
-		nextTS, tenant, "pit-e1"); err != nil {
-		t.Fatalf("pin v2: %v", err)
-	}
+	pinVersions(t, pool, tenant, "pit-e1", baseTS, nextTS)
 
 	pit, err := time.Parse(time.RFC3339, "2026-03-01T12:00:00Z") // between baseTS and nextTS
 	if err != nil {
@@ -496,12 +485,7 @@ func TestSearchTxPIT_TrackingReadNoConflictOnConcurrentWrite(t *testing.T) {
 	}
 	pool := factory.Pool()
 	for _, id := range ids {
-		if _, err := pool.Exec(baseCtx,
-			`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-			 WHERE tenant_id=$2 AND entity_id=$3 AND version=1`,
-			baseTS, tenant, id); err != nil {
-			t.Fatalf("pin %s: %v", id, err)
-		}
+		pinVersions(t, pool, tenant, id, baseTS)
 	}
 	pit, err := time.Parse(time.RFC3339, "2026-04-01T00:00:00Z") // == baseTS: inclusive bound covers all three
 	if err != nil {

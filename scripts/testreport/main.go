@@ -17,6 +17,10 @@
 // -must-run takes comma-separated substrings matched against the package path.
 // A matching package that ran no tests, or whose every test skipped, is a
 // failure naming the package.
+//
+// -must-pass takes comma-separated top-level test names. A named test that did
+// not report pass in some package (it failed, skipped, or never ran, as a
+// renamed test does under a -run selection) is a failure naming the test.
 package main
 
 import (
@@ -69,11 +73,15 @@ type pkgResult struct {
 
 // Result is the analysed run.
 type Result struct {
-	pkgs     map[string]*pkgResult
-	order    []string
-	missed   []string // required packages that executed nothing
-	buffers  map[string]*perTest
-	ExitCode int
+	pkgs   map[string]*pkgResult
+	order  []string
+	missed []string // required packages that executed nothing
+	// passed is the tests that passed, in any package, by full name.
+	passed map[string]bool
+	// notPassed is the -must-pass tests that did not pass.
+	notPassed []string
+	buffers   map[string]*perTest
+	ExitCode  int
 }
 
 // Status reports how a package finished.
@@ -106,7 +114,7 @@ func analyse(src io.Reader, mustRun []string) (*Result, error) {
 // running to completion before revealing anything. Passes stay silent — the
 // whole point is to avoid recreating the -v firehose.
 func analyseTo(src io.Reader, mustRun []string, progress io.Writer) (*Result, error) {
-	res := &Result{pkgs: map[string]*pkgResult{}, buffers: map[string]*perTest{}}
+	res := &Result{pkgs: map[string]*pkgResult{}, buffers: map[string]*perTest{}, passed: map[string]bool{}}
 
 	get := func(name string) *pkgResult {
 		p, ok := res.pkgs[name]
@@ -173,6 +181,7 @@ func analyseTo(src io.Reader, mustRun []string, progress io.Writer) (*Result, er
 		switch e.Action {
 		case "pass":
 			p.pass++
+			res.passed[e.Test] = true // a subtest's name holds its parent's
 		case "fail":
 			p.fail++
 			p.failedTests[e.Test] = true
@@ -277,6 +286,19 @@ func (r *Result) finalise(mustRun []string) {
 	}
 }
 
+// requirePassed fails the run unless every test named in tests, a top-level
+// test name, passed.
+func (r *Result) requirePassed(tests []string) {
+	for _, name := range tests {
+		if !r.passed[name] {
+			r.notPassed = append(r.notPassed, name)
+		}
+	}
+	if len(r.notPassed) > 0 {
+		r.ExitCode = 1
+	}
+}
+
 // isMissed reports whether a package was required to run tests and did not.
 func (r *Result) isMissed(pkg string) bool {
 	for _, m := range r.missed {
@@ -358,6 +380,14 @@ func (r *Result) Render() string {
 			"TestMain exits early reports `ok` with no tests — that is not a pass.\n")
 	}
 
+	if len(r.notPassed) > 0 {
+		b.WriteString("\n=== REQUIRED TESTS THAT DID NOT PASS ===\n")
+		for _, name := range r.notPassed {
+			fmt.Fprintf(&b, "  %s\n", name)
+		}
+		b.WriteString("\nEach was required to report pass: it failed, skipped, or did not run.\n")
+	}
+
 	var pass, fail, skipped, notests int
 	var ranTests, failedTests, skippedTests int
 	for _, p := range r.pkgs {
@@ -405,20 +435,27 @@ func (r *Result) Render() string {
 func main() {
 	mustRun := flag.String("must-run", "",
 		"comma-separated package-path substrings that MUST execute at least one test")
+	mustPass := flag.String("must-pass", "",
+		"comma-separated top-level test names that MUST each report pass")
 	flag.Parse()
 
-	var required []string
-	for _, s := range strings.Split(*mustRun, ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			required = append(required, s)
-		}
-	}
-
-	res, err := analyseTo(os.Stdin, required, os.Stderr)
+	res, err := analyseTo(os.Stdin, splitList(*mustRun), os.Stderr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "testreport:", err)
 		os.Exit(2)
 	}
+	res.requirePassed(splitList(*mustPass))
 	fmt.Print(res.Render())
 	os.Exit(res.ExitCode)
+}
+
+// splitList is the non-empty, trimmed items of a comma-separated flag value.
+func splitList(v string) []string {
+	var items []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			items = append(items, s)
+		}
+	}
+	return items
 }

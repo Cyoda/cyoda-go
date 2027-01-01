@@ -11,8 +11,7 @@ import (
 // Tests for import-time rejection of malformed MATCHES_PATTERN regexes in
 // workflow/transition criteria. Before this validator, a malformed regex
 // (e.g. "[") imported successfully and only surfaced as an error on every
-// subsequent transition evaluation (engine.go's predicate.ParseCondition ->
-// match.Prepare path) — a fail-open gap at import time. These tests pin the
+// subsequent transition evaluation — a fail-open gap at import time. These tests pin the
 // fail-closed behaviour: reject at import instead.
 
 const malformedPattern = "["

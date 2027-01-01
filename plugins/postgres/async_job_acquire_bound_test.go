@@ -49,7 +49,7 @@ const asyncJobAcquireTenant = spi.TenantID("async-job-acquire-tenant")
 func newAsyncJobFixture(t *testing.T, maxConns int32, acquire time.Duration) (*postgres.StoreFactory, *postgres.TransactionManager, context.Context) {
 	t.Helper()
 	tm, pool := newTestTxManager(t, withMaxConns(maxConns), withAcquireTimeout(acquire))
-	factory := postgres.NewStoreFactoryWithTMAndAcquireTimeoutForTest(pool, tm, acquire)
+	factory := postgres.NewStoreFactoryWithTMAndAcquireTimeoutForTest(t, pool, tm, acquire)
 	return factory, tm, ctxWithTenant(asyncJobAcquireTenant)
 }
 

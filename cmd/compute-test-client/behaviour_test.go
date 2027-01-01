@@ -31,7 +31,7 @@ func TestParseTags(t *testing.T) {
 }
 
 func TestParseBehaviour(t *testing.T) {
-	for _, ok := range []string{"", "stall", "fail", "fail-retryable", "fail-silent", "late-callback", "drop", "hold", " drop "} {
+	for _, ok := range []string{"", "stall", "fail", "fail-retryable", "fail-silent", "late-callback", "drop", "hold", "criterion-reason-nul", "other-kind", " drop "} {
 		if _, err := parseBehaviour(ok); err != nil {
 			t.Errorf("parseBehaviour(%q): %v", ok, err)
 		}
@@ -138,6 +138,33 @@ func TestHandleCallout_Behaviours(t *testing.T) {
 			}
 			if held := len(d.takeHeld()); held != tc.wantHeld {
 				t.Errorf("held callouts = %d; want %d", held, tc.wantHeld)
+			}
+		})
+	}
+}
+
+// TestHandleCallout_OtherKind: an other-kind client answers every callout with
+// a success of a kind that was not asked for.
+func TestHandleCallout_OtherKind(t *testing.T) {
+	for request, want := range map[string]string{
+		ceTypeProcessorRequest: ceTypeCriteriaResponse,
+		ceTypeCriteriaRequest:  ceTypeProcessorResponse,
+		ceTypeFunctionRequest:  ceTypeCriteriaResponse,
+	} {
+		t.Run(request, func(t *testing.T) {
+			d := newDispatcher("", nil, newCatalog(nil, nil), nil, []string{"x"}, behaviourOtherKind, newRecorder())
+			ce, payload := processorRequest(t, "r-1", "noop", "pass-value", "")
+			ce.Type = request
+
+			reply, drop, err := d.handleCallout(context.Background(), ce, payload)
+			if err != nil || reply == nil || drop {
+				t.Fatalf("handleCallout = (%v, %t, %v); want a reply on an open stream", reply, drop, err)
+			}
+			if reply.Type != want {
+				t.Errorf("reply type = %s; want %s", reply.Type, want)
+			}
+			if body := decodeReply(t, reply); body.RequestID != "r-1" || !body.Success {
+				t.Errorf("reply = %+v; want requestId r-1, success", body)
 			}
 		})
 	}

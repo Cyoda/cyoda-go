@@ -82,6 +82,9 @@ type TransactionManager struct {
 	// production. It supplies commit stamps and consistency times
 	// (stampAtArg) and the retention cutoff of submit times.
 	clock spi.Clock
+	// periods is the installation mode (StoreFactory.periods), set by the
+	// factory when the manager is wired into it.
+	periods bool
 }
 
 // TransactionManagerOption configures a TransactionManager at construction.
@@ -349,7 +352,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// For non-25P02 errors: roll back with a fresh context so we don't leak
 		// the connection, then classify before returning. classifyError only
 		// reclassifies specific SQLSTATEs (40001/40P01 to spi.ErrConflict,
-		// transport-loss shapes to the idle-in-tx marker) and passes everything
+		// a lost session to the storage-unavailable marker) and passes everything
 		// else through unchanged, so a genuine transient infrastructure error
 		// (context cancellation, network failure) still isn't misreported as
 		// retryable. Every statement in stampCommitInstant is currently scoped
@@ -359,7 +362,7 @@ func (tm *TransactionManager) Commit(ctx context.Context, txID string) error {
 		// assuming today's statements are the only ones this function will
 		// ever run.
 		_ = pgxTx.Rollback(context.Background())
-		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", classifyError(tsErr))
+		return fmt.Errorf("Commit: failed to stamp the commit instant: %w", withTxGone(classifyError(tsErr)))
 	}
 
 	if err := pgxTx.Commit(ctx); err != nil {
@@ -450,6 +453,11 @@ func (tm *TransactionManager) commitWrittenClaims(ctx context.Context, tx pgx.Tx
 // (→ spi.ErrConflict) instead of waiting. Audit rows are otherwise
 // append-only, so nothing else ever holds one under a conflicting lock.
 //
+// The period insert (periodsStatement) can only wait for another open transaction
+// that inserted the same key, a version of the same entity. Every write of an
+// entity holds the lock on its entities row, which this transaction has, so
+// there is no such transaction.
+//
 // Five things would break this reasoning: widening any WHERE beyond this
 // transaction's own rows; moving the stamp before the validation while that
 // validation still takes FOR SHARE on rows the stamp updates; adding a
@@ -461,7 +469,7 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	var instant time.Time
 	// cyoda_stamp takes this transaction's in-flight marker and a stamp above
 	// the floor. Design rule: nothing after this statement waits on a lock —
-	// the statements below touch only rows this transaction wrote (the
+	// the statements below lock only rows this transaction wrote (the
 	// sm_audit_events UPDATE matches this transaction's own label; see its
 	// comment), so a consistency-time call waiting on the marker cannot
 	// deadlock with it. markerKey was resolved at Begin, outside this
@@ -470,6 +478,9 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// created in the functions' schema be chosen and run with this
 	// connection's rights (see cyoda_consistency_time's call). The second is
 	// NULL without a business clock (stampAtArg).
+	//
+	// The statements below take the instant as an argument, so they follow in a
+	// round trip of their own, all in one (runCommitStatements).
 	if err := tx.QueryRow(ctx, "SELECT cyoda_stamp($1::pg_catalog.int4, $2::pg_catalog.int8)",
 		markerKey, stampAtArg(tm.clock)).Scan(&instant); err != nil {
 		return time.Time{}, fmt.Errorf("read commit instant: %w", classifyStampError(err))
@@ -492,22 +503,22 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// history reporting when a revision was written rather than when the
 	// entity was created, and diverging from the memory backend, which
 	// preserves the original.
-	if _, err := tx.Exec(ctx,
+	stmts := []commitStatement{{"stamp entity versions",
 		`UPDATE entity_versions SET valid_time = $1, transaction_time = $1,
 		        creation_date = CASE WHEN version = 1 THEN $1 ELSE creation_date END
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entity versions: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx,
+		[]any{instant, tid, txID},
+	}, {"stamp entities",
 		`UPDATE entities e SET last_modified = $1,
 		        creation_date = CASE WHEN e.version = 1 THEN $1 ELSE e.creation_date END
-		  WHERE e.tenant_id = $2 AND e.entity_id IN (
+		  WHERE e.tenant_id = ` + tenantParam("$2") + ` AND e.entity_id IN (
 		            SELECT entity_id FROM entity_versions
 		             WHERE tenant_id = $2 AND transaction_id = $3)`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp entities: %w", err)
+		[]any{instant, tid, txID},
+	}}
+
+	if tm.periods {
+		stmts = append(stmts, periodsStatement(periodSelector{tenant: tid, txID: txID}))
 	}
 
 	// Audit events LABELLED with this transaction share its instant, so the
@@ -532,23 +543,23 @@ func (tm *TransactionManager) stampCommitInstant(ctx context.Context, tx pgx.Tx,
 	// normal path — recordEvent runs on the goroutine driving the transaction,
 	// which is inside Commit here — but the property is "every event recorded
 	// before the commit phase", not "every event this transaction labels".
-	// The index this filters on is idx_sm_events_tenant_tx (migration 000013);
-	// 000001's idx_sm_events_tx cannot serve it, because entity_id sits
-	// between the two columns constrained here.
-	if _, err := tx.Exec(ctx,
+	// The index this filters on is idx_sm_events_transaction
+	// (transaction_id, tenant_id); idx_sm_events_tx cannot serve it, because
+	// it leads with entity_id, which is not constrained here.
+	stmts = append(stmts, commitStatement{"stamp audit events",
 		`UPDATE sm_audit_events SET timestamp = $1
 		  WHERE tenant_id = $2 AND transaction_id = $3`,
-		instant, tid, txID); err != nil {
-		return time.Time{}, fmt.Errorf("stamp audit events: %w", err)
-	}
+		[]any{instant, tid, txID}})
 
 	// The durable record of the same instant: the in-process map answers only
 	// on the node that committed, and only until a restart.
-	if _, err := tx.Exec(ctx,
+	stmts = append(stmts, commitStatement{"record submit time",
 		`INSERT INTO submit_times (tenant_id, tx_id, submit_time) VALUES ($1, $2, $3)
 		 ON CONFLICT (tenant_id, tx_id) DO UPDATE SET submit_time = EXCLUDED.submit_time`,
-		tid, txID, instant); err != nil {
-		return time.Time{}, fmt.Errorf("record submit time: %w", err)
+		[]any{tid, txID, instant}})
+
+	if what, err := runCommitStatements(ctx, tx, stmts); err != nil {
+		return time.Time{}, fmt.Errorf("%s: %w", what, err)
 	}
 
 	return instant, nil
@@ -1032,6 +1043,12 @@ func verifyTenant(ctx context.Context, txTenantID spi.TenantID, op string, txID 
 //     500-with-a-ticket path. Re-running a statement that just exceeded the
 //     ceiling will exceed it again; calling that retryable would be a lie.
 //
+// A server that is down is split the same way (isUnavailable, isShutdownCode):
+//   - 57P01, 57P02, 57P03, 53300, and a server that cannot be reached → the
+//     storage-unavailable marker.
+//   - the rest of class 53, such as 53100 disk_full → unmarked. It lasts until
+//     an operator acts, so the log names the cause.
+//
 // SQLSTATE classes 22, 23 and 42 carry spi.ErrStoreRejected: a deterministic
 // rejection, which a retry cannot clear.
 func classifyError(err error) error {
@@ -1041,10 +1058,18 @@ func classifyError(err error) error {
 	if classified, ok := classifySQLState(err); ok {
 		return classified
 	}
-	// No server response to read: the session was already gone by the time pgx
-	// looked. Same event as 25P03, second face — see isConnectionTorn.
-	if isConnectionTorn(err) {
-		return &idleInTxAbortError{cause: err}
+	if isUnavailable(err) {
+		return &unavailableError{cause: err}
+	}
+	// The session is gone. Either the server said it was shutting it down, or
+	// there is no response to read because it was already gone by the time pgx
+	// looked: same event as 25P03, second face — see isConnectionTorn.
+	//
+	// The shutdown is read here and not in classifySQLState because the server
+	// can commit and then act on it before answering: on a COMMIT it leaves the
+	// outcome in doubt, as a torn socket does.
+	if isSessionEnded(err) {
+		return &sessionEndedError{cause: err}
 	}
 	return err
 }
@@ -1074,13 +1099,26 @@ func classifySQLState(err error) (error, bool) {
 		// torn-socket shape cannot.
 		slog.Warn("transaction reclaimed after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "idle_in_transaction_session_timeout", "err", err)
-		return &idleInTxAbortError{cause: err}, true
+		return &sessionEndedError{cause: err}, true
 	case pgErr.Code == pgerrcode.QueryCanceled:
 		// NOT retryable, and deliberately not marked so. The 500 this becomes
 		// carries a ticket; this log line is the whole user-visible benefit,
 		// turning an unexplained failure into a named cause.
 		slog.Warn("statement cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "statement_timeout", "err", err)
+		return err, true
+	case pgerrcode.IsInsufficientResources(pgErr.Code) && pgErr.Code != pgerrcode.TooManyConnections:
+		// NOT retryable: it lasts until an operator acts. As above, the log
+		// line is what explains the 500.
+		cause := "insufficient resources"
+		switch pgErr.Code {
+		case pgerrcode.DiskFull:
+			cause = "disk full"
+		case pgerrcode.OutOfMemory:
+			cause = "out of memory"
+		}
+		slog.Error("PostgreSQL refused a statement for lack of a resource",
+			"pkg", "postgres", "cause", cause, "sqlstate", pgErr.Code, "err", err)
 		return err, true
 	case len(pgErr.Code) == 5 && (pgErr.Code[:2] == "22" || pgErr.Code[:2] == "23" || pgErr.Code[:2] == "42"):
 		// Data exception, integrity-constraint violation, syntax or access
@@ -1108,9 +1146,9 @@ func classifySQLState(err error) (error, bool) {
 // statement itself), not as an unclassified fault.
 func (tm *TransactionManager) classifyTxError(txID string, err error) error {
 	classified := classifyError(err)
-	if isIdleInTxAbort(classified) {
+	if isSessionEnded(classified) {
 		tm.discardTx(txID)
-		return classified
+		return withTxGone(classified)
 	}
 	state, ok := tm.lookupTxState(txID)
 	if !ok {
@@ -1163,9 +1201,15 @@ func isInFailedTx(err error) bool {
 
 // classifyCommitOutcome is classifyCommitError without the manager's
 // bookkeeping, for the COMMIT of a transaction the manager does not track: a
-// non-transactional write's own (save, Delete, CompareAndSave). The same rule
-// holds there: a torn socket on COMMIT leaves the outcome in doubt, so only
-// what the server said is classified.
+// non-transactional write's own (save, Delete, CompareAndSave, and every
+// write through unjoinedQuerier.Exec). The same rule holds there: a torn
+// socket on COMMIT leaves the outcome in doubt, so only what the server said
+// is classified.
+//
+// The plugin's other commits use classifyError, autocommit statements among
+// them: schema extension, model unlock and delete, workflow save, scheduled
+// task, search results, tenant marker key. Repeating one that did commit
+// applies nothing twice, so an outcome in doubt is safe to retry.
 func classifyCommitOutcome(err error) error {
 	if err == nil {
 		return nil
@@ -1181,7 +1225,8 @@ func classifyCommitOutcome(err error) error {
 // arrived, the transaction COMMITTED. The outcome is in doubt, and a caller told
 // to retry would apply the work twice — entity ids are minted per attempt, so
 // the retry creates a duplicate rather than colliding. Only the server saying
-// 25P03 proves the transaction was reclaimed and nothing was applied.
+// 25P03 proves the transaction was reclaimed and nothing was applied. 57P01
+// does not: the server can commit and then act on the shutdown.
 //
 // So this classifies on the server's response alone: every shape the server did
 // not answer keeps the non-retryable 500 it has always had.
@@ -1194,7 +1239,7 @@ func (tm *TransactionManager) classifyCommitError(txID string, err error) error 
 	if errors.As(classified, &pgErr) && pgErr.Code == pgerrcode.IdleInTransactionSessionTimeout {
 		tm.discardTx(txID)
 	}
-	return classified
+	return withTxGone(classified)
 }
 
 // discardTx releases a transaction whose session the server has already

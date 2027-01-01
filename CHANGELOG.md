@@ -2,7 +2,645 @@
 
 All notable changes to Cyoda-Go are documented here. The project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions and [Semantic Versioning](https://semver.org/) — pre-1.0, where the minor component signals a breaking change and new features ship in patches (see [README — Versioning](./README.md#versioning)).
 
-## [0.9.1] — 2026-11-24
+## [Unreleased]
+
+## [0.10.0] — 2027-01-01
+
+### Breaking
+
+- **A cascade sees one value in `transitionForLatestSave`, on every door.**
+  The workflow selection and the transition criteria of a request (including
+  the lifecycle criteria of automated transitions) read
+  `transitionForLatestSave`, alias `previousTransition`. Before, what they saw
+  depended on the door: on a named update (HTTP, gRPC update, gRPC patch, gRPC transition,
+  gRPC collection item) the request's own transition name; on a create, a
+  loopback update, every collection create item (HTTP and gRPC) and every HTTP
+  collection update item, an empty string; on a scheduled firing, the name the
+  previous request saved. Now, for the whole run, on every door, they see the
+  name of the version the request started from, as its transaction sees it
+  (its own earlier writes included); on a create, none: the field is absent,
+  so `IS_NULL` matches it and no operator with an operand does. A
+  `COMMIT_BEFORE_DISPATCH` boundary does not change it. So a request no
+  longer chooses, through the transition it names, which workflow definition
+  or which guards apply to itself. A read of the entity during the run
+  that does not join its transaction sees the committed version's name; a
+  callback that joins the transaction can get either the start version's name
+  or the request's own name, so do not rely on either. Migration: a lifecycle
+  criterion `transitionForLatestSave == "X"` on an automated transition fired
+  only in the cascade of a request that names X; it now fires in the cascade
+  of any request that follows a version saved by X. There is no field for the
+  current request's name; route on the state instead. To act on a create,
+  test `transitionForLatestSave IS_NULL`; `NOT(EQUALS "X")` also matches the
+  absent value.
+
+- **SPI.** `EntityVersionMeta.Transition`: `EntityStore.GetVersionMetadata`
+  returns the transition each version was saved with, and none on a DELETED
+  tombstone. New conformance cases: `Entity/GetVersionMetadata/TransitionPerVersion`,
+  `Entity/GetVersionMetadata/TombstoneTransitionEmpty` and
+  `Entity/OneVersionPerTx/TransitionIsLastWrite`. A storage plugin that does
+  not meet them fails its conformance run.
+
+- **SPI.** A meta-field path in a `Filter` is one of the six names
+  `MetaFieldNames()` returns: `id`, `state`, `creationDate`, `lastUpdateTime`,
+  `transitionForLatestSave`, `transactionId`. The filter kernel and the SQLite
+  and PostgreSQL plugins no longer accept storage-key aliases such as
+  `entity_id`, `version` or `created_at`; `Prepare` refuses one with
+  `ErrUnevaluableLeaf`. Migration: build meta filters from the six names. The
+  API never sent the aliases.
+
+- **SPI.** An entity's `Data` is the client's data only, and an as-at read
+  after the entity's delete is not-found. New conformance cases:
+  `Entity/DataFieldNamedMetaRoundTrips` (a top-level `_meta` field in the data
+  is stored and returned unchanged) and `Entity/GetAsAt/AfterDelete`
+  (`GetAsAt` at an instant after the delete returns `ErrNotFound`). A storage
+  plugin that does not meet them fails its conformance run.
+
+- **SPI.** `Search` returns every entity the filter kernel matches, also at
+  the limits of the types. The new conformance group `Searcher/Boundary`
+  compares `Search` with the kernel on such operands and stored values. A
+  storage plugin whose pushed predicate loses an entity fails its
+  conformance run. Migration: split the filter with the new `PlanPushdown`
+  and render its `LeafView`s.
+
+- **SPI.** Typed values. `ExpandLeaf` takes the operand with its JSON kind
+  and refuses an operand with no type on the field with
+  `ErrOperandTypeMismatch`; dates and times compare at full precision
+  (`TemporalValue.At`, `time.Time` bounds, no `Millis`); `id` and
+  `transactionId` are UUIDs and an empty built-in value is absent;
+  `OrderSpec.Type` names the date type a data field sorts by; `GroupKeyValue`
+  reads `GroupExpr.Declared` and returns typed keys, or `ErrStaleSchema`. New
+  conformance cases under `Searcher/Boundary`, `Searcher/Ordered`,
+  `Iterable/Ordered`, `Searcher/MetaDatePrecision`,
+  `Searcher/PrepareRefusesMismatchedOperands` and
+  `GroupedAggregator/TypedKeys`; a storage plugin that does not meet them fails
+  its conformance run. Migration: the cyoda-go-spi changelog lists each change
+  and its migration.
+
+- **SPI.** A store that runs its own async search jobs
+  (`SelfExecutingSearchStore`) takes each job's filter, prepared filter and
+  order from the engine's `AsyncSearchRunner` (`PrepareJob`), given through
+  `WithAsyncSearchRunner`, and records every failure's reason from
+  `FailureReason`. Its marker `SelfExecuting()` becomes
+  `UsesAsyncSearchRunner()`; a store that has not adopted the runner is run by
+  the engine instead. New sentinels `ErrSearchCeilingExceeded` (a store's time
+  limit on an async scan, which the PostgreSQL plugin now wraps in place of a
+  `SearchCeilingExceeded()` method), `ErrRecoveredPanic`, and
+  `ErrStorageUnavailable`, which replaces the duck-typed
+  `StorageUnavailable() bool` marker: cyoda-go answers a backend's error with
+  `503 STORAGE_UNAVAILABLE` only when it matches the sentinel through
+  `errors.Is`; new conformance suite `spitest.SelfExecutingSearchConformance`
+  and case
+  `AsyncSearch/CreateAndGet/ConditionVerbatim` (a stored condition is returned
+  byte for byte). Migration: the cyoda-go-spi changelog.
+
+- **SPI.** `NumericFloat` is removed. Migration: read a stored JSON number
+  with `JSONNumberFloat64`, the reading the grouped-statistics tally uses,
+  or convert the value with a type switch.
+
+- **Grouped statistics aggregate JSON numbers only, with every operator.**
+  `sum`, `avg`, `min`, `max` and `stdev` read a field's JSON numbers and skip
+  every other value, text that reads as a number, such as `"7"`, included, on
+  every backend, inside and outside a transaction. Outside a transaction,
+  PostgreSQL and SQLite aggregated such text as its number, on PostgreSQL as
+  `cyoda help crud` documented, and the help described `min` and `max` as
+  comparing text. Migration: store a value to aggregate as a JSON number
+  (`7`, not `"7"`).
+
+- **SPI.** A sort orders a data field of every class by one rule
+  (`LessByOrder`): the class's own values first (numbers by
+  `NumberSortValue`, the nearest float64), then values of another kind
+  grouped by JSON kind, then absent and null. The new `spitest` check
+  `SortSoundness` compares a store's sort with it for every class in both
+  directions; a storage plugin calls it from a test of its own, outside the
+  standard conformance run. `LeafView.ParsesStoredText` is true only for a
+  UUID condition on a data field, so a planner is asked to render date and time
+  conditions on entity data, which it pushes over a date key. Migration: the cyoda-go-spi changelog
+  lists each change.
+
+- **A condition operand must have a type its field declares; nothing is
+  converted between types.** This holds on every surface that takes a
+  condition: direct and async search over HTTP and gRPC, conditional delete,
+  the grouped-statistics condition and workflow criteria. An operand keeps its
+  JSON type: a number has the field's numeric types, a boolean `BOOLEAN`, and
+  a string the date or time type it is written in, else `STRING`. An operand
+  with no type on its field that the operator applies to is refused with
+  `400 CONDITION_TYPE_MISMATCH` (in a criterion, `400 WORKFLOW_FAILED`). Before,
+  every operand was turned into text and parsed again: `EQUALS "7"` matched a
+  stored `7`, the number `2024` was read as a year, `EQUALS 7` and
+  `EQUALS true` were compared as text on a text field, the operand of a
+  string operator was matched as its text (`CONTAINS 7`, `CONTAINS true`),
+  and a string operator matched a stored date as text. A positive operator
+  compares the operand only with stored values of its type, and a negative
+  operator is its complement over present values: `NOT_CONTAINS "2024"` on a
+  field of date-times and text returns every date-time. An async search job
+  checks its condition again when it runs, reading the model once more if its
+  node's copy refuses it, and fails with the refusal a direct search answers.
+  Migration: send each operand as the JSON type of the field (`7`, not `"7"`;
+  `true`, not `"true"`).
+
+- **Built-in fields are typed.** `state` and `transitionForLatestSave` are
+  text, `id` and `transactionId` are UUIDs, and `creationDate` and
+  `lastUpdateTime` are date-times with an offset. `state EQUALS 5`,
+  `id STARTS_WITH "ab"`, an ordering on `id` and
+  `creationDate LESS_THAN "2024"` are refused, in a search and at workflow
+  import (`400 VALIDATION_FAILED`). A UUID compares by value, so the same id
+  in upper case is equal. An empty built-in value is absent: while a create
+  runs, a criterion sees no `transitionForLatestSave`, so `IS_NULL` matches it
+  and `NOT_EQUAL "X"` no longer does.
+
+- **Dates and times are strict and compare at full precision.** A date or
+  time operand is written in the format of a type the field declares. A year,
+  a date or a date-time without an offset is no longer moved to an instant on
+  `creationDate`, `lastUpdateTime` or a `ZONED_DATE_TIME` field, and a
+  date-time with an offset is refused on a `LOCAL_DATE_TIME` field. Dates and
+  times compare to the nanosecond, in conditions and in search `orderBy`, and
+  are no longer cut to milliseconds; digits finer than a nanosecond are
+  dropped. A data field that declares one date or time type sorts
+  chronologically, a `ZONED_DATE_TIME` by its instant; it sorted by its text.
+
+- **Grouped-statistics keys are typed.** A key keeps its JSON type: the number
+  `5` and the string `"5"` are two buckets, `5`, `5.0` and `5e0` are one, and
+  a number key has one exact spelling; `true` and `false` are booleans; two
+  offsets of one instant are one bucket, keyed in UTC. Buckets of equal count
+  are ordered by key by meaning: numbers by value (`9` before `10`), dates and
+  times chronologically. Before, a key was the JSON text of the value, numbers
+  were ordered as text, and `5` and `"5"` shared the bucket `"5"`. A key other
+  than `null`, sent as the operand of `EQUALS`, selects exactly its bucket
+  (on a node whose copy of the model is current).
+
+- **Grouped statistics check their paths against the model.** A `groupBy`
+  path the model declares only as an object or an array, or only as null, is
+  refused with `400 INVALID_GROUP_BY_PATH`; every entity was keyed `null`. An
+  aggregation `field` that declares no numeric type is refused with
+  `400 INVALID_AGGREGATION_FIELD`; its aggregate was `null`. The OpenAPI
+  description now gives the default alias the server answers (`sum_amount`,
+  not `sum($.amount)`).
+
+- **A unique key compares values, not text.** Two spellings of one date or time
+  (`"2024-01-01T00:00:00Z"` and `"2024-01-01T01:00:00+01:00"`) on a key field
+  are now a duplicate (`409 UNIQUE_VIOLATION`).
+
+- **A write that would add a date or time type to a unique-key field is
+  refused with `422 INVALID_UNIQUE_KEY_DEFINITION`.** A key records its
+  fields' date and time types when it is defined; a model that holds entities
+  cannot gain one, since unlocking a model needs it to be empty. Once the field
+  declares `STRING`, such a value is accepted as text. Unlocking a model and
+  changing its unique keys are done only on an idle system, and operators
+  ensure it.
+
+- **A workflow export keeps a processor's `attachEntity: false`.** The export
+  left it out, and an import reads an absent `attachEntity` as `true`, so
+  importing an export again made the processor receive the entity payload it
+  was configured not to get. The export now always carries a processor's value.
+  An export made by an earlier version is still missing the `false`: export
+  the workflow again, or add `"attachEntity": false` to the file, before
+  importing it. Where such an export was already imported, the processor is
+  now set to `true`: import the workflow with `"attachEntity": false`.
+
+- **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
+  The function `cyoda_try_float8` catches an exception and is
+  `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
+  cyoda-go is built and tested on 18. The test, CI, example and dev images are
+  `postgres:18-alpine`, whose data directory is under `/var/lib/postgresql`,
+  so the compose files mount their volume there.
+
+- **PostgreSQL and SQLite: a database with a unique key from before v0.10.0 is
+  refused.** v0.9.x saved unique keys without the date types of their fields,
+  which every write now needs, and compared dates in them as text. Migration:
+  create a new database and follow MOVING TO A NEW DATABASE in `cyoda help cli
+  migrate`: export the workflows with the earlier version first, and import them
+  before loading any entity. The refusal comes before the first change, so the
+  earlier version still runs on the old database.
+
+- **PostgreSQL: the upgrade needs every node stopped, and refuses some history
+  from before v0.9.0.** Migrations `000028` and `000029` prepare the database
+  for the new reads at a `pointInTime`; a node of an earlier version must not
+  run during or after them. With Helm, scale the StatefulSet to zero before
+  `helm upgrade` (`cyoda help helm`). `000028` refuses a database that holds
+  an entity whose versions are not numbered without gaps and dated in
+  increasing order, as v0.8.x could write them. It changes nothing, but leaves
+  the version marked dirty at 28, and the database must be created anew. Back
+  up the database before the upgrade: the earlier version cannot start on an
+  upgraded or a refused one, only on the restored backup.
+
+- **PostgreSQL: `sslmode=verify-ca` without a root certificate also checks the
+  host name.** A database whose certificate names another host is refused.
+  Migration: set `sslrootcert` to the server's root certificate, or connect by
+  the name in the certificate.
+
+- **OpenTelemetry: the scheme of the collector URL alone decides about TLS.**
+  `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and
+  `OTEL_EXPORTER_OTLP_METRICS_INSECURE` no longer change it for an `http` or
+  `https` URL. An `http` URL with one of them set to anything but `true` used
+  TLS. The node now refuses to start with these settings, and with an `http` URL
+  and a CA or client certificate for the exporter, because telemetry and its
+  headers, an API key among them, would go in plain text. It also refuses a
+  collector URL that is not `http` or `https` with a host, such as
+  `collector:4318`. An `https` URL with one of them set to `true` was sent plain
+  text and now gets TLS. Migration: before the upgrade, write `https` for a
+  collector with TLS and `http` for one without.
+
+- **A token with a time claim that is not a time is refused.** An `nbf` that is
+  not a number was ignored. It is now refused, and so is an `exp`, `iat` or `nbf`
+  below 0 or after the year 9999: an assertion gets `400 invalid_request`, a
+  bearer token `401`. Migration: write these claims as numbers, in seconds since
+  the Unix epoch.
+
+- **A name in a request path is decoded exactly once.** A path that a client
+  encoded in the usual way was decoded twice. So a name with a percent sign, such
+  as the model `100%` sent as `100%25`, was refused or taken for another name,
+  and `a%252Fb` named `a/b`; it now names `a%2Fb`. Migration: encode each name
+  once. A client that encoded twice to get around this must stop.
+
+- **PostgreSQL: the extension `btree_gist` is needed by default.** The
+  migration installs it when its role has `CREATE` on the database. Otherwise
+  have an administrator run `CREATE EXTENSION btree_gist`, or set
+  `CYODA_POSTGRES_ENTITY_PERIODS=false` before the upgrade. The setting is
+  fixed by the upgrade.
+
+### Added
+
+- **Cyoda can call compute nodes at an address.** An operator lists compute
+  nodes in the file `CYODA_CALLOUT_ENDPOINTS_FILE` names. For each try of a
+  callout cyoda opens one gRPC stream to such an address, and the compute node's
+  callbacks come back on it, joined to the transaction. The compute node keeps no
+  stream open, so it can run on a platform that starts instances on request.
+  `CYODA_CALLOUT_READY_TIMEOUT_MS` (default `20000`) is the time a callout waits
+  for one to be ready. Workflow definitions do not change. A callout to such an
+  address may take longer in all, 176.75 s instead of 155 s at the defaults. See
+  `cyoda help callout-endpoints`.
+
+- **`cyoda sidecar` gives callouts to an application as plain HTTP requests.** It
+  runs beside the application, checks that cyoda is the caller, posts each callout,
+  and takes the application's requests to cyoda, which join the callout's
+  transaction when they carry its token. A callback it cannot pass on is answered
+  `502 CALLBACK_FORWARD_FAILED`, a new error code. See `cyoda help cli sidecar`.
+
+- **`CYODA_HTTP_SERVE_GRPC` (default `false`) serves gRPC on the HTTP port as
+  well,** over HTTP/2 without TLS, for a platform that exposes one port. The gRPC
+  port stays open. With it the headers of a request on the HTTP port may be 64 KiB
+  in all instead of 1 MiB, and the HTTP server drains for up to 12 seconds at
+  shutdown instead of 10. The routes that cluster nodes use among themselves take
+  HTTP/1.1 only, so a proxy between nodes must not turn their requests into
+  HTTP/2. See `cyoda help config`.
+
+- **Helm: `extraVolumes` and `extraVolumeMounts`** add volumes to the cyoda pods,
+  for example for the list of callout endpoints. Both are empty by default.
+  See `cyoda help helm`.
+
+- **`CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) installs PostgreSQL with
+  or without the period table.** The table makes counts and statistics by state
+  at an old `pointInTime` cost about the same as at a recent one; each commit
+  writes one more row per entity version it replaces. The mode is fixed when the
+  schema is created or upgraded, and a node whose setting differs from the
+  database does not start. The Helm value is `postgres.entityPeriods`. See
+  `cyoda help config database` and
+  [ADR 0006](docs/adr/0006-postgres-point-in-time-reads.md).
+
+- **A search covering a whole unique key is served by the key.** Outside a transaction, a current-state search whose condition is `EQUALS` on every field of a unique key — alone, or among the conditions of a top-level `AND` — finds its entities through the key's claims; the matches are the same as without the key.
+
+- **The change history records the transition each version's request named.**
+  `GET /entity/{entityId}/changes` (`EntityChangeMeta.transition`), gRPC
+  `EntityChangesMetadataGetRequest` (`changeMeta.transition`) and the
+  `EntityChange` events of `GET /audit/entity/{entityId}` carry `transition`
+  when it is non-empty. Its values are those of
+  `meta.transitionForLatestSave` on an entity read: the named transition's
+  name; `loopback` for a save that named none (a create, an update without a
+  transition, a collection item without one); the scheduled transition's name
+  for a scheduled firing. A `DELETE` entry has none: the field is absent. A
+  transition a workflow itself names `loopback` cannot be told apart from a
+  save that named none. Only the transition the request named is recorded, not
+  the automatic transitions its cascade made after it (the state-machine audit
+  records those). With it, the help's segregation-of-duties recipe reads the
+  newest history entry instead of a copy of the submitter in the entity's data.
+
+- **Index guidance per field type.** `cyoda help crud` (Index guidance) lists,
+  for PostgreSQL and SQLite, the expression to index for a text, numeric,
+  boolean or date and time field, which uses each serves (`EQUALS`, ranges,
+  `STARTS_WITH`, and on SQLite a sort), the shipped prefix every index takes
+  and the predicate (none on PostgreSQL, `WHERE deleted = 0` on SQLite). On
+  PostgreSQL no index speeds up a search's sort on a data field; narrow the
+  condition instead. On SQLite a database file with an index
+  over cyoda-go's functions (`cyoda_number_order`, `cyoda_date_key`) is
+  written only through cyoda-go, and `cyoda index` creates such an index.
+
+- **`cyoda index` runs one SQLite index statement with cyoda-go's functions.**
+  `cyoda index [--timeout <duration>] <statement>` runs one `CREATE [UNIQUE]
+  INDEX`, `DROP INDEX`, `REINDEX`, `ANALYZE`, `VACUUM` (not `VACUUM INTO`) or
+  `PRAGMA integrity_check` statement on the configured SQLite database file, on a
+  connection with cyoda-go's SQL functions, while cyoda-go is stopped. Other
+  programs lack those functions, so they cannot create or `REINDEX` such an
+  index, or run `ANALYZE`, `VACUUM` or `PRAGMA integrity_check` on the whole
+  file once it has one. It refuses any other statement and a second
+  statement (exit `2`), and neither creates nor migrates a database file. On
+  postgres and memory it exits `1`. See `cyoda help cli index`.
+
+### Changed
+
+- **Helm: `terminationGracePeriodSeconds` defaults to `400`, up from `390`.** The
+  longest shutdown at the defaults is 375 s, 396.75 s with a list of callout
+  endpoints, and 2 s more with `CYODA_HTTP_SERVE_GRPC=true`. The new default
+  covers all of these. See `cyoda help run` (SHUTDOWN TIMING).
+
+- **The WARN for a rejected token names nothing of the token.** Its `detail` gives
+  the reason and the issuer or audience that was expected, and no longer the
+  token's own key id, issuer, audience or algorithm.
+
+- **PostgreSQL: reads of a model at a `pointInTime` cost less.** A list,
+  search, count, statistics read, conditional delete and async search at an
+  instant looked up the history of every entity the model had ever held. They
+  now take the entities unchanged since the instant from the current state,
+  where the state index and an operator's data-field indexes serve a condition,
+  and look up only those changed since. A page of a list stops at the page's
+  end. Results are unchanged. An async search still reads and stores every
+  match. Every update of an entity writes to one more index
+  (`idx_entities_model_modified`).
+
+- **Memory backend: reads of a model cost less.** A list, search, count,
+  statistics read and delete by condition walked every entity of the tenant,
+  and at a `pointInTime` or inside a transaction every version of each. They now
+  read only the model's entities at that instant, a list only up to its page.
+  Results are unchanged. Measured with 2,000 entities of 100 versions each: a
+  count at an instant went from 0.9 ms to 0.8 µs and a page of a list from
+  1.1 ms to 4 µs. A save takes about 1 µs more, and each version keeps some
+  400 to 700 bytes more memory. In a transaction that has itself written many
+  entities, a page or a count can cost more than before: with 10,000 written, a
+  page went from about 3 ms to 5 ms.
+
+- **SQLite: reads of a model at a `pointInTime` or inside a transaction cost
+  less.** A list, search, count, statistics read, delete by condition and async
+  search read every version the model had ever had. They now take the entities
+  unchanged since the instant from the current state, where the state index and
+  an operator's data-field indexes serve a condition, and look up only those
+  changed since. A page of a list stops at the page's end. Results are
+  unchanged. Measured: a count by state of a model with 10,000 entities of 40
+  versions each went from 133 ms to 3.5 ms at a recent instant and from 114 ms
+  to 30 ms at an old one. Migration `000018` changes the indexes at the first
+  start. It refuses a database whose entities hold history from before v0.9.0
+  that such a read would misread: the data is unchanged, the migration version
+  is left marked dirty at 18, and the database must be created anew. The earlier
+  version cannot start on it either: to keep running that version, use a copy of
+  the file from before the upgrade.
+
+- **OpenTelemetry: metrics and attributes that changed.** With
+  `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
+  `http.server.response.body.size` are no longer recorded by default, and the HTTP server
+  metrics carry no `server.address` and `server.port`, which a caller could
+  choose. On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is
+  now `rpc_status_code`), and the gRPC duration histogram has more and finer
+  buckets, up to 100 s instead of 10 s. Change alerts and dashboards that name a
+  renamed or removed metric or label. `OTEL_SEMCONV_STABILITY_OPT_IN` with
+  `rpc/old` or `rpc/dup` has no effect any more.
+- **OpenTelemetry: how telemetry is exported.** `OTEL_EXPORTER_OTLP_TIMEOUT`
+  (default 10 s) now limits one whole export with its retries, not each attempt:
+  a collector that asks for retries for longer loses the batch. Traces are now
+  also sent again after a refused or reset connection.
+  `OTEL_EXPORTER_OTLP_COMPRESSION` is read in any letter case, and a value other
+  than `gzip` and `none` is ignored with a warning. Double slashes in the path of
+  the collector URL are kept as written. See also Breaking.
+- **PostgreSQL and SQLite store entity metadata in columns.** PostgreSQL
+  migration `000019` and SQLite migration `000015` move each entity's state,
+  transition, change type, attribution and transaction id into columns, out
+  of the stored document (PostgreSQL) or the `meta` BLOB (SQLite), and
+  convert existing rows in place. The entity
+  tables are unavailable while they convert. A row the migration cannot
+  convert makes it fail: on PostgreSQL a document that is not a JSON object
+  or has no `_meta` block; on SQLite a `meta` that is NULL or not valid JSON,
+  or a corrupt row that leaves a metadata column without a value (see
+  `docs/plugins/SQLITE.md`). The data and schema are then unchanged, but the
+  migration version is left marked dirty at 19 (SQLite: 15), and the next
+  start refuses with `database migration state is dirty at version 19`
+  (`15`). The operator repairs the row, sets the recorded version back to 18
+  (SQLite: 14) with the dirty flag cleared, and starts the node again;
+  `cyoda help cli migrate` gives the procedure. The PostgreSQL state index is
+  now on the `state` column. PostgreSQL's down migration refuses a database that holds a
+  top-level `_meta` data field. A deleted PostgreSQL version keeps no
+  document.
+- **A search, iterate or grouped-stats statement evaluates each entity's
+  document once per row.** It no longer decompresses (PostgreSQL) or
+  re-reads (SQLite) the document for each condition, sort key, group key or
+  aggregate that names it. Sorts carry keys, not documents. A row the
+  statement also returns has its document read once more for the output, on
+  PostgreSQL always and on SQLite when no index serves the order. Counts and other
+  statements that need only metadata read no document. On PostgreSQL, over
+  the current state, a condition that an index on `entities` serves reads
+  the stored document instead, so that the index can match it. Each node
+  reads which indexes exist when it starts and again every 60 seconds; an
+  index created or dropped is used, or no longer used, by a direct search,
+  grouped statistics and the selection of a delete by condition from the
+  node's next successful read.
+- **SQLite stores its large-BLOB tables as rowid tables.** `entity_versions`
+  (in `000015`) and `models`, `kv_store`, `messages`, `sm_audit_events` and
+  `search_jobs` (in migration `000016`) were `WITHOUT ROWID`; their BLOB
+  columns are now last, so a read that needs no BLOB does not read it.
+- **A date or time condition on entity data is evaluated in the database.**
+  PostgreSQL and SQLite compare a stored date or time by its date key
+  (`cyoda_date_key`), the instant to the nanosecond, so the condition takes
+  part in the database's plan: a search with one can push its limit, a grouped
+  aggregate can count in the store, and an operator index on the key serves the
+  condition, and on SQLite a sort by the field. The matches are unchanged.
+  PostgreSQL migration `000023` adds `cyoda_date_key`, `cyoda_number_order`,
+  `cyoda_string_key` and `cyoda_bool_key`.
+
+### Fixed
+
+- **An answer of the wrong kind from a compute node is refused.** A compute node
+  that answered a processor callout with a criterion's or a function's response was
+  taken to have succeeded with no data, and the operation went on. The callout now
+  fails with `400 WORKFLOW_FAILED`, not retryable.
+- **A model whose name holds a slash is protected inside a transaction too.** A
+  request with a transaction token that changes a model is refused with
+  `400 MODEL_ADMIN_IN_JOINED_TRANSACTION`. With an encoded slash in the name
+  (`/model/a%2Fb/1/unlock`) it was carried out instead, outside the transaction.
+- **A long request path is cut in the log.** The log line of a refused request held
+  its whole path, up to about 1 MiB, also before authentication.
+- **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
+  retryable, not an opaque `500`.** This covers a server that is starting up,
+  shutting down or in crash recovery, one with no connection slot left, one
+  the network cannot reach, and a session the server ends for a shutdown.
+  An entity write whose commit a shutdown interrupts stays a `500` with a
+  ticket, because the write may have been applied. A full disk or lack of
+  memory stays a `500` with a ticket too, and the server log now names the
+  cause. A request, token request, compute node connection, async search,
+  scheduled run or chunk of a batched message delete that a storage outage
+  fails is logged at ERROR with its cause, whatever the client is answered. So
+  is the scheduler cancelling its runs because its heartbeats failed.
+
+- **PostgreSQL: a write whose commit lost its connection is no longer
+  reported as retryable** when it creates a message, an async search job, a
+  signing key or an M2M client. It may have been applied, and a retry could
+  create a second one. The same holds for a model save or lock, a trusted-key
+  change, a message delete and a search cancel. The answer is now a `500` with
+  a ticket.
+
+- **PostgreSQL: a connection lost while resolving `transactionId` on
+  `GET /entity/{entityId}/transitions` answers `503 STORAGE_UNAVAILABLE`.**
+  It answered `400 no such transaction` for a transaction that did commit. In
+  the same way, a compute node's callback whose separate read connection is
+  lost no longer ends the transaction it joined.
+
+- **Memory and SQLite: a commit never changes an entity's model.** When a write
+  outside a transaction created an entity under one model after an open
+  transaction had saved it under another, the commit was accepted and the
+  entity had versions of both models. The commit is now refused with
+  `ErrEntityModelMismatch`. PostgreSQL never accepted both writes.
+
+- **SQLite: a condition with more than about 1,000 entries is answered.** A
+  request may have 10,000. SQLite refused the statement and the request failed
+  with `500`. No index serves an `OR` of more than 800 conditions. A search with
+  some 14 or more nested `OR`s of two conditions also failed, and could leave
+  the database without a usable connection until a restart; it is answered
+  too.
+
+- **SQLite: writes and reads no longer slow down with the tenant's history.**
+  Three kinds of statement read every row the tenant had ever written: the
+  audit stamp of every commit; every read of an entity inside a transaction
+  or as at an instant, which each update and transition makes; and every read
+  of a model inside a transaction or at an instant. Each now reads the rows of
+  its transaction, entity or model. Measured: an update in a tenant with
+  30,000 entities went from 4.0 ms to 1.5 ms, and a page at an instant of a
+  100-entity model, in a tenant with 100,000 versions, from 86 ms to 0.5 ms.
+  A write costs about 0.1 ms more (at 200,000 versions), for a wider index.
+  Migration `000017` rebuilds that index at the first start. No `ANALYZE` is needed.
+
+- **PostgreSQL: a point read or write of a tenant that `ANALYZE` has not
+  sampled no longer reads the whole tenant.** PostgreSQL estimated such a
+  tenant (a new one, or one grown since the last `ANALYZE`) at one row, and
+  could plan a get by id, a write, the commit stamp, a unique-key claim, a
+  search by unique key, an audit read, a model lookup or a scheduled-task
+  statement through an index that reads every row of the tenant; the commit
+  stamp could read every entity of the tenant and, for each, every version
+  of the tenant. Migrations `000024` and `000025` re-key the point indexes
+  of `entity_versions` and `sm_audit_events` to lead with `entity_id` or
+  `transaction_id`; each blocks readers and writers of its table while it
+  runs. `000024`, `000026` and `000027` drop `idx_ev_model`,
+  `idx_search_jobs_tenant` and `idx_entities_model`, which no statement
+  needs. The statements on `entities`, `unique_claims`, `scheduled_tasks`
+  and `models` that address rows by a key below the tenant write the tenant
+  in a form the planner estimates from the number of tenants. See
+  `docs/plugins/POSTGRES.md`, Tenant predicates and indexes. One
+  statement is not covered: PostgreSQL's own foreign-key check on the
+  insert of a version can still read every entity of the tenant on a
+  connection's first custom plans of that check, through
+  `idx_entities_model_entity_id` or a data-field index an operator has added
+  to `entities`. Run `ANALYZE` after a new tenant has loaded much data
+  (`cyoda help config database`).
+- **A numeric sort orders numbers by their nearest float64 on every
+  backend.** PostgreSQL sorted a number beyond the float64 range (`1e400`,
+  `-1e400`, 2^1024 − 2^970) and one nearer to 0 than the smallest float64
+  (`1e-400`, 2^-1075) with the absent values, last. SQLite read some long
+  literals otherwise than as their nearest float64: 2^1024 − 2^970, the least
+  number beyond the range, as the largest float64;
+  `1.00000000000000011102230246251565404236316680908203126` as `1`; a number
+  just above 2^-1075 as `0` rather than the smallest subnormal; and
+  `0.<100000 zeros>25e100001`, which is 2.5, as `0`, as the memory backend
+  also did. Every backend now sorts a number by its nearest float64, beyond
+  the range as an infinity of its sign and below it as `0`.
+- **A value of another kind in a sort is ordered the same on every backend.**
+  A sort on a node whose copy of the model is not current can meet a value of
+  another kind than the field's (a string on a number field). It sorts after
+  the field's own values, grouped by kind. PostgreSQL failed a boolean sort
+  over a stored string, and each backend ordered such values its own way.
+- **A node with an out-of-date schema no longer refuses a write the current
+  schema accepts.** A refusal that depends on the schema is decided again on a
+  fresh read of the model, and only a refusal on the fresh schema stands.
+- **A `cyoda` command that panics exits `1`.** A panic on the goroutine that
+  runs a command is logged at ERROR with the command's name, the panic value
+  and the stack, and the command exits `1`, as for any internal error. It
+  ended the process with Go's status `2`, the status of a usage error. A panic
+  on a goroutine the command starts that the goroutine does not recover still
+  ends the process with status `2`.
+
+- **PostgreSQL keeps a top-level `_meta` field in entity data.** The engine's
+  metadata block used to replace it. A data path under `_meta` now reads the
+  entity's own data.
+- **A SQLite read as at an instant after the entity was deleted reports
+  not-found.** It returned a server error.
+- **A scheduled firing records its own transition name.** The version a
+  scheduled firing made kept the transition name of the request before it, so
+  an entity read showed that stale name in `meta.transitionForLatestSave`; so
+  did a version the firing's `COMMIT_BEFORE_DISPATCH` boundary flushed. Every
+  version the firing saves now records the scheduled transition's name.
+- **The `COMMIT_BEFORE_DISPATCH` boundary version records the request's
+  name.** On a create, a loopback update, every item of a collection create
+  (HTTP and gRPC) and every item of an HTTP collection update (also an item
+  that names a transition), the version the boundary flushed had an empty
+  name, while the final version had the request's name (`loopback` or the
+  item's transition). Both now carry the request's name.
+- **A PostgreSQL delete tombstone records no transition.** It kept the
+  previous version's transition name, while the memory and sqlite backends
+  recorded none. No backend records a transition on a tombstone now.
+- **`cyoda help` describes `transitionForLatestSave` as it behaves.** `crud`
+  said a create stores the literal `"workflow"` (it stores `loopback`), and
+  its example showed `"UPDATE"`, which reads as a change type rather than a
+  transition name; `search` listed the field among the meta dates (it is a
+  string).
+- **A search on PostgreSQL or SQLite returns every matching entity.** Some
+  conditions returned too few or none, in direct and async search, conditional
+  delete and grouped statistics: a number beyond the double range, as operand
+  (`amount < 1e400`) or, on PostgreSQL, as stored value; on SQLite a large
+  whole number under a fractional operand, `9007199254740993.0` stored on an
+  integer field, numbers of 20 or more digits, and `ENDS_WITH ""`; on
+  PostgreSQL a date operand on a field that is both date and text. Each now
+  returns what the memory backend returns. (The quoted numbers and booleans,
+  coarse dates and mismatched string operators these backends also answered
+  wrongly are now refused; see the entry on condition operands above.)
+- **SQLite grouped statistics key buckets and select the values they
+  aggregate as the other backends do.**
+  Outside a transaction, a boolean was keyed `"1"` or `"0"` and aggregated as
+  `1` or `0`, text that does not read as a number was aggregated as `0`, and a
+  stored `1e400` was keyed `"+Inf"` and made an aggregate infinite.
+- **A grouped-statistics aggregate whose result is finite is answered.** A
+  standard deviation or average of very large or very small values (of
+  `1e300` and `2e300`; of `1e308` and `1e308`) came out infinite, `NaN` or
+  `0`, and PostgreSQL failed the average of `1e200` and `2e200`. An aggregate
+  that is not a finite number was answered `200` with an empty body; a result
+  beyond the double range now fails with `500` and a ticket.
+- **A grouped-statistics aggregate reads a stored number correctly rounded.**
+  A number with a long coefficient and an exponent of 100,000 or more was
+  misread (`0.<10,000 zeros>1e100000` as `0.1`), and SQLite aggregated a
+  number just above the largest double, which the other backends leave out.
+- **A grouped-statistics aggregate that is zero is answered as `0`.** A `min`
+  or `max` of zero was answered as `-0` or `0` depending on the order the
+  backend read the numbers in, for example over a stored `-0` and `0`.
+- **On PostgreSQL a position over a value that is no array is absent.**
+  For an entity whose `a` is a number, `$.a[0] IS_NULL` did not return it and
+  `$.a[0] NOT_NULL` did, as if `a[0]` were the number itself.
+- **An async search's `failureReason` follows the engine's rule on every
+  storage backend.** A backend that runs async searches itself recorded a
+  text of its own, which the status read replaced with `search failed
+  unexpectedly`. Such a backend now prepares each job and words each failure
+  through cyoda-go, so its jobs are refused, ordered and failed as on any
+  other backend, and the status read serves the recorded reason; a job with
+  several failed shards reports the reason of the lowest shard. The ceiling
+  text no longer names a backend or help topic: `search exceeded the async
+  search ceiling — narrow the query, or have the operator raise or disable the
+  ceiling`.
+- **A PostgreSQL async search whose operand is beyond PostgreSQL's numeric
+  range is answered.** Submitting `amount < 1e2000000000` as an async search
+  failed with `500`; the job record could not hold the condition. It now
+  returns what a direct search returns.
+- **A PostgreSQL search whose text operand holds U+0000 is answered.** It
+  failed with `500`. For example, `LESS_THAN "b\u0000"` on a text field
+  holding `"ab"` now returns that entity.
+
+### Security
+
+- Bumped the Go toolchain `go 1.27.4` → `go 1.27.5` (root, all three plugin
+  modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
+  -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
+- Bumped `golang.org/x/net` `v0.62.0` → `v0.65.0` (with `golang.org/x/crypto`
+  `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 and GO-2026-7052.
+- Bumped the OpenTelemetry modules `v1.47.0` → `v1.48.0`, which fixes the
+  published advisories for the OTLP HTTP trace and metric exporters.
+- Bumped `jackc/pgx` `v5.13.0` → `v5.14.1`, which fixes GHSA-w722-7wvf-5whx,
+  GHSA-xj8m-whmx-jxhc, GHSA-6h54-xp68-7vc5 and GHSA-m6r9-8553-h4xj. With
+  `sslmode=verify-ca` and no root certificate, a server certificate of any
+  publicly trusted host was accepted; the host name is now checked too (see
+  Breaking).
+
+## [0.9.1] — 2026-11-25
 
 ### Fixed
 
@@ -114,7 +752,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A scheduled fire seals after its schedule functions.** Their callbacks are
   admitted; before, every one was refused `410`. A fire refused at commit on
   a unique key records the doors' text (for example `UNIQUE_VIOLATION:
-  ...`) in the task's `lastError`, logged at warn level.
+  ...`) in the task's `lastError`, logged at warn level. A fire whose
+  criterion the model refuses records `WORKFLOW_FAILED: ...` with the refusal.
 - **SPI.** `WithUniqueKeys` and `UniqueKeysFromContext` are removed.
   New conformance cases: `OneVersionPerTx/*`, `Unique/*`, `Save/ModelReference*`, `Save/NonTx*`,
   `Save/PendingReadCarriesStoreMetadata` and `Save/InTxIgnoresCallerChangeType`;

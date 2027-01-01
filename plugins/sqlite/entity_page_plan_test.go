@@ -68,8 +68,9 @@ func TestGetPage_NonTx_UsesModelIDIndex(t *testing.T) {
 
 // TestGetVersionByTransaction_StaysWithinEntityVersions is query-shape
 // evidence that GetVersionByTransaction's lookup scopes to the target
-// entity's own version range (via entity_versions' PRIMARY KEY
-// (tenant_id, entity_id, version)) rather than scanning the whole table.
+// entity's own version range (an index search on tenant_id and entity_id:
+// the primary key's or idx_entity_versions_submit_time) rather than scanning
+// the whole table.
 //
 // As above, the query comes from the production constant so the assertion
 // cannot outlive the query it describes.
@@ -85,8 +86,8 @@ func TestGetVersionByTransaction_StaysWithinEntityVersions(t *testing.T) {
 	plan := explainQueryPlan(t, db, sqlite.GetVersionByTransactionQueryForTest,
 		"t1", "e1", "tx1")
 
-	if !strings.Contains(plan, "USING PRIMARY KEY") || !strings.Contains(plan, "entity_id") {
-		t.Errorf("GetVersionByTransaction query must search entity_versions' PRIMARY KEY scoped by entity_id, got plan: %s", plan)
+	if !strings.Contains(plan, "SEARCH ev USING") || !strings.Contains(plan, "tenant_id=? AND entity_id=?") {
+		t.Errorf("GetVersionByTransaction query must search entity_versions by tenant_id and entity_id, got plan: %s", plan)
 	}
 	if strings.Contains(plan, "SCAN ev") {
 		t.Errorf("GetVersionByTransaction query must not full-scan entity_versions, got plan: %s", plan)

@@ -162,6 +162,17 @@ export changes, from a document the schema rejects to one it accepts. No
 treats an explicit `0` beside a `function` as an absent key: the same release
 refuses it, as a tightening recorded under 1.5 below.
 
+### Exported processor `config` always carries `attachEntity` (v0.10.0)
+
+A processor's exported `config` carries `attachEntity` also when it is
+`false`. The exporter left a `false` out, and import reads an absent
+`attachEntity` as `true`, so an export imported again turned the entity
+payload on for a processor configured not to receive it.
+
+The old export was a valid document that stated the wrong value. The accepted
+input and the documented shape do not change, so there is no bump: no
+`CurrentSchemaVersion` or `SupportedSchemaRanges` change.
+
 ### `idempotent` also governs scheduled runs (v0.9.0)
 
 A processor's `config.idempotent`, added in 1.5, now also decides what the

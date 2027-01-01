@@ -13,8 +13,14 @@ import (
 // slogTime is the time format of the server's slog text handler.
 const slogTime = "2006-01-02T15:04:05.000Z07:00"
 
+// warnLine is a line of the scheduler's log as the server writes it: the
+// watchdog's at ERROR, any other at WARN.
 func warnLine(at time.Time, msg string) string {
-	return fmt.Sprintf("time=%s level=WARN msg=%q pkg=scheduler err=\"timeout: context deadline exceeded\"\n", at.Format(slogTime), msg)
+	level := "WARN"
+	if msg == hbWatchdog {
+		level = "ERROR"
+	}
+	return fmt.Sprintf("time=%s level=%s msg=%q pkg=scheduler err=\"timeout: context deadline exceeded\"\n", at.Format(slogTime), level, msg)
 }
 
 const (

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	spi "github.com/cyoda/cyoda-go-spi"
 )
@@ -310,22 +312,6 @@ func TestDefaultStoreConfig_MatchesParseConfigCeilings(t *testing.T) {
 	}
 }
 
-// A reclaimed transaction is gone for good: callers classify it as
-// spi.ErrTxNotFound, and it keeps the retryable storage-unavailable marker.
-func TestIdleInTxAbortError_IsTxNotFound(t *testing.T) {
-	err := classifyError(fmt.Errorf("failed to get DB timestamps: %w", io.ErrUnexpectedEOF))
-	var idle *idleInTxAbortError
-	if !errors.As(err, &idle) {
-		t.Fatalf("not an idleInTxAbortError: %v", err)
-	}
-	if !errors.Is(err, spi.ErrTxNotFound) {
-		t.Fatal("a reclaimed transaction does not match spi.ErrTxNotFound")
-	}
-	if !hasStorageUnavailableMarker(err) {
-		t.Fatal("lost the storage-unavailable marker")
-	}
-}
-
 func TestDeadTxError_IsTxNotFound(t *testing.T) {
 	err := deadTxQuerier{txID: "tx-1", sentinel: spi.ErrTxNotFound}.err()
 	if !errors.Is(err, spi.ErrTxNotFound) {
@@ -333,5 +319,27 @@ func TestDeadTxError_IsTxNotFound(t *testing.T) {
 	}
 	if !hasStorageUnavailableMarker(err) {
 		t.Fatal("lost the storage-unavailable marker")
+	}
+}
+
+// TestClassifyScanError_WrapsCeilingSentinel: a scan cancelled by the async
+// search ceiling (57014) carries spi.ErrSearchCeilingExceeded, which the
+// engine words as the fixed ceiling reason, and keeps the driver error for
+// the log.
+func TestClassifyScanError_WrapsCeilingSentinel(t *testing.T) {
+	cause := &pgconn.PgError{Code: pgerrcode.QueryCanceled, Message: "canceling statement due to statement timeout"}
+	err := (&entityStore{}).classifyScanError(fmt.Errorf("row iteration: %w", cause))
+	if !errors.Is(err, spi.ErrSearchCeilingExceeded) {
+		t.Fatalf("classifyScanError = %v, want it to wrap spi.ErrSearchCeilingExceeded", err)
+	}
+	if !isStatementTimeout(err) {
+		t.Fatalf("classifyScanError = %v, which no longer carries the driver error", err)
+	}
+	if hasStorageUnavailableMarker(err) {
+		t.Fatal("the ceiling is advertised as retryable; re-running the scan exceeds it again")
+	}
+
+	if other := (&entityStore{}).classifyScanError(errors.New("connection reset")); errors.Is(other, spi.ErrSearchCeilingExceeded) {
+		t.Fatalf("classifyScanError = %v: a scan error other than the ceiling carries the sentinel", other)
 	}
 }

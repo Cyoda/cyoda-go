@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -34,12 +35,13 @@ const (
 // confirmed, for a set-back whose caller's context ended during its
 // consistency-time read, which restores the previous setting, or for a
 // confirmation round whose caller's context ended while the cluster's nodes
-// were confirming a clock change; and internal/clusterstatus, for a cluster
+// were confirming a clock change; internal/clusterstatus, for a cluster
 // status read whose caller's context ended during a round or while it waited
-// for nodes. A door's error funnel files a departed client on this marker and
-// on nothing else, because a cancellation somewhere on an error's chain says
-// only that something was called off, not that this is what went wrong — see
-// isClientGoneCancellation.
+// for nodes; and internal/domain/messaging, for a message delete whose
+// client's context ended during it. A door's error funnel files a departed
+// client on this marker and on nothing else, because a cancellation somewhere
+// on an error's chain says only that something was called off, not that this
+// is what went wrong — see isClientGoneCancellation.
 //
 // An error marked with it is logged at DEBUG and carries no ticket: there is
 // nobody left to quote one to.
@@ -54,9 +56,10 @@ var ErrClientGone = errors.New("the request's client went away")
 // for a clock move whose caller's context ended between steps or during a
 // store call, or a clock set-back whose caller's context ended during its
 // consistency-time read, or a clock change whose caller's context ended while
-// the cluster's nodes were confirming it; and internal/clusterstatus, for a
+// the cluster's nodes were confirming it; internal/clusterstatus, for a
 // cluster status read whose caller's context ended during a round or while it
-// waited for nodes. Everything under the marker is left intact, so errors.Is
+// waited for nodes; and internal/domain/messaging, for a message delete whose
+// client left. Everything under the marker is left intact, so errors.Is
 // still finds the context error and status.FromContextError still reads the
 // right gRPC code off it.
 func ClientGone(err error) error {
@@ -86,6 +89,10 @@ type AppError struct {
 	// protocol) sets it with WithLogLevel, attaches its detail with
 	// WithCause, and logs nothing itself: the funnel writes the one line.
 	LogLevel *slog.Level
+	// handlerCause is the cause of the handler's failure this error's answer
+	// replaced (FoldHeldLine). It is logged and never answered, in the verbose
+	// error-response mode either.
+	handlerCause error
 }
 
 func (e *AppError) Error() string { return e.Message }
@@ -196,28 +203,25 @@ func ModelAdminInJoinedTransaction() *AppError {
 			"the request carries a transaction token; make it without the token, as an independent request")
 }
 
-// StorageUnavailable returns a retryable 503 AppError when err carries the
-// storage layer's transient-unavailability marker, and nil when it does not.
-//
-// Matched with errors.As on an interface rather than a concrete type: the error
-// is already wrapped several times over by the time a classifier sees it, and
-// the marker is a plugin-side type this module must not import. A storage plugin
-// opts in by returning an error whose chain satisfies the interface — no SPI
-// change, so no coordinated cross-repo release.
+// StorageUnavailable returns a retryable 503 AppError when err reports a
+// transient storage outage (spi.ErrStorageUnavailable, matched with
+// errors.Is), and nil when it does not.
 //
 // The cause rides along via WithCause so the log can say WHY storage was
 // unavailable. It stays out of the client-facing message deliberately: unlike a
 // domain 4xx, this detail is infrastructure — a pgx connection error carries
 // host, user and database (pgx redacts the password), which is operator
 // information, not caller information.
+//
+// It is logged at ERROR: the client may retry, but the server is failing, and
+// an operator must see it.
 func StorageUnavailable(err error) *AppError {
-	var su interface{ StorageUnavailable() bool }
-	if err != nil && errors.As(err, &su) && su.StorageUnavailable() {
+	if err != nil && errors.Is(err, spi.ErrStorageUnavailable) {
 		return Operational(
 			http.StatusServiceUnavailable,
 			ErrCodeStorageUnavailable,
 			"storage is temporarily unavailable — retry",
-		).AsRetryable().WithCause(err)
+		).AsRetryable().WithCause(err).WithLogLevel(slog.LevelError)
 	}
 	return nil
 }
@@ -270,15 +274,20 @@ func Internal(message string, err error) *AppError {
 	if appErr := EpochMismatch(err); appErr != nil {
 		return appErr
 	}
-	// The three sentinel answers below keep the store's text as Detail, which
+	// The four sentinel answers below keep the store's text as Detail, which
 	// is logged and never answered. It is not attached as a cause: a cause
 	// would put the sentinel in the answer's unwrap chain, where a caller
 	// classifying an unwrapped conflict would read it again.
 	if err != nil && errors.Is(err, spi.ErrUniqueViolation) {
-		return withDetail(Operational(http.StatusConflict, ErrCodeUniqueViolation, "a composite unique key constraint was violated"), err)
+		return withDetail(Operational(http.StatusConflict, ErrCodeUniqueViolation, "a unique key constraint was violated"), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrPartialUniqueKey) {
 		return withDetail(Operational(http.StatusUnprocessableEntity, ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid"), err)
+	}
+	if err != nil && errors.Is(err, spi.ErrEntityModelMismatch) {
+		// No client request can cause it, so it is logged as the defect it is.
+		return withDetail(Operational(http.StatusBadRequest, ErrCodeEntityModelMismatch,
+			"entity's model is fixed at creation; this save specified a different model").WithLogLevel(slog.LevelError), err)
 	}
 	if err != nil && errors.Is(err, spi.ErrConflict) {
 		return withDetail(Operational(http.StatusConflict, ErrCodeConflict, "transaction conflict — retry").AsRetryable(), err)
@@ -304,7 +313,7 @@ func Internal(message string, err error) *AppError {
 // a result the engine could not interpret) — the code needs a matching
 // errors/<CODE>.md topic (TestErrCode_Parity enforces the pairing). Unlike
 // Internal, this does not remap known sentinel errors (unique-violation,
-// partial-key, tx-conflict) to their dedicated 4xx codes; callers with a
+// partial-key, model-mismatch, tx-conflict) to their dedicated 4xx codes; callers with a
 // custom code are not passing those sentinels.
 func InternalWithCode(code, message string, err error) *AppError {
 	detail := ""
@@ -386,6 +395,19 @@ func isClientGoneCancellation(appErr *AppError) bool {
 	return errors.Is(appErr.Err, ErrClientGone)
 }
 
+// maxShortPath is the most bytes of a path that ShortenPath keeps.
+const maxShortPath = 256
+
+// ShortenPath cuts a request's path, or a part of it, to a length fit for a log
+// line, or for an error message, which is logged too. A client can send one of
+// about 1 MiB, before it is authenticated.
+func ShortenPath(s string) string {
+	if len(s) <= maxShortPath {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxShortPath], "") + "..."
+}
+
 // WriteError writes an AppError as an RFC 9457 Problem Details JSON response.
 // For INTERNAL and FATAL errors, a ticket UUID is generated for correlation —
 // except when an INTERNAL error's cause is the client having gone away
@@ -402,7 +424,7 @@ func isClientGoneCancellation(appErr *AppError) bool {
 // password.
 func WriteError(w http.ResponseWriter, r *http.Request, appErr *AppError) {
 	RecordOutcome(r.Context(), appErr)
-	ticket := LogAnswer(r.Context(), appErr, "path", r.URL.Path)
+	ticket := LogAnswer(r.Context(), appErr, "path", ShortenPath(r.URL.Path))
 	writeProblem(w, r, appErr, ticket)
 }
 
@@ -489,6 +511,9 @@ func lineLevel(appErr *AppError) slog.Level {
 
 // logLine writes appErr's one line under ticket (mintTicket's).
 func logLine(ctx context.Context, appErr *AppError, ticket string, attrs ...any) {
+	if appErr.handlerCause != nil {
+		attrs = append(attrs[:len(attrs):len(attrs)], "handlerCause", appErr.handlerCause.Error())
+	}
 	switch appErr.Level {
 	case LevelOperational:
 		// Most operational errors put full domain detail in Message, which the

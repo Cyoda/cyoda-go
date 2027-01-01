@@ -11,46 +11,33 @@ import (
 	"github.com/cyoda/cyoda-go/internal/domain/model/schema"
 )
 
-// ValidateConditionValueTypes walks a condition tree and checks each simple
-// clause against the field's declared types, in two steps:
-//
-//   - the operator must apply to at least one declared type
-//     (applicableTypes): a string or pattern operator needs a text type, an
-//     ordering operator an ordered one, and a range operator a numeric,
-//     STRING or temporal one. CONTAINS on a numeric field
-//     or GREATER_THAN on a boolean can never match, so it is refused rather
-//     than answered with an empty result.
-//   - a comparison or range operand must PARSE into at least one of the
-//     declared types the operator applies to — the same type-directed parse
-//     the leaf-comparison kernel (spi.ExpandLeaf) performs at evaluation
-//     time; a range's two bounds must parse into one such type. A
-//     numeric-looking string on an [INTEGER, STRING] field parses and is
-//     accepted. A string or pattern operand is not parsed against the
-//     field's types.
+// ValidateConditionValueTypes walks a condition tree and holds each clause to
+// the declared types of the field it names. The rule is the evaluation
+// kernel's own admission (spi.ExpandLeaf): the operand keeps its JSON kind and
+// must have a type the field declares and the operator applies to. The string
+// "7" is text and the number 7 is a number, so neither stands in for the
+// other; a date is written in full in its own format; a range's two bounds
+// have one type; a text operator needs a field that declares STRING. A clause
+// this accepts is one spi.Prepare accepts on the same types.
 //
 // fields is the model's FieldsMap, a lookup from JSONPath (e.g. "$.price") to
-// a FieldDescriptor carrying the declared DataType(s). Pass the map the
-// caller validated the condition's paths against (search.ValidateKnownPaths,
-// which refreshes it once on a miss), so the type check sees the schema the
-// leaves are typed against. A nil map runs only the model-independent checks
-// (the meta fields); a lifecycle-only condition needs no more. Conditions
-// referencing unknown paths are accepted here (the path check is
-// ValidateKnownPaths's); a field with no declared types carries no
-// constraint.
+// a FieldDescriptor carrying the declared DataType(s). A built-in field has
+// one fixed type and needs no map, so a nil map checks the built-in fields
+// alone. A path that fields does not know is accepted here: the path check is
+// the caller's (see [ValidateConditionsOnModel]).
 //
-// Returns a non-nil error only when an operator does not apply to the field's
-// declared types or a comparison or range operand parses into none of the
-// types the operator applies to (errConditionTypeMismatch), or a lifecycle field is unknown
-// (errInvalidFieldPath). Operand shape — a missing operand, an object
-// operand (never valid for any operator), an array operand (valid only as a
-// range op's 2-element bounds), a range op's bounds shape — is enforced
-// separately by ValidateCondition/validateOperand, upstream of this type
-// check.
+// Errors:
+//   - an operand with no type on the field wraps [spi.ErrOperandTypeMismatch]
+//     and names the field as the client wrote it, the operator, the operand's
+//     JSON kind and the declared types;
+//   - an unknown built-in field, or an operand on a path that is only a
+//     container, wraps [ErrInvalidFieldPath];
+//   - a number that is not a finite decimal wraps [ErrInvalidCondition].
 //
 // Precondition: cond has already passed ValidateCondition or
 // ValidateCriterionCondition. This function relies on that check and does
 // not repeat it; on a condition that has not passed it, the result is
-// undefined (it may panic, or accept a malformed operand).
+// undefined.
 func ValidateConditionValueTypes(fields map[string]schema.FieldDescriptor, cond predicate.Condition) error {
 	return walkConditionTypes(fields, cond, 0)
 }
@@ -73,11 +60,15 @@ func walkConditionTypes(fm map[string]schema.FieldDescriptor, cond predicate.Con
 		}
 		return nil
 	case *predicate.LifecycleCondition:
-		return validateLifecycleType(c)
+		mf, err := metaFilterField(c.Field)
+		if err != nil {
+			return err
+		}
+		return admitOperand(c.Field, c.OperatorType, c.Value, []spi.DataType{mf.Type})
 	case *predicate.ArrayCondition:
 		// The clause means its desugared leaves (spi.DesugarCondition, the
-		// same rewrite spi.ConditionToFilter and match.Prepare use), so the
-		// leaves are what is type-checked.
+		// same rewrite spi.ConditionToFilter uses), so the leaves are what is
+		// type-checked.
 		d, err := spi.DesugarCondition(c)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidCondition, err)
@@ -88,223 +79,50 @@ func walkConditionTypes(fm map[string]schema.FieldDescriptor, cond predicate.Con
 	}
 }
 
-// maxTruncatedOperandRunes bounds how much of a rejected operand this
-// package's error paths echo back to the caller, mirroring the SPI kernel's
-// own truncateOperand convention (spi.ExpandLeaf, eval_leaf.go): search
-// request bodies are capped far larger than this, so echoing a mismatched
-// operand verbatim would let a single oversized-but-otherwise-ordinary
-// request inflate a 400 body (and the WARN log line that repeats it) to
-// request size.
-const maxTruncatedOperandRunes = 64
-
-// truncateOperand renders v for inclusion in a client-facing error message,
-// capped to maxTruncatedOperandRunes runes with a trailing "…" marker so a
-// reader can tell truncation happened rather than mistaking the cut string
-// for the operand in full.
-func truncateOperand(v any) string {
-	s := fmt.Sprintf("%v", v)
-	r := []rune(s)
-	if len(r) <= maxTruncatedOperandRunes {
-		return s
-	}
-	return string(r[:maxTruncatedOperandRunes]) + "…"
-}
-
 func validateSimpleConditionType(fm map[string]schema.FieldDescriptor, c *predicate.SimpleCondition) error {
 	// FieldsMap keys carry the "$." prefix and spell every array hop "[*]"; a
-	// condition may legitimately omit the prefix, and may address one array
-	// element positionally ("$.arr[0]"). Looking either up raw made the type
-	// check silently skip such a leaf, so an operand that should be rejected 400
-	// CONDITION_TYPE_MISMATCH was accepted and evaluated to an empty page
-	// instead — and the wildcard and positional spellings of one path
-	// disagreed. Only the LOOKUP is canonicalised: every diagnostic below names
-	// c.JsonPath, the spelling the request actually sent.
+	// condition may omit the prefix, and may address one array element
+	// positionally ("$.arr[0]"). Only the LOOKUP is canonicalised: every
+	// diagnostic names c.JsonPath, the spelling the request sent.
 	key := schema.CanonicalFieldPath(normalisePath(c.JsonPath))
-	fd, ok := fm[key]
-	if !ok {
-		// Not a leaf. In a schema'd model (non-empty FieldsMap), a path that is
-		// a KNOWN CONTAINER — a strict prefix of one or more leaf paths, but not
-		// itself a leaf — has substructure and cannot be compared to a scalar:
-		// you must navigate to a leaf sub-path. Reject a scalar-operand
-		// comparison on such a path as INVALID_FIELD_PATH. Unary presence tests
-		// (IS_NULL/NOT_NULL) carry no scalar operand — they test presence, not a
-		// value — so they are NOT rejected. A mixed object-or-scalar node is a
-		// leaf after schema field-collection (it carries its scalar types), so it
-		// never reaches this branch. A genuinely-unknown (non-container) path
-		// carries no type constraint here; the separate field-path validation
-		// pass classifies it.
-		if len(fm) > 0 && carriesScalarOperand(spi.MapOperator(c.OperatorType)) && isKnownContainerPath(key, fm) {
-			return fmt.Errorf("field %q is a container with substructure and cannot be compared to a scalar; navigate to a leaf sub-path: %w",
-				c.JsonPath, errInvalidFieldPath)
-		}
-		// Unknown path — no type constraint here (INVALID_FIELD_PATH for data
-		// leaves is raised by the separate field-path validation pass).
-		return nil
+	if fd, ok := fm[key]; ok {
+		return admitOperand(c.JsonPath, c.OperatorType, c.Value, fd.Types)
 	}
-	if len(fd.Types) == 0 {
-		// No declared types recorded — no constraint; accept.
-		return nil
+	// Not a leaf. A container has substructure and holds no scalar to compare,
+	// so an operand on it is refused; the presence tests carry none and stay
+	// valid. A field that holds both objects and scalars is a leaf with its
+	// scalar types, so it does not come here.
+	if carriesOperand(spi.MapOperator(c.OperatorType)) && isKnownContainerPath(key, fm) {
+		return fmt.Errorf("field %q is a container with substructure and cannot be compared to a scalar; navigate to a leaf sub-path: %w",
+			c.JsonPath, errInvalidFieldPath)
 	}
-
-	// An object operand is rejected upstream, at the model-independent shape
-	// layer (validateOperand in operators.go, wired into ValidateCondition
-	// — the single boundary every transport funnels through before this
-	// type check runs) as INVALID_CONDITION, not here: it is a shape/arity
-	// error (spec §6/§8), not a field-type mismatch.
-
-	op := spi.MapOperator(c.OperatorType)
-	applicable := applicableTypes(op, fd.Types)
-	if len(applicable) == 0 {
-		return fmt.Errorf("operator %q does not apply to field %q's declared types %v: %w",
-			c.OperatorType, c.JsonPath, fd.Types, errConditionTypeMismatch)
-	}
-
-	// Only the comparison/range family constrains the operand's type. String
-	// and pattern operators and the null-presence tests take any operand.
-	if !isParseConstrainedOp(op) {
-		return nil
-	}
-
-	switch v := c.Value.(type) {
-	case []any:
-		// Array operand — only BETWEEN's [lo, hi] bounds reach here:
-		// validateOperand refuses an array under every other operator, and a
-		// pair that is not exactly two non-null scalar bounds, before this
-		// check runs. Every element must parse into a type the operator
-		// applies to, and the two bounds into one such type.
-		for i, elem := range v {
-			if !operandParsesDeclared(applicable, elem) {
-				return fmt.Errorf("value[%d] %s parses into none of field %q's types %v that operator %q applies to: %w",
-					i, truncateOperand(elem), c.JsonPath, applicable, c.OperatorType, errConditionTypeMismatch)
-			}
-		}
-		if !rangeBoundsParseTogether(op, applicable, v) {
-			return fmt.Errorf("bounds %s and %s parse into no single type of field %q's types %v: %w",
-				truncateOperand(v[0]), truncateOperand(v[1]), c.JsonPath, applicable, errConditionTypeMismatch)
-		}
-		return nil
-	default:
-		if !operandParsesDeclared(applicable, v) {
-			return fmt.Errorf("operand %s parses into none of field %q's types %v that operator %q applies to: %w",
-				truncateOperand(v), c.JsonPath, applicable, c.OperatorType, errConditionTypeMismatch)
-		}
-		return nil
-	}
+	return nil
 }
 
-// isParseConstrainedOp reports whether op's operand must parse into one of the
-// declared types op applies to for the condition to be valid. Only the six comparison operators and the
-// two range operators are constrained; string operators (CONTAINS, LIKE, the
-// case-insensitive/negated variants, ...) and the null-presence tests (IS_NULL,
-// NOT_NULL) carry no operand-parse constraint — mirroring the kernel,
-// where ExpandLeaf only reports a "parses into no declared type" error for the
-// compare (expandCompare) and range (expandBetween) families.
-func isParseConstrainedOp(op spi.FilterOp) bool {
-	switch op {
-	case spi.FilterEq, spi.FilterNe, spi.FilterGt, spi.FilterGte, spi.FilterLt, spi.FilterLte,
-		spi.FilterBetween, spi.FilterBetweenInclusive:
-		return true
-	}
-	return false
-}
-
-// applicableTypes returns the declared types op applies to; none means the
-// leaf is refused. The rule follows what the kernel (spi.ExpandLeaf/EvalLeaf)
-// can evaluate, narrowed by one decision:
-//
-//   - a string or pattern operator applies to a text type (STRING,
-//     CHARACTER). The kernel would test any value stored as a JSON string,
-//     temporal and identifier values included, but those compare by their own
-//     type, never as text: a date is compared with the ordering and range
-//     operators. On a field with no text type at all, a string operator could
-//     only ever match nothing, or, negated, everything.
-//   - an ordering operator applies to a numeric, text or temporal type; the
-//     kernel compares a boolean or an identifier for equality only, so
-//     GREATER_THAN on one matches nothing.
-//   - a range operator applies to a numeric, STRING or temporal type; the
-//     kernel has no range over a single CHARACTER.
-//   - every other operator applies to every declared type.
-//
-// A comparison or range operand must then parse into one of the applicable
-// types, so GREATER_THAN with a UUID operand on a [UUID, DOUBLE] field is
-// refused rather than answered with a result no entity could ever be in.
-func applicableTypes(op spi.FilterOp, declared []schema.DataType) []schema.DataType {
-	var applies func(schema.DataType) bool
+// admitOperand asks the kernel whether the operand has a type among declared
+// that the operator applies to. field and operator are the names the client
+// sent. The kernel's text of the operand is bounded, so an oversized operand
+// cannot inflate the response or the log line that repeats it.
+func admitOperand(field, operator string, value any, declared []spi.DataType) error {
+	// A range operator's operand is its pair of bounds (the precondition).
+	bounds, _ := value.([]any)
+	_, err := spi.ExpandLeaf(spi.MapOperator(operator), value, bounds, declared)
+	var mismatch *spi.OperandTypeMismatchError
 	switch {
-	case isTextOp(op):
-		applies = isTextType
-	case op == spi.FilterBetween, op == spi.FilterBetweenInclusive:
-		applies = isRangeType
-	case op == spi.FilterGt, op == spi.FilterGte, op == spi.FilterLt, op == spi.FilterLte:
-		applies = isOrderedType
+	case err == nil:
+		return nil
+	case errors.As(err, &mismatch):
+		return fmt.Errorf("field %q, operator %q: the %s operand %s has no type among the field's declared types %v that the operator applies to: %w",
+			field, operator, mismatch.OperandKind, mismatch.Operand, mismatch.Declared, spi.ErrOperandTypeMismatch)
 	default:
-		return declared
+		return fmt.Errorf("%w: field %q, operator %q: %w", ErrInvalidCondition, field, operator, err)
 	}
-	var out []schema.DataType
-	for _, t := range declared {
-		if applies(t) {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
-// isOrderedType reports whether the kernel orders values of t: numbers, text
-// and the temporal subtypes.
-func isOrderedType(t schema.DataType) bool {
-	return schema.IsNumeric(t) || isTextType(t) || isTemporalType(t)
-}
-
-// isRangeType reports whether the kernel evaluates a range over values of t:
-// numbers, STRING and the temporal subtypes (spi's expandBetween).
-func isRangeType(t schema.DataType) bool {
-	return schema.IsNumeric(t) || t == schema.String || isTemporalType(t)
-}
-
-// isTemporalType reports whether t is one of the six temporal subtypes.
-func isTemporalType(t schema.DataType) bool {
-	switch t {
-	case schema.LocalDate, schema.LocalDateTime, schema.LocalTime,
-		schema.ZonedDateTime, schema.Year, schema.YearMonth:
-		return true
-	}
-	return false
-}
-
-// isTextOp reports whether op is one of the sixteen string and pattern
-// operators — the set spi.ExpandLeaf evaluates as a text test.
-func isTextOp(op spi.FilterOp) bool {
-	switch op {
-	case spi.FilterContains, spi.FilterNotContains,
-		spi.FilterStartsWith, spi.FilterNotStartsWith,
-		spi.FilterEndsWith, spi.FilterNotEndsWith,
-		spi.FilterLike, spi.FilterMatchesRegex,
-		spi.FilterIEq, spi.FilterINe,
-		spi.FilterIContains, spi.FilterINotContains,
-		spi.FilterIStartsWith, spi.FilterINotStartsWith,
-		spi.FilterIEndsWith, spi.FilterINotEndsWith:
-		return true
-	}
-	return false
-}
-
-// isTextType reports whether t is a text type. A temporal or identifier value
-// is stored as a JSON string too, but it compares by its own type, never as
-// text.
-func isTextType(t schema.DataType) bool {
-	return t == schema.String || t == schema.Character
-}
-
-// carriesScalarOperand reports whether op compares the field against a scalar
-// operand (and therefore cannot address a container path). Every operator does
-// EXCEPT the unary null-presence tests (IS_NULL, NOT_NULL), which test presence
-// rather than a value and so remain valid on a container path.
-func carriesScalarOperand(op spi.FilterOp) bool {
-	switch op {
-	case spi.FilterIsNull, spi.FilterNotNull:
-		return false
-	}
-	return true
+// carriesOperand reports whether op compares the field with an operand. Every
+// operator does except the null-presence tests.
+func carriesOperand(op spi.FilterOp) bool {
+	return op != spi.FilterIsNull && op != spi.FilterNotNull
 }
 
 // isKnownContainerPath reports whether p names a KNOWN CONTAINER in fm — a
@@ -316,9 +134,9 @@ func carriesScalarOperand(op spi.FilterOp) bool {
 //
 // It is the single container predicate for the two questions that need it, and
 // they read the answer oppositely: path_validate.go's pathOrContainerKnown
-// ACCEPTS the path (the structural field exists), while the caller above
-// REJECTS a scalar comparison ON the interior node. One predicate, so the two
-// cannot disagree about what a container is.
+// ACCEPTS the path (the structural field exists), while
+// validateSimpleConditionType REJECTS a scalar comparison ON the interior
+// node. One predicate, so the two cannot disagree about what a container is.
 func isKnownContainerPath(p string, fm map[string]schema.FieldDescriptor) bool {
 	dotPrefix := p + "."
 	arrPrefix := p + "["
@@ -330,154 +148,58 @@ func isKnownContainerPath(p string, fm map[string]schema.FieldDescriptor) bool {
 	return false
 }
 
-// rangeBoundsParseTogether reports whether a range operator's two bounds parse
-// into one declared type family together, by asking the kernel's own range
-// expansion (spi.ExpandLeaf). Each bound parsing into some declared type is
-// not enough: [5.5, "2024-01-01"] on an [INTEGER, LOCAL_DATE] field has no
-// family holding both, so no range exists to evaluate.
-//
-// op is BETWEEN or BETWEEN_INCLUSIVE and bounds is exactly two non-null scalar
-// bounds: the caller passes an array operand, and validateOperand
-// (ValidateCondition on every search surface, ValidateCriterionCondition at
-// workflow import) has refused every other array operand before the type
-// check runs.
-func rangeBoundsParseTogether(op spi.FilterOp, declared []schema.DataType, bounds []any) bool {
-	values := []string{spi.OperandString(bounds[0]), spi.OperandString(bounds[1])}
-	_, err := spi.ExpandLeaf(op, "", values, declared)
-	return err == nil
+// errInvalidFieldPath is the sentinel error for a condition that names a field
+// it cannot address: a path the model does not declare, a path outside the
+// grammar, an operand on a container, or an unknown built-in field. It maps to
+// 400 INVALID_FIELD_PATH.
+var errInvalidFieldPath = errors.New("invalid field path")
+
+// ErrInvalidFieldPath is the exported alias of the sentinel above, for tests
+// in other domain packages.
+var ErrInvalidFieldPath = errInvalidFieldPath
+
+// metaFilterField resolves the name of a built-in field as a condition spells
+// it: one of the SPI's vocabulary, or previousTransition, the alias of
+// transitionForLatestSave.
+func metaFilterField(name string) (spi.MetaField, error) {
+	canonical := name
+	if name == "previousTransition" {
+		canonical = "transitionForLatestSave"
+	}
+	mf, ok := spi.ResolveMetaField(canonical)
+	if !ok {
+		return spi.MetaField{}, fmt.Errorf("unknown meta filter field %q: %w", name, errInvalidFieldPath)
+	}
+	return mf, nil
 }
 
-// operandParsesDeclared reports whether a single scalar operand parses into at
-// least one of the declared types. It calls the kernel's own comparison-parse
-// (spi.ExpandLeaf with FilterEq): the parse decision — "does this operand
-// denote a value of a declared type" — is operator-independent across the
-// comparison family (expandCompare's engaged check depends only on the operand
-// and declared set, not the operator), so FilterEq is a faithful oracle that
-// also applies per array element, where a range operator cannot be expanded in
-// isolation. The operand is normalised with spi.OperandString — the single
-// shared operand→string form the evaluators (internal/match's Prepare,
-// spi.Prepare) feed the kernel — so validation and evaluation agree. A Void
-// expansion (parses but every bucket dropped, e.g. EQUALS 12.5 on [INTEGER])
-// is NOT a mismatch — it is accepted and evaluates to non-match.
-func operandParsesDeclared(declared []schema.DataType, v any) bool {
-	_, err := spi.ExpandLeaf(spi.FilterEq, spi.OperandString(v), nil, declared)
-	return err == nil
-}
-
-// errConditionTypeMismatch is the sentinel error for condition type mismatch.
-// Handlers check errors.Is(err, errConditionTypeMismatch) to emit HTTP 400
-// with ErrCodeConditionTypeMismatch.
-var errConditionTypeMismatch = fmt.Errorf("condition type mismatch")
-
-// errInvalidFieldPath is the sentinel error for a condition referencing a
-// meta field path the vocabulary does not recognize. Handlers check
-// errors.Is(err, errInvalidFieldPath) to emit HTTP 400 with
-// ErrCodeInvalidFieldPath (distinct from errConditionTypeMismatch's
-// CONDITION_TYPE_MISMATCH: the field itself is unknown, not merely
-// type-incompatible with its operator/operand).
-var errInvalidFieldPath = fmt.Errorf("invalid field path")
-
-// ErrConditionTypeMismatch and ErrInvalidFieldPath are exported aliases of
-// the sentinels above. No production code outside this package uses them;
-// they let tests in other domain packages (entity, workflow) assert a
-// returned error via errors.Is without depending on package-internal
-// identifiers.
-var (
-	ErrConditionTypeMismatch = errConditionTypeMismatch
-	ErrInvalidFieldPath      = errInvalidFieldPath
-)
-
-// metaTemporalDeclared is the declared type set for temporal meta fields
-// (creationDate, lastUpdateTime): a single ZonedDateTime, matching
-// lifecycleToFilter's stamping. A coarser operand (e.g. "2024", or an
-// offset-less "2021-01-01T00:00:00") parses as its own natural subtype and
-// upscales to ZonedDateTime (spec §4), so it parses into this set and is
-// accepted.
-var metaTemporalDeclared = []spi.DataType{spi.ZonedDateTime}
-
-// ValidateLifecycleCondition checks a lifecycle/meta condition for type
-// soundness (known meta field; on temporal fields, an operator that applies to
-// a temporal type and a comparison/range operand that parses into one).
-// Shared by the search API boundary and workflow-criterion import so both
-// reject the same malformed conditions.
-// Returns a descriptive error; callers map it to their own 4xx code.
+// ValidateLifecycleCondition checks one condition on a built-in field: the
+// field is known, the operator and the operand's shape are valid, and the
+// operand has the field's type. Workflow import runs it on each lifecycle
+// clause of a criterion. Returns a descriptive error; callers map it to their
+// own 4xx code.
 func ValidateLifecycleCondition(c *predicate.LifecycleCondition) error {
-	return validateLifecycleType(c)
+	if _, err := metaFilterField(c.Field); err != nil {
+		return err
+	}
+	if err := ValidateCriterionCondition(c); err != nil {
+		return err
+	}
+	return ValidateConditionValueTypes(nil, c)
 }
 
-// validateLifecycleType enforces type-soundness for LifecycleCondition
-// (meta) clauses, by the same rules a data field gets:
-//   - the field must be a known meta filter field (sortableMetaFields key,
-//     or the previousTransition alias) — otherwise errInvalidFieldPath.
-//   - on a temporal meta field (creationDate, lastUpdateTime), declared
-//     metaTemporalDeclared, the operator must apply to that type
-//     (applicableTypes) — a string or pattern operator does not, and is
-//     errConditionTypeMismatch;
-//   - and a comparison/range operand must parse into a temporal type —
-//     otherwise errConditionTypeMismatch. A coarse operand upscales rather
-//     than being rejected.
-//
-// Non-temporal meta fields (state, transitionForLatestSave, transactionId,
-// id) carry no further constraint here: they compare as their stored
-// text/string form regardless of operator.
-func validateLifecycleType(c *predicate.LifecycleCondition) error {
-	if !isKnownMetaFilterField(c.Field) {
-		return fmt.Errorf("unknown meta filter field %q: %w", c.Field, errInvalidFieldPath)
-	}
-	field := c.Field
-	if field == "previousTransition" {
-		field = "transitionForLatestSave"
-	}
-	if !isTemporalMetaField(field) {
-		return nil
-	}
-	op := spi.MapOperator(c.OperatorType)
-	applicable := applicableTypes(op, metaTemporalDeclared)
-	if len(applicable) == 0 {
-		return fmt.Errorf("operator %q does not apply to temporal meta field %q: %w",
-			c.OperatorType, c.Field, errConditionTypeMismatch)
-	}
-	// The two null tests skip operand parsing (the value is unused); every
-	// other operator that survived the check above is one of the eight
-	// comparison/range operators and requires a temporal-parsing operand.
-	if !isParseConstrainedOp(op) {
-		return nil
-	}
-	for i, elem := range operandElements(c.Value) {
-		if elem == nil {
-			continue
-		}
-		if !operandParsesDeclared(applicable, elem) {
-			return fmt.Errorf("operand[%d] %s parses into no temporal type for field %q: %w",
-				i, truncateOperand(elem), c.Field, errConditionTypeMismatch)
-		}
-	}
-	return nil
-}
-
-// operandElements normalises a condition value into its operand elements: a
-// scalar becomes a single-element slice; a []any (BETWEEN's [lo, hi] pair, the
-// only array operand validateOperand accepts) becomes one element per
-// member. Callers skip nil elements.
-func operandElements(v any) []any {
-	if arr, ok := v.([]any); ok {
-		return arr
-	}
-	return []any{v}
-}
-
-// classifyConditionTypeErrCode maps a ValidateConditionValueTypes error to
-// its 400 error code: errInvalidFieldPath → INVALID_FIELD_PATH (the field
-// itself is unknown), anything else → CONDITION_TYPE_MISMATCH (the operator,
-// or a comparison or range operand, does not fit a known field's types).
-//
-// validateConditionSequence is its one caller, so every surface that takes a
-// condition answers an operator-class rejection with the same code.
-func classifyConditionTypeErrCode(err error) string {
+// conditionErrCode is the error code of a refused condition: an unaddressable
+// field is INVALID_FIELD_PATH, an operand without a type on its field is
+// CONDITION_TYPE_MISMATCH, and a malformed condition (operator, operand shape,
+// group, array clause) is INVALID_CONDITION. It is "" for any other error.
+func conditionErrCode(err error) string {
 	switch {
 	case errors.Is(err, errInvalidFieldPath):
 		return common.ErrCodeInvalidFieldPath
-	default:
+	case errors.Is(err, spi.ErrOperandTypeMismatch):
 		return common.ErrCodeConditionTypeMismatch
+	case errors.Is(err, ErrInvalidCondition):
+		return common.ErrCodeInvalidCondition
 	}
+	return ""
 }

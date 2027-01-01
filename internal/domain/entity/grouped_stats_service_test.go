@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	spi "github.com/cyoda/cyoda-go-spi"
@@ -19,21 +22,8 @@ import (
 // it is handed — via spi.Prepare(flt).Match, the same kernel a real backend's
 // Iterate uses — rather than recording it and returning every row regardless.
 //
-// It used to be a pure recorder, trusting every caller to either pass a
-// zero-value Filter (which spi.Prepare/PreparedFilter.Match already treats
-// as match-everything, so genuine filtering is a no-op for those callers) or
-// not care about the returned rows' contents. That was safe only as long as
-// grouped_stats_service.go's tallyStreaming had some way to reach its
-// residual guard (pushable == false) with a real, non-trivial condition —
-// once every condition shape reachable from ValidatedGroupedStatsRequest
-// became pushable (spi.ConditionToFilter now translates a wildcard array
-// path like any other), tallyStreaming started trusting THIS double to have
-// filtered a real, non-zero pushdown Filter it was handed, and a recorder
-// that doesn't enforce it silently returned unfiltered rows — the residual
-// guard being correctly skipped is what makes not-filtering wrong, not a
-// property of the guard itself. A genuinely-filtering double is what a real
-// backend's Iterate is, so this is what fakeIterable must be to stand in for
-// one.
+// It enforces the filter it is handed, as a real backend's Iterate does: the
+// tally trusts the store to have filtered.
 type fakeIterable struct {
 	// Embedded nil: only Iterate is ever called on this double, and a
 	// panic on any other EntityStore method is the assertion that stays
@@ -184,7 +174,7 @@ func TestQueryGroupedStats_FallsBackToStreaming(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -216,7 +206,7 @@ func TestQueryGroupedStats_PrefersPushdownWhenAvailable(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -243,7 +233,7 @@ func TestQueryGroupedStats_PushdownNotPushdownableFallsBackToStreaming(t *testin
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -266,7 +256,7 @@ func TestQueryGroupedStats_PushdownArbitraryErrorPropagates(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req, nil)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("want %v, got %v", wantErr, err)
 	}
@@ -296,7 +286,7 @@ func TestQueryGroupedStats_CloseOnlySurfacedErrorFailsQuery(t *testing.T) {
 		stickyErr: stickyErr,
 	}
 
-	_, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req, nil)
 	if err == nil {
 		t.Fatal("expected the Close()-only-surfaced error to fail the query, got nil (success) — a silent scan truncation")
 	}
@@ -317,7 +307,7 @@ func TestQueryGroupedStats_InTransactionSkipsPushdown(t *testing.T) {
 	}
 	tx := &spi.TransactionState{ID: "tx-test"}
 	ctx := spi.WithTransaction(context.Background(), tx)
-	buckets, err := svc.QueryGroupedStats(ctx, dual, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(ctx, dual, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -341,7 +331,7 @@ func TestQueryGroupedStats_CardinalityExceeded(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	_, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if !errors.Is(err, spi.ErrGroupCardinalityExceeded) {
 		t.Fatalf("want ErrGroupCardinalityExceeded, got %v", err)
 	}
@@ -373,7 +363,7 @@ func TestQueryGroupedStats_StreamingWithFilterPushdown(t *testing.T) {
 	fields := map[string]schema.FieldDescriptor{
 		"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -386,27 +376,10 @@ func TestQueryGroupedStats_StreamingWithFilterPushdown(t *testing.T) {
 	}
 }
 
-// TestQueryGroupedStats_WildcardArrayPathConditionPushesDown proves a
-// wildcard array path condition is now filtered correctly end to end via
-// genuine pushdown, not a re-applied residual.
-//
-// This test used to be named …AppliesResidual and pin the opposite: a
-// wildcard array path was parseable and evaluable in-memory but
-// ConditionToFilter rejected the "[" as non-pushdownable, forcing the
-// service down the residual path (a zero-value Filter to Iterate, then
-// match.Prepare/(Prepared).Match re-applied per row). That premise is dead —
-// spi.ConditionToFilter now pushes a wildcard array path down like any other
-// (path-grammar.md §2/§8) — so `pushable` comes back true for this
-// condition and the residual guard never fires for it. The genuinely-
-// filtering fakeIterable (see its own doc comment) is what makes this a
-// meaningful assertion rather than a coincidence: the pushed Filter it
-// receives is what excludes the second row, and iter.lastFlt now being
-// NON-zero (the opposite of what this test used to require) is the
-// evidence of that.
-//
-// There is no residual mechanism left to cover separately: the tally applies
-// the translated filter and nothing else, and a condition that would not
-// translate is refused before it gets here.
+// TestQueryGroupedStats_WildcardArrayPathConditionPushesDown: a condition on a
+// wildcard array path translates like any other, and the store receives it as
+// its filter. fakeIterable enforces the filter it is handed, so the pushed
+// filter is what excludes the second row.
 func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 	cond := json.RawMessage(`{
 		"type": "simple",
@@ -424,12 +397,12 @@ func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	// The pushed Filter's Declared type comes from fields: an EQUALS leaf
-	// with no declared type degrades to non-match in the shared kernel.
+	// The filter's declared types come from fields; without one the kernel
+	// refuses the leaf.
 	fields := map[string]schema.FieldDescriptor{
 		"$.items[*].name": {Path: "$.items[*].name", Types: []spi.DataType{spi.String}, IsArray: true},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -445,18 +418,8 @@ func TestQueryGroupedStats_WildcardArrayPathConditionPushesDown(t *testing.T) {
 
 // TestQueryGroupedStats_TallyTrustsTheTranslatedFilter pins that the tally
 // hands the store the filter the condition translated to and then counts what
-// comes back, without re-deciding per row.
-//
-// It used to guard the symmetry between two "!pushable" guards in
-// tallyStreaming — the one that built a residual match.Prepared and the one
-// in the per-row loop that applied it — because a loop guard firing while
-// the build guard had not left every row matched against a zero-value
-// match.Prepared, silently emptying every bucket with no error. Both guards
-// are gone: an untranslatable condition is refused now, so the tally has no
-// second opinion to keep in sync. The scenario still earns its place —
-// a real filter, a store that enforces it (fakeIterable), and mixed rows, so
-// a tally that dropped or ignored the filter produces an observably wrong
-// count rather than coincidentally passing.
+// comes back, without re-deciding per row. fakeIterable enforces the filter,
+// so a tally that dropped it would count every row.
 func TestQueryGroupedStats_TallyTrustsTheTranslatedFilter(t *testing.T) {
 	cond := json.RawMessage(`{
 		"type": "simple",
@@ -475,19 +438,17 @@ func TestQueryGroupedStats_TallyTrustsTheTranslatedFilter(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	// The pushdown Filter's Declared type comes from fields: an EQUALS leaf
-	// with no declared type degrades to non-match in the shared kernel, so
-	// fakeIterable's own spi.Prepare(flt).Match needs it too or every row —
-	// matching or not — would be excluded regardless of any residual guard.
+	// The filter's declared types come from fields; without one the kernel
+	// refuses the leaf.
 	fields := map[string]schema.FieldDescriptor{
 		"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(buckets) != 1 || buckets[0].Count != 2 {
-		t.Fatalf("buckets = %+v, want one bucket count=2 (the two pushdown-filtered red rows, not silently emptied by a wrongly re-applied residual)", buckets)
+		t.Fatalf("buckets = %+v, want one bucket count=2 (the two red rows)", buckets)
 	}
 }
 
@@ -505,7 +466,7 @@ func TestQueryGroupedStats_FunctionConditionFailsClosed(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	if _, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req); err == nil {
+	if _, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil); err == nil {
 		t.Fatal("expected a function condition to fail closed, got nil")
 	}
 }
@@ -524,7 +485,7 @@ func TestQueryGroupedStats_AggregationsViaStreaming(t *testing.T) {
 			{Op: entity.AggAvg, Field: "$.v", Alias: "avg_v"},
 		},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -540,8 +501,7 @@ func TestQueryGroupedStats_AggregationsViaStreaming(t *testing.T) {
 }
 
 func TestQueryGroupedStats_GroupByNumberProducesMultipleBuckets(t *testing.T) {
-	// D4 regression: numeric runtime values are scalar and must be grouped
-	// by their text representation, not collapsed into a single null bucket.
+	// Each distinct number is a group, and its key is a JSON number.
 	rows := []*spi.Entity{
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"tier":1}`)},
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"tier":1}`)},
@@ -551,7 +511,7 @@ func TestQueryGroupedStats_GroupByNumberProducesMultipleBuckets(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{Path: "$.tier"}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -562,19 +522,16 @@ func TestQueryGroupedStats_GroupByNumberProducesMultipleBuckets(t *testing.T) {
 	if buckets[0].Count != 2 || buckets[1].Count != 1 {
 		t.Fatalf("bucket counts = [%d, %d], want [2, 1]", buckets[0].Count, buckets[1].Count)
 	}
-	// The groupKey value should be the JSON text form "1" / "2", matching
-	// postgres's `doc->>'tier'` behaviour.
-	if got := buckets[0].GroupKey[0].Value; got != "1" {
-		t.Fatalf("buckets[0] groupKey value = %v (%T), want string \"1\"", got, got)
+	if got := buckets[0].GroupKey[0].Value; got != json.Number("1") {
+		t.Fatalf("buckets[0] groupKey value = %v (%T), want the number 1", got, got)
 	}
-	if got := buckets[1].GroupKey[0].Value; got != "2" {
-		t.Fatalf("buckets[1] groupKey value = %v (%T), want string \"2\"", got, got)
+	if got := buckets[1].GroupKey[0].Value; got != json.Number("2") {
+		t.Fatalf("buckets[1] groupKey value = %v (%T), want the number 2", got, got)
 	}
 }
 
 func TestQueryGroupedStats_GroupByBoolProducesMultipleBuckets(t *testing.T) {
-	// D4 regression: boolean runtime values are scalar and must be grouped
-	// by "true"/"false", not collapsed into a single null bucket.
+	// true and false are two groups, and their keys are JSON booleans.
 	rows := []*spi.Entity{
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"premium":true}`)},
 		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"premium":false}`)},
@@ -583,19 +540,19 @@ func TestQueryGroupedStats_GroupByBoolProducesMultipleBuckets(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{Path: "$.premium"}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(buckets) != 2 {
 		t.Fatalf("got %d buckets, want 2 (one per distinct bool value)", len(buckets))
 	}
-	// With equal counts, D12 total order is groupKey lex; "false" < "true".
-	if got := buckets[0].GroupKey[0].Value; got != "false" {
-		t.Fatalf("buckets[0] groupKey value = %v (%T), want string \"false\"", got, got)
+	// With equal counts the key decides: false before true.
+	if got := buckets[0].GroupKey[0].Value; got != false {
+		t.Fatalf("buckets[0] groupKey value = %v (%T), want false", got, got)
 	}
-	if got := buckets[1].GroupKey[0].Value; got != "true" {
-		t.Fatalf("buckets[1] groupKey value = %v (%T), want string \"true\"", got, got)
+	if got := buckets[1].GroupKey[0].Value; got != true {
+		t.Fatalf("buckets[1] groupKey value = %v (%T), want true", got, got)
 	}
 }
 
@@ -610,7 +567,7 @@ func TestQueryGroupedStats_NonScalarRuntimeValueCoercesToNull(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{Path: "$.variantId"}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -637,7 +594,7 @@ func TestQueryGroupedStats_PushdownPropagatesCardinalityError(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req, nil)
 	if !errors.Is(err, spi.ErrGroupCardinalityExceeded) {
 		t.Fatalf("want ErrGroupCardinalityExceeded, got %v", err)
 	}
@@ -657,7 +614,7 @@ func TestQueryGroupedStats_InvalidFilterPathMapsTo400(t *testing.T) {
 	req := &entity.ValidatedGroupedStatsRequest{
 		GroupBy: []entity.GroupExprValidated{{IsState: true}},
 	}
-	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), dual, spi.ModelRef{}, nil, req, nil)
 
 	var appErr *common.AppError
 	if !errors.As(err, &appErr) {
@@ -690,7 +647,7 @@ func TestQueryGroupedStats_ValidTemporalConditionStillSucceeds(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	_, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, nil, req)
+	_, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, nil, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error for valid temporal condition: %v", err)
 	}
@@ -724,7 +681,7 @@ func TestQueryGroupedStats_ValidDataConditionStillSucceeds(t *testing.T) {
 	fields := map[string]schema.FieldDescriptor{
 		"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}},
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req)
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error for valid data condition: %v", err)
 	}
@@ -751,7 +708,8 @@ func TestQueryGroupedStats_ValidRegexStillSucceeds(t *testing.T) {
 		GroupBy:   []entity.GroupExprValidated{{IsState: true}},
 		Condition: mustParseCond(t, []byte(cond)),
 	}
-	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, nil, req)
+	fields := map[string]schema.FieldDescriptor{"$.color": {Path: "$.color", Types: []spi.DataType{spi.String}}}
+	buckets, err := svc.QueryGroupedStats(context.Background(), iter, spi.ModelRef{}, fields, req, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -768,4 +726,369 @@ func mustParseCond(t *testing.T, raw []byte) predicate.Condition {
 		t.Fatalf("parse condition: %v", err)
 	}
 	return c
+}
+
+// assertFailsAsInternal asserts that a grouped-statistics query failed with an
+// error the transport answers through its internal-error path: a 5xx problem
+// document with a ticket, never a 4xx and never a 200 with a broken body.
+func assertFailsAsInternal(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("got buckets %+v and no error, want an error for a result that is not a finite number", buckets)
+	}
+	var appErr *common.AppError
+	if errors.As(err, &appErr) && appErr.Status < http.StatusInternalServerError {
+		t.Fatalf("got %d %s, want an internal error", appErr.Status, appErr.Code)
+	}
+}
+
+// An aggregate whose result is not a finite number has no JSON form. A native
+// result that is not a finite number may come from a running sum or square
+// that left float64 on the way to a finite result, so the request falls back
+// to the tally, which answers a finite result; a tally result that is not a
+// finite number is the result itself, and the request fails.
+func TestQueryGroupedStats_NonFiniteAggregateFails(t *testing.T) {
+	req := &entity.ValidatedGroupedStatsRequest{
+		GroupBy: []entity.GroupExprValidated{{IsState: true}},
+		Aggregations: []entity.AggregationExprValidated{
+			{Op: entity.AggSum, Field: "$.v", Alias: "sum_v"},
+			{Op: entity.AggStdev, Field: "$.v", Alias: "stdev_v"},
+		},
+	}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	row := func(v string) *spi.Entity {
+		return &spi.Entity{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"v":` + v + `}`)}
+	}
+	native := func(aggs map[string]any) *fakeAggregator {
+		return &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: aggs,
+		}}}
+	}
+
+	for _, tc := range []struct {
+		name string
+		aggs map[string]any
+	}{
+		{"NativeInfinityFallsBackToTally", map[string]any{"sum_v": math.Inf(1), "stdev_v": 1.0}},
+		{"NativeNaNFallsBackToTally", map[string]any{"sum_v": 1.0, "stdev_v": math.NaN()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg := native(tc.aggs)
+			store := &fakeIterable{entities: []*spi.Entity{row("1e300"), row("3e300")}}
+			buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: store, fakeAggregator: agg}, spi.ModelRef{}, nil, req, nil)
+			if err != nil {
+				t.Fatalf("native %v: %v, want the tally's answer", tc.aggs, err)
+			}
+			if !agg.called {
+				t.Fatal("the native path was not tried")
+			}
+			if len(buckets) != 1 || buckets[0].Aggregations["sum_v"] != 4e300 {
+				t.Errorf("got %+v, want the tally's sum_v 4e300", buckets)
+			}
+		})
+	}
+	t.Run("NativeAndTallyBeyondFloat64", func(t *testing.T) {
+		agg := native(map[string]any{"sum_v": math.Inf(1), "stdev_v": 0.0})
+		store := &fakeIterable{entities: []*spi.Entity{row("1e308"), row("1e308")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: store, fakeAggregator: agg}, spi.ModelRef{}, nil, req, nil)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("TallySumBeyondFloat64", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("1e308"), row("1e308")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req, nil)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	t.Run("TallyStdevBeyondFloat64", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("-1.7e308"), row("1.7e308")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req, nil)
+		assertFailsAsInternal(t, buckets, err)
+	})
+	// The standard deviation of 1e300 and 3e300 is finite, though its squares
+	// are not: it is answered.
+	t.Run("FiniteResultsAnswer", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("1e300"), row("3e300")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req, nil)
+		if err != nil {
+			t.Fatalf("finite sum and stdev: %v", err)
+		}
+		if got := buckets[0].Aggregations["sum_v"]; got != 4e300 {
+			t.Errorf("sum_v = %v, want 4e300", got)
+		}
+		if got, _ := buckets[0].Aggregations["stdev_v"].(float64); math.Abs(got-math.Sqrt2*1e300) > 1e-12*math.Sqrt2*1e300 {
+			t.Errorf("stdev_v = %v, want %v", buckets[0].Aggregations["stdev_v"], math.Sqrt2*1e300)
+		}
+	})
+}
+
+// A zero aggregate is answered as 0. Which of -0 and 0 a minimum or a maximum
+// keeps depends on the order the numbers are read in, which differs between
+// backends and the tally, so the sign of a zero is not part of the answer.
+func TestQueryGroupedStats_ZeroIsAnsweredWithoutSign(t *testing.T) {
+	req := &entity.ValidatedGroupedStatsRequest{
+		GroupBy: []entity.GroupExprValidated{{IsState: true}},
+		Aggregations: []entity.AggregationExprValidated{
+			{Op: entity.AggMin, Field: "$.v", Alias: "min_v"},
+			{Op: entity.AggMax, Field: "$.v", Alias: "max_v"},
+		},
+	}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	row := func(v string) *spi.Entity {
+		return &spi.Entity{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"v":` + v + `}`)}
+	}
+	negZero := math.Copysign(0, -1)
+	assertUnsignedZero := func(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("QueryGroupedStats: %v", err)
+		}
+		if len(buckets) != 1 {
+			t.Fatalf("got %+v, want one bucket", buckets)
+		}
+		for _, alias := range []string{"min_v", "max_v"} {
+			f, ok := buckets[0].Aggregations[alias].(float64)
+			if !ok || f != 0 || math.Signbit(f) {
+				t.Errorf("%s = %v, want 0 without a sign", alias, buckets[0].Aggregations[alias])
+			}
+		}
+	}
+	t.Run("Native", func(t *testing.T) {
+		agg := &fakeAggregator{buckets: []spi.GroupedAggregateBucket{{
+			GroupKey:     []spi.GroupKeyEntry{{Path: "state", Value: "x"}},
+			Count:        2,
+			Aggregations: map[string]any{"min_v": negZero, "max_v": negZero},
+		}}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: agg}, spi.ModelRef{}, nil, req, nil)
+		if !agg.called {
+			t.Fatal("the native path was not tried")
+		}
+		assertUnsignedZero(t, buckets, err)
+	})
+	t.Run("Tally", func(t *testing.T) {
+		store := &fakeIterable{entities: []*spi.Entity{row("-0"), row("-1e-400")}}
+		buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, nil, req, nil)
+		assertUnsignedZero(t, buckets, err)
+	})
+}
+
+// TestQueryGroupedStats_TypedKeys: the tally keys a stored value by its type
+// and value. The number 5, 5.0 and 5e0 are one group keyed by the number 5,
+// the text "5" is another, and keys of one count are ordered numbers by value
+// before text, so 9 comes before 10. On the wire the number key is a JSON
+// number and the text key a JSON string.
+func TestQueryGroupedStats_TypedKeys(t *testing.T) {
+	rows := []*spi.Entity{
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":5}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":5.0}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":5e0}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":"5"}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":10}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"n":9}`)},
+	}
+	fields := map[string]schema.FieldDescriptor{
+		"$.n": {Path: "$.n", Types: []spi.DataType{spi.Integer, spi.Double, spi.String}},
+	}
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.n"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: rows}, spi.ModelRef{}, fields, req, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []struct {
+		value any
+		count int64
+	}{{json.Number("5"), 3}, {json.Number("9"), 1}, {json.Number("10"), 1}, {"5", 1}}
+	if len(buckets) != len(want) {
+		t.Fatalf("got %d buckets %+v, want %d", len(buckets), buckets, len(want))
+	}
+	for i, w := range want {
+		if got := buckets[i].GroupKey[0].Value; got != w.value || buckets[i].Count != w.count {
+			t.Errorf("bucket %d = %#v count %d, want %#v count %d", i, got, buckets[i].Count, w.value, w.count)
+		}
+	}
+	raw, err := json.Marshal(buckets)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, s := range []string{`"value":5}`, `"value":"5"}`, `"value":10}`} {
+		if !strings.Contains(string(raw), s) {
+			t.Errorf("response %s does not hold %s", raw, s)
+		}
+	}
+}
+
+// staleDateRows are entities holding a date at $.d, and staleFields a schema
+// older than them: it declares $.d INTEGER, so the date has no type on it.
+var staleDateRows = []*spi.Entity{
+	{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"d":"2024-06-01"}`)},
+	{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"d":"2024-06-01"}`)},
+}
+
+var staleFields = map[string]schema.FieldDescriptor{
+	"$.d": {Path: "$.d", Types: []spi.DataType{spi.Integer}},
+}
+
+var freshFields = map[string]schema.FieldDescriptor{
+	"$.d": {Path: "$.d", Types: []spi.DataType{spi.Integer, spi.LocalDate}},
+}
+
+// countingRefresh returns a refresh that answers fields and counts its calls.
+func countingRefresh(fields map[string]schema.FieldDescriptor, calls *int) func() (map[string]schema.FieldDescriptor, error) {
+	return func() (map[string]schema.FieldDescriptor, error) {
+		*calls++
+		return fields, nil
+	}
+}
+
+// TestQueryGroupedStats_StaleSchemaRefreshesOnce: a stored value the request's
+// schema cannot key (spi.ErrStaleSchema) is keyed on the schema as stored,
+// read once.
+func TestQueryGroupedStats_StaleSchemaRefreshesOnce(t *testing.T) {
+	for name, store := range map[string]spi.EntityStore{
+		"tally":  &fakeIterable{entities: staleDateRows},
+		"native": staleNativeBackend{fakeIterable: &fakeIterable{entities: staleDateRows}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+			svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+			buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, staleFields, req,
+				countingRefresh(freshFields, &calls))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls != 1 {
+				t.Errorf("refreshed %d times, want 1", calls)
+			}
+			if len(buckets) != 1 || buckets[0].Count != 2 || buckets[0].GroupKey[0].Value != "2024-06-01" {
+				t.Errorf("buckets %+v, want one group 2024-06-01 of 2", buckets)
+			}
+		})
+	}
+}
+
+// staleNativeBackend groups natively: it answers spi.ErrStaleSchema while the
+// date at $.d has no declared type, and declines otherwise, so the tally
+// answers.
+type staleNativeBackend struct{ *fakeIterable }
+
+func (staleNativeBackend) GroupedAggregate(_ context.Context, _ spi.ModelRef, groupBy []spi.GroupExpr, _ spi.Filter, _ spi.GroupedAggregationsOptions) ([]spi.GroupedAggregateBucket, error) {
+	if !slices.Contains(groupBy[0].Declared, spi.LocalDate) {
+		return nil, fmt.Errorf("%w: group-by path \"d\"", spi.ErrStaleSchema)
+	}
+	return nil, spi.ErrAggregationNotPushdownable
+}
+
+// TestQueryGroupedStats_StaleSchemaPersists_500: a value the stored schema
+// cannot key either fails the request as an internal error. It is never keyed
+// null, and the detail is not answered.
+func TestQueryGroupedStats_StaleSchemaPersists_500(t *testing.T) {
+	calls := 0
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: staleDateRows}, spi.ModelRef{}, staleFields, req,
+		countingRefresh(staleFields, &calls))
+	assertStale500(t, buckets, err)
+	if calls != 1 {
+		t.Errorf("refreshed %d times, want 1", calls)
+	}
+}
+
+// TestQueryGroupedStats_StaleSchemaWithNoRefreshLeft_500: a request that has
+// refreshed the model already does not refresh again; the stale value fails
+// it at once.
+func TestQueryGroupedStats_StaleSchemaWithNoRefreshLeft_500(t *testing.T) {
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: staleDateRows}, spi.ModelRef{}, staleFields, req, nil)
+	assertStale500(t, buckets, err)
+}
+
+// TestQueryGroupedStats_StaleSchemaModelGone_500: a refresh that finds no
+// model leaves the value untyped; the request fails as an internal error.
+func TestQueryGroupedStats_StaleSchemaModelGone_500(t *testing.T) {
+	calls := 0
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: staleDateRows}, spi.ModelRef{}, staleFields, req,
+		countingRefresh(nil, &calls))
+	assertStale500(t, buckets, err)
+}
+
+// TestQueryGroupedStats_StaleSchemaRefreshFails: a refresh that fails fails
+// the request with its error, which the transport answers as a 5xx. No
+// buckets are answered, and none keyed on the stale schema.
+func TestQueryGroupedStats_StaleSchemaRefreshFails(t *testing.T) {
+	outage := errors.New("connection refused")
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.d"}}}
+	svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+	buckets, err := svc.QueryGroupedStats(context.Background(), &fakeIterable{entities: staleDateRows}, spi.ModelRef{}, staleFields, req,
+		func() (map[string]schema.FieldDescriptor, error) { return nil, outage })
+	if err == nil || buckets != nil {
+		t.Fatalf("got buckets %+v and error %v, want the refresh's error", buckets, err)
+	}
+	if !errors.Is(err, outage) {
+		t.Errorf("error %v does not carry the refresh's error", err)
+	}
+	var appErr *common.AppError
+	if errors.As(err, &appErr) && appErr.Status < http.StatusInternalServerError {
+		t.Errorf("error %v is a %d; a failed refresh is no client fault", err, appErr.Status)
+	}
+}
+
+// assertStale500 asserts a 500 whose answer is generic and whose cause is
+// spi.ErrStaleSchema.
+func assertStale500(t *testing.T, buckets []entity.GroupedStatsBucket, err error) {
+	t.Helper()
+	var appErr *common.AppError
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusInternalServerError {
+		t.Fatalf("got buckets %+v and error %v, want a 500", buckets, err)
+	}
+	if !errors.Is(err, spi.ErrStaleSchema) {
+		t.Errorf("error %v does not carry spi.ErrStaleSchema for the log", err)
+	}
+	if strings.Contains(appErr.Message, "$.d") || strings.Contains(appErr.Message, `"d"`) {
+		t.Errorf("answer %q names the path; the detail goes to the log only", appErr.Message)
+	}
+}
+
+// TestQueryGroupedStats_DateKeysInTimeOrder: groups of one count are ordered
+// by key, and date keys by time: a whole second before the same second with a
+// fraction, though "08:00:00.5Z" comes first by its bytes. The order is the
+// same whether the tally or a native grouping answers.
+func TestQueryGroupedStats_DateKeysInTimeOrder(t *testing.T) {
+	wantOrder := []any{"2024-06-01T08:00:00Z", "2024-06-01T08:00:00.5Z", "2024-06-01T08:00:01Z"}
+	fields := map[string]schema.FieldDescriptor{
+		"$.at": {Path: "$.at", Types: []spi.DataType{spi.ZonedDateTime}},
+	}
+	req := &entity.ValidatedGroupedStatsRequest{GroupBy: []entity.GroupExprValidated{{Path: "$.at"}}}
+	rows := []*spi.Entity{
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T08:00:01Z"}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T08:00:00.5Z"}`)},
+		{Meta: spi.EntityMeta{State: "x"}, Data: []byte(`{"at":"2024-06-01T10:00:00+02:00"}`)},
+	}
+	native := &fakeAggregator{}
+	for _, k := range []any{"2024-06-01T08:00:01Z", "2024-06-01T08:00:00.5Z", "2024-06-01T08:00:00Z"} {
+		native.buckets = append(native.buckets, spi.GroupedAggregateBucket{GroupKey: []spi.GroupKeyEntry{{Path: "at", Value: k}}, Count: 1})
+	}
+	for name, store := range map[string]spi.EntityStore{
+		"tally":  &fakeIterable{entities: rows},
+		"native": dualBackend{fakeIterable: &fakeIterable{}, fakeAggregator: native},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := entity.NewGroupedStatsService(10000, newFixedConsistency())
+			buckets, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{}, fields, req, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var got []any
+			for _, b := range buckets {
+				got = append(got, b.GroupKey[0].Value)
+			}
+			if !slices.Equal(got, wantOrder) {
+				t.Errorf("keys in the order %v, want %v", got, wantOrder)
+			}
+		})
+	}
 }

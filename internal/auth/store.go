@@ -116,8 +116,8 @@ var ErrTrustedKeyNotFound = errors.New("trusted key not found")
 // tenantID's keys alone: another tenant's key with the same kid is absent.
 // Every method reads or writes the store itself — there is no node copy —
 // so a change is in force on every node when the call returns. A store
-// failure is returned wrapped, so a storage-unavailable error keeps its
-// marker (interface{ StorageUnavailable() bool }).
+// failure is returned wrapped, so a storage-unavailable error still matches
+// spi.ErrStorageUnavailable.
 type TrustedKeyStore interface {
 	// Register adds or replaces tk (an upsert on its tenant and kid). With
 	// invalidatePrevious, every other key of the tenant is invalidated at

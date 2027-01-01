@@ -209,7 +209,8 @@ func RunCalloutFunctionFailsOver(t *testing.T, fixture BackendFixture) {
 
 // RunCalloutMemberFailedStops: a compute node that answers "failed" ends the
 // callout — declared idempotent or not — and its message and verdict reach the
-// client.
+// client. So does one whose answer is of another kind than the callout: read as
+// what it says, it would be a success without data.
 func RunCalloutMemberFailedStops(t *testing.T, fixture BackendFixture) {
 	requireComputeClients(t, fixture)
 	cases := []struct {
@@ -223,6 +224,8 @@ func RunCalloutMemberFailedStops(t *testing.T, fixture BackendFixture) {
 		{"no-verdict", ComputeBehaviourFail, "noop", false, "processor noop failed: scripted failure: fail"},
 		{"verdict-false", ComputeBehaviourCatalog, "inject-error-not-retryable", false,
 			"processor inject-error-not-retryable failed: inject-error-not-retryable: deliberate failure"},
+		{"other-kind", ComputeBehaviourOtherKind, "noop", false,
+			"processor noop failed: the compute member's response could not be read: the answer was of another type"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

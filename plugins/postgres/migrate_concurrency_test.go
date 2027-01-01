@@ -107,13 +107,14 @@ func mustExec(t *testing.T, conn *pgxpool.Conn, sql string, args ...any) {
 // migrations create indexes, so this is not hypothetical.
 func TestMigrationRuntimeParams_DoNotInheritAppCeilings(t *testing.T) {
 	pool := newPoolWithCeilings(t, 5*time.Minute, 5*time.Minute)
-	db := openDB(pool, 5*time.Minute)
+	db := openDB(pool, 5*time.Minute, true)
 	defer db.Close()
 
 	for setting, want := range map[string]string{
 		"statement_timeout":                   "0",
 		"idle_in_transaction_session_timeout": "0",
 		"lock_timeout":                        "300000",
+		"cyoda.entity_periods":                "on",
 	} {
 		var got string
 		if err := db.QueryRow("SHOW " + setting).Scan(&got); err != nil {
@@ -165,7 +166,7 @@ func TestOpenDB_DoesNotLeakIntoTheAppPool(t *testing.T) {
 	defer held.Release()
 	heldPID := backendPID(t, held)
 
-	_ = openDB(pool, 5*time.Minute)
+	_ = openDB(pool, 5*time.Minute, true)
 
 	fresh, err := pool.Acquire(ctx)
 	if err != nil {
@@ -201,7 +202,7 @@ func TestOpenDB_DoesNotLeakIntoTheAppPool(t *testing.T) {
 // connection, with a hostile ceiling in the DSN.
 func TestE2E_MigratePoolConfig_OverridesACeilingFromTheDSN(t *testing.T) {
 	dsn := dsnWithParam(t, testDBURL(t), "statement_timeout", "1s")
-	poolCfg, err := migratePoolConfig(dsn, 5*time.Minute)
+	poolCfg, err := migratePoolConfig(dsn, 5*time.Minute, true)
 	if err != nil {
 		t.Fatalf("migratePoolConfig: %v", err)
 	}
@@ -218,6 +219,7 @@ func TestE2E_MigratePoolConfig_OverridesACeilingFromTheDSN(t *testing.T) {
 		"statement_timeout":                   "0",
 		"idle_in_transaction_session_timeout": "0",
 		"lock_timeout":                        "300000",
+		"cyoda.entity_periods":                "on",
 	} {
 		var got string
 		if err := pool.QueryRow(ctx, "SHOW "+setting).Scan(&got); err != nil {
@@ -268,7 +270,7 @@ func TestE2E_RunMigrateWithDSN_CompletesWithACeilingInTheDSN(t *testing.T) {
 
 	// The schema is now at this binary's max version: a compatibility check that
 	// refuses to auto-migrate passes only when nothing is pending.
-	db := openDB(resetPool, defaultMigrateLockTimeout)
+	db := openDB(resetPool, defaultMigrateLockTimeout, true)
 	defer db.Close()
 	if err := checkSchemaCompat(ctx, db, false); err != nil {
 		t.Fatalf("after RunMigrateWithDSN the schema is not at max version: %v", err)
@@ -431,7 +433,7 @@ func headVersion(t *testing.T) int {
 // state a running cluster is normally in.
 func migrateToHead(t *testing.T, dsn string) {
 	t.Helper()
-	if err := runMigrations(context.Background(), openPool(t, dsn), defaultMigrateLockTimeout); err != nil {
+	if err := runMigrations(context.Background(), openPool(t, dsn), defaultMigrateLockTimeout, true); err != nil {
 		t.Fatalf("migrate %s to head: %v", dsnDatabase(dsn), err)
 	}
 }
@@ -535,7 +537,7 @@ func TestEnsureSchema_ConcurrentMigratorIsNotReportedAsDirty(t *testing.T) {
 		})
 	}
 
-	err := ensureSchemaWith(context.Background(), openPool(t, dsn), true, 5*time.Minute, seam)
+	err := ensureSchemaWith(context.Background(), openPool(t, dsn), true, 5*time.Minute, true, seam)
 	if peerDone != nil {
 		<-peerDone
 	}
@@ -554,7 +556,7 @@ func TestEnsureSchema_GenuinelyDirtySchemaStillFailsFast(t *testing.T) {
 	migrateToHead(t, dsn)
 	stampDirty(t, dsn, headVersion(t))
 
-	err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute)
+	err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute, true)
 	if err == nil {
 		t.Fatal("a genuinely dirty schema was allowed to start")
 	}
@@ -586,7 +588,7 @@ func TestEnsureSchema_DatabaseNewerThanBinaryStillRefuses(t *testing.T) {
 	migrateToHead(t, dsn)
 	stampVersion(t, dsn, headVersion(t)+5, false)
 
-	err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute)
+	err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute, true)
 	if err == nil || !strings.Contains(err.Error(), "newer than this binary") {
 		t.Fatalf("started against a database newer than the binary: %v", err)
 	}
@@ -599,7 +601,7 @@ func TestEnsureSchema_SingleNodeMigratesItself(t *testing.T) {
 		t.Skip("requires a live PostgreSQL")
 	}
 	dsn := freshDatabase(t)
-	if err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute); err != nil {
+	if err := ensureSchema(context.Background(), openPool(t, dsn), true, 5*time.Minute, true); err != nil {
 		t.Fatalf("single-node install failed to migrate itself: %v", err)
 	}
 	if v, dirty := schemaState(t, dsn); v != headVersion(t) || dirty {
@@ -623,7 +625,7 @@ func TestRunMigrateWithDSN_ConcurrentWithNodeBoot(t *testing.T) {
 	go func() { defer wg.Done(); errs[0] = RunMigrateWithDSN(context.Background(), dsn) }()
 	go func() {
 		defer wg.Done()
-		errs[1] = ensureSchema(context.Background(), pool, true, 5*time.Minute)
+		errs[1] = ensureSchema(context.Background(), pool, true, 5*time.Minute, true)
 	}()
 	wg.Wait()
 	for i, err := range errs {
@@ -650,7 +652,7 @@ func TestEnsureSchema_BoundedLockWaitSaysWhatHappened(t *testing.T) {
 	started, peerDone := transientMigratingPeer(t, dsn, headVersion(t), 3*time.Second)
 	<-started // the peer holds the migration lock
 
-	err := ensureSchema(context.Background(), openPool(t, dsn), true, 300*time.Millisecond)
+	err := ensureSchema(context.Background(), openPool(t, dsn), true, 300*time.Millisecond, true)
 	<-peerDone
 	if err == nil {
 		t.Fatal("started while a peer held the migration lock")
@@ -705,7 +707,7 @@ func TestEnsureSchema_NewerPeerMigratingIsNotReportedAsDirty(t *testing.T) {
 		<-ready // the peer holds the lock and has stamped dirty at head+1
 	})
 
-	err := ensureSchemaWith(context.Background(), openPool(t, dsn), true, 5*time.Minute, seam)
+	err := ensureSchemaWith(context.Background(), openPool(t, dsn), true, 5*time.Minute, true, seam)
 	if peerDone != nil {
 		<-peerDone
 	}
@@ -743,7 +745,7 @@ func TestEnsureSchema_CompatCheckWaitsOutAPeersMigration(t *testing.T) {
 		<-ready
 	})
 
-	err := ensureSchemaWith(context.Background(), openPool(t, dsn), false, 5*time.Minute, seam)
+	err := ensureSchemaWith(context.Background(), openPool(t, dsn), false, 5*time.Minute, true, seam)
 	if peerDone != nil {
 		<-peerDone
 	}
@@ -836,7 +838,7 @@ func TestEnsureSchema_CancelledContextSaysItOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := ensureSchema(ctx, openPool(t, dsn), true, 5*time.Minute)
+	err := ensureSchema(ctx, openPool(t, dsn), true, 5*time.Minute, true)
 	if err == nil {
 		t.Fatal("a cancelled context still completed the boot sequence")
 	}

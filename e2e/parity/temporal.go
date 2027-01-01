@@ -1,8 +1,12 @@
 package parity
 
 import (
+	"maps"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/cyoda/cyoda-go/e2e/parity/client"
 )
@@ -242,12 +246,11 @@ func RunTemporalGetAsAtPopulatesFullMeta(t *testing.T, fixture BackendFixture) {
 }
 
 // RunPITDeletedSinceInstant asserts that an entity deleted AFTER a captured
-// instant is still part of the model's snapshot at that instant, and absent
-// from the current (no pointInTime) listing. This is the edge a postgres
-// point-in-time read that enumerates live entities and probes each one's
-// revision — rather than walking every revision of every entity — must not
-// get wrong: a since-deleted entity has no live row to enumerate today, so
-// the read must still surface it for an instant that predates the delete.
+// instant is still part of the model's snapshot at that instant, beside one
+// unchanged since, and one deleted BEFORE it is not: in the list, the search,
+// the count and the statistics by state. A since-deleted entity has no live row to enumerate
+// today, so a read that starts from the live entities must still surface it
+// for an instant that predates the delete.
 func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -256,33 +259,85 @@ func RunPITDeletedSinceInstant(t *testing.T, fixture BackendFixture) {
 	const modelVersion = 1
 	setupTemporalWorkflow(t, c, modelName, modelVersion)
 
-	id, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"Temporal","amount":0,"status":"init"}`)
-	if err != nil {
-		t.Fatalf("CreateEntity: %v", err)
+	create := func() uuid.UUID {
+		t.Helper()
+		id, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"Temporal","amount":0,"status":"init"}`)
+		if err != nil {
+			t.Fatalf("CreateEntity: %v", err)
+		}
+		return id
 	}
-	instant := LatestChangeTime(t, c, id)
+	id := create()
+	untouched := create()
+	gone := create()
+	if err := c.DeleteEntity(t, gone); err != nil {
+		t.Fatalf("DeleteEntity (before the instant): %v", err)
+	}
+	// The instant of the delete itself: from it on the entity is gone.
+	instant := LatestChangeTime(t, c, gone)
 
+	// A distinct millisecond for the delete after the instant; see
+	// pit_boundary.go.
+	time.Sleep(2 * time.Millisecond)
 	if err := c.DeleteEntity(t, id); err != nil {
-		t.Fatalf("DeleteEntity: %v", err)
+		t.Fatalf("DeleteEntity (after the instant): %v", err)
 	}
 
-	atInstant, err := c.ListEntitiesByModelAt(t, modelName, modelVersion, instant)
+	alive := []string{id.String(), untouched.String()}
+	slices.Sort(alive)
+	onlyAlive := func(read string, got []client.EntityResult, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s at the instant: %v", read, err)
+		}
+		ids := make([]string, len(got))
+		for i, e := range got {
+			ids[i] = e.Meta.ID
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, alive) {
+			t.Errorf("%s at the instant: got entities %v, want %v", read, ids, alive)
+		}
+	}
+	listed, err := c.ListEntitiesByModelAt(t, modelName, modelVersion, instant)
+	onlyAlive("list", listed, err)
+	found, err := c.SyncSearchAt(t, modelName, modelVersion,
+		`{"type":"simple","jsonPath":"$.name","operatorType":"EQUALS","value":"Temporal"}`, instant)
+	onlyAlive("search", found, err)
+
+	count, err := c.ModelCountAt(t, modelName, modelVersion, instant)
 	if err != nil {
-		t.Fatalf("ListEntitiesByModelAt(instant): %v", err)
+		t.Fatalf("count at the instant: %v", err)
 	}
-	if len(atInstant) != 1 {
-		t.Fatalf("at the instant (before the delete): got %d entities, want 1", len(atInstant))
+	if count != 2 {
+		t.Errorf("count at the instant: got %d, want 2", count)
 	}
-	if atInstant[0].Meta.ID != id.String() {
-		t.Errorf("at the instant: got entity %q, want %q", atInstant[0].Meta.ID, id.String())
+
+	states, err := c.StateCountsAt(t, modelName, modelVersion, instant)
+	if err != nil {
+		t.Fatalf("statistics by state at the instant: %v", err)
+	}
+	if want := map[string]int64{"CREATED": 2}; !maps.Equal(states, want) {
+		t.Errorf("statistics by state at the instant: got %v, want %v", states, want)
+	}
+
+	buckets, err := c.QueryGroupedStats(t, modelName, modelVersion, client.GroupedStatsRequest{
+		GroupBy:     []string{"state"},
+		PointInTime: &instant,
+	})
+	if err != nil {
+		t.Fatalf("grouped statistics at the instant: %v", err)
+	}
+	if len(buckets) != 1 || buckets[0].Count != 2 {
+		t.Errorf("grouped statistics at the instant: got %+v, want one bucket of 2", buckets)
 	}
 
 	now, err := c.ListEntitiesByModel(t, modelName, modelVersion)
 	if err != nil {
 		t.Fatalf("ListEntitiesByModel (current): %v", err)
 	}
-	if len(now) != 0 {
-		t.Fatalf("now (after the delete): got %d entities, want 0", len(now))
+	if len(now) != 1 || now[0].Meta.ID != untouched.String() {
+		t.Fatalf("now (after both deletes): got %+v, want only %s", now, untouched)
 	}
 }
 

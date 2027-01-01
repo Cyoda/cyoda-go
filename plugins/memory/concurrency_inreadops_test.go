@@ -196,7 +196,7 @@ func TestExists_VsRollback_NoRace(t *testing.T) {
 }
 
 // TestCount_VsRollback_NoRace flags the missing tx.OpMu.RLock in
-// Count's tx-path (countTx), the same tx.RolledBack/tx.Buffer/tx.Deletes
+// Count's tx-path (allStateCounts), the same tx.RolledBack/tx.Buffer/tx.Deletes
 // race shape the other tx-path reads in this file guard against.
 func TestCount_VsRollback_NoRace(t *testing.T) {
 	runOpVsRollback(t, "Count",

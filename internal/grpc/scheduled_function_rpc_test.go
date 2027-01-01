@@ -75,6 +75,9 @@ func newTestEnvWithOwner(t *testing.T, answerLimitDefault, answerLimitMax time.D
 		t.Fatalf("token.NewSigner: %v", err)
 	}
 	dispatcher := NewProcessorDispatcher(registry, NewRoundRobinSelector(registry), signer, answerLimitDefault, answerLimitMax, 30*time.Second, false)
+	if owner.Dialer != nil {
+		dispatcher.UseEndpoints(owner.Endpoints, owner.Dialer)
+	}
 	if NewOwnerForTest == nil {
 		t.Fatal("owner_wiring_test.go did not set NewOwnerForTest")
 	}
@@ -152,12 +155,18 @@ func schedFnConfigJSON(name, tags string, responseTimeoutMs int64) string {
 // envelope.
 func createScheduledEntity(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, modelName string) events.EntityTransactionResponseJson {
 	t.Helper()
+	return createNamedEntity(t, svc, ctx, modelName, "Test Order")
+}
+
+// createNamedEntity is createScheduledEntity for an entity with the given name.
+func createNamedEntity(t *testing.T, svc *CloudEventsServiceImpl, ctx context.Context, modelName, name string) events.EntityTransactionResponseJson {
+	t.Helper()
 	createCE := makeCE(EntityCreateRequest, map[string]any{
 		"id":         "create-1",
 		"dataFormat": "JSON",
 		"payload": map[string]any{
 			"model": map[string]any{"name": modelName, "version": 1},
-			"data":  map[string]any{"name": "Test Order", "amount": 100, "status": "draft"},
+			"data":  map[string]any{"name": name, "amount": 100, "status": "draft"},
 		},
 	})
 	resp, err := svc.EntityManage(ctx, createCE)
@@ -305,6 +314,7 @@ func TestRPC_ScheduledFunction_MalformedResult_Envelope(t *testing.T) {
 		}
 		member := svc.registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
+			EventType:  EntityFunctionCalculationResponse,
 			Success:    true,
 			ResultKind: "Schedule",
 			// Both fireAt and fireAfterMs set — resolveSchedule requires exactly one.
@@ -356,6 +366,7 @@ func TestRPC_ScheduledFunction_ExplicitFire_ReturnsTransitionNotFound(t *testing
 		}
 		member := svc.registry.Get(memberID)
 		member.CompleteRequest(reqID, &ProcessingResponse{
+			EventType:  EntityFunctionCalculationResponse,
 			Success:    true,
 			ResultKind: "Schedule",
 			// Far future — never fires mid-test.

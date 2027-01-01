@@ -48,7 +48,7 @@ Scale envelope depends on the active storage plugin:
 > - **`sqlite`** — persistent, zero-ops single-node storage for desktop,
 >   edge, and containerised single-node production.
 > - **`postgres`** — durable multi-node storage; works against any
->   managed PostgreSQL 14+ platform.
+>   managed PostgreSQL platform (version 18; 17 is the oldest that works).
 >
 > A commercial `cassandra` plugin is also available from Cyoda for
 > deployments that need horizontal write scalability beyond what a
@@ -128,22 +128,26 @@ costs.** Current-state reads are primary-key lookups on a materialised
 `entities` table (one row per live entity). A single-entity historical
 read (`GetAsAt`) is an indexed seek against a dedicated bi-temporal
 composite index (`idx_ev_bitemporal` on
-`(tenant_id, entity_id, valid_time DESC, transaction_time DESC)` in the
-postgres plugin). A model-wide historical read (`GetPage(asAt)`,
-`Iterate(pointInTime)`, point-in-time search and grouped statistics)
-enumerates the model's entities and probes each one's revision at the
-instant through that same index — one seek per entity, bounded by the
-size of the model. No version-chain scan, no rebuild, no reconstruction
-from an event log.
+`(entity_id, tenant_id, valid_time DESC, transaction_time DESC)` in the
+postgres plugin). A page of a model at an instant (`GetPage(asAt)`) walks
+the model in id order and seeks the version only of the entities changed
+since. A model-wide historical read (`Iterate(pointInTime)`, point-in-time
+search, counts and grouped statistics) takes, in the postgres and sqlite
+plugins, each entity unchanged since the instant from its current row. The
+version of an entity changed since is found through an index: by one seek per
+entity in its history, or, on a PostgreSQL database installed with the period
+table, in that table, which records the period of every replaced version. No version-chain scan, no rebuild, no
+reconstruction from an event log.
 
 This combination — transactional safety with no phantom-wide
-trade-offs, plus audit-grade history with no performance penalty —
+trade-offs, plus audit-grade history read through indexes —
 is what an Entity Database Management System is for. Systems that
 bolt on audit trails after the fact typically pay either a write-path
 tax (double-write to an audit table, eventually consistent), a
 read-path tax (reconstruct state from an event log on every historical
-read), or both. Cyoda-Go pays neither: history is the native storage
-model, and the current-state projection is the cache.
+read), or both. In Cyoda-Go history is the native storage model, written
+in the same transaction as the current-state projection, and never
+eventually consistent with it.
 
 ### Cost Model
 
@@ -440,7 +444,7 @@ SUBMIT ──► RUNNING ──► SUCCESSFUL ──► (retrieve results)
 
 **Multi-node persistence:** In PostgreSQL mode, snapshot jobs and results are stored in `search_jobs` and `search_job_results` tables. Any node can create or retrieve snapshots. In memory mode, snapshots are node-local.
 
-**Point-in-time:** The job captures `pointInTime` at submission (caller-specified or wall clock). Result entity IDs are stored; entity data is re-fetched at the job's point-in-time on retrieval.
+**Point-in-time:** The job captures `pointInTime` at submission (caller-specified, or a fresh consistency time). Result entity IDs are stored; entity data is re-fetched at the job's point-in-time on retrieval.
 
 ### Predicate Operators (26)
 
@@ -513,6 +517,10 @@ Processors and criteria define required tags in their configuration. Calculation
 - **Active:** Member receives dispatch requests, sends responses
 - **Keep-alive:** Server sends periodic keep-alive (configurable interval/timeout). Missed keep-alive marks member offline.
 - **Disconnect:** Member disconnects or times out. Pending dispatches fail with `COMPUTE_MEMBER_DISCONNECTED`.
+
+### Callout Endpoints and the Sidecar
+
+A compute node need not dial in. An operator can list addresses of compute nodes (`CYODA_CALLOUT_ENDPOINTS_FILE`), each with its tenant and tags; cyoda then opens a gRPC stream to such an address for each try of a callout, and callbacks come back on the same stream. `cyoda sidecar` serves such an address beside an application that is a plain HTTP service: it posts each callout to the application and takes the application's callbacks to cyoda.
 
 ### Transaction Context Propagation
 
@@ -779,8 +787,8 @@ Cyoda-Go compiles to a single Go binary. No runtime dependencies beyond the bina
 |------|-------------|----------|
 | **Standalone (memory)** | None | Development, testing, CI |
 | **Standalone (sqlite)** | None — embedded WASM SQLite + a writable data directory | Desktop, edge, containerised single-node production |
-| **Standalone (PostgreSQL)** | PostgreSQL 14+ | Single-node production |
-| **Multi-node cluster** | PostgreSQL 14+, nginx LB | HA production |
+| **Standalone (PostgreSQL)** | PostgreSQL 18 | Single-node production |
+| **Multi-node cluster** | PostgreSQL 18, nginx LB | HA production |
 
 ### Multi-Node Docker Deployment
 
@@ -811,7 +819,7 @@ A running binary has exactly one active storage plugin. Per-store routing (mixin
 |--------|--------------|----------|
 | **memory** (default) | None — in-process Go maps | Rapid development, agent-driven application engineering, embedded/test usage. Single-node only; data is lost on restart. |
 | **sqlite** | None — WASM SQLite embedded in the binary | Persistent single-node storage for desktop, edge, and containerised single-node production. Single-process only (flock-guarded); no NFS. |
-| **postgres** | PostgreSQL 14+ | Production durability; single-node or multi-node clusters (2–20 nodes) behind a load balancer. All cluster state flows through PostgreSQL as the consistency authority. |
+| **postgres** | PostgreSQL 18 | Production durability; single-node or multi-node clusters (2–20 nodes) behind a load balancer. All cluster state flows through PostgreSQL as the consistency authority. |
 
 ### Commercial Plugin (available from Cyoda)
 
@@ -924,7 +932,7 @@ own envelope (contact Cyoda).
 - **Write-heavy workloads at scale:** All writes go through a single PostgreSQL primary. The PostgreSQL plugin cannot shard writes across storage nodes. The commercial `cassandra` plugin from Cyoda is the answer for deployments that outgrow a single PostgreSQL instance and need horizontal write scalability.
 - **Long-running transactions:** A 10-second processor holds a PG connection for 10+ seconds, limiting concurrency.
 - **Large cluster sizes:** Beyond 10 nodes, the benefits of adding nodes diminish — compute capacity scales, but write capacity does not.
-- **Unbounded version histories:** Append-only entity versioning has no built-in archival. Long-lived entities with frequent updates accumulate version chains that slow point-in-time queries.
+- **Unbounded version histories:** Append-only entity versioning has no built-in archival. Long-lived entities with frequent updates accumulate version chains that take storage and slow the reads of an entity's whole change history.
 
 ### When to Switch Plugins
 

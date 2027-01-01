@@ -32,19 +32,19 @@ func TestDispatch_MemberTextHoldingNULIsUnreadable(t *testing.T) {
 		dispatch func(d *ProcessorDispatcher, ctx context.Context) error
 	}{
 		"criterion reason": {
-			resp:     &ProcessingResponse{Success: true, Matches: &no, Reason: "too\x00small", Warnings: []string{"the member warns"}},
+			resp:     &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: true, Matches: &no, Reason: "too\x00small", Warnings: []string{"the member warns"}},
 			dispatch: criterion,
 		},
 		"criterion failure text": {
-			resp:     &ProcessingResponse{Success: false, Error: "bad\x00input", Warnings: []string{"the member warns"}},
+			resp:     &ProcessingResponse{EventType: EntityCriteriaCalculationResponse, Success: false, Error: "bad\x00input", Warnings: []string{"the member warns"}},
 			dispatch: criterion,
 		},
 		"processor failure text": {
-			resp:     &ProcessingResponse{Success: false, Error: "card\x00declined", Warnings: []string{"the member warns"}},
+			resp:     &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: false, Error: "card\x00declined", Warnings: []string{"the member warns"}},
 			dispatch: processor,
 		},
 		"error text on a success answer": {
-			resp:     &ProcessingResponse{Success: true, Error: "ignored\x00text", Warnings: []string{"the member warns"}},
+			resp:     &ProcessingResponse{EventType: EntityProcessorCalculationResponse, Success: true, Error: "ignored\x00text", Warnings: []string{"the member warns"}},
 			dispatch: processor,
 		},
 	} {

@@ -31,14 +31,13 @@ import (
 )
 
 // admissionMatrixCase is one row of the type × value matrix: a declared
-// type, a value as schema.Admit sees it (json.Number / string / bool), the
-// raw literal spi.ExpandLeaf/spi.EvalLeaf expect for the same value, and
-// whether the type is expected to hold it.
+// type, a value as schema.Admit sees it (json.Number / string / bool) — which
+// is also the operand that searches for it — and whether the type is expected
+// to hold it.
 type admissionMatrixCase struct {
 	name     string
 	declared schema.DataType
 	value    any
-	operand  string
 	wantHeld bool
 }
 
@@ -50,30 +49,30 @@ type admissionMatrixCase struct {
 // over that family.
 var admissionMatrix = []admissionMatrixCase{
 	// Numeric family.
-	{"INTEGER at its ceiling", schema.Integer, num("2147483647"), "2147483647", true},
-	{"whole number past 2^31 into DOUBLE", schema.Double, num("2147483648"), "2147483648", true},
-	{"DOUBLE at the magnitude ceiling", schema.Double, num("9.99999999999999e292"), "9.99999999999999e292", true},
-	{"DOUBLE holding 15 significant digits", schema.Double, num("1.23456789012345"), "1.23456789012345", true},
-	{"DOUBLE at the scale-292 boundary", schema.Double, num("1e-292"), "1e-292", true},
-	{"DOUBLE refuses 16 significant digits (precision boundary)", schema.Double, num("1.234567890123456"), "1.234567890123456", false},
-	{"DOUBLE refuses scale past 292", schema.Double, num("1e-400"), "1e-400", false},
-	{"DOUBLE refuses above the magnitude ceiling", schema.Double, num("9.99999999999999e300"), "9.99999999999999e300", false},
-	{"BIG_DECIMAL holds a high scale (magnitude-only admission)", schema.BigDecimal, num("1.23456789012345678901234567890"), "1.23456789012345678901234567890", true},
-	{"UNBOUND_INTEGER holds a huge whole number", schema.UnboundInteger, num("1e40"), "1e40", true},
-	{"UNBOUND_INTEGER refuses a fraction", schema.UnboundInteger, num("1.5"), "1.5", false},
-	{"UNBOUND_DECIMAL is the sink", schema.UnboundDecimal, num("9.99999999999999e300"), "9.99999999999999e300", true},
+	{"INTEGER at its ceiling", schema.Integer, num("2147483647"), true},
+	{"whole number past 2^31 into DOUBLE", schema.Double, num("2147483648"), true},
+	{"DOUBLE at the magnitude ceiling", schema.Double, num("9.99999999999999e292"), true},
+	{"DOUBLE holding 15 significant digits", schema.Double, num("1.23456789012345"), true},
+	{"DOUBLE at the scale-292 boundary", schema.Double, num("1e-292"), true},
+	{"DOUBLE refuses 16 significant digits (precision boundary)", schema.Double, num("1.234567890123456"), false},
+	{"DOUBLE refuses scale past 292", schema.Double, num("1e-400"), false},
+	{"DOUBLE refuses above the magnitude ceiling", schema.Double, num("9.99999999999999e300"), false},
+	{"BIG_DECIMAL holds a high scale (magnitude-only admission)", schema.BigDecimal, num("1.23456789012345678901234567890"), true},
+	{"UNBOUND_INTEGER holds a huge whole number", schema.UnboundInteger, num("1e40"), true},
+	{"UNBOUND_INTEGER refuses a fraction", schema.UnboundInteger, num("1.5"), false},
+	{"UNBOUND_DECIMAL is the sink", schema.UnboundDecimal, num("9.99999999999999e300"), true},
 
 	// String / temporal family — the same implication, stated over a
 	// different JSON kind and a different admission rule (§4's kind table
 	// and exact-classification rule, not §5's numeric predicate).
-	{"STRING holds a date-shaped string", schema.String, "2026-03-01", "2026-03-01", true},
-	{"STRING holds an ordinary string", schema.String, "hello", "hello", true},
-	{"STRING refuses a number", schema.String, num("5"), "5", false},
-	{"ZONED_DATE_TIME holds a timestamp", schema.ZonedDateTime, "2026-03-01T10:00:00Z", "2026-03-01T10:00:00Z", true},
-	{"ZONED_DATE_TIME refuses a year", schema.ZonedDateTime, "2026", "2026", false},
+	{"STRING holds a date-shaped string", schema.String, "2026-03-01", true},
+	{"STRING holds an ordinary string", schema.String, "hello", true},
+	{"STRING refuses a number", schema.String, num("5"), false},
+	{"ZONED_DATE_TIME holds a timestamp", schema.ZonedDateTime, "2026-03-01T10:00:00Z", true},
+	{"ZONED_DATE_TIME refuses a year", schema.ZonedDateTime, "2026", false},
 
 	// Boolean.
-	{"BOOLEAN holds true", schema.Boolean, true, "true", true},
+	{"BOOLEAN holds true", schema.Boolean, true, true},
 }
 
 // dataTypesEqual compares two DataType slices for exact byte-for-byte
@@ -169,9 +168,9 @@ func TestTypeAdmissionProperty_HeldValueIsFindable(t *testing.T) {
 				return // vacuous: nothing to find for a value that was not held.
 			}
 
-			exp, err := spi.ExpandLeaf(spi.FilterEq, tc.operand, nil, []schema.DataType{tc.declared})
+			exp, err := spi.ExpandLeaf(spi.FilterEq, tc.value, nil, []schema.DataType{tc.declared})
 			if err != nil {
-				t.Fatalf("%s admits %q but ExpandLeaf errored: %v", tc.declared, tc.operand, err)
+				t.Fatalf("%s admits %v but ExpandLeaf errored: %v", tc.declared, tc.value, err)
 			}
 
 			var stored gjson.Result
@@ -190,7 +189,7 @@ func TestTypeAdmissionProperty_HeldValueIsFindable(t *testing.T) {
 			}
 
 			if !spi.EvalLeaf(exp, stored) {
-				t.Errorf("%s admits %q but EQUALS cannot find it", tc.declared, tc.operand)
+				t.Errorf("%s admits %v but EQUALS cannot find it", tc.declared, tc.value)
 			}
 		})
 	}

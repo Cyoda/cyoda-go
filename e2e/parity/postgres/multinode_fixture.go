@@ -254,7 +254,7 @@ func MustSetupMultiNodeWithOpts(t *testing.T, n int, extraEnv []string, launch f
 	// heartbeat connection (1) and a model pool (8), plus the test's own
 	// reader: 6 x 44 + 1, above the default of 100.
 	opts = append(opts, testcontainers.WithCmdArgs("-c", "max_connections=400"))
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		t.Fatalf("failed to start postgres container: %v", err)
 	}
@@ -263,7 +263,7 @@ func MustSetupMultiNodeWithOpts(t *testing.T, n int, extraEnv []string, launch f
 		_ = pgContainer.Terminate(ctx)
 	}
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		containerCleanup()
 		t.Fatalf("failed to get postgres connection string: %v", err)

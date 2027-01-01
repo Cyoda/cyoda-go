@@ -122,7 +122,7 @@ func TestRLS_ApplicationLevelIsolation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
 
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 
 	ctxA := ctxWithTenant("tenant-A")
 	ctxB := ctxWithTenant("tenant-B")

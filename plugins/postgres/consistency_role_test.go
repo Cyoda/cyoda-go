@@ -73,7 +73,7 @@ func TestConsistencyTime_DocumentedGrantsSuffice(t *testing.T) {
 	owner, role, _ := newDocumentedGrantsRole(t)
 	const tenant spi.TenantID = "ct-role-tenant"
 	ctx := ctxWithTenant(tenant)
-	f := postgres.NewStoreFactory(role)
+	f := postgres.NewStoreFactoryForTest(t, role)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	tm := ctTM(t, f, ctx)
 
@@ -118,9 +118,8 @@ func TestConsistencyTime_DocumentedGrantsSuffice(t *testing.T) {
 
 // The plugin calls cyoda_stamp and cyoda_consistency_time by unqualified name
 // on its own connection, which runs with the owner's rights. A role that may
-// create objects in the functions' schema (PostgreSQL 14's default for
-// public) can add an overload of either function, which is legal because the
-// signature differs. Unless the plugin's call names the argument types, an
+// create objects in the functions' schema can add an overload of either
+// function, which is legal because the signature differs. Unless the plugin's call names the argument types, an
 // overload whose type PostgreSQL prefers for an untyped parameter would be
 // chosen — and run with the plugin's rights — or make the call ambiguous or
 // unencodable, failing every commit. With typed calls the real functions are
@@ -151,7 +150,7 @@ func TestConsistencyTime_PlantedOverloadsAreNeverCalled(t *testing.T) {
 				t.Fatalf("plant the overloads as the role: %v", err)
 			}
 
-			f := postgres.NewStoreFactory(owner)
+			f := postgres.NewStoreFactoryForTest(t, owner)
 			f.InitTransactionManager(newTestUUIDGenerator())
 			ctx := ctxWithTenant(ctTenant)
 			tm := ctTM(t, f, ctx)
@@ -270,7 +269,7 @@ func TestConsistencyTime_PlantedDomainOverloadsAreNeverCalled(t *testing.T) {
 		t.Fatalf("plant the domain and overloads: %v", err)
 	}
 
-	f := postgres.NewStoreFactory(owner)
+	f := postgres.NewStoreFactoryForTest(t, owner)
 	f.InitTransactionManager(newTestUUIDGenerator())
 	ctx := ctxWithTenant(ctTenant)
 	tm := ctTM(t, f, ctx)

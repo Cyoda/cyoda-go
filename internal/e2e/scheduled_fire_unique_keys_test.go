@@ -95,7 +95,7 @@ func TestSchedFire_BreaksKey_FailedRun(t *testing.T) {
 		t.Errorf("failed task = %+v; want EXPIRED_AFTER_FAILED_ATTEMPTS after at least one counted attempt, no claim, no mark", r)
 	}
 	// The text a client write gets for the same commit, not a ticket.
-	if want := "UNIQUE_VIOLATION: a composite unique key constraint was violated"; r.LastError != want {
+	if want := "UNIQUE_VIOLATION: a unique key constraint was violated"; r.LastError != want {
 		t.Errorf("lastError = %q; want %q", r.LastError, want)
 	}
 	if data := failEvent(t, h, id); data["reason"] != "EXPIRED_AFTER_FAILED_ATTEMPTS" {

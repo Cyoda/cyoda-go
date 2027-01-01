@@ -426,8 +426,8 @@ per-item-isolated rather than rolling back the whole batch. See
 ### `CompareAndSave` and txID stamping
 
 Every entity mutation that lands through a transaction stamps the entity's
-`_meta.transaction_id` with that transaction's txID, at write time and
-unconditionally — the committing transaction owns the field, so a
+transaction id with that transaction's txID, at write time and
+unconditionally — the committing transaction owns the stamp, so a
 caller-supplied value there is not honoured.
 `CompareAndSave(entity, expectedTxID)` reads the current row's stamp; on
 mismatch it returns `spi.ErrConflict`. `expectedTxID` must be non-empty — the

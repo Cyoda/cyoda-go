@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,12 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 	return migrateDown(pool, defaultMigrateLockTimeout)
 }
 
+// MigrateWithoutPeriodsForTest is Migrate for an installation without the
+// period table.
+func MigrateWithoutPeriodsForTest(pool *pgxpool.Pool) error {
+	return runMigrations(context.Background(), pool, defaultMigrateLockTimeout, false)
+}
+
 // MigrateToVersionForTest applies migrations up to (or rolls back down to)
 // exactly the given schema_migrations version. A backfill migration's
 // behavior on pre-existing rows is only exercisable by stopping short of it,
@@ -50,9 +57,11 @@ func MigrateDownForTest(pool *pgxpool.Pool) error {
 // migrating the one remaining step and inspecting the result — every other
 // test in this package migrates an empty database, so a migration's own
 // backfill logic runs against zero rows and is never actually exercised.
+// It migrates in the "with" mode, and installs the extension as the production
+// path does when the period table is among the steps.
 // Use only in tests; never in production code.
 func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
-	db := openDB(pool, defaultMigrateLockTimeout)
+	db := openDB(pool, defaultMigrateLockTimeout, true)
 	defer db.Close()
 
 	driver, err := pgxmigrate.WithInstance(db, &pgxmigrate.Config{})
@@ -66,6 +75,11 @@ func MigrateToVersionForTest(pool *pgxpool.Pool, version uint) error {
 	m, err := migrate.NewWithInstance("iofs", src, "pgx5", driver)
 	if err != nil {
 		return fmt.Errorf("create migrator: %w", err)
+	}
+	if version >= entityPeriodsVersion {
+		if err := prepareEntityPeriods(context.Background(), db, driver, m); err != nil {
+			return err
+		}
 	}
 	if err := m.Migrate(version); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 		return fmt.Errorf("migrate to version %d: %w", version, err)
@@ -150,10 +164,36 @@ func WriteSetVersionForTest(s TxStateForTest, entityID string) (int64, bool) {
 	return v, present
 }
 
+// NewStoreFactoryForTest is NewStoreFactory for t, as newTestStoreFactory is
+// newStoreFactoryWithKeys.
+func NewStoreFactoryForTest(t testing.TB, pool *pgxpool.Pool) *StoreFactory {
+	t.Helper()
+	f, err := NewStoreFactory(context.Background(), pool)
+	if err != nil {
+		t.Fatalf("NewStoreFactory: %v", err)
+	}
+	t.Cleanup(f.stopIndexRefresh)
+	return f
+}
+
+// newTestStoreFactory is newStoreFactoryWithKeys for t, which it fails when the
+// factory cannot be built. The factory's refresh of the indexes stops when t
+// ends. It is not closed: Close would close pool, which belongs to the test,
+// and a test may build several factories over one pool.
+func newTestStoreFactory(t testing.TB, pool *pgxpool.Pool, cfg config, keys *tenantKeys) *StoreFactory {
+	t.Helper()
+	f, err := newStoreFactoryWithKeys(context.Background(), pool, cfg, keys)
+	if err != nil {
+		t.Fatalf("newStoreFactoryWithKeys: %v", err)
+	}
+	t.Cleanup(f.stopIndexRefresh)
+	return f
+}
+
 // NewStoreFactoryWithTMForTest creates a StoreFactory with the given pool and
 // TransactionManager pre-wired. Use only in tests.
-func NewStoreFactoryWithTMForTest(pool *pgxpool.Pool, tm *TransactionManager) *StoreFactory {
-	f := newStoreFactoryWithKeys(pool, defaultStoreConfig(), tm.keys)
+func NewStoreFactoryWithTMForTest(t testing.TB, pool *pgxpool.Pool, tm *TransactionManager) *StoreFactory {
+	f := newTestStoreFactory(t, pool, defaultStoreConfig(), tm.keys)
 	f.setTransactionManager(tm)
 	return f
 }
@@ -180,6 +220,11 @@ const (
 	GetVersionByTransactionQueryForTest = getVersionByTransactionQuery
 )
 
+// CountByStateCurrentFilteredQueryForTest is CountByState's filtered
+// current-state statement, exported for the same reason: the index-use test
+// (grouped_stats_test.go) plans the query that runs.
+const CountByStateCurrentFilteredQueryForTest = countByStateCurrentFilteredQuery
+
 // GetResultIDsQueryForTest is the exact SQL GetResultIDs executes, exported
 // for the same reason as the two above: search_job_results_index_test.go's
 // EXPLAIN assertion must plan the query that ACTUALLY runs, not a simplified
@@ -187,72 +232,52 @@ const (
 // plan shape a hand-copied flat SELECT cannot stand in for.
 const GetResultIDsQueryForTest = getResultIDsQuery
 
-// PITBaseQueryForTest hands pit_plan_test.go the production point-in-time
-// base SELECT, for the same reason as the queries above: a plan assertion
-// must describe the query that actually runs, not a re-typed copy that can
-// silently drift from it.
-const PITBaseQueryForTest = pitBaseQueryTemplate
+// GetPageAtQueryForTest is the statement of a page at an instant.
+var GetPageAtQueryForTest = getPageAtQuery
 
-// SearchCandidateIDsForTest returns the entity IDs the SQL WHERE fragment
-// planQuery(filter) produces BEFORE any Go-side postFilter re-check — i.e.
-// the raw pushdown candidate set exactly as searchCommitted would scan it,
-// minus the residual application step. Used by the pushdown-soundness
-// property test (soundness_property_test.go) to assert the SQL pre-filter
-// is a SUPERSET of the kernel's true matches (never under-selects) —
-// independent of, and in addition to, the "backend result == kernel result"
-// equality proxy that store.Search() (which DOES apply the residual)
-// provides.
-func SearchCandidateIDsForTest(pool *pgxpool.Pool, ctx context.Context, tenantID spi.TenantID, entityName, modelVersion string, filter spi.Filter) ([]string, error) {
-	s := &entityStore{q: pool, pool: pool, tenantID: tenantID, keys: newTenantKeys()}
-	plan, err := planFor(filter)
+// SearchCandidateIDsForTest returns the ids the pushed WHERE of filter selects,
+// as of *at when at is set, before any re-check in Go, and whether the plan is
+// exact. The plan and the statement are the ones Search runs, without its
+// LIMIT.
+func SearchCandidateIDsForTest(f *StoreFactory, ctx context.Context, tenant spi.TenantID, model spi.ModelRef, filter spi.Filter, at *time.Time) (ids []string, exact bool, err error) {
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	query, args, residual, err := s.iterateQuery(s.currentRoot(), model, filter, spi.IterateOptions{PointInTime: at})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	baseQuery, baseArgs := s.searchBaseQuery(entityName, modelVersion, nil)
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-	rows, err := s.q.Query(ctx, baseQuery, baseArgs...)
+	rows, err := f.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var ids []string
 	for rows.Next() {
-		var doc []byte
-		var creationDate, lastModified time.Time
-		if err := rows.Scan(&doc, &creationDate, &lastModified); err != nil {
-			return nil, err
-		}
-		e, err := unmarshalEntityDoc(doc, creationDate, lastModified)
+		e, err := scanEntity(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		ids = append(ids, e.Meta.ID)
 	}
-	return ids, rows.Err()
+	return ids, residual == nil, rows.Err()
 }
 
 // NewStoreFactoryWithAcquireTimeoutForTest builds a factory whose stores carry a
 // custom connection-acquire deadline, so a test can observe pool saturation in
 // milliseconds instead of waiting out the shipped 10s default. Test-only; the
 // production path constructs its config through parseConfig.
-func NewStoreFactoryWithAcquireTimeoutForTest(pool *pgxpool.Pool, d time.Duration) *StoreFactory {
+func NewStoreFactoryWithAcquireTimeoutForTest(t testing.TB, pool *pgxpool.Pool, d time.Duration) *StoreFactory {
 	cfg := defaultStoreConfig()
 	cfg.AcquireTimeout = d
-	return newStoreFactoryWithConfig(pool, cfg)
+	return newTestStoreFactory(t, pool, cfg, newTenantKeys())
 }
 
 // NewStoreFactoryWithStatementTimeoutForTest builds a factory whose config
 // carries statement timeout d, so InitTransactionManager wires d into the
 // manager by the production path. A consistency-time test uses it to bound the
 // wait budget in milliseconds instead of the shipped 10 s. Test-only.
-func NewStoreFactoryWithStatementTimeoutForTest(pool *pgxpool.Pool, d time.Duration) *StoreFactory {
+func NewStoreFactoryWithStatementTimeoutForTest(t testing.TB, pool *pgxpool.Pool, d time.Duration) *StoreFactory {
 	cfg := defaultStoreConfig()
 	cfg.StatementTimeout = d
-	return newStoreFactoryWithConfig(pool, cfg)
+	return newTestStoreFactory(t, pool, cfg, newTenantKeys())
 }
 
 // RegisterPoolMetricsForTest exposes registerPoolMetrics for a factory's
@@ -275,10 +300,10 @@ const MeterNameForTest = meterName
 // makes an in-transaction committed-only read hold-and-wait), and a deadline
 // short enough to observe in milliseconds rather than the shipped 10s default.
 // Test-only.
-func NewStoreFactoryWithTMAndAcquireTimeoutForTest(pool *pgxpool.Pool, tm *TransactionManager, d time.Duration) *StoreFactory {
+func NewStoreFactoryWithTMAndAcquireTimeoutForTest(t testing.TB, pool *pgxpool.Pool, tm *TransactionManager, d time.Duration) *StoreFactory {
 	cfg := defaultStoreConfig()
 	cfg.AcquireTimeout = d
-	f := newStoreFactoryWithKeys(pool, cfg, tm.keys)
+	f := newTestStoreFactory(t, pool, cfg, tm.keys)
 	f.setTransactionManager(tm)
 	return f
 }
@@ -338,6 +363,183 @@ var PairKeyForTest = pairKey
 // NewStoreFactoryWithClockForTest builds a factory with business clock c
 // through the same internal constructor Plugin.NewFactory uses, on a pool the
 // caller configured. Call InitTransactionManager on it before use. Test-only.
-func NewStoreFactoryWithClockForTest(pool *pgxpool.Pool, c spi.Clock) *StoreFactory {
-	return newStoreFactory(pool, defaultStoreConfig(), c)
+func NewStoreFactoryWithClockForTest(pool *pgxpool.Pool, c spi.Clock) (*StoreFactory, error) {
+	return newStoreFactory(context.Background(), pool, defaultStoreConfig(), c)
 }
+
+// Metadata-only statements: the builders metadata_only_sql_test.go inspects,
+// exported so the test reads the SQL that runs.
+const (
+	CountCurrentQueryForTest        = countCurrentQuery
+	CountByStateCurrentQueryForTest = countByStateCurrentQuery
+	PITLivenessFilterForTest        = pitLivenessFilter
+)
+
+// The statements at an instant depend on the installation mode, periods.
+
+func CountPITQueryForTest(periods bool) string { return countPITQuery(periods) }
+
+func PITMetaRowsForTest(periods bool) string { return pitMetaRows(periods, pitMeta, "") }
+
+func CountByStatePITQueryForTest(periods, filtered bool) string {
+	return countByStatePITQuery(periods, filtered)
+}
+
+func CompareTxIDQueryForTest(forUpdate bool) string { return compareTxIDQuery(forUpdate) }
+
+// VersionMetadataQueryForTest is GetVersionMetadata's statement with every
+// option set.
+func VersionMetadataQueryForTest() string {
+	from, until := time.Unix(0, 0), time.Unix(1, 0)
+	q, _ := versionMetadataQuery("t", "e", spi.VersionMetadataOptions{From: &from, Until: &until, Limit: 1})
+	return q
+}
+
+// GroupedStateCountQueryForTest is GroupedAggregate's statement for a
+// grouping by state with no aggregates, current or at an instant, with a
+// meta filter fragment.
+func GroupedStateCountQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprState}}, nil,
+		spi.Filter{Op: spi.FilterEq, Source: spi.SourceMeta, Path: "state", Value: "s", Declared: []spi.DataType{spi.String}})
+	if err != nil {
+		panic(err)
+	}
+	return q
+}
+
+// GroupedDataPathQueryForTest is the same statement grouped by a data path:
+// it legitimately reads the document.
+func GroupedDataPathQueryForTest(pit, periods bool) string {
+	q, _, err := GroupedAggregateQueryForTest("t", periods, spi.ModelRef{EntityName: "m", ModelVersion: "1"}, testInstant(pit),
+		[]spi.GroupExpr{{Kind: spi.GroupExprDataPath, Path: "tag"}}, nil, spi.Filter{})
+	if err != nil {
+		panic(err)
+	}
+	return q
+}
+
+// EntityScanQueryForTest is the statement and arguments Iterate runs for
+// filter and order, current-state (at == nil) or as of *at in the installation
+// mode periods, built by the production builder, where no index on entities
+// serves an expression.
+func EntityScanQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(statementRoot(false), tenant, periods, model, at, filter, order)
+}
+
+// EntityScanQueryEveryIndexForTest is EntityScanQueryForTest's statement
+// where an index on entities serves every index-matchable expression.
+func EntityScanQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	return entityScanQueryOver(everyIndex(), tenant, periods, model, at, filter, order)
+}
+
+// EntityScanQueryOnFactoryForTest is EntityScanQueryForTest's statement with
+// f's answer of the indexes on entities, as Search reads it.
+func EntityScanQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	return entityScanQueryOver(s.currentRoot(), tenant, f.periods, model, at, filter, order)
+}
+
+func entityScanQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, filter spi.Filter, order []spi.OrderSpec) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
+	q, args, _, err := s.iterateQuery(root, model, filter, spi.IterateOptions{PointInTime: at, OrderBy: order})
+	return q, args, err
+}
+
+// everyIndex is the root of a statement over entities where an index serves
+// every index-matchable expression.
+func everyIndex() docRoot {
+	root := statementRoot(false)
+	root.served = func(indexable) bool { return true }
+	return root
+}
+
+// PITPartsForTest splits a two-part statement at an instant between its parts.
+func PITPartsForTest(t testing.TB, sql string) (unchanged, changed string) {
+	t.Helper()
+	unchanged, changed, ok := strings.Cut(sql, "UNION ALL")
+	if !ok || strings.Contains(changed, "UNION ALL") {
+		t.Fatalf("not a statement of two parts:\n%s", sql)
+	}
+	return unchanged, changed
+}
+
+// GroupedAggregateQueryForTest is GroupedAggregate's statement and arguments
+// for the given grouping, aggregates and filter, current-state (at == nil) or
+// as of *at in the installation mode periods, built by the production builder,
+// where no index on entities serves an expression.
+func GroupedAggregateQueryForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(statementRoot(false), tenant, periods, model, at, groupBy, aggs, filter)
+}
+
+// GroupedAggregateQueryEveryIndexForTest is GroupedAggregateQueryForTest's
+// statement where an index on entities serves every index-matchable
+// expression.
+func GroupedAggregateQueryEveryIndexForTest(tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	return groupedAggregateQueryOver(everyIndex(), tenant, periods, model, at, groupBy, aggs, filter)
+}
+
+func groupedAggregateQueryOver(root docRoot, tenant spi.TenantID, periods bool, model spi.ModelRef, at *time.Time, groupBy []spi.GroupExpr, aggs []spi.AggregateExpr, filter spi.Filter) (string, []any, error) {
+	opts := spi.GroupedAggregationsOptions{MaxBuckets: 10, Aggregations: aggs, PointInTime: at}
+	q, args, _, err := groupedAggregateQuery(string(tenant), periods, root, model, groupBy, filter, opts)
+	return q, args, err
+}
+
+// testInstant is an instant when pit is set, nil otherwise.
+func testInstant(pit bool) *time.Time {
+	if !pit {
+		return nil
+	}
+	t := time.Unix(0, 0)
+	return &t
+}
+
+// AdmissionSQLForTest is admissionSQL of the expression expr, for the external
+// postgres_test package.
+func AdmissionSQLForTest(expr string, t spi.DataType) string {
+	return admissionSQL(func() string { return expr }, t)
+}
+
+// SearchQueryForTest is the statement and arguments Search runs for filter
+// and opts in tenant, built by the production builder; written is the ids a
+// transaction wrote, nil outside one.
+func SearchQueryForTest(tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions, written []string) (string, []any, error) {
+	s := &entityStore{tenantID: tenant}
+	q, args, _, err := s.searchQuery(statementRoot(false), filter, opts, func() ([]string, bool) { return written, true })
+	return q, args, err
+}
+
+// SearchQueryEveryIndexForTest is SearchQueryForTest's statement outside a
+// transaction, in the installation mode periods, where an index on entities
+// serves every index-matchable expression.
+func SearchQueryEveryIndexForTest(tenant spi.TenantID, periods bool, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, periods: periods}
+	q, args, _, err := s.searchQuery(everyIndex(), filter, opts, func() ([]string, bool) { return nil, true })
+	return q, args, err
+}
+
+// SearchQueryOnFactoryForTest is the statement and arguments Search runs
+// outside a transaction for filter and opts in tenant, with f's answer of the
+// indexes on entities, as Search reads it.
+func SearchQueryOnFactoryForTest(f *StoreFactory, tenant spi.TenantID, filter spi.Filter, opts spi.SearchOptions) (string, []any, error) {
+	s := &entityStore{tenantID: tenant, indexes: f.indexes, periods: f.periods}
+	q, args, _, err := s.searchQuery(s.currentRoot(), filter, opts, func() ([]string, bool) { return nil, true })
+	return q, args, err
+}
+
+// IndexKeyExpressionsForTest is the expression key columns of the indexes on
+// entities as the catalog read through q prints them.
+func IndexKeyExpressionsForTest(ctx context.Context, q Querier) ([]string, error) {
+	cols, err := indexColumnsOn(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	printed := make([]string, len(cols))
+	for i, c := range cols {
+		printed[i] = c.printed
+	}
+	return printed, nil
+}
+
+// DateKeyOperandForTest exposes dateKeyOperand to the external postgres_test package.
+var DateKeyOperandForTest = dateKeyOperand

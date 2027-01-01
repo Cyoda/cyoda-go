@@ -8,6 +8,8 @@ see_also:
   - errors.TRANSACTION_EXPIRED
   - errors.DISPATCH_TIMEOUT
   - errors.COMPUTE_MEMBER_DISCONNECTED
+  - callout-endpoints
+  - cli.sidecar
 ---
 
 # errors.CALLOUT_SUPERSEDED
@@ -28,7 +30,9 @@ The request is refused before it reads or writes anything. A request that was al
 
 A compute node that receives this error must stop working on that request: nothing further it sends under that token is accepted, and its answer is discarded. Whatever it did outside cyoda before it was replaced is the application's to reconcile; a processor declared `idempotent` promises that a repeat on another compute node is safe.
 
-Not retryable. Over gRPC the code is the message prefix of the `CLIENT_ERROR` envelope.
+`cyoda sidecar` answers with this error itself when a transaction token belongs to no callout that is open there: the callout has ended, or its stream to cyoda broke, also while the request was under way. It then cannot tell whether the transaction is still open, so it gives this answer after the transaction's end too. What to do is the same: stop.
+
+Not retryable. Over gRPC the code is the message prefix of the `CLIENT_ERROR` envelope. From the sidecar, a method other than `entityManage`, `entityManageCollection`, `entitySearch` and `entitySearchCollection` ends with the status `FailedPrecondition` instead.
 
 ## SEE ALSO
 
@@ -37,3 +41,5 @@ Not retryable. Over gRPC the code is the message prefix of the `CLIENT_ERROR` en
 - errors.TRANSACTION_EXPIRED
 - errors.DISPATCH_TIMEOUT
 - errors.COMPUTE_MEMBER_DISCONNECTED
+- callout-endpoints
+- cli.sidecar

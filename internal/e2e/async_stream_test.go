@@ -856,7 +856,7 @@ func TestE2E_AsyncSearch_AttemptCap_Fails(t *testing.T) {
 	// stale_claims = MaxAttempts - 1 = 0: the next staleness claim reaches the
 	// cap. (0 is also the default, but seed it explicitly so intent survives a
 	// change to the default MaxAttempts.)
-	jobID := insertRunningJobRow(t, model, 0, time.Now().Add(-time.Minute))
+	jobID := insertRunningJobRow(t, model, matchAllCondition, 0, time.Now().Add(-time.Minute))
 	backdateJobLiveness(t, jobID, time.Hour)
 
 	if status := h.waitForAsyncTerminal(t, jobID, 15*time.Second); status != "FAILED" {
@@ -886,7 +886,7 @@ func TestE2E_AsyncSearch_AttemptCap_Fails(t *testing.T) {
 // to that stack's authenticated status reads. Returns the job id.
 func insertOrphanRunningJob(t *testing.T, model string, pit time.Time) string {
 	t.Helper()
-	return insertRunningJobRow(t, model, 0, pit)
+	return insertRunningJobRow(t, model, matchAllCondition, 0, pit)
 }
 
 // consistentInstant returns an instant at which every entity of the model that
@@ -931,10 +931,14 @@ func consistentInstant(t *testing.T, do func(method, path, body string) *http.Re
 	}
 }
 
-// insertRunningJobRow is insertOrphanRunningJob generalised over the
-// stale_claims counter (the attempt-cap input): staleClaims is the number of
-// prior staleness claims recorded against the job, so a caller can seed a job
-// one claim short of SearchJobMaxAttempts and watch the next sweep cap it.
+// matchAllCondition is the stored condition of a job that matches every entity.
+const matchAllCondition = `{"type":"group","operator":"AND","conditions":[]}`
+
+// insertRunningJobRow is insertOrphanRunningJob generalised over the job's
+// stored condition and the stale_claims counter (the attempt-cap input):
+// staleClaims is the number of prior staleness claims recorded against the
+// job, so a caller can seed a job one claim short of SearchJobMaxAttempts and
+// watch the next sweep cap it.
 //
 // search_opts carries the store-all options a real match-all async submit
 // writes (limit 0 — "Async submit intentionally leaves the limit unset",
@@ -948,7 +952,7 @@ func consistentInstant(t *testing.T, do func(method, path, body string) *http.Re
 // from consistentInstant (the instant its seeded entities are all visible at).
 // Re-execution now decodes search_opts (decodeStoredJob), so unlike the
 // pre-reclaim disposition neither column can be NULL/zero.
-func insertRunningJobRow(t *testing.T, model string, staleClaims int64, pit time.Time) string {
+func insertRunningJobRow(t *testing.T, model, condition string, staleClaims int64, pit time.Time) string {
 	t.Helper()
 	const tenantID = "test-tenant" // callbackHarness's default admin token tenant
 	jobID := uuid.NewString()
@@ -974,7 +978,7 @@ func insertRunningJobRow(t *testing.T, model string, staleClaims int64, pit time
 		`INSERT INTO search_jobs (id, tenant_id, status, model_name, model_ver, condition, point_in_time, search_opts, result_count, error, created_at, heartbeat_time, calc_ms, epoch, stale_claims)
 		 VALUES ($1, $2, 'RUNNING', $3, '1', $4, $5, $6, 0, '', now(), now(), 0, 1, $7)`,
 		jobID, tenantID, model,
-		[]byte(`{"type":"group","operator":"AND","conditions":[]}`),
+		[]byte(condition),
 		pit,
 		optsJSON,
 		staleClaims); err != nil {

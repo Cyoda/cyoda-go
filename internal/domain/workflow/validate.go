@@ -308,14 +308,12 @@ func validateAndNormalizeAnnotations(workflows []spi.WorkflowDefinition) error {
 //     to search.ValidatePatterns — the kernel's own derivation, the same call
 //     the search API boundary makes — so import accepts exactly the operands
 //     evaluation accepts. Checked last, so a bad path wins over a bad operand.
-//   - a lifecycle/meta clause that is type-unsound: an unknown meta field
-//     path, or a non-offset-RFC3339 operand on a temporal field
-//     (creationDate, lastUpdateTime). Delegates to
-//     search.ValidateLifecycleCondition, the same validator the search API
-//     boundary enforces on ad-hoc queries — a workflow criterion and a
-//     search query use the identical meta-field vocabulary and evaluate
-//     through the same match.Prepare/(Prepared).Match path, so both entry
-//     points reject the same malformed conditions.
+//   - a clause on a built-in field that names no such field, or whose operand
+//     does not have the field's type ("state EQUALS 5", "creationDate
+//     GREATER_THAN \"2024\""). Delegates to
+//     search.ValidateLifecycleCondition, by the rules a search request gets:
+//     a criterion and a search condition share one vocabulary and one
+//     evaluation kernel.
 //
 // Function conditions are accepted at any depth. The path, operator, operand
 // and pattern checks run once per local unit (buildCriterionTree): each
@@ -418,8 +416,8 @@ func validateCriterion(criterion json.RawMessage, location string) error {
 // same grammar and the same implementation the search API boundary enforces
 // on an ad-hoc query. A criterion and a search condition are one model
 // syntax, so both entry points accept and reject the same paths. The
-// CONDITION variant is used, not the scalar one: a criterion evaluates in
-// memory (match.Prepare), which resolves an array subscript, so
+// CONDITION variant is used, not the scalar one: the filter kernel resolves an
+// array subscript, so
 // "$.tags[*].name" and "$.arr[0]" stay valid for a SimpleCondition here.
 // ArrayCondition is narrower — path-grammar.md §8 restricts ITS path to a
 // trailing wildcard regardless of surface, so "$.arr[0]" (valid for a

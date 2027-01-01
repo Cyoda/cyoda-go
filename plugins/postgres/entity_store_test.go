@@ -11,6 +11,18 @@ import (
 	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
+// seedMetaColumns and seedMetaValues complete a test's raw INSERT INTO
+// entities with the metadata columns, which have no defaults: every writer
+// names them. seedVersionMetaColumns/seedVersionMetaValues do the same for
+// entity_versions, whose transaction_id the INSERT names separately when it
+// matters.
+const (
+	seedMetaColumns        = `state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind, transaction_id`
+	seedMetaValues         = `'NEW', 'create', 'CREATED', 'seed-user', 'user', 'seed-user', 'user', ''`
+	seedVersionMetaColumns = `state, transition, change_type, change_user, change_user_kind, change_executor_id, change_executor_kind`
+	seedVersionMetaValues  = `'NEW', 'create', 'CREATED', 'seed-user', 'user', 'seed-user', 'user'`
+)
+
 // setupEntityTestWithTM creates a StoreFactory that has a TransactionManager
 // wired in. Used by hook tests.
 func setupEntityTestWithTM(t *testing.T) (*postgres.StoreFactory, *postgres.TransactionManager) {
@@ -26,7 +38,7 @@ func setupEntityTestWithTM(t *testing.T) (*postgres.StoreFactory, *postgres.Tran
 
 	uuids := newTestUUIDGenerator()
 	tm := postgres.NewTransactionManager(pool, uuids)
-	factory := postgres.NewStoreFactoryWithTMForTest(pool, tm)
+	factory := postgres.NewStoreFactoryWithTMForTest(t, pool, tm)
 	return factory, tm
 }
 
@@ -40,7 +52,7 @@ func setupEntityTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	return postgres.NewStoreFactory(pool)
+	return postgres.NewStoreFactoryForTest(t, pool)
 }
 
 // lockModels creates each ref LOCKED, without unique keys, for ctx's tenant,

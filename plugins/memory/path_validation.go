@@ -20,8 +20,8 @@ import (
 var ErrInvalidFilterPath = fmt.Errorf("%w", spi.ErrInvalidFilterPath)
 
 // metaOrderPaths is the canonical SourceMeta sort vocabulary — exactly the
-// paths spi.LessByOrder's orderMetaLeaf resolves, and the same set sqlite's
-// metaBlobKey (plus "id") and postgres's metaJSONKey allow.
+// paths spi.LessByOrder's orderMetaLeaf resolves, and the same set the sqlite
+// and postgres sort validators allow (postgres: metaFieldColumn).
 var metaOrderPaths = map[string]bool{
 	"id":                      true,
 	"state":                   true,

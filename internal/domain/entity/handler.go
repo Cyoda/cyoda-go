@@ -166,6 +166,9 @@ func classifyBeginErr(err error) *common.AppError {
 // Classification is sentinel-based to keep it robust against wording drift
 // in the wrap strings:
 //
+//   - a *common.AppError in the chain → passed through: a guard's 4xx (such as
+//     the unique-key guards' 422), or the class of a failed fresh read of the
+//     model (404 MODEL_NOT_FOUND, 503 STORAGE_UNAVAILABLE, 500)
 //   - *ingest.IncompatibleTypeError  → 4xx INCOMPATIBLE_TYPE with structured Props
 //     (fieldPath, expectedType, actualType) — Cloud's
 //     FoundIncompatibleTypeWithEntityModelException equivalent
@@ -211,8 +214,9 @@ func classifyValidateOrExtendErr(err error) *common.AppError {
 		if incompatErr.EntityName != "" {
 			props["entityName"] = incompatErr.EntityName
 		}
-		if incompatErr.EntityVersion != "" {
-			props["entityVersion"] = incompatErr.EntityVersion
+		// entityVersion is a number on the wire, as in every other error.
+		if v, perr := strconv.ParseInt(incompatErr.EntityVersion, 10, 32); perr == nil {
+			props["entityVersion"] = v
 		}
 		appErr.Props = props
 		return appErr
@@ -496,6 +500,9 @@ func (h *Handler) GetEntityChangesMetadata(w http.ResponseWriter, r *http.Reques
 		}
 		if e.AttributedKind != "" {
 			entry["attributedKind"] = e.AttributedKind
+		}
+		if e.Transition != "" {
+			entry["transition"] = e.Transition
 		}
 		if e.Executor.ID != "" {
 			entry["executedBy"] = map[string]any{"id": e.Executor.ID, "kind": string(e.Executor.Kind)}
@@ -992,7 +999,7 @@ func (h *Handler) UpdateCollection(w http.ResponseWriter, r *http.Request, forma
 				EntityIDs: make([]string, 0),
 				Error: &collectionChunkError{
 					Code:       appErr.Code,
-					Message:    common.ReportError(opCtx, appErr, "pkg", "entity", "path", r.URL.Path, "chunkIndex", chunkIdx),
+					Message:    common.ReportError(opCtx, appErr, "pkg", "entity", "path", common.ShortenPath(r.URL.Path), "chunkIndex", chunkIdx),
 					ChunkIndex: chunkIdx,
 				},
 			})

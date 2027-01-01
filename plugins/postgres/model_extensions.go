@@ -23,14 +23,14 @@ type foldedModel struct {
 // doc (part 0), its latest savepoint (part 1) and the deltas after that
 // savepoint (part 2), in that order. Separate statements could combine a doc
 // from before an Unlock with the log that Unlock cleared.
-const foldModelSQL = `
+var foldModelSQL = `
 	WITH sp AS (
 		SELECT seq, payload FROM model_schema_extensions
 		WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3 AND kind = 'savepoint'
 		ORDER BY seq DESC LIMIT 1
 	)
 	SELECT 0 AS part, 0::bigint AS seq, doc AS payload FROM models
-	WHERE tenant_id = $1 AND model_name = $2 AND model_version = $3
+	WHERE tenant_id = ` + tenantParam("$1") + ` AND model_name = $2 AND model_version = $3
 	UNION ALL
 	SELECT 1, seq, payload FROM sp
 	UNION ALL

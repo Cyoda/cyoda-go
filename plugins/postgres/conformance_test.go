@@ -29,9 +29,10 @@ func (f *noCloseFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDe
 	f.StoreFactory.(*postgres.StoreFactory).SetApplyFunc(fn)
 }
 
-// newConformancePool creates a fully-migrated StoreFactory with enough
-// connections for concurrent conformance subtests (e.g.
-// Entity/Concurrent/DifferentEntities spawns 8 goroutines).
+// newConformancePool creates a StoreFactory on a schema migrated by migrate,
+// which chooses the installation mode, with enough connections for concurrent
+// conformance subtests (e.g. Entity/Concurrent/DifferentEntities spawns 8
+// goroutines).
 //
 // Migrations are applied via a separate dedicated pool so there is no
 // race between MigrateDown and pool.Close at cleanup time.
@@ -44,11 +45,11 @@ func (f *noCloseFactory) SetApplyFunc(fn func(base []byte, deltas []spi.SchemaDe
 // complete and goroutines have returned their connections.
 // It also returns the underlying pool, so callers can read the DATABASE clock
 // (the clock this plugin stamps versions from) rather than the test process's.
-func newConformancePool(t *testing.T) (spi.StoreFactory, *pgxpool.Pool) {
+func newConformancePool(t *testing.T, migrate func(*pgxpool.Pool) error) (spi.StoreFactory, *pgxpool.Pool) {
 	t.Helper()
 	dbURL := testDBURL(t)
 
-	// Migration pool: minimal, used only for Migrate/MigrateDown.
+	// Migration pool: minimal, used only for migrate and the resets.
 	migPool, err := postgres.NewPool(context.Background(), postgres.DBConfig{
 		URL:             dbURL,
 		MaxConns:        2,
@@ -67,7 +68,7 @@ func newConformancePool(t *testing.T) (spi.StoreFactory, *pgxpool.Pool) {
 		migPool.Close()
 		t.Fatalf("failed to reset schema: %v", err)
 	}
-	if err := postgres.Migrate(migPool); err != nil {
+	if err := migrate(migPool); err != nil {
 		migPool.Close()
 		t.Fatalf("migration failed: %v", err)
 	}
@@ -99,7 +100,7 @@ func newConformancePool(t *testing.T) (spi.StoreFactory, *pgxpool.Pool) {
 		t.Fatalf("failed to ping conformance pool: %v", err)
 	}
 
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 
 	// Close the pool in t.Cleanup (LIFO: runs before migration cleanup because
@@ -143,12 +144,13 @@ func newTestFactory(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 	return factory
 }
 
-// TestConformance runs the SPI conformance harness against the postgres plugin.
+// TestConformance runs the SPI conformance harness against the postgres plugin,
+// in both installation modes.
 //
 // AdvanceClock is time.Sleep(d). Without a business clock this plugin
 // stamps every commit from the database clock (cyoda_stamp, which takes
@@ -167,7 +169,16 @@ func newTestFactory(t *testing.T) *postgres.StoreFactory {
 //
 // Total wall-clock sleep overhead is ~30–50 ms across all temporal subtests.
 func TestConformance(t *testing.T) {
-	factory, pool := newConformancePool(t)
+	for mode, migrate := range map[string]func(*pgxpool.Pool) error{
+		"with":    postgres.Migrate,
+		"without": postgres.MigrateWithoutPeriodsForTest,
+	} {
+		t.Run(mode, func(t *testing.T) { runConformance(t, mode, migrate) })
+	}
+}
+
+func runConformance(t *testing.T, mode string, migrate func(*pgxpool.Pool) error) {
+	factory, pool := newConformancePool(t, migrate)
 	spitest.StoreFactoryConformance(t, spitest.Harness{
 		Factory: factory,
 		Now: func() time.Time {
@@ -207,13 +218,13 @@ func TestConformance(t *testing.T) {
 		// Its physical clock is the database's, the same one AdvanceClock
 		// sleeps through, so liveness ages without touching c.
 		ClockFactory: func(c spi.Clock) (spi.StoreFactory, func()) {
-			f, closeF, err := openClockFactory(c)
+			f, closeF, err := openClockFactoryMigrated(migrate, c)
 			if err != nil {
 				// Called from a subtest's goroutine: panic, as Now does.
 				panic(fmt.Sprintf("Harness.ClockFactory: %v", err))
 			}
 			return f, func() {
-				// t is the enclosing TestConformance, still running; Errorf
+				// t is the enclosing subtest, still running; Errorf
 				// is safe from any goroutine.
 				if err := closeF(); err != nil {
 					t.Errorf("Harness.ClockFactory close: %v", err)
@@ -227,7 +238,7 @@ func TestConformance(t *testing.T) {
 			// SPI godoc — backends that don't own their own in-process
 			// tx-state buffer surface mid-op rollback through the engine's
 			// failure code.
-			"Transaction/TxStateErrors/OpAfterRollback": "postgres: pgx.Tx aborts surface as ErrConflict via SQLSTATE 25P02, not as ErrTxRolledBack",
+			mode + "/Transaction/TxStateErrors/OpAfterRollback": "postgres: pgx.Tx aborts surface as ErrConflict via SQLSTATE 25P02, not as ErrTxRolledBack",
 		},
 	})
 }

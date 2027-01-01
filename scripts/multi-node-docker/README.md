@@ -15,7 +15,7 @@ nginx load balancer. Not a canonical provisioning artifact — use
 
 | Profile    | Backend     | Multi-node | State lives in |
 |------------|-------------|------------|----------------|
-| `postgres` | Postgres 17 | yes (gossip-configured cluster) | named volume `pgdata` |
+| `postgres` | Postgres 18 | yes (gossip-configured cluster) | named volume `pgdata` |
 | `sqlite`   | SQLite      | **no** (single-node only) | named volume `cyoda-data` |
 | `memory`   | In-memory   | **no** (single-node only) | container memory (lost on restart) |
 

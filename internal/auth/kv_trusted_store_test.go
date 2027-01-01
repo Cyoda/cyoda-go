@@ -477,8 +477,7 @@ func TestKVTrustedKeyStore_InvalidateEndsAtOnce(t *testing.T) {
 func TestKVTrustedKeyStore_ListKeepsUnavailableMarker(t *testing.T) {
 	s := auth.NewKVTrustedKeyStore(brokenKV{}, 10) // the storage-unavailable fake in kv_m2m_store_test.go
 	_, err := s.List(systemCtx(), "acme")
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(err, &su) || !su.StorageUnavailable() {
+	if !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("List error lost its storage-unavailable marker: %v", err)
 	}
 }
@@ -488,8 +487,7 @@ func TestKVTrustedKeyStore_ListKeepsUnavailableMarker(t *testing.T) {
 func TestKVTrustedKeyStore_GetForVerificationKeepsUnavailableMarker(t *testing.T) {
 	s := auth.NewKVTrustedKeyStore(brokenKV{}, 10)
 	_, err := s.GetForVerification(systemCtx(), "acme", "k1")
-	var su interface{ StorageUnavailable() bool }
-	if errors.Is(err, auth.ErrTrustedKeyNotFound) || !errors.As(err, &su) || !su.StorageUnavailable() {
+	if errors.Is(err, auth.ErrTrustedKeyNotFound) || !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("err = %v, want a storage-unavailable store error", err)
 	}
 }

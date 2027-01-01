@@ -26,12 +26,12 @@ import (
 // recognisable to look for in a response body.
 const outageDSN = "postgres://u:p@db/cyoda"
 
-// outageErr carries the storage layer's transient-unavailability marker, the
+// outageErr reports the storage layer's spi.ErrStorageUnavailable, the
 // same shape a plugin returns when a connection cannot be acquired.
 type outageErr struct{}
 
-func (outageErr) Error() string            { return "acquire timed out: " + outageDSN }
-func (outageErr) StorageUnavailable() bool { return true }
+func (outageErr) Error() string        { return "acquire timed out: " + outageDSN }
+func (outageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // storageOutage wraps outageErr the way a plugin's own wrapping would, so the
 // marker is only reachable through the chain rather than at the top level.

@@ -117,9 +117,10 @@ func WriteHeldLine(ctx context.Context) {
 }
 
 // FoldHeldLine folds the line LogAnswer held on ctx's holder into answer, the
-// error the request is answered with instead of its handler's: answer's Detail,
-// which is logged and never answered, names what the handler answered, and
-// answer's line is logged at least at the level the handler's would have been.
+// error the request is answered with instead of its handler's: answer's Detail
+// names what the handler answered, answer's line also carries the cause the
+// handler's line would have carried, which no client is told, and it is logged
+// at least at the level the handler's would have been.
 // The handler's line is not written: its ticket would name a line no client is
 // given. answer must be freshly constructed; it is changed in place. No-op
 // when no line is held.
@@ -131,6 +132,11 @@ func FoldHeldLine(ctx context.Context, answer *AppError) {
 	handler := "the handler answered " + line.appErr.Message
 	if line.appErr.Detail != "" {
 		handler += " (" + line.appErr.Detail + ")"
+	}
+	// Only an operational error's own line writes its cause. An internal error
+	// carries in Detail what its site lets the log say.
+	if err := line.appErr.Err; err != nil && line.appErr.Level == LevelOperational {
+		answer.handlerCause = err
 	}
 	if answer.Detail == "" {
 		answer.Detail = handler

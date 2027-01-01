@@ -14,7 +14,7 @@ import (
 var searchModel = spi.ModelRef{EntityName: "person", ModelVersion: "1"}
 
 // setupSearcher seeds five people and returns a store + ctx. Numeric `age`
-// drives EQ/GT/BETWEEN through cyoda_try_float8 (S4: numeric paths must run
+// drives EQ/GT/BETWEEN through cyoda_jsonb_numeric (S4: numeric paths must run
 // against a live backend, not just string-asserted).
 func setupSearcher(t *testing.T) (spi.EntityStore, context.Context) {
 	t.Helper()
@@ -102,6 +102,28 @@ func TestPGSearcher_RejectsUnevaluableFilter(t *testing.T) {
 	}
 }
 
+// TestPGSearcher_RejectsUnknownMetaPath: a meta filter path outside the
+// canonical meta vocabulary (a storage column name, here) is refused by
+// spi.Prepare with ErrUnevaluableLeaf — the same class on every backend.
+func TestPGSearcher_RejectsUnknownMetaPath(t *testing.T) {
+	for _, path := range []string{"version", "entity_id"} {
+		t.Run(path, func(t *testing.T) {
+			store, ctx := setupSearcher(t)
+			_, err := searcherOf(t, store).Search(ctx,
+				spi.Filter{
+					Op: spi.FilterEq, Source: spi.SourceMeta, Path: path,
+					Value: "1", Declared: []spi.DataType{spi.String},
+				}, baseOpts())
+			if !errors.Is(err, spi.ErrUnevaluableLeaf) {
+				t.Errorf("err = %v, want errors.Is(err, spi.ErrUnevaluableLeaf)", err)
+			}
+			if errors.Is(err, spi.ErrInvalidFilterPath) {
+				t.Errorf("err = %v, want the unevaluable-leaf class, not ErrInvalidFilterPath", err)
+			}
+		})
+	}
+}
+
 func TestPGSearcher_GtNumeric(t *testing.T) {
 	store, ctx := setupSearcher(t)
 	got, err := searcherOf(t, store).Search(ctx,
@@ -124,10 +146,8 @@ func TestPGSearcher_BetweenNumeric(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// Kernel-authoritative: FilterBetween is EXCLUSIVE (28 < age < 35). The
-	// inclusive SQL BETWEEN pushed as a sound superset is re-checked by the
-	// kernel, which drops the boundary rows (28, 35). Only age 30 (Alice)
-	// remains. (An inclusive range would use FilterBetweenInclusive.)
+	// FilterBetween is exclusive (28 < age < 35): neither bound matches, and
+	// only age 30 (Alice) remains. FilterBetweenInclusive is the inclusive one.
 	if len(got) != 1 {
 		t.Fatalf("age in (28,35) exclusive: want 1, got %d", len(got))
 	}
@@ -167,15 +187,15 @@ func TestPGSearcher_Or(t *testing.T) {
 	}
 }
 
-// FilterMatchesRegex is non-pushable → becomes a residual evaluated by
-// postgresIter/evalPostFilter. Proves the residual path runs under Search.
+// FilterMatchesRegex is never pushed: the filter is a residual, which
+// postgresIter matches on each row.
 func TestPGSearcher_ResidualRegex(t *testing.T) {
 	store, ctx := setupSearcher(t)
 	// MATCHES_PATTERN is anchored to a whole-string match by the kernel (Cloud
 	// Pattern.matcher(x).matches() semantics), so "A.*" (not the prefix "^A")
 	// expresses "name starts with A".
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*"},
+		spi.Filter{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "A.*", Declared: []spi.DataType{spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -193,7 +213,7 @@ func TestPGSearcher_MixedPushAndResidual(t *testing.T) {
 		Children: []spi.Filter{
 			{Op: spi.FilterEq, Path: "city", Source: spi.SourceData, Value: "Berlin", Declared: []spi.DataType{spi.String}},
 			// Anchored whole-string match: "C.*" expresses "name starts with C".
-			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*"},
+			{Op: spi.FilterMatchesRegex, Path: "name", Source: spi.SourceData, Value: "C.*", Declared: []spi.DataType{spi.String}},
 		},
 	}, baseOpts())
 	if err != nil {
@@ -244,7 +264,7 @@ func TestPGSearcher_OrderByDataPathAsc(t *testing.T) {
 func TestPGSearcher_OrderByMetaDirectColumn(t *testing.T) {
 	// "id" is the canonical meta sort name for the entity identifier; the
 	// implementation maps it to the entity_id column directly (not a JSONB
-	// extraction). Exercises the special-case branch in orderByFieldExpr.
+	// extraction). Exercises the special-case branch in orderSpecTerms.
 	store, ctx := setupSearcher(t)
 	opts := baseOpts()
 	opts.OrderBy = []spi.OrderSpec{{Path: "id", Source: spi.SourceMeta, Kind: spi.OrderText}}
@@ -265,9 +285,9 @@ func TestPGSearcher_OrderByMetaDirectColumn(t *testing.T) {
 }
 
 func TestPGSearcher_OrderByMetaJSONPath(t *testing.T) {
-	// "state" maps to _meta.state key; ordering uses COLLATE "C" (OrderText).
+	// "state" maps to the state column; ordering uses COLLATE "C" (OrderText).
 	// All five seed rows have state="NEW", so ordering is uniform; this test
-	// confirms the meta-JSONPath ORDER BY expression is valid SQL without error.
+	// confirms the meta ORDER BY expression is valid SQL without error.
 	store, ctx := setupSearcher(t)
 	opts := baseOpts()
 	opts.OrderBy = []spi.OrderSpec{{Path: "state", Source: spi.SourceMeta, Kind: spi.OrderText}}
@@ -298,10 +318,9 @@ func assertIDOrder(t *testing.T, got []*spi.Entity, want []string) {
 	}
 }
 
-// TestPGSearcher_OrderByNumericData verifies that OrderNumeric applies
-// cyoda_try_float8 so that string-encoded numbers sort by magnitude, not
-// byte order. Without the cast: "10" < "100" < "9" (lexical). With the
-// cast: 9 < 10 < 100 (numeric) → order a, b, c.
+// TestPGSearcher_OrderByNumericData: OrderNumeric orders numbers by value, not
+// by their text ("10" < "100" < "9"), and a string, which is no number, after
+// every number, however it reads.
 func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	factory := setupEntityTest(t)
 	ctx := ctxWithTenant("orderby-numeric-tenant")
@@ -312,9 +331,10 @@ func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	lockModels(t, factory, ctx, ref)
 	for _, e := range []struct{ id, data string }{
-		{"a", `{"n":"9"}`},
-		{"b", `{"n":"10"}`},
-		{"c", `{"n":"100"}`},
+		{"a", `{"n":9}`},
+		{"b", `{"n":10}`},
+		{"c", `{"n":100}`},
+		{"d", `{"n":"1"}`},
 	} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: e.id, ModelRef: ref, State: "NEW"},
@@ -335,8 +355,8 @@ func TestPGSearcher_OrderByNumericData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	// Numeric: 9 < 10 < 100 → a, b, c.
-	assertIDOrder(t, results, []string{"a", "b", "c"})
+	// Numeric: 9 < 10 < 100, then the string → a, b, c, d.
+	assertIDOrder(t, results, []string{"a", "b", "c", "d"})
 }
 
 // TestPGSearcher_OrderByCreationDateMeta verifies that the canonical meta path
@@ -368,9 +388,8 @@ func TestPGSearcher_OrderByCreationDateMeta(t *testing.T) {
 	}
 	// Patch the creation_date COLUMN directly so each entity has a distinct,
 	// ordered timestamp (instants ≥ 1 ms apart). "z" is oldest, "a" is
-	// newest — the inverse of entity_id lexicographic order. The column,
-	// not doc->'_meta'->>'creation_date', is the source of truth
-	// (entity_doc.go no longer serializes the date into the document).
+	// newest — the inverse of entity_id lexicographic order. The column is
+	// the source of truth.
 	pool := factory.Pool()
 	for _, pair := range []struct{ id, ts string }{
 		{"z", "2020-01-01T00:00:00.000Z"},
@@ -441,67 +460,6 @@ func TestPGSearcher_OrderByStateMeta(t *testing.T) {
 	}
 	// "C" locale alphabetical: "ACTIVE" < "NEW" < "PENDING".
 	assertIDOrder(t, results, []string{"active-ent", "new-ent", "pending-ent"})
-}
-
-// TestPGSearcher_OrderByMetaEmptyTransitionLast verifies that a meta text field
-// whose stored value is "" (empty string) sorts LAST, matching the sqlite and
-// in-memory comparator behaviour (both treat empty/absent as MISSING → LAST).
-//
-// The divergence: postgres serialises state/transition/transaction_id without
-// omitempty, so a zero-value field lands as `"transition":""` in the _meta
-// JSONB blob — a PRESENT, non-null empty string.  Without NULLIF the "C"
-// collation places "" before any non-empty string, so the empty entity would
-// appear FIRST ascending — wrong.  NULLIF("", ”) → NULL → NULLS LAST restores
-// cross-backend parity.
-//
-// Why this test would FAIL against the pre-fix code:
-// Before the NULLIF wrap, ORDER BY on transition sorts "" < "nonblank" under
-// COLLATE "C", placing e-empty first.  The assertion expects e-empty last, so
-// the test FAILs, proving genuine RED capability.
-func TestPGSearcher_OrderByMetaEmptyTransitionLast(t *testing.T) {
-	const tenant = "orderby-empty-trans-tenant"
-	factory := setupEntityTest(t)
-	ctx := ctxWithTenant(spi.TenantID(tenant))
-	store, err := factory.EntityStore(ctx)
-	if err != nil {
-		t.Fatalf("EntityStore: %v", err)
-	}
-	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
-	lockModels(t, factory, ctx, ref)
-	// Both entities start with transition="" (zero value, stored without omitempty).
-	// We then patch e-has to a non-empty value so the two entities differ.
-	for _, id := range []string{"e-has", "e-empty"} {
-		if _, err := store.Save(ctx, &spi.Entity{
-			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
-			Data: []byte(`{"tag":"y"}`),
-		}); err != nil {
-			t.Fatalf("Save %s: %v", id, err)
-		}
-	}
-	// Patch e-has to have a non-empty transition so it differs from e-empty.
-	pool := factory.Pool()
-	if _, err := pool.Exec(ctx,
-		`UPDATE entities SET doc = jsonb_set(doc, '{_meta,transition}', to_jsonb($1::text))
-		 WHERE tenant_id = $2 AND entity_id = $3`,
-		"nonblank", tenant, "e-has"); err != nil {
-		t.Fatalf("patch transition e-has: %v", err)
-	}
-
-	sr := store
-	results, err := sr.Search(ctx,
-		spi.Filter{Op: spi.FilterEq, Path: "tag", Source: spi.SourceData, Value: "y", Declared: []spi.DataType{spi.String}},
-		spi.SearchOptions{
-			ModelName:    "item",
-			ModelVersion: "1",
-			Limit:        searcherBaseLimit,
-			OrderBy:      []spi.OrderSpec{{Path: "transitionForLatestSave", Source: spi.SourceMeta, Kind: spi.OrderText}},
-		})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	// Non-empty "nonblank" sorts before empty (NULL-treated) "".
-	// Empty entity must be LAST; without NULLIF it would be FIRST (wrong).
-	assertIDOrder(t, results, []string{"e-has", "e-empty"})
 }
 
 // TestPGSearcher_OrderByNullsLast verifies that missing fields sort after all
@@ -584,10 +542,10 @@ func TestPGSearcher_OrderByTiebreaker(t *testing.T) {
 }
 
 // TestPGSearcher_OrderByPointInTime verifies that ORDER BY works correctly
-// for point-in-time queries (the doc column comes from entity_versions).
+// at an instant over an entity changed since, which is read from
+// entity_versions, and one that was not.
 func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	const tenant = "pit-orderby-tenant"
-	const baseTS = "2026-04-01T00:00:00Z"
 
 	factory := setupEntityTest(t)
 	ctx := ctxWithTenant(spi.TenantID(tenant))
@@ -597,7 +555,7 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	}
 	ref := spi.ModelRef{EntityName: "item", ModelVersion: "1"}
 	lockModels(t, factory, ctx, ref)
-	for _, id := range []string{"pit-1", "pit-2"} {
+	for _, id := range []string{"pit-1", "pit-2", "pit-1"} {
 		if _, err := store.Save(ctx, &spi.Entity{
 			Meta: spi.EntityMeta{ID: id, ModelRef: ref, State: "NEW"},
 			Data: []byte(`{"v":1}`),
@@ -605,26 +563,9 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 			t.Fatalf("Save %s: %v", id, err)
 		}
 	}
-	// Patch entity_versions: set valid_time before the PIT snapshot and set
-	// distinct creation_date COLUMN values so temporal ordering is
-	// deterministic. The column, not doc->'_meta'->>'creation_date', is the
-	// source of truth (entity_doc.go no longer serializes the date into the
-	// document); the PIT base query's lateral projects ev.creation_date
-	// directly (search_base.go).
 	pool := factory.Pool()
-	for _, pair := range []struct{ id, ts, createdAt string }{
-		{"pit-1", baseTS, "2020-01-01T00:00:00Z"},
-		{"pit-2", baseTS, "2020-06-01T00:00:00Z"},
-	} {
-		if _, err := pool.Exec(ctx,
-			`UPDATE entity_versions
-			 SET valid_time = $1,
-			     creation_date = $2::timestamptz
-			 WHERE tenant_id = $3 AND entity_id = $4`,
-			pair.ts, pair.createdAt, tenant, pair.id); err != nil {
-			t.Fatalf("patch entity_versions %s: %v", pair.id, err)
-		}
-	}
+	pinVersions(t, pool, tenant, "pit-1", "2020-06-01T00:00:00Z", "2026-06-01T00:00:00Z")
+	pinVersions(t, pool, tenant, "pit-2", "2020-01-01T00:00:00Z")
 	pit, _ := time.Parse(time.RFC3339, "2026-05-01T00:00:00Z")
 	sr := store
 	results, err := sr.Search(ctx,
@@ -639,8 +580,8 @@ func TestPGSearcher_OrderByPointInTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search PIT: %v", err)
 	}
-	// pit-1 has earlier creationDate → should appear first.
-	assertIDOrder(t, results, []string{"pit-1", "pit-2"})
+	// pit-2 was created first, against the order of the ids.
+	assertIDOrder(t, results, []string{"pit-2", "pit-1"})
 }
 
 // TestPGSearcher_ValidateOrderSpecsRejectsUnknownMetaPath verifies that an
@@ -772,13 +713,10 @@ func TestPGSearcher_NeNumeric(t *testing.T) {
 
 func TestPGSearcher_ContainsNumericValue(t *testing.T) {
 	store, ctx := setupSearcher(t)
-	// Kernel-authoritative: a string op (Contains) acts only on a TEXTUAL stored
-	// value; against a numeric stored slot (age) it is a non-match and never
-	// stringifies. The SQL doc->>'age' extraction stringifies (over-selects), so
-	// it is a sound superset re-checked by the kernel, which drops all numeric
-	// rows. Result: 0 matches (not the old SQL-stringify behaviour).
+	// A string op tests stored text only and never a number's digits. doc->>'age'
+	// is the number's text, so the SQL tests the kind of the stored value too.
 	got, err := searcherOf(t, store).Search(ctx,
-		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: float64(3)},
+		spi.Filter{Op: spi.FilterContains, Path: "age", Source: spi.SourceData, Value: "3", Declared: []spi.DataType{spi.Integer, spi.String}},
 		baseOpts())
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -857,16 +795,7 @@ func pitSearchSetup(t *testing.T) (spi.EntityStore, context.Context, time.Time) 
 		t.Fatalf("Save v2: %v", err)
 	}
 	pool := factory.Pool()
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=1`, baseTS, tenant, "pp1"); err != nil {
-		t.Fatalf("pin v1: %v", err)
-	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE entity_versions SET valid_time=$1, transaction_time=$1
-		 WHERE tenant_id=$2 AND entity_id=$3 AND version=2`, nextTS, tenant, "pp1"); err != nil {
-		t.Fatalf("pin v2: %v", err)
-	}
+	pinVersions(t, pool, tenant, "pp1", baseTS, nextTS)
 	base, err := time.Parse(time.RFC3339Nano, "2026-02-01T00:00:00Z")
 	if err != nil {
 		t.Fatalf("parse base: %v", err)
@@ -1046,31 +975,14 @@ func boundedOpts(limit int) spi.SearchOptions {
 	}
 }
 
-// boundedPushdownFilter is IS_NOT_NULL on "tag" — a presence check, which is
-// the ONLY leaf shape query_planner.go's planQuery treats as provably EXACT
-// (see leafExact): no residual, and the pushed leaf itself needs no kernel
-// re-check, so postFilter stays nil and Search takes the SQL "LIMIT
-// limit+1" probe branch.
-//
-// A FilterEq leaf does NOT reach that branch despite being in isPushable's
-// set: leafExact(Eq) is false (its SQL is only a SOUND SUPERSET, e.g. the
-// float8/text coercion in leafToSQL), so planQuery's soundness gate installs
-// the full original filter as postFilter and Search takes the residual path
-// instead. Confirmed by tracing planQuery → allPushedExact → leafExact
-// directly (see query_planner.go), and independently by the shared spitest
-// conformance suite (spitest/searcher.go), which drives its bounded-or-fail
-// assertions through a FilterEq predicate — if that predicate reached
-// postFilter == nil here, this plugin-local pushdown test would be
-// redundant; instead it is the ONLY coverage of the SQL "LIMIT limit+1"
-// probe path in this package. Do not swap this for an Eq filter without
-// re-verifying postFilter == nil.
+// boundedPushdownFilter has no residual, so it drives Search's SQL
+// "LIMIT limit+1" probe.
 var boundedPushdownFilter = spi.Filter{Op: spi.FilterNotNull, Path: "tag", Source: spi.SourceData}
 
-// boundedResidualFilter is a regex — never pushable (query_planner.go's
-// isPushable has no FilterMatchesRegex case) — so it always drives the
-// residual/postgresIter early-raise branch. ".+" matches every seeded row's
+// boundedResidualFilter is a regex, which is never pushed, so it drives
+// Search's early raise over the matches in Go. ".+" matches every seeded row's
 // non-empty "tag" value.
-var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+"}
+var boundedResidualFilter = spi.Filter{Op: spi.FilterMatchesRegex, Path: "tag", Source: spi.SourceData, Value: ".+", Declared: []spi.DataType{spi.String}}
 
 // TestPGSearcher_PushdownOverLimitFails exercises the no-residual branch: SQL
 // is asked for limit+1 rows, and the extra row proves the matched set (3)

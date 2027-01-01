@@ -14,6 +14,7 @@ see_also:
   - config
   - config.database
   - config.auth
+  - callout-endpoints
   - telemetry
 ---
 
@@ -52,7 +53,7 @@ helm install cyoda cyoda/cyoda \
 
 cyoda-go is a single-process, multi-tenant REST and gRPC API server. It starts in serving mode when invoked with no subcommand or with `serve`. All configuration is via environment variables with a `CYODA_` prefix. The binary, Docker image, and Helm chart run the same binary; only the environment configuration differs across run modes.
 
-The process binds three TCP listeners before it serves on any of them: gRPC (default port 9090), the REST API (default port 8080), and an admin server (default port 9091). A port that cannot be bound stops the process with exit status `1` and a `listen failed` log naming the listener, before a single request is served. The admin server hosts health probes and the Prometheus metrics endpoint. On receiving `SIGINT` or `SIGTERM`, the scheduler drains its runs first, then the HTTP, admin and gRPC servers drain in-flight requests within a 10-second deadline each, then the storage backend is closed and the process exits. See SHUTDOWN TIMING.
+The process binds three TCP listeners before it serves on any of them: gRPC (default port 9090), the REST API (default port 8080), and an admin server (default port 9091). A port that cannot be bound stops the process with exit status `1` and a `listen failed` log naming the listener, before a single request is served. The admin server hosts health probes and the Prometheus metrics endpoint. On receiving `SIGINT` or `SIGTERM`, the scheduler drains its runs first, then the HTTP, admin and gRPC servers drain in-flight requests within a 10-second deadline each (12 seconds for the HTTP server when it also serves gRPC), then the storage backend is closed and the process exits. See SHUTDOWN TIMING.
 
 No systemd unit files ship in the repository. Process supervision (systemd, runit, s6, etc.) is the operator's responsibility when running the binary directly outside of Docker or Kubernetes.
 
@@ -106,7 +107,7 @@ The image uses `gcr.io/distroless/static` as its base. The binary is placed at `
 
 Exposed ports: `8080` (HTTP), `9090` (gRPC), `9091` (admin).
 
-The entrypoint is `/cyoda` with no default arguments. Subcommands (`serve`, `init`, `health`, `migrate`, `token`, `help`) are passed as Docker CMD arguments.
+The entrypoint is `/cyoda` with no default arguments. Subcommands (`serve`, `init`, `health`, `migrate`, `index`, `token`, `sidecar`, `help`) are passed as Docker CMD arguments.
 
 **Minimal run (in-memory + mock auth):**
 
@@ -293,7 +294,7 @@ CYODA_PROFILES=postgres,otel ./scripts/dev/run-local.sh
 
 ## SIGNALS
 
-- `SIGINT` (Ctrl+C) — triggers graceful shutdown. The scheduler drains its runs first; then the HTTP, admin and gRPC servers drain in-flight requests within a 10-second deadline, and the storage backend is closed. The process exits with code 0. See SHUTDOWN TIMING.
+- `SIGINT` (Ctrl+C) — triggers graceful shutdown. The scheduler drains its runs first; then the HTTP, admin and gRPC servers drain in-flight requests within a 10-second deadline (12 seconds for the HTTP server when it also serves gRPC), and the storage backend is closed. The process exits with code 0. See SHUTDOWN TIMING.
 - `SIGTERM` — same behavior as `SIGINT`. Kubernetes sends `SIGTERM` when a pod is evicted or deleted.
 - `SIGPIPE` — ignored. When the binary is piped through `tee` (e.g. `./bin/cyoda | tee log`) and Ctrl+C kills `tee` first, the broken pipe would cause the binary to exit immediately before the `SIGINT` handler runs. Ignoring `SIGPIPE` lets the write fail silently while the graceful shutdown proceeds. (Source: `cmd/cyoda/main.go`, `signal.Ignore(syscall.SIGPIPE)`.)
 
@@ -328,25 +329,27 @@ On the first signal the scheduler stops first, while compute members and their c
 
 A run cut at step 3 that had sent nothing unsafe is claimed again at once, by any node, and the attempt is not counted. When a server fails instead, the same steps run after the servers have stopped.
 
-The server drains follow. Their graceful shutdown deadline is **10 seconds**, applied separately to the HTTP server, the admin server and the gRPC server; the three drain concurrently, so the server drains take about 10 seconds in total, not 30. The value is not configurable. A gRPC drain that outlives its deadline is cut off with a hard stop.
+The server drains follow. Their graceful shutdown deadline is **10 seconds**, applied separately to the HTTP server, the admin server and the gRPC server; the three drain concurrently, so the server drains take about 10 seconds in total, not 30. With `CYODA_HTTP_SERVE_GRPC=true` the HTTP server has **12 seconds**, for REST requests too, because it first lets the gRPC drain end; the drains then take up to 12 seconds in total. The values are not configurable. A gRPC drain that outlives its deadline is cut off with a hard stop.
 
-Three steps follow the server drains, in order: `app.Shutdown()` gives in-flight async search jobs up to 5 seconds to finish, then releases whatever is still registered for reclaim by another node (no time limit of its own), and takes the node out of the cluster (no time limit of its own); `app.Close()` releases backend resources (database connection pools), with no timeout of its own; and the telemetry flush gets up to 10 seconds. Everything time-bounded after the scheduler therefore takes about 25 seconds at worst, plus the job release, the cluster leave and the storage close, none of which carries its own deadline. An idle node exits in well under a second.
+A request that drains may still be running a callout, and its compute node may still make callbacks. From the start of the server drains the HTTP port takes no new connection, and every new gRPC request is refused with `Unavailable`. So a new gRPC callback that this node must serve fails, and a REST callback of a compute node that dials in can fail too. On a storage backend where any node can serve any transaction, another node may serve them (`cyoda help cluster`, TRANSACTION ROUTING). This node itself goes on serving only the REST callbacks that an endpoint sends on the stream of its callout, as `cyoda sidecar` does. A callout that needs a callback it cannot make fails. A callout to an endpoint (`cyoda help callout-endpoints`) that is still open after the drains is broken off, with no further try.
 
-The worst case from signal to exit is `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds. The extra 10 seconds is step 1's wait for the claim loop's own store call in flight. The callout deadline is `(1 + CYODA_RETRY_FIXED_NUM_RETRIES) × CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS + CYODA_DISPATCH_WAIT_TIMEOUT + CYODA_CALLOUT_HANDOVER_ALLOWANCE`.
+Three steps follow the server drains, in order: `app.Shutdown()` gives in-flight async search jobs up to 5 seconds to finish, then releases whatever is still registered for reclaim by another node (no time limit of its own), and takes the node out of the cluster (no time limit of its own); `app.Close()` releases backend resources (database connection pools), with no timeout of its own; and the telemetry flush gets up to 10 seconds. Everything time-bounded after the scheduler therefore takes about 25 seconds at worst (27 with gRPC on the HTTP port), plus the job release, the cluster leave and the storage close, none of which carries its own deadline. An idle node exits in well under a second; with `CYODA_OTEL_ENABLED=true` and a collector that does not answer, the telemetry flush can use its 10 seconds.
+
+The worst case from signal to exit is `max(CYODA_SCHEDULER_SHUTDOWN_DRAIN + 10, callout deadline) + 100` seconds. The extra 10 seconds is step 1's wait for the claim loop's own store call in flight. The callout deadline is `(1 + CYODA_RETRY_FIXED_NUM_RETRIES) × CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS + CYODA_DISPATCH_WAIT_TIMEOUT + CYODA_CALLOUT_HANDOVER_ALLOWANCE`. On a node with `CYODA_CALLOUT_ENDPOINTS_FILE` set it also has `CYODA_CALLOUT_READY_TIMEOUT_MS` and the pauses between tries (see `cyoda help config grpc`). With `CYODA_HTTP_SERVE_GRPC=true` the worst case is 2 seconds longer.
 
 - With no processor with a non-idempotent callout in flight, the callout deadline does not apply: `CYODA_SCHEDULER_SHUTDOWN_DRAIN` + 110 seconds — 130 s at the defaults.
-- With one in flight: the callout deadline is 275 s at the defaults (`4 × 60s + 5s + 30s`), so the total is 375 s.
+- With one in flight: the callout deadline is 275 s at the defaults (`4 × 60s + 5s + 30s`), so the total is 375 s. With endpoints it is 296.75 s (`+ 20s + 0.25s + 0.5s + 1s`), so the total is 396.75 s.
 
 The 100 seconds are the 30-second commit budget; 15 seconds after the commit budget, the last 10 of them for outcome writes under way; 30 seconds for step 5's three store calls (giving back claims, the heartbeat still in flight, and retiring the owner); and the 25 seconds above.
 
-In Kubernetes, the pod `terminationGracePeriodSeconds` must cover the worst case, or the kubelet sends `SIGKILL` before the node has recorded its runs' outcomes; another node then takes those tasks over after `CYODA_SCHEDULER_STALE_AFTER`, as lost owners. The Helm chart sets `390`. Raise it when you raise the drain, the tries, the answer limit, the wait or the hand-over allowance (see `cyoda help helm`).
+In Kubernetes, the pod `terminationGracePeriodSeconds` must cover the worst case, or the kubelet sends `SIGKILL` before the node has recorded its runs' outcomes; another node then takes those tasks over after `CYODA_SCHEDULER_STALE_AFTER`, as lost owners. The Helm chart sets `400`, which covers every case above. Raise it when you raise the drain, the tries, the answer limit, the wait, the hand-over allowance or the ready time (see `cyoda help helm`).
 
 ## PORT LAYOUT
 
 All ports are configurable via environment variables. The defaults:
 
-- **HTTP REST API** — port `8080`, bind address `127.0.0.1` (loopback) by default. Controlled by `CYODA_HTTP_PORT` and `CYODA_HTTP_BIND_ADDRESS`. All entity, model, workflow, search, and auth endpoints, plus `GET /health` (a health summary for humans and simple scripts — not the deployment probe; see HEALTH PROBES above). Context path prefix: `CYODA_CONTEXT_PATH` (default `/api`).
-- **gRPC** — port `9090`, bind address `127.0.0.1` (loopback) by default. Controlled by `CYODA_GRPC_PORT` and `CYODA_GRPC_BIND_ADDRESS`. Externalized-processor streaming (processor and criteria dispatch).
+- **HTTP REST API** — port `8080`, bind address `127.0.0.1` (loopback) by default. Controlled by `CYODA_HTTP_PORT` and `CYODA_HTTP_BIND_ADDRESS`. All entity, model, workflow, search, and auth endpoints, plus `GET /health` (a health summary for humans and simple scripts — not the deployment probe; see HEALTH PROBES above). Context path prefix: `CYODA_CONTEXT_PATH` (default `/api`). With `CYODA_HTTP_SERVE_GRPC=true` this port answers gRPC as well.
+- **gRPC** — port `9090`, bind address `127.0.0.1` (loopback) by default. Controlled by `CYODA_GRPC_PORT` and `CYODA_GRPC_BIND_ADDRESS`. Streams of the compute nodes that dial in, and the gRPC methods for entities, models and search. Open also when the HTTP port serves gRPC.
 - **Admin** — port `9091`, bind address `127.0.0.1` (loopback) by default. Controlled by `CYODA_ADMIN_PORT` and `CYODA_ADMIN_BIND_ADDRESS`. Hosts `/livez`, `/readyz`, and `/metrics` — the deployment probes. Set `CYODA_ADMIN_BIND_ADDRESS=0.0.0.0` in Docker/Kubernetes to make probes reachable.
 - **Gossip (cluster mode only)** — port `7946` TCP+UDP. Controlled by `CYODA_GOSSIP_ADDR` (default `:7946`). Used by the memberlist gossip protocol for cluster membership and SWIM health checking. Active only when `CYODA_CLUSTER_ENABLED=true`.
 
@@ -434,4 +437,5 @@ First admin token: `docker compose exec -T cyoda /cyoda token --tenant <tenant>`
 - config
 - config.database
 - config.auth
+- callout-endpoints
 - telemetry

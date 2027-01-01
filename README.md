@@ -24,6 +24,8 @@ Same application code, four operational shapes:
 
 Switch by setting `CYODA_STORAGE_BACKEND` — no code changes. The cassandra engine is offered as a commercial backend by Cyoda for workloads that outgrow a single PostgreSQL primary; contact information is on the [cyoda.com](https://cyoda.com) website.
 
+On PostgreSQL, decide `CYODA_POSTGRES_ENTITY_PERIODS` (default `true`) before the first start: `true` makes counts and statistics at an old point in time fast and needs the extension `btree_gist`; `false` saves a write per replaced entity version. It is fixed when the schema is created. See `cyoda help config database`.
+
 ## Try it in 30 seconds
 
 ```bash
@@ -89,7 +91,7 @@ OUT=$(cosign verify "ghcr.io/cyoda/cyoda:$V" \
 
 ### From source
 
-Requires **Go 1.27.4+**.
+Requires **Go 1.27.5+**.
 
 ```bash
 go install github.com/cyoda/cyoda-go/cmd/cyoda@latest
@@ -282,6 +284,9 @@ A processor, criterion or function request to a compute member is a *callout*.
 | `CYODA_RETRY_FIXED_NUM_RETRIES` | `3` | Retries after the first try when `retryPolicy` is `FIXED` or unset. |
 | `CYODA_CALLOUT_RESPONSE_TIMEOUT_MS` | `30000` | Answer limit when the callout sets no `responseTimeoutMs`. |
 | `CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS` | `60000` | Upper bound on `responseTimeoutMs`; workflow import refuses more. |
+| `CYODA_CALLOUT_ENDPOINTS_FILE` | (unset) | YAML file with the compute nodes that cyoda calls at an address, instead of waiting for them to connect. Read once at startup. See `cyoda help callout-endpoints`. |
+| `CYODA_CALLOUT_READY_TIMEOUT_MS` | `20000` | How long one callout waits, over all its tries, for a listed compute node to be ready. |
+| `CYODA_HTTP_SERVE_GRPC` | `false` | The HTTP port answers gRPC requests as well, over HTTP/2 without TLS. |
 | `CYODA_DISPATCH_WAIT_TIMEOUT` | `5s` | The patience: how long a callout waits, in total, for a compute member to exist. `0` disables waiting. |
 | `CYODA_DISPATCH_CONNECT_TIMEOUT` | `2s` | Time allowed to open the connection when a callout is handed over to another node. |
 | `CYODA_CALLOUT_HANDOVER_ALLOWANCE` | `30s` | What the owning node allows a hand-over on top of `tries left × answer limit`. |
@@ -289,7 +294,23 @@ A processor, criterion or function request to a compute member is a *callout*.
 | `CYODA_CALLOUT_JOINED_RESPONSE_MAX_BYTES` | `10485760` | Ceiling on the answer to a compute member's callback, held in memory while the transaction is. A larger answer fails with `413 JOINED_RESPONSE_TOO_LARGE`. |
 | `CYODA_CALLOUT_JOINED_MAX_WAITERS` | `128` | How many of a compute member's callbacks may queue for one transaction. Past the cap: `503 TOO_MANY_JOINED_REQUESTS`, retryable. |
 
-See `cyoda help config grpc` and `cyoda help config cluster`.
+A compute node opens a gRPC stream to cyoda, or cyoda calls it at an address that the operator lists. In the second case the sidecar, `cyoda sidecar`, can stand beside an application that speaks plain HTTP and give it the callouts as `POST` requests.
+
+The sidecar is a process of its own and reads these variables; the server does not:
+
+| Variable | Default | Description |
+|---|---|---|
+| `CYODA_SIDECAR_APP_URL` | (required) | Where callouts are posted, path included. |
+| `CYODA_SIDECAR_CYODA_URL` | (required) | Cyoda's public address with its context path. |
+| `CYODA_SIDECAR_CYODA_GRPC_URL` | host of `CYODA_SIDECAR_CYODA_URL` | Cyoda's address for gRPC requests outside a callout's transaction. |
+| `CYODA_SIDECAR_AUDIENCE` | required with caller check `token` | This compute node's `url` as in the list of endpoints. |
+| `CYODA_SIDECAR_TENANT_ID` | (required) | The tenant of this compute node. |
+| `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET` (or `CYODA_SIDECAR_CLIENT_SECRET_FILE`) | (unset) | Its M2M client; both or neither, and neither with the caller check `none`. |
+| `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT` | `127.0.0.1`, `8090` | Where cyoda calls it. |
+| `CYODA_SIDECAR_CALLBACK_PORT` | `8091` | Where the application sends its requests to cyoda; on `127.0.0.1` only. |
+| `CYODA_SIDECAR_CALLER_CHECK` | `token` | `none` for a server with mock IAM, which sends no callout token; refused together with a client. |
+
+See `cyoda help callout-endpoints`, `cyoda help cli sidecar`, `cyoda help config grpc` and `cyoda help config cluster`.
 
 ## Where to go next
 
@@ -305,6 +326,7 @@ Run `cyoda help config all` for the complete env-var reference (add `--format=js
 | Error reference               | [docs.cyoda.net/help/errors](https://docs.cyoda.net/help/errors)       |
 | Deploy with Helm              | [docs.cyoda.net/help/helm](https://docs.cyoda.net/help/helm)           |
 | Deploy with Docker Compose    | [examples/compose-with-observability/](examples/compose-with-observability/) |
+| Deploy on Google Cloud Run    | [docs/google-cloud-run.md](docs/google-cloud-run.md) |
 | Architecture                  | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)      |
 | Transactions and consistency  | [docs/CONSISTENCY.md](docs/CONSISTENCY.md); timing per storage backend: [docs/submit-times-snapshots-consistency-time.html](docs/submit-times-snapshots-consistency-time.html) |
 | Application examples          | [docs/PRD.md#target-applications](docs/PRD.md#target-applications) |
@@ -336,7 +358,7 @@ This is the "leftmost non-zero component is the de-facto major" convention (as u
 
 **Each module versions on its own axis.** `cyoda-go-spi`, the `cyoda-go` binary, the in-tree plugins, and the Helm chart are **not** required to share a version number. The compatible combinations are recorded in [`COMPATIBILITY.md`](COMPATIBILITY.md); that matrix, not a shared digit, is the source of truth for what works with what.
 
-**`cyoda-go-spi` is the exception**, because it is effectively an internal library: its only consumers are the in-tree plugins and the commercial Cassandra backend, all released in lock-step with the binary. It therefore ships breaking interface changes in patch releases rather than burning a minor for an audience of two. Consumers must read the SPI's own `### Breaking` changelog section on every bump — for that module the version component is not the breakage signal.
+**`cyoda-go-spi` follows the same rule.** A breaking SPI release is a minor, and a conformance case that an existing implementor fails counts as breaking. `v0.8.3` and `v0.8.4` shipped breaking changes as patches, before the rule covered the SPI. `v0.9.1` is a breaking patch, as an exception: it backs out the rollback-only mark that `v0.9.0` added (a bug fix) and adds the conformance cases its `### Breaking` section lists. Consumers read the SPI's own `### Breaking` changelog section on every bump.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for breaking changes and [`MAINTAINING.md`](MAINTAINING.md#maintenance-of-older-release-lines) for the policy on older release lines.
 

@@ -13,14 +13,18 @@ import (
 type txOverlayProjection int
 
 const (
-	// projectFull reads the whole row: id, model, version, data, meta, submit_time.
+	// projectFull reads the whole row: the data and every metadata column.
 	projectFull txOverlayProjection = iota
-	// projectIDState reads entity_id and the meta state only — no payload
+	// projectIDState reads entity_id and the state only — no payload
 	// bytes cross the driver. Used by the in-tx counts, which pass a
 	// zero-value filter: with no payload there is nothing for a residual to
 	// evaluate against, so the projection is valid only for a filter that
 	// leaves none.
 	projectIDState
+	// projectPage reads the whole row too, by a statement whose work ends
+	// when the caller stops pulling. Draining it reads every entity the
+	// model ever held. Valid only for a zero-value filter.
+	projectPage
 )
 
 // txOverlay is the merged (committed snapshot ∪ transaction buffer − staged
@@ -55,16 +59,16 @@ type txOverlay struct {
 // both tx.RolledBack and tx.Closed. Entities are yielded in byte-wise
 // entity-ID order.
 //
-// Projection precondition: projectIDState callers pass a zero-value filter;
-// the residual is not applied on that projection, which reads no payload for
-// it to evaluate against.
+// Projection precondition: projectIDState and projectPage callers pass a
+// zero-value filter; their statements apply none.
 func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionState, modelRef spi.ModelRef, filter spi.Filter, proj txOverlayProjection) (*txOverlay, error) {
 	plan, err := planFor(filter)
 	if err != nil {
 		return nil, err
 	}
-	// planFor's success already ran spi.Prepare on this filter; this call
-	// only obtains the prepared value for the buffer side.
+	// The buffer never passes through plan.where, so it is matched with the
+	// whole filter. planFor has prepared the same filter, so this call cannot
+	// fail.
 	pf, _ := spi.Prepare(filter)
 
 	opts := spi.SearchOptions{ModelName: modelRef.EntityName, ModelVersion: modelRef.ModelVersion}
@@ -72,15 +76,16 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 	var args []any
 	switch proj {
 	case projectIDState:
-		query, args = s.snapshotIDStateBase(opts, timeToMicro(tx.SnapshotTime))
+		query, args = s.snapshotIDStateQuery(opts, timeToMicro(tx.SnapshotTime))
+	case projectPage:
+		query = getPageAsAtQuery
+		args = []any{string(s.tenantID), modelRef.EntityName, modelRef.ModelVersion, timeToMicro(tx.SnapshotTime), -1, 0}
 	default:
-		query, args = s.searchSnapshotBase(opts, timeToMicro(tx.SnapshotTime))
+		query, args, err = s.snapshotRowsQuery(opts, timeToMicro(tx.SnapshotTime), plan, nil, -1)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if plan.where != "" {
-		query += " AND (" + plan.where + ")"
-		args = append(args, plan.args...)
-	}
-	query += " ORDER BY ev.entity_id"
 
 	// Snapshot the transaction's view: buffered adds for this model that
 	// match, and the set of ids whose committed row must be suppressed —
@@ -141,12 +146,12 @@ func (s *entityStore) openTxOverlay(ctx context.Context, tx *spi.TransactionStat
 			if proj == projectIDState {
 				e, scanErr = scanIDState(rows, modelRef)
 			} else {
-				e, scanErr = scanVersionEntity(rows)
+				e, scanErr = scanEntity(rows)
 			}
 			if scanErr != nil {
 				return nil, false, fmt.Errorf("tx overlay: %w", scanErr)
 			}
-			if plan.preparedPostFilter != nil && !evaluateFilter(*plan.preparedPostFilter, e) {
+			if plan.residual != nil && !evaluateFilter(*plan.residual, e) {
 				continue
 			}
 			return e, true, nil
@@ -202,32 +207,14 @@ func (o *txOverlay) Close() error {
 	return rows.Close()
 }
 
-// snapshotIDStateBase is searchSnapshotBase's projection twin: the same
-// latest-version-at-snapshot join, selecting only the entity id and the
-// meta state. The alias "ev" is kept so plan.where fragments apply unchanged.
-func (s *entityStore) snapshotIDStateBase(opts spi.SearchOptions, snapshotMicro int64) (string, []any) {
-	query := `SELECT ev.entity_id AS entity_id, json_extract(json(ev.meta), '$.state') AS state
-	          FROM entity_versions ev
-	          INNER JOIN (
-	              SELECT entity_id, MAX(version) AS max_ver
-	              FROM entity_versions
-	              WHERE tenant_id = ? AND model_name = ? AND model_version = ? AND submit_time <= ?
-	              GROUP BY entity_id
-	          ) latest ON ev.entity_id = latest.entity_id AND ev.version = latest.max_ver
-	          WHERE ev.tenant_id = ? AND ev.change_type != 'DELETED'`
-	args := []any{string(s.tenantID), opts.ModelName, opts.ModelVersion, snapshotMicro, string(s.tenantID)}
-	return query, args
-}
-
-// scanIDState scans the projectIDState row shape: entity_id and the meta
-// state, with the model taken from the query the caller built.
+// scanIDState scans the projectIDState row shape: entity_id and the state,
+// with the model taken from the query the caller built.
 func scanIDState(row interface{ Scan(...any) error }, modelRef spi.ModelRef) (*spi.Entity, error) {
-	var id string
-	var state sql.NullString
+	var id, state string
 	if err := row.Scan(&id, &state); err != nil {
 		return nil, fmt.Errorf("scan id/state: %w", err)
 	}
-	return &spi.Entity{Meta: spi.EntityMeta{ID: id, State: state.String, ModelRef: modelRef}}, nil
+	return &spi.Entity{Meta: spi.EntityMeta{ID: id, State: state, ModelRef: modelRef}}, nil
 }
 
 // iterateTx opens the overlay under tx.OpMu.RLock (held only for the open —

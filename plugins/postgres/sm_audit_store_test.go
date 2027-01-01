@@ -19,7 +19,7 @@ func setupSMAuditTest(t *testing.T) *postgres.StoreFactory {
 		t.Fatalf("migration failed: %v", err)
 	}
 	t.Cleanup(func() { _ = postgres.DropSchemaForTest(pool) })
-	factory := postgres.NewStoreFactory(pool)
+	factory := postgres.NewStoreFactoryForTest(t, pool)
 	factory.InitTransactionManager(newTestUUIDGenerator())
 	return factory
 }

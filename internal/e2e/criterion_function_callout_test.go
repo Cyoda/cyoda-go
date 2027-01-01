@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -76,6 +77,28 @@ func TestCriterionFunctionCallout_Scheduled_PreCheckFalseDeclined(t *testing.T) 
 	if n := len(cn.Received()); n != 0 {
 		t.Errorf("the cnode received %d callouts; want 0 (the pre-check does not match)", n)
 	}
+}
+
+// A scheduled run whose criterion the model refuses records the refusal a
+// client save gets, so that the tenant can see its workflow is at fault.
+func TestScheduledRun_CriterionRefused_LastErrorNamesIt(t *testing.T) {
+	h, s := newSchedulerHarness(t, nil)
+	model := uniq("crit-refused")
+	h.SetupModelWithWorkflow(t, model, schedDoc("crit-refused-wf", map[string]any{
+		"Open": map[string]any{"transitions": []any{map[string]any{
+			"name": "Fire", "next": "Done", "manual": false, "schedule": map[string]any{"delayMs": 100},
+			"criterion": json.RawMessage(`{"type":"simple","jsonPath":"$.amount","operatorType":"GREATER_THAN","value":"5"}`),
+		}}},
+		"Done": map[string]any{},
+	}))
+	id := createOpen(t, h, model, workflowSampleModel)
+
+	r := firstAttempt(t, s, id, "Fire")
+	if r.Status != "WAITING" || !strings.HasPrefix(r.LastError, "WORKFLOW_FAILED: ") ||
+		!strings.Contains(r.LastError, "operand type mismatch") || !strings.Contains(r.LastError, "$.amount") {
+		t.Errorf("after the refused criterion: %+v; want WAITING and a WORKFLOW_FAILED lastError naming the operand and $.amount", r)
+	}
+	requireState(t, h, id, "Open")
 }
 
 func TestCriterionFunctionCallout_Scheduled_FailureInGroupRetried(t *testing.T) {

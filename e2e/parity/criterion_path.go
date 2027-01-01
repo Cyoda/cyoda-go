@@ -136,13 +136,13 @@ func RunWorkflowCriterionPathRequiresJSONPathLeader(t *testing.T, fixture Backen
 // query pushes down on some backends and not others, so "positional and
 // wildcard agree" is a claim about all of them at once.
 //
-// The shared-evaluator argument above does NOT extend to the commercial
-// backend, which self-executes search with an evaluator of its own
-// (COMPATIBILITY.md, v0.8.4 row). It owes its own implementation of
-// positional-subscript resolution — path resolution, declared-type lookup off
-// the "$.arr[*]" schema entry, and the field-existence check — and this
-// scenario is what surfaces the gap on its next dependency update rather than
-// letting it pass silently. See docs/cloud-parity/path-grammar.md.
+// A backend that runs async search itself takes its filter from the engine's
+// async search runner and re-checks rows with the SPI kernel, so the same
+// resolution — path resolution, declared-type lookup off the "$.arr[*]"
+// schema entry, and the field-existence check — holds there too; this
+// scenario is what surfaces a backend that does otherwise on its next
+// dependency update rather than letting it pass silently. See
+// docs/cloud-parity/path-grammar.md.
 func RunPositionalSubscriptPathResolves(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)

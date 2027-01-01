@@ -56,7 +56,7 @@ func TestValidateOrExtend_GenuineLevelViolationKeepsItsLabel(t *testing.T) {
 		ChangeLevel: spi.ChangeLevelArrayLength, // the most restrictive level
 	}
 
-	_, err = ValidateOrExtend(context.Background(), &recordingModelStore{}, desc, map[string]any{"amount": "y"})
+	_, err = ValidateOrExtend(context.Background(), &freshModelStore{fresh: desc}, desc, map[string]any{"amount": "y"})
 	if err == nil {
 		t.Fatal("want a change-level violation for a new field at the most restrictive level")
 	}

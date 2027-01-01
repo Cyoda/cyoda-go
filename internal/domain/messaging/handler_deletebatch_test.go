@@ -1,9 +1,13 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -202,6 +206,29 @@ func TestDeleteMessages_Batched_PartialFailure_LaterChunksStillAttempted(t *test
 	}
 }
 
+// A failed chunk is answered success:false in a 200, so the log line is the
+// only report of its cause.
+func TestDeleteMessages_FailedChunkIsLoggedAtError(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+
+	h := newDeleteBatchHandler(&fakeDeleteBatchStore{failOn: map[int]error{
+		0: fmt.Errorf("%w: connection refused", spi.ErrStorageUnavailable),
+	}})
+	rec := httptest.NewRecorder()
+	h.DeleteMessages(rec, newDeleteMessagesRequest(context.Background(), idsBody(genIDs(2))),
+		genapi.DeleteMessagesParams{TransactionSize: int32ptr(1)})
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "connection refused") {
+		t.Fatalf("answer = %d %s, want 200 without the cause", rec.Code, rec.Body.String())
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "level=ERROR") || !strings.Contains(lines[0], "connection refused") {
+		t.Errorf("log = %q, want one ERROR line carrying the cause", lines)
+	}
+}
+
 // (c2) ctx is cancelled by the store while chunk 1 is in flight -> the loop
 // must not attempt chunk 2/3 (call count stays 1) and must fail the whole
 // request (5xx), never fabricate elements for chunks that were never
@@ -252,6 +279,102 @@ func (s *cancelOnFirstCallDeleteBatchStore) snapshot() [][]string {
 	out := make([][]string, len(s.calls))
 	copy(out, s.calls)
 	return out
+}
+
+// disconnectingStore fails its call with the canceled request context, as a
+// store does when the client goes away while the call runs.
+type disconnectingStore struct {
+	spi.MessageStore
+	cancel context.CancelFunc
+}
+
+func (s *disconnectingStore) DeleteBatch(ctx context.Context, _ []string) error {
+	s.cancel()
+	return fmt.Errorf("failed to delete: %w", ctx.Err())
+}
+
+// disconnectingSingleStore is disconnectingStore for the calls of a single
+// delete: the client goes away during Get, or during Delete.
+type disconnectingSingleStore struct {
+	spi.MessageStore
+	cancel   context.CancelFunc
+	onDelete bool
+}
+
+func (s *disconnectingSingleStore) Get(ctx context.Context, _ string) (spi.MessageHeader, spi.MessageMetaData, io.ReadCloser, error) {
+	if s.onDelete {
+		return spi.MessageHeader{}, spi.MessageMetaData{}, io.NopCloser(strings.NewReader("")), nil
+	}
+	s.cancel()
+	return spi.MessageHeader{}, spi.MessageMetaData{}, nil, fmt.Errorf("failed to get: %w", ctx.Err())
+}
+
+func (s *disconnectingSingleStore) Delete(ctx context.Context, _ string) error {
+	s.cancel()
+	return fmt.Errorf("failed to delete: %w", ctx.Err())
+}
+
+func TestDeleteMessage_ClientGoneIsNotAServerError(t *testing.T) {
+	for name, onDelete := range map[string]bool{"during the check": false, "during the delete": true} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(prev)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			newDeleteBatchHandler(&disconnectingSingleStore{cancel: cancel, onDelete: onDelete}).
+				DeleteMessage(httptest.NewRecorder(), newDeleteMessagesRequest(ctx, ""), uuid.New())
+			if logs.Len() != 0 {
+				t.Errorf("log = %q, want nothing at INFO or above", logs.String())
+			}
+		})
+	}
+}
+
+// Only a cancellation of the request's own, ended context is the client
+// having left: anything else stays a fault.
+func TestMarkClientGone_KeepsFaults(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := markClientGone(context.Background(), context.Canceled); errors.Is(err, common.ErrClientGone) {
+		t.Error("a cancellation under a live request was filed as a departed client")
+	}
+	if err := markClientGone(ended, errors.New("disk on fire")); errors.Is(err, common.ErrClientGone) {
+		t.Error("a store fault was filed as a departed client")
+	}
+	if err := markClientGone(ended, fmt.Errorf("x: %w", context.Canceled)); !errors.Is(err, common.ErrClientGone) {
+		t.Error("a departed client was not marked")
+	}
+}
+
+// A client that disconnects during a chunk is not a server failure, and a
+// chunk that loses a write race is not an outage.
+func TestDeleteMessages_LogLevelOfOtherFailedChunks(t *testing.T) {
+	run := func(t *testing.T, ctx context.Context, store spi.MessageStore, size *int32) string {
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
+		newDeleteBatchHandler(store).DeleteMessages(httptest.NewRecorder(), newDeleteMessagesRequest(ctx, idsBody(genIDs(2))),
+			genapi.DeleteMessagesParams{TransactionSize: size})
+		return logs.String()
+	}
+	for name, size := range map[string]*int32{"client gone": int32ptr(1), "client gone, unbatched": nil} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if got := run(t, ctx, &disconnectingStore{cancel: cancel}, size); got != "" {
+				t.Errorf("log = %q, want nothing at INFO or above", got)
+			}
+		})
+	}
+	t.Run("conflict", func(t *testing.T) {
+		got := run(t, context.Background(), &fakeDeleteBatchStore{failOn: map[int]error{0: spi.ErrConflict}}, int32ptr(1))
+		if strings.Count(got, "level=") != 1 || !strings.Contains(got, "level=WARN") {
+			t.Errorf("log = %q, want one WARN line", got)
+		}
+	})
 }
 
 // (d) no transactionSize param + store error -> 500 (unchanged existing behavior).

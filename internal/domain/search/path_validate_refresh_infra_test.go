@@ -60,7 +60,7 @@ func (s *failingRefreshStore) ExtendSchema(context.Context, spi.ModelRef, spi.Sc
 
 var _ spi.ModelStore = (*failingRefreshStore)(nil)
 
-// TestValidateKnownPaths_FailedRefreshIsInfraNotClientFault pins the fix for
+// TestCheckPaths_FailedRefreshIsInfraNotClientFault pins the fix for
 // review round 1's Important-1 finding: a failed schema refresh cannot tell
 // "this field is genuinely undeclared" from "the cache is merely stale", so
 // per correctness-over-availability it must be reported as infrastructure —
@@ -68,7 +68,7 @@ var _ spi.ModelStore = (*failingRefreshStore)(nil)
 // with the underlying failure still reachable via errors.Is/errors.As (a
 // context.DeadlineExceeded riding inside the refresh failure must still be
 // detectable by a caller further up the chain).
-func TestValidateKnownPaths_FailedRefreshIsInfraNotClientFault(t *testing.T) {
+func TestCheckPaths_FailedRefreshIsInfraNotClientFault(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "person", ModelVersion: "1"}
 	node := schema.NewObjectNode()
 	node.SetChild("a", schema.NewLeafNode(schema.String))
@@ -86,7 +86,7 @@ func TestValidateKnownPaths_FailedRefreshIsInfraNotClientFault(t *testing.T) {
 		t.Fatalf("loadFieldsMap: %v", ffErr)
 	}
 
-	_, err = ValidateKnownPaths(context.Background(), store, ref, []string{"$.peer_field"}, fields)
+	_, err = checkPaths(context.Background(), store, ref, []string{"$.peer_field"}, fields)
 	if err == nil {
 		t.Fatal("expected an error: the refresh failed, so the path's status is unknown")
 	}
@@ -113,11 +113,11 @@ func (s legacyRefreshOnlyStore) RefreshAndGet(context.Context, spi.ModelRef) (*s
 	return s.fresh, nil
 }
 
-// TestValidateKnownPaths_StoreThatCannotRefreshFailsClosed pins that a store
+// TestCheckPaths_StoreThatCannotRefreshFailsClosed pins that a store
 // without RefreshSchemaNode is a wiring defect, answered as infrastructure: the
 // miss is neither refused as the client's fault nor resolved through some other
 // read the store happens to offer.
-func TestValidateKnownPaths_StoreThatCannotRefreshFailsClosed(t *testing.T) {
+func TestCheckPaths_StoreThatCannotRefreshFailsClosed(t *testing.T) {
 	ref := spi.ModelRef{EntityName: "person", ModelVersion: "1"}
 	node := schema.NewObjectNode()
 	node.SetChild("peer_field", schema.NewLeafNode(schema.String))
@@ -127,7 +127,7 @@ func TestValidateKnownPaths_StoreThatCannotRefreshFailsClosed(t *testing.T) {
 	}
 	store := legacyRefreshOnlyStore{fresh: &spi.ModelDescriptor{Ref: ref, State: spi.ModelLocked, Schema: raw}}
 
-	_, err = ValidateKnownPaths(context.Background(), store, ref, []string{"$.peer_field"}, map[string]schema.FieldDescriptor{})
+	_, err = checkPaths(context.Background(), store, ref, []string{"$.peer_field"}, map[string]schema.FieldDescriptor{})
 	if !errors.Is(err, ErrPathRefreshInfra) {
 		t.Fatalf("err = %v, want one wrapping ErrPathRefreshInfra", err)
 	}
@@ -157,4 +157,11 @@ func TestLoadFieldsMap_StoreWithoutSchemaNodeFailsClosed(t *testing.T) {
 	if fields != nil {
 		t.Errorf("fields = %v, want nil alongside the error", fields)
 	}
+}
+
+// checkPaths runs the path step of the shared validation sequence on paths,
+// for a node that has read fields.
+func checkPaths(ctx context.Context, ms spi.ModelStore, ref spi.ModelRef, paths []string, fields map[string]schema.FieldDescriptor) (map[string]schema.FieldDescriptor, error) {
+	return ValidateConditionForModel(ctx, ms, ref, nil, paths,
+		func() (map[string]schema.FieldDescriptor, error) { return fields, nil })
 }

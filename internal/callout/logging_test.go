@@ -2,11 +2,13 @@ package callout
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -99,6 +101,44 @@ func TestOwner_OneInfoLine_ForACalloutThatWaited(t *testing.T) {
 	}
 	if waited, _ := lines[0]["waitedMs"].(float64); waited <= 0 {
 		t.Errorf("waitedMs = %v, want the wait on record", lines[0]["waitedMs"])
+	}
+}
+
+// A pause has a field of its own: it is not a wait for a cnode to exist.
+func TestOwner_OneInfoLine_ForACalloutThatPaused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		callerLeaves time.Duration // 0: it stays
+		tries        float64
+		paused       float64
+		succeeded    bool
+	}{
+		"two pauses":                     {tries: 3, paused: 750, succeeded: true},
+		"caller gone in the first pause": {callerLeaves: 100 * time.Millisecond, tries: 1, paused: 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, Config{FixedNumRetries: 3, Patience: 5 * time.Second, ReadyTimeout: 20 * time.Second})
+				e.useEndpoint(down(0), down(0), endpointAnswers(t, "orders"))
+				ctx, cancel := context.WithCancel(userCtx(tenantA))
+				defer cancel()
+				if tc.callerLeaves > 0 {
+					time.AfterFunc(tc.callerLeaves, cancel)
+				}
+
+				lines := ownerInfoLines(t, func() { _, _ = e.dispatchFunction(ctx, "x", "") })
+
+				if len(lines) != 1 {
+					t.Fatalf("INFO lines = %v, want exactly one", lines)
+				}
+				line := lines[0]
+				if line["pausedMs"] != tc.paused || line["elapsedMs"] != tc.paused || line["waitedMs"] != float64(0) {
+					t.Errorf("pausedMs %v, elapsedMs %v, waitedMs %v; want %v, the same and 0", line["pausedMs"], line["elapsedMs"], line["waitedMs"], tc.paused)
+				}
+				if line["tries"] != tc.tries || line["succeeded"] != tc.succeeded {
+					t.Errorf("tries %v, succeeded %v; want %v, %v", line["tries"], line["succeeded"], tc.tries, tc.succeeded)
+				}
+			})
+		})
 	}
 }
 

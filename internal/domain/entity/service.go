@@ -121,6 +121,9 @@ type EntityChangeEntry struct {
 	HasEntity      bool
 	AttributedKind string
 	Executor       spi.Principal
+	// Transition is the transition name the version recorded; empty on a
+	// DELETE tombstone.
+	Transition string
 }
 
 // PaginationParams holds pagination parameters.
@@ -241,19 +244,11 @@ func (h *Handler) CreateEntity(ctx context.Context, input CreateEntityInput) (*E
 	// infrastructure errors (5xx) — a schema fold/apply failure or a pgx
 	// connection blip must not masquerade as a missing model.
 	desc, err := modelStore.Get(ctx, ref)
-	if err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound, "model not found")
-		}
-		return nil, common.Internal("failed to load model", err)
+	if err == nil {
+		desc, err = lockedModel(ctx, modelStore, desc)
 	}
-
-	desc, err = lockedModel(ctx, modelStore, desc)
 	if err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound, "model not found")
-		}
-		return nil, common.Internal("failed to load model", err)
+		return nil, common.ModelReadError(ref, err)
 	}
 	if desc == nil {
 		return nil, common.Operational(http.StatusConflict, common.ErrCodeModelNotLocked, "model is not locked")
@@ -349,11 +344,9 @@ func (h *Handler) CreateEntity(ctx context.Context, input CreateEntityInput) (*E
 	// returns a nil EngineResult on every error path.
 	scope.Advance(result.FinalCtx, result.FinalTxID)
 
-	// The CREATE path runs the workflow engine without an explicit
-	// client-supplied transition name (Execute(..., "")). From the caller's
-	// viewpoint this is a save without a named transition — the canonical
-	// marker for that is "loopback", not the literal "workflow".
-	entity.Meta.TransitionForLatestSave = "loopback"
+	// A create names no transition, so it records "loopback". The run saw
+	// none: a create starts from no version.
+	entity.Meta.TransitionForLatestSave = wfengine.LoopbackTransition
 
 	finalCtx := scope.Ctx()
 
@@ -886,6 +879,7 @@ func (h *Handler) GetChangesMetadata(ctx context.Context, entityID string, point
 			AttributedKind: string(v.AttributedKind),
 			Executor:       v.Executor,
 			TransactionID:  v.TransactionID,
+			Transition:     v.Transition,
 		})
 	}
 
@@ -943,11 +937,7 @@ func (h *Handler) deleteAllEntitiesOnce(ctx context.Context, entityName string, 
 		return nil, common.Internal("failed to access model store", err)
 	}
 	if _, err := modelStore.Get(txCtx, ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return nil, common.Operational(404, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%d", entityName, modelVersion))
-		}
-		return nil, common.Internal("failed to load model", err)
+		return nil, common.ModelReadError(ref, err)
 	}
 
 	// Count entities before deleting (for the response) without
@@ -1065,8 +1055,8 @@ func (h *Handler) planDeleteSelection(ctx context.Context, modelStore spi.ModelS
 	// search.ValidateConditionForModel). Its errors are *common.AppError with
 	// the code each surface shares, or an infrastructure error; both pass
 	// through DeleteEntitiesConditional/deleteBatched unchanged. A cluster
-	// node whose cached schema lacks a peer-added field is refreshed once on
-	// a path miss inside it.
+	// node whose cached schema refuses the condition is refreshed once inside
+	// it, before the refusal stands.
 	fields, vErr := search.ValidateConditionForModel(ctx, modelStore, ref, cond, nil,
 		func() (map[string]schema.FieldDescriptor, error) {
 			f, err := search.LoadFieldsMap(ctx, modelStore, ref)
@@ -1110,8 +1100,8 @@ func drainDeleteSelection(ctx context.Context, store spi.EntityStore, ref spi.Mo
 	it, err := store.Iterate(ctx, ref, plan.filter, spi.IterateOptions{PointInTime: pointInTime})
 	if err != nil {
 		// Classify before returning raw: a plugin refusing plan.filter because
-		// the query planner cannot evaluate one of its leaves
-		// (spi.ErrUnevaluableLeaf/spi.ErrInvalidPattern) is a malformed CLIENT
+		// it cannot evaluate one of its leaves (spi.ErrOperandTypeMismatch,
+		// spi.ErrUnevaluableLeaf, spi.ErrInvalidPattern) is a malformed CLIENT
 		// condition, not a storage failure (search.ClassifyStoreQueryError's
 		// doc). Every caller reached through here — selectDeleteIDs's
 		// DeleteEntitiesConditional, resolveBatchTargetsOnePass — must see the
@@ -1282,11 +1272,7 @@ func (h *Handler) DeleteEntitiesConditional(ctx context.Context, entityName stri
 // registered in modelStore, and a 500 when the lookup itself fails.
 func requireModel(ctx context.Context, modelStore spi.ModelStore, ref spi.ModelRef) error {
 	if _, err := modelStore.Get(ctx, ref); err != nil {
-		if errors.Is(err, spi.ErrNotFound) {
-			return common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-				fmt.Sprintf("cannot find model entityName=%s, version=%s", ref.EntityName, ref.ModelVersion))
-		}
-		return common.Internal("failed to load model", err)
+		return common.ModelReadError(ref, err)
 	}
 	return nil
 }
@@ -1980,18 +1966,14 @@ func (h *Handler) CreateEntityCollection(ctx context.Context, items []Collection
 			// errors (5xx) so a schema fold/apply failure does not masquerade
 			// as a missing model for a batch item.
 			desc, err = modelStore.Get(ctx, ref)
-			if err != nil {
-				if errors.Is(err, spi.ErrNotFound) {
-					return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-						fmt.Sprintf("item %d: model not found", i))
-				}
-				return nil, common.Internal(fmt.Sprintf("item %d: failed to load model", i), err)
+			if err == nil {
+				desc, err = lockedModel(ctx, modelStore, desc)
 			}
-			desc, err = lockedModel(ctx, modelStore, desc)
 			if err != nil {
+				// The 404 names the item; a 5xx keeps the cause for the
+				// ticket log, which PrefixItemErr's restatement would drop.
 				if errors.Is(err, spi.ErrNotFound) {
-					return nil, common.Operational(http.StatusNotFound, common.ErrCodeModelNotFound,
-						fmt.Sprintf("item %d: model not found", i))
+					return nil, ingest.PrefixItemErr(common.ModelNotFound(ref), i)
 				}
 				return nil, common.Internal(fmt.Sprintf("item %d: failed to load model", i), err)
 			}
@@ -2117,9 +2099,9 @@ func (h *Handler) CreateEntityCollection(ctx context.Context, items []Collection
 		scope.Advance(result.FinalCtx, result.FinalTxID)
 		currentCtx, currentTxID = scope.Ctx(), scope.TxID()
 
-		// CREATE path runs without an explicit transition; canonical
-		// marker is "loopback", matching single CreateEntity.
-		entity.Meta.TransitionForLatestSave = "loopback"
+		// A create names no transition, so it records "loopback". The run saw
+		// none: a create starts from no version.
+		entity.Meta.TransitionForLatestSave = wfengine.LoopbackTransition
 
 		// This item's Save. The callouts of its engine run have ended, and
 		// with them every callback they admitted, so nothing joined runs
@@ -2272,7 +2254,7 @@ func (h *Handler) updateEntityCore(ctx context.Context, input UpdateEntityInput,
 	// Validate the (possibly merged) result. PATCH validates strictly and never
 	// extends the model; PUT may extend per the model's ChangeLevel.
 	if opts.strictValidate {
-		if vErr := ingest.ValidateStrict(desc, parsedData); vErr != nil {
+		if vErr := ingest.ValidateStrict(txCtx, modelStore, desc, parsedData); vErr != nil {
 			return nil, classifyValidateOrExtendErr(vErr)
 		}
 	} else {
@@ -2287,6 +2269,10 @@ func (h *Handler) updateEntityCore(ctx context.Context, input UpdateEntityInput,
 	// the pre-Begin outer ctx — see the CreateEntity site above for why.
 	attributed, executor := spi.AttributionFor(txCtx)
 
+	// TransitionForLatestSave is the start version's, as this transaction
+	// reads it: what the run's workflow selection and criteria see. Every
+	// save the engine makes for the request records the request's own name,
+	// and so does the final save below.
 	updated := &spi.Entity{
 		Meta: spi.EntityMeta{
 			ID:                      existing.Meta.ID,
@@ -2301,7 +2287,7 @@ func (h *Handler) updateEntityCore(ctx context.Context, input UpdateEntityInput,
 			ChangeUser:              attributed.ID,
 			ChangeUserKind:          attributed.Kind,
 			ChangeExecutor:          executor,
-			TransitionForLatestSave: input.Transition,
+			TransitionForLatestSave: existing.Meta.TransitionForLatestSave,
 		},
 		Data: bodyBytes,
 	}
@@ -2326,7 +2312,7 @@ func (h *Handler) updateEntityCore(ctx context.Context, input UpdateEntityInput,
 		// FIRST statement after the error check: the engine returns a nil
 		// EngineResult on every error path.
 		scope.Advance(res.FinalCtx, res.FinalTxID)
-		updated.Meta.TransitionForLatestSave = "loopback"
+		updated.Meta.TransitionForLatestSave = wfengine.LoopbackTransition
 	} else {
 		res, mtErr := h.engine.ManualTransition(txCtx, updated, input.Transition, ifMatch)
 		if mtErr != nil {
@@ -2556,20 +2542,24 @@ func (h *Handler) UpdateEntityCollection(ctx context.Context, items []UpdateColl
 		// context) — see CreateEntityCollection's identical reasoning above.
 		attributed, executor := spi.AttributionFor(currentCtx)
 
+		// TransitionForLatestSave is the start version's, as this
+		// transaction reads it (an earlier item's save of the same entity
+		// included) — see updateEntityCore.
 		updated := &spi.Entity{
 			Meta: spi.EntityMeta{
-				ID:               existing.Meta.ID,
-				TenantID:         existing.Meta.TenantID,
-				ModelRef:         existing.Meta.ModelRef,
-				State:            existing.Meta.State,
-				Version:          existing.Meta.Version,
-				CreationDate:     existing.Meta.CreationDate,
-				LastModifiedDate: now,
-				TransactionID:    currentTxID,
-				ChangeType:       "UPDATED",
-				ChangeUser:       attributed.ID,
-				ChangeUserKind:   attributed.Kind,
-				ChangeExecutor:   executor,
+				ID:                      existing.Meta.ID,
+				TenantID:                existing.Meta.TenantID,
+				ModelRef:                existing.Meta.ModelRef,
+				State:                   existing.Meta.State,
+				Version:                 existing.Meta.Version,
+				CreationDate:            existing.Meta.CreationDate,
+				LastModifiedDate:        now,
+				TransactionID:           currentTxID,
+				ChangeType:              "UPDATED",
+				ChangeUser:              attributed.ID,
+				ChangeUserKind:          attributed.Kind,
+				ChangeExecutor:          executor,
+				TransitionForLatestSave: existing.Meta.TransitionForLatestSave,
 			},
 			Data: item.bodyBytes,
 		}
@@ -2648,7 +2638,7 @@ func (h *Handler) UpdateEntityCollection(ctx context.Context, items []UpdateColl
 		currentCtx, currentTxID = scope.Ctx(), scope.TxID()
 
 		if item.transition == "" {
-			updated.Meta.TransitionForLatestSave = "loopback"
+			updated.Meta.TransitionForLatestSave = wfengine.LoopbackTransition
 		} else {
 			updated.Meta.TransitionForLatestSave = item.transition
 		}
@@ -2723,13 +2713,11 @@ func classifySaveErr(internalMsg, entityID string, err error) *common.AppError {
 	if appErr := common.TxAbortedConflict(err); appErr != nil {
 		return appErr
 	}
-	if errors.Is(err, spi.ErrEntityModelMismatch) {
-		appErr := common.Operational(http.StatusBadRequest, common.ErrCodeEntityModelMismatch,
-			"entity's model is fixed at creation; this save specified a different model")
+	appErr := common.Internal(internalMsg, err)
+	if appErr.Code == common.ErrCodeEntityModelMismatch {
 		appErr.Props = map[string]any{"entityId": entityID}
-		return appErr
 	}
-	return common.Internal(internalMsg, err)
+	return appErr
 }
 
 // classifyEngineError maps an error from the engine run of one entity's write
@@ -2899,7 +2887,7 @@ func classifyWorkflowError(err error) *common.AppError {
 		return common.Internal("auth context unavailable for dispatch", err)
 	}
 	if errors.Is(err, spi.ErrUniqueViolation) {
-		return common.Operational(http.StatusConflict, common.ErrCodeUniqueViolation, "a composite unique key constraint was violated")
+		return common.Operational(http.StatusConflict, common.ErrCodeUniqueViolation, "a unique key constraint was violated")
 	}
 	if errors.Is(err, spi.ErrPartialUniqueKey) {
 		return common.Operational(http.StatusUnprocessableEntity, common.ErrCodeInvalidUniqueKey, "one or more unique key fields are null or invalid")

@@ -23,6 +23,8 @@ Direct (synchronous) search is bounded-or-fail: `limit` caps the matched result 
 
 Not retryable with the same parameters. Narrow the condition, raise `limit` (up to the documented maximum), or use async search, which snapshots the full result set and pages over it.
 
+On some backends an async job has a limit of its own on how many entities it matches. A job past it ends `FAILED`, and its `failureReason` starts with `SEARCH_RESULT_LIMIT`. Narrow the condition.
+
 ## SEE ALSO
 
 - errors

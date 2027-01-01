@@ -176,7 +176,7 @@ func TestMigration14_ExistingTasksBecomeWaitingLives(t *testing.T) {
 		t.Fatalf("migrate to 14: %v", err)
 	}
 
-	f := postgres.NewStoreFactory(pool)
+	f := postgres.NewStoreFactoryForTest(t, pool)
 	t.Cleanup(func() { postgres.CloseSchedulerPoolsForTest(f) })
 	sts, err := f.ScheduledTaskStore(ctx)
 	if err != nil {

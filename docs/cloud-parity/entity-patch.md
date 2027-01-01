@@ -54,7 +54,7 @@ identical to PUT-plus-transition.
 
 `If-Match` is **required to be present in some form** on every PATCH request.
 The precondition token is the entity's **`transactionId`** — the `transactionId`
-from the caller's last read of this entity (stored in `_meta.transaction_id`).
+from the caller's last read of this entity (`meta.transactionId`).
 This is never referred to as "version".
 
 | `If-Match` value | Meaning | Outcome |

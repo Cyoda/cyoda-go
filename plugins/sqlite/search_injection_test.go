@@ -53,7 +53,7 @@ func TestSearcher_RejectsMaliciousFilterPath(t *testing.T) {
 }
 
 // TestSearcher_RejectsMaliciousOrderByPath mirrors the above for OrderSpec.Path,
-// which reached orderByFieldExpr unvalidated pre-fix.
+// which orderByTerms interpolates into the ORDER BY terms.
 func TestSearcher_RejectsMaliciousOrderByPath(t *testing.T) {
 	factory, ctx := setupSearcherTest(t)
 	store, _ := factory.EntityStore(ctx)

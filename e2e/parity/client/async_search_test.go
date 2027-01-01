@@ -99,7 +99,7 @@ func TestClient_GetAsyncSearchStatusBody_FailureReason(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"searchJobStatus":"FAILED","createTime":"2026-04-25T12:00:00.000Z","entitiesCount":0,"calculationTimeMillis":5,"expirationDate":"2026-04-26T12:00:00.000Z","failureReason":"search failed unexpectedly"}`))
+		_, _ = w.Write([]byte(`{"searchJobStatus":"FAILED","createTime":"2026-04-25T12:00:00.000Z","entitiesCount":0,"calculationTimeMillis":5,"expirationDate":"2026-04-26T12:00:00.000Z","failureReason":"SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit"}`))
 	}))
 	defer srv.Close()
 
@@ -110,8 +110,8 @@ func TestClient_GetAsyncSearchStatusBody_FailureReason(t *testing.T) {
 	if st.SearchJobStatus != "FAILED" {
 		t.Errorf("status: got %q want FAILED", st.SearchJobStatus)
 	}
-	if st.FailureReason == nil || *st.FailureReason != "search failed unexpectedly" {
-		t.Errorf("failureReason: got %v want %q", st.FailureReason, "search failed unexpectedly")
+	if st.FailureReason == nil || *st.FailureReason != "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit" {
+		t.Errorf("failureReason: got %v want %q", st.FailureReason, "SEARCH_RESULT_LIMIT: matched result count exceeds the configured limit")
 	}
 }
 

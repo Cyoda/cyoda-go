@@ -134,6 +134,9 @@ func TestClassifyWorkflowError_UniqueViolation409(t *testing.T) {
 	if strings.Contains(appErr.Message, innerText) {
 		t.Errorf("unique violation: Message leaks raw error text: %q", appErr.Message)
 	}
+	if want := "UNIQUE_VIOLATION: a unique key constraint was violated"; appErr.Message != want {
+		t.Errorf("unique violation: Message = %q, want %q", appErr.Message, want)
+	}
 }
 
 // TestClassifyWorkflowError_PartialUniqueKey422 verifies that a workflow error
@@ -474,7 +477,7 @@ func TestDeleteError_SanitizesStorageDetail(t *testing.T) {
 }
 
 // TestPerIDDeleteError_MarkedStorageOutageKeepsItsCode — a per-item failure that
-// carries the storage layer's transient-unavailability marker is classified, not
+// reports the storage layer's spi.ErrStorageUnavailable is classified, not
 // unexplained. Flattening it to SERVER_ERROR + ticket tells the caller the item
 // is hopeless when in fact a retry in a moment is exactly the right move — and
 // it is the answer the same failure gets on every other door. The cause still
@@ -523,8 +526,8 @@ func TestDeleteError_MarkedStorageOutageKeepsItsCode(t *testing.T) {
 // marker on a raw error, as a plugin does.
 type markedStorageOutage struct{ detail string }
 
-func (e *markedStorageOutage) Error() string          { return e.detail }
-func (*markedStorageOutage) StorageUnavailable() bool { return true }
+func (e *markedStorageOutage) Error() string      { return e.detail }
+func (*markedStorageOutage) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // TestPerIDDeleteError_KeepsDomainDetail — a not-found is the caller's own
 // business and carries no infrastructure detail, so it stays legible rather

@@ -91,52 +91,36 @@ func RunSearchSortDataText(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity Bob: %v", err)
 	}
 
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"name:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "name:asc", asc, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"name:asc"}, "name:asc", []string{
 		aliceID.String(), bobID.String(), charlieID.String(),
 	})
 
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"name:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "name:desc", desc, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"name:desc"}, "name:desc", []string{
 		charlieID.String(), bobID.String(), aliceID.String(),
 	})
 }
 
-// RunSearchSortDataTemporalLexical is the cross-backend guard for sorting a
-// DATA temporal (LocalDate) field. Such a field is stored as its bare ISO-8601
-// string, so its lexical byte order IS its chronological order — and that order
-// must be byte-identical on memory, sqlite, and postgres (+ commercial).
-//
-// Regression it pins: classifying data-temporal fields as OrderTemporal pushed
-// an epoch-ms ORDER BY that each backend degraded differently — memory tied all
-// rows on Num=0 (→ entity_id order), postgres yielded NULL for the offset-less
-// bare subtype (→ entity_id order), sqlite coerced leading digits (→ year/1000
-// order). Three divergent orderings, and — since a pure sort has no residual —
-// a wrong pushed LIMIT/OFFSET page. The fix sorts data-temporal fields as
-// OrderText (lexical), which every backend renders identically
-// (bytes.Compare / COLLATE "C" / COLLATE BINARY).
-//
-// The at-limit assertion is the pushed-LIMIT half: LIMIT set to the exact
-// matched count must still drive the same per-backend ORDER BY / OrderText
-// path and succeed with the identical chronological ordering. (A LIMIT below
-// the matched count is bounded-or-fail territory, not a truncated page —
-// ordered top-N lives in async search, not here.)
-func RunSearchSortDataTemporalLexical(t *testing.T, fixture BackendFixture) {
+// RunSearchSortDataDate: a data field declared as one date type sorts
+// chronologically on every backend, in both directions and with and without a
+// limit; a JSON null and an absent value, which are no date, come last in
+// both directions, in entity id order. LIMIT is the exact matched count: one
+// below it is bounded-or-fail territory, not a truncated page (ordered top-N
+// lives in async search). RunSearchSubMillisecondDates covers precision and
+// offsets.
+func RunSearchSortDataDate(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
 
 	const modelName = "parity-sort-data-temporal"
 	const modelVersion = 1
-	// Sample "2020-01-01" content-sniffs to LocalDate, so $.when is declared
-	// [LocalDate] — a data temporal field.
+	// Sample "2020-01-01" content-sniffs to LocalDate, and the second sample
+	// adds null, so $.when is declared [LocalDate, Null] — a data temporal
+	// field, which may hold null.
+	if err := c.ImportModel(t, modelName, modelVersion, `{"name":"seed","amount":0,"status":"new","when":"2020-01-01"}`); err != nil {
+		t.Fatalf("ImportModel (date sample): %v", err)
+	}
 	setupSortModelWithSample(t, c, modelName, modelVersion,
-		`{"name":"seed","amount":0,"status":"new","when":"2020-01-01"}`)
+		`{"name":"seed","amount":0,"status":"new","when":null}`)
 
 	// Inserted out of chronological order to prove the sort is applied.
 	janID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"jan","amount":1,"status":"new","when":"2024-01-15"}`)
@@ -156,29 +140,39 @@ func RunSearchSortDataTemporalLexical(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("CreateEntity 2025-06-01: %v", err)
 	}
 
-	// Chronological == lexical ASC: 2023-12-31, 2024-01-15, 2024-09-09, 2025-06-01.
-	ascWant := []string{decID.String(), janID.String(), sepID.String(), junID.String()}
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"when:asc"})
+	nullID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"null","amount":5,"status":"new","when":null}`)
 	if err != nil {
-		t.Fatalf("SyncSearchSorted when:asc: %v", err)
+		t.Fatalf("CreateEntity when null: %v", err)
 	}
-	assertSortedIDs(t, "when:asc", asc, ascWant)
+	absentID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"absent","amount":6,"status":"new"}`)
+	if err != nil {
+		t.Fatalf("CreateEntity when absent: %v", err)
+	}
+	// The values that are no date, in entity id order in both directions.
+	last := []string{nullID.String(), absentID.String()}
+	sort.Strings(last)
 
-	// DESC is the exact reverse.
-	descWant := []string{junID.String(), sepID.String(), janID.String(), decID.String()}
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"when:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted when:desc: %v", err)
-	}
-	assertSortedIDs(t, "when:desc", desc, descWant)
+	// Ascending: 2023-12-31, 2024-01-15, 2024-09-09, 2025-06-01, then null
+	// and absent.
+	ascWant := append([]string{decID.String(), janID.String(), sepID.String(), junID.String()}, last...)
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:asc"}, "when:asc", ascWant)
 
-	// LIMIT equal to the matched count (4) → the pushed LIMIT still succeeds
-	// and returns the full chronological order, on every backend.
-	atLimit, err := c.SyncSearchSortedLimit(t, modelName, modelVersion, sortMatchAll, []string{"when:asc"}, 4)
-	if err != nil {
-		t.Fatalf("SyncSearchSortedLimit when:asc LIMIT 4: %v", err)
+	// Descending reverses the dates; null and absent stay last.
+	descWant := append([]string{junID.String(), sepID.String(), janID.String(), decID.String()}, last...)
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"when:desc"}, "when:desc", descWant)
+
+	// LIMIT equal to the matched count (6) → the pushed LIMIT still succeeds
+	// and returns the full order, on every backend, in both directions.
+	for _, tc := range []struct {
+		key  string
+		want []string
+	}{{"when:asc", ascWant}, {"when:desc", descWant}} {
+		atLimit, err := c.SyncSearchSortedLimit(t, modelName, modelVersion, sortMatchAll, []string{tc.key}, len(tc.want))
+		if err != nil {
+			t.Fatalf("SyncSearchSortedLimit %s LIMIT %d: %v", tc.key, len(tc.want), err)
+		}
+		assertSortedIDs(t, tc.key+" at the limit", atLimit, tc.want)
 	}
-	assertSortedIDs(t, "when:asc LIMIT 4", atLimit, ascWant)
 }
 
 // RunSearchSortDataNumeric seeds entities with amounts 9, 100, 10 and asserts
@@ -210,11 +204,7 @@ func RunSearchSortDataNumeric(t *testing.T, fixture BackendFixture) {
 
 	// Numeric ascending: 9 < 10 < 100.
 	// Lexicographic ascending would give: "10" < "100" < "9" — wrong.
-	results, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"amount:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted: %v", err)
-	}
-	assertSortedIDs(t, "amount:asc", results, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"amount:asc"}, "amount:asc", []string{
 		id9.String(), id10.String(), id100.String(),
 	})
 }
@@ -244,40 +234,18 @@ func RunSearchSortDataBool(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Ascending: false < true.
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"active:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "active:asc", asc, []string{falseID.String(), trueID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"active:asc"}, "active:asc", []string{falseID.String(), trueID.String()})
 
 	// Descending: true > false.
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"active:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "active:desc", desc, []string{trueID.String(), falseID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"active:desc"}, "active:desc", []string{trueID.String(), falseID.String()})
 }
 
 // RunSearchSortMetaCreationDate seeds four entities (A, B, C, D) and asserts
-// that sort=@creationDate:asc returns them in the canonical millisecond-floor
-// order with entity_id as the tiebreaker.
-//
-// What this scenario guards: cross-backend agreement on CHRONOLOGICAL ordering
-// by @creationDate plus the entity_id tiebreaker. Every backend must return the
-// same sequence.
-//
-// What it does NOT robustly guard: the canonical millisecond FLOOR itself. B and
-// C are created back-to-back so they *may* share a millisecond bucket, but
-// creationDate is server-assigned and two HTTP round-trips can straddle a ms
-// boundary, so the same-ms case is not guaranteed on any given run. The expected
-// order is computed AFTER creation by reading each entity's actual creationDate
-// back, truncating to milliseconds, and applying the canonical (ms, entity_id-asc)
-// sort — so a correctly-flooring backend always matches (deterministic, never
-// flaky), but a hypothetical non-flooring backend is only caught when B and C
-// happen to share a ms AND their UUID order disagrees with their sub-ms order.
-// The authoritative, deterministic ms-floor guard is the unit test
-// TestSortEntities_SubMillisecondTemporalTie (internal/domain/search); a stronger
-// black-box floor guard is not achievable here (server assigns the timestamps).
+// that sort=@creationDate:asc returns them in the order of the creation dates
+// the store reports, at full precision, with entity_id as the tiebreaker. The
+// server assigns the dates, so the expected order is computed from the dates
+// read back; B and C are created back-to-back, so they can lie less than a
+// millisecond apart.
 func RunSearchSortMetaCreationDate(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -290,32 +258,27 @@ func RunSearchSortMetaCreationDate(t *testing.T, fixture BackendFixture) {
 	if err != nil {
 		t.Fatalf("CreateEntity A: %v", err)
 	}
-	// Ensure A is in a strictly earlier millisecond bucket than B and C.
 	time.Sleep(2 * time.Millisecond)
 
 	bID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"beta","amount":2,"status":"new"}`)
 	if err != nil {
 		t.Fatalf("CreateEntity B: %v", err)
 	}
-	// No sleep: B and C are created as close together as possible so they
-	// have a high chance of sharing the same millisecond (sub-ms pair).
+	// No sleep: B and C are as close together as possible.
 	cID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"gamma","amount":3,"status":"new"}`)
 	if err != nil {
 		t.Fatalf("CreateEntity C: %v", err)
 	}
 
-	// Ensure D is in a strictly later millisecond bucket than B and C.
 	time.Sleep(2 * time.Millisecond)
 	dID, err := c.CreateEntity(t, modelName, modelVersion, `{"name":"delta","amount":4,"status":"new"}`)
 	if err != nil {
 		t.Fatalf("CreateEntity D: %v", err)
 	}
 
-	// Read back actual creation timestamps from the server, then compute the
-	// expected sort order using the canonical (ms-floor, entity_id-asc) rule.
 	type eCreation struct {
 		id string
-		ms int64 // UnixMilli — the canonical sort key
+		at time.Time
 	}
 
 	ids := []uuid.UUID{aID, bID, cID, dID}
@@ -327,13 +290,13 @@ func RunSearchSortMetaCreationDate(t *testing.T, fixture BackendFixture) {
 		}
 		entries = append(entries, eCreation{
 			id: ent.Meta.ID,
-			ms: ent.Meta.CreationDate.Truncate(time.Millisecond).UnixMilli(),
+			at: ent.Meta.CreationDate,
 		})
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].ms != entries[j].ms {
-			return entries[i].ms < entries[j].ms
+		if c := entries[i].at.Compare(entries[j].at); c != 0 {
+			return c < 0
 		}
 		return entries[i].id < entries[j].id // entity_id ascending tiebreaker
 	})
@@ -348,23 +311,6 @@ func RunSearchSortMetaCreationDate(t *testing.T, fixture BackendFixture) {
 		t.Fatalf("SyncSearchSorted: %v", err)
 	}
 	assertSortedIDs(t, "@creationDate:asc", results, wantIDs)
-
-	// Diagnostic: log whether B and C landed in the same millisecond (the
-	// sub-ms pair case is the intended guard path).
-	bEntry := entries[0] // after sort, positions vary
-	cEntry := entries[0]
-	for _, e := range entries {
-		if e.id == bID.String() {
-			bEntry = e
-		}
-		if e.id == cID.String() {
-			cEntry = e
-		}
-	}
-	if bEntry.ms == cEntry.ms {
-		t.Logf("sub-ms pair guard active: B and C share ms=%d, resolved by entity_id (%s, %s)",
-			bEntry.ms, bEntry.id, cEntry.id)
-	}
 }
 
 // RunSearchSortMetaState seeds two entities in CREATED state, promotes one to
@@ -485,18 +431,10 @@ func RunSearchSortNullsLast(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Ascending: 5 < 10 < null-last → A, C, B.
-	asc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"score:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted asc: %v", err)
-	}
-	assertSortedIDs(t, "score:asc", asc, []string{aID.String(), cID.String(), bID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"score:asc"}, "score:asc", []string{aID.String(), cID.String(), bID.String()})
 
 	// Descending: 10 > 5 > null-last → C, A, B.
-	desc, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"score:desc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted desc: %v", err)
-	}
-	assertSortedIDs(t, "score:desc", desc, []string{cID.String(), aID.String(), bID.String()})
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"score:desc"}, "score:desc", []string{cID.String(), aID.String(), bID.String()})
 }
 
 // RunSearchSortPointInTime creates two entities (A="Zulu", B="Alpha"), records
@@ -590,11 +528,7 @@ func RunSearchSortDataFieldNamedMeta(t *testing.T, fixture BackendFixture) {
 	}
 
 	// Sort by data path meta.label.x ascending: alpha < beta < gamma → E2, E3, E1.
-	results, err := c.SyncSearchSorted(t, modelName, modelVersion, sortMatchAll, []string{"meta.label.x:asc"})
-	if err != nil {
-		t.Fatalf("SyncSearchSorted: %v", err)
-	}
-	assertSortedIDs(t, "meta.label.x:asc", results, []string{
+	assertSortedBothDoors(t, c, modelName, modelVersion, sortMatchAll, []string{"meta.label.x:asc"}, "meta.label.x:asc", []string{
 		e2ID.String(), e3ID.String(), e1ID.String(),
 	})
 }

@@ -65,10 +65,14 @@ workflow processor returns — over HTTP and gRPC.
    admitting both.
 5. A failed request may still have extended the model; retrying is safe.
 6. On another node, until the broadcast arrives, the older schema is in
-   use: a search or criterion on an unknown path reads the model once more
-   and normally finds the field; a query that does not refuse can miss the
-   new field or a widened type; a write, PATCH or validation there can be
-   refused as if the field did not exist, or extend again (a no-op).
+   use: a condition (search, conditional delete, grouped statistics,
+   criterion) whose path or operand type it refuses reads the model once
+   more and normally finds the field or type; a condition it admits is
+   answered on it and can miss a widened type (`INTEGER` widened to
+   `DOUBLE`: `GREATER_THAN 7` misses a stored `7.5`; a date or time type
+   added beside `STRING`: a stored date is compared as text); a write, PATCH
+   or validation there can be refused as if the field did not exist, or
+   extend again (a no-op).
 7. A `changeLevel` change on a locked model takes effect on each node as its
    model cache picks it up; set the level before locking.
 8. A write that extends waits for an extension slot (PostgreSQL: half the

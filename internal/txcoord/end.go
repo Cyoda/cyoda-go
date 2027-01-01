@@ -99,7 +99,8 @@ func decide(e ending, class RequestClass, f *failure) (*common.AppError, error) 
 	// cause, not by what another request was told.
 	if f != nil && errors.Is(f.err, spi.ErrTxNotFound) {
 		_ = e.discard()
-		return transactionNotFound(f.err), sessionEnded(underAnswers(f.err))
+		cause := underAnswers(f.err)
+		return transactionNotFound(cause), sessionEnded(cause)
 	}
 	switch {
 	case f == nil:

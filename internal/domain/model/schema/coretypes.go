@@ -10,12 +10,12 @@ import spi "github.com/cyoda/cyoda-go-spi"
 
 // ModelNode and the branch types are aliases for the same reason: the SPI
 // carries the READ side of a model's schema — the node, its wire codec and the
-// flattening into a fields map — so a storage backend that self-executes a
-// search can go from the bytes it holds to declared types without importing
-// the engine. Two structurally identical copies drift, and these two had:
-// the SPI's decoder read one kind label and dropped the other branches a
-// union's payload carried, so a predicate on a dropped path declared no type
-// and matched nothing.
+// flattening into a fields map — so that a storage plugin can go from the
+// bytes it holds to declared types without importing the engine. Two
+// structurally identical copies drift, and these two had: the SPI's decoder
+// read one kind label and dropped the other branches a union's payload
+// carried, so a predicate on a dropped path declared no type and matched
+// nothing.
 //
 // What stays here is the WRITE side — Merge, Extend, Diff, ApplyMany, Validate,
 // the op catalog, unique-key derivation. Only the engine decides what a
@@ -58,8 +58,7 @@ type DataType = spi.DataType
 
 // FieldDescriptor is an alias for [spi.FieldDescriptor], for the same reason
 // DataType is: the search leaf-comparison kernel and spi.ConditionToFilter both
-// consume it, and a storage plugin that self-executes a search must be able to
-// build one. Aliasing rather than redeclaring means there is one definition —
+// consume it. Aliasing rather than redeclaring means there is one definition —
 // two structurally identical copies drift, and this one already did.
 type FieldDescriptor = spi.FieldDescriptor
 

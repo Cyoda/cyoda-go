@@ -32,7 +32,7 @@ type selfExecutingAsyncStore struct {
 	t *testing.T
 }
 
-func (s *selfExecutingAsyncStore) SelfExecuting() {}
+func (s *selfExecutingAsyncStore) UsesAsyncSearchRunner() {}
 
 func (s *selfExecutingAsyncStore) ClaimStale(ctx context.Context, staleAfter time.Duration, batch int) ([]*spi.SearchJob, error) {
 	s.t.Fatal("ClaimStale must never be called on a self-executing store by the reaper")

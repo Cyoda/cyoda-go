@@ -8,6 +8,7 @@ see_also:
   - config.cluster
   - config.grpc
   - grpc
+  - callout-endpoints
   - workflows
   - run
   - quickstart
@@ -102,7 +103,9 @@ A node's state is one of four, with the precedence `UNHEALTHY` > `DRAINING` > `S
 
 ## CALLOUTS ACROSS NODES
 
-A callout (processor, criterion or scheduled function) is run by the node that holds the operation's transaction — the owner. The owner first tries its own matching compute members, one after another. If that does not produce an answer and tries are left, it **hands the callout over** to one peer that advertises the tag, together with the number of tries left, the answer limit and the request id. The peer tries its own members only; it never hands on. The owner then asks the next such peer, and when nobody anywhere has a matching member it waits — up to `CYODA_DISPATCH_WAIT_TIMEOUT` in total — for one to attach or for a peer to announce one.
+A callout (processor, criterion or scheduled function) is run by the node that holds the operation's transaction — the owner. The owner first tries its own matching compute members, one after another. The compute nodes that the operator lists as endpoints count among them. If that does not produce an answer and tries are left, it **hands the callout over** to one peer that advertises the tag, together with the number of tries left, the answer limit and the request id. The peer tries its own members only; it never hands on. The owner then asks the next such peer, and when nobody anywhere has a matching member it waits — up to `CYODA_DISPATCH_WAIT_TIMEOUT` in total — for one to attach or for a peer to announce one.
+
+**Endpoints.** Every node can call every endpoint in the operator's list (`CYODA_CALLOUT_ENDPOINTS_FILE`), so the owner always calls them itself. A peer that gets a hand-over uses the compute members attached to it, not the endpoints. Give every node the same file: a node without it does not know the endpoints for the operations it runs. When an endpoint was tried and tries are left, the owner pauses and tries again instead of waiting for a member to attach. The callbacks of an endpoint come back to the owner on the stream it opened, so they need neither a load balancer nor a way from one node to another. See `cyoda help callout-endpoints`.
 
 What counts as a try:
 
@@ -147,6 +150,8 @@ ROUTING`). The compute member MUST echo this token on every callback:
 - HTTP CRUD callbacks: `X-Tx-Token` request header
 - gRPC EntityManage callbacks: `tx-token` metadata key
 
+A compute node that cyoda calls sends such a callback on the callout's own stream, which ends at the owner; `cyoda sidecar` does this for its application. The rules below are the same there.
+
 The published API document declares the HTTP form: `X-Tx-Token` is an optional
 header parameter on the thirty entity, search, message, audit and platform-api
 operations a callback uses, and every operation the join layer serves declares
@@ -188,9 +193,9 @@ So a schema extension is in use on the node that served the write when the write
 
 ## COMPOSITE UNIQUE KEYS
 
-Composite unique keys are part of the model descriptor, but they are not enforced from a node's model cache. When a transaction commits, its entities are checked against the unique-key definitions of the stored model (`cyoda help models`, LIFECYCLE). A node whose cached model is out of date after an unlock, key change and relock therefore still enforces the stored definitions. The early check of a request body for a partly filled key (`422 INVALID_UNIQUE_KEY`) uses the node's cached model.
+Composite unique keys are part of the model descriptor, but they are not enforced from a node's model cache. When a transaction commits, its entities are checked against the unique-key definitions of the stored model (`cyoda help models`, LIFECYCLE). A node whose cached model is out of date after an unlock, key change and relock therefore still enforces the stored definitions. A search that finds its entities through a key reads the stored definitions too. The early check of a request body for a partly filled key (`422 INVALID_UNIQUE_KEY`) uses the node's cached model.
 
-Changing the unique-key definitions needs the model unlocked, which needs zero live entities: delete the model's entities, unlock, change the unique-key definitions, then relock. Stop writes to the model while you do (`cyoda help models`, LIFECYCLE).
+Changing the unique-key definitions needs the model unlocked, which needs zero live entities: delete the model's entities, unlock, change the unique-key definitions, then relock. Do this only on an idle system, which operators ensure (`cyoda help models`, LIFECYCLE).
 
 ## SEE ALSO
 
@@ -199,6 +204,7 @@ Changing the unique-key definitions needs the model unlocked, which needs zero l
 - `config.cluster` — cluster settings, including the callout hand-over ones
 - `config.grpc` — tries, answer limit, the PostgreSQL ceiling
 - `grpc` — the callout envelope, retries and callback routing
+- `callout-endpoints` — compute nodes that cyoda calls at an address
 - `workflows` — `retryPolicy`, `idempotent`, and what a failed callout leaves behind
 - `run` — server lifecycle
 - `quickstart` — first-run defaults

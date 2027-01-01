@@ -14,8 +14,8 @@ import (
 var _ spi.EntityStore = (*entityStore)(nil)
 
 // Search implements spi.EntityStore.Search for the PostgreSQL entity store. Pushable
-// predicates go into the SQL WHERE via planQuery; the residual (regex /
-// case-insensitive ops) is evaluated in Go by postgresIter/evalPostFilter.
+// predicates go into the SQL WHERE (planFor); when the WHERE does not decide the
+// filter on its own, the rows it selects are matched again in Go (postgresIter).
 //
 // Bounding: Search is bounded-or-fail. opts.Limit >= 1 is REQUIRED: it is a
 // cap on the matched set, not a page size. A matched set larger than Limit is
@@ -50,8 +50,10 @@ var _ spi.EntityStore = (*entityStore)(nil)
 // No buffer overlay, no spi.MergeBounded, and no tx.OpMu are involved (postgres
 // never populates Buffer/Deletes/DeleteAttribution or any other
 // TransactionState bookkeeping field; Get/GetPage don't take tx.OpMu either).
-// The one tx-specific behaviour Search adds over the committed pushdown
-// is read-set recording — see the TrackingRead block at the end of the function.
+// Search adds two tx-specific behaviours over the committed pushdown: a key
+// lookup also selects the entities the transaction wrote, whose claims it has
+// not committed (keyLookupSQL), and read-set recording — see the TrackingRead
+// block at the end of the function.
 func (s *entityStore) Search(ctx context.Context, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
 	if opts.Limit <= 0 {
 		return nil, fmt.Errorf("search: limit must be >= 1, got %d", opts.Limit)
@@ -177,9 +179,9 @@ func (s *entityStore) searchUnderOwnCeiling(ctx context.Context, ceiling time.Du
 	return results, nil
 }
 
-// classifyScanError names the async-search ceiling when it is what fired, and
-// otherwise classifies the error the way every other statement in this plugin is
-// classified.
+// classifyScanError names the async-search ceiling when it is what fired, by
+// wrapping spi.ErrSearchCeilingExceeded, and otherwise classifies the error the
+// way every other statement in this plugin is classified.
 //
 // The ceiling is checked first and does NOT fall through to classifySQLState:
 // that branch logs statement_timeout by name, which would be the wrong setting
@@ -192,13 +194,14 @@ func (s *entityStore) classifyScanError(err error) error {
 		// ceiling was hit.
 		slog.Warn("async search scan cancelled after exceeding the configured ceiling",
 			"pkg", "postgres", "setting", "CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT", "err", err)
-		return &searchCeilingError{cause: err}
+		return fmt.Errorf("%w: %w", spi.ErrSearchCeilingExceeded, err)
 	}
 	return classifyError(err)
 }
 
 // runSearch runs the committed pushdown through q: plan the filter, push the
-// pushable portion to SQL, and — when there is no residual — push the
+// pushable portion to SQL, find the rows through a unique key's claims when the
+// filter covers one (searchPlan), and — when there is no residual — push the
 // limit+1 probe described on Search above. When there is a residual, rows
 // are streamed and post-filtered in Go with no paging: Search raises the
 // moment the running count exceeds the bound. With the context-resolving
@@ -209,41 +212,27 @@ func (s *entityStore) classifyScanError(err error) error {
 // runSearch is ever reached, so the LIMIT pushdown and the overflow checks
 // below are unconditional.
 func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filter, opts spi.SearchOptions) ([]*spi.Entity, error) {
-	// Zero-value Filter means "match all".
-	plan, err := planFor(filter)
+	opts, err := s.withStoredKeys(ctx, q, filter, opts)
 	if err != nil {
 		return nil, fmt.Errorf("Search: %w", err)
 	}
-
-	baseQuery, baseArgs := s.searchBaseQuery(opts.ModelName, opts.ModelVersion, opts.PointInTime)
-
-	if plan.where != "" {
-		shifted := shiftPlaceholders(plan.where, len(baseArgs))
-		baseQuery += " AND (" + shifted + ")"
-		baseArgs = append(baseArgs, plan.args...)
-	}
-
-	baseQuery += orderByClause(opts.OrderBy)
-
-	// No residual → push the bound into SQL. Ask for limit+1: the extra row is
-	// the proof that the matched set does not fit, which bounded-or-fail must
-	// report instead of truncating to limit.
-	if plan.postFilter == nil {
-		baseQuery += fmt.Sprintf(" LIMIT $%d", len(baseArgs)+1)
-		baseArgs = append(baseArgs, opts.Limit+1)
+	written := func() ([]string, bool) { return s.ownWrites(ctx) }
+	baseQuery, baseArgs, residual, err := s.searchQuery(s.currentRoot(), filter, opts, written)
+	if err != nil {
+		return nil, fmt.Errorf("Search: %w", err)
 	}
 
 	rows, err := q.Query(ctx, baseQuery, baseArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("search query: %w", err)
 	}
-	it := &postgresIter{ctx: ctx, rows: rows, preparedPostFilter: plan.preparedPostFilter}
+	it := &postgresIter{ctx: ctx, rows: rows, residual: residual}
 	defer it.Close()
 
 	var results []*spi.Entity
 
 	// No residual: SQL already applied the limit+1 probe; collect everything.
-	if plan.postFilter == nil {
+	if residual == nil {
 		for it.Next() {
 			results = append(results, it.Entity())
 		}
@@ -270,40 +259,62 @@ func (s *entityStore) runSearch(ctx context.Context, q Querier, filter spi.Filte
 	return results, nil
 }
 
-// metaJSONKey maps canonical meta sort-path names (as used in spi.OrderSpec)
-// to the corresponding key in the _meta JSONB block stored on disk. The "id"
-// path is special-cased to the entity_id column — it is not in this map.
-// Note: postgres stores the transition as "transition" (not
-// "transition_for_latest_save" as sqlite does — postgres diverges here).
-//
-// This map is ALSO the canonical-path membership check validateOrderSpecs
-// (path_validation.go) uses to decide which meta sort paths are accepted at
-// all — every key here is legal, everything else is rejected. That is why
-// "creationDate"/"lastUpdateTime" stay in this map even though SQL
-// generation (fieldExpr, orderByFieldExpr) never reaches their VALUES here
-// any more: directTemporalMetaColumns (query_planner.go) intercepts both
-// paths first, because they now resolve to a native TIMESTAMPTZ column
-// rather than the JSONB text key named on the right below. Removing these
-// two entries would silently break sort/filter validation for both paths,
-// not just retire dead SQL.
-var metaJSONKey = map[string]string{
-	"state":                   "state",
-	"creationDate":            "creation_date",
-	"lastUpdateTime":          "last_modified_date",
-	"transitionForLatestSave": "transition",
-	"transactionId":           "transaction_id",
+// searchQuery is the statement runSearch runs and the filter its rows are
+// matched against again in Go, nil when the statement decides the filter on
+// its own. root is the document root of a statement over entities, and written
+// is what searchPlan takes. A search at an instant never uses a unique key: the
+// claims hold the current committed state. With no residual the statement asks
+// for limit+1 rows: the extra row is the proof that the matched set does not
+// fit, which bounded-or-fail must report instead of truncating to limit.
+func (s *entityStore) searchQuery(root docRoot, filter spi.Filter, opts spi.SearchOptions, written func() ([]string, bool)) (string, []any, *spi.PreparedFilter, error) {
+	// Zero-value Filter means "match all".
+	if opts.PointInTime != nil {
+		plans, err := planAt(filter, root)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		residual, limit := plans.unchanged.residual, 0
+		if residual == nil {
+			limit = opts.Limit + 1
+		}
+		query, args, err := s.pitScanQuery(opts.ModelName, opts.ModelVersion, *opts.PointInTime, plans, opts.OrderBy, limit)
+		return query, args, residual, err
+	}
+	plan, err := s.searchPlan(root, filter, opts, written)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if plan.residual == nil {
+		query, args, err := s.limitedScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy, opts.Limit+1)
+		return query, args, nil, err
+	}
+	query, args, err := s.entityScanQuery(opts.ModelName, opts.ModelVersion, plan, opts.OrderBy)
+	return query, args, plan.residual, err
 }
 
-// orderByClause builds the SQL ORDER BY from order. Shared by Search
-// (SearchOptions.OrderBy) and Iterate (IterateOptions.OrderBy) — both fields
-// are the same []spi.OrderSpec type.
+// orderTerm is one term of an ORDER BY: an expression and what follows it, the
+// direction and NULLS LAST.
+type orderTerm struct{ expr, direction string }
+
+// orderByClause is the ORDER BY of terms.
+func orderByClause(terms []orderTerm) string {
+	clauses := make([]string, len(terms))
+	for i, t := range terms {
+		clauses[i] = t.expr + t.direction
+	}
+	return " ORDER BY " + strings.Join(clauses, ", ")
+}
+
+// orderTerms are the ORDER BY terms of order, reading the document through d.
+// Shared by Search (SearchOptions.OrderBy) and Iterate
+// (IterateOptions.OrderBy) — both fields are the same []spi.OrderSpec type.
 //
-//   - Empty → default `ORDER BY entity_id COLLATE "C"` (unique, deterministic).
+//   - Empty → the one term `entity_id COLLATE "C"` (unique, deterministic).
 //     For Search this is the documented canonical default; for Iterate an
 //     empty OrderBy means "unspecified" per the Iterate doc, and a
 //     deterministic order is a conformant (if stronger-than-required) choice
 //     within "unspecified".
-//   - Every key gets NULLS LAST so absent/null values sort after real values
+//   - Every term gets NULLS LAST so absent/null values sort after real values
 //     regardless of ASC/DESC.
 //   - An entity_id tiebreaker is appended unless the terminal key already
 //     resolves to entity_id (Path="id", Source=SourceMeta), avoiding duplicates.
@@ -313,114 +324,128 @@ var metaJSONKey = map[string]string{
 // sqlite/memory paths. This guards against a nondeterministic ICU database
 // collation if the cluster is provisioned with a non-C default collation.
 //
-// entity_id and other bare column names resolve against the entities table
-// (current-state) or the `latest` derived table (point-in-time), both of
-// which expose entity_id in their outer SELECT.
-func orderByClause(order []spi.OrderSpec) string {
+// entity_id and other bare column names resolve against the entities table or,
+// in the changed part of a read at an instant, the derived table latest, which
+// has the same names.
+func orderTerms(order []spi.OrderSpec, d *docReader) ([]orderTerm, error) {
+	byID := orderTerm{expr: `entity_id COLLATE "C"`}
 	if len(order) == 0 {
-		// COLLATE "C": byte-order semantics, consistent with @id sort key and
-		// sqlite/memory paths; guards against nondeterministic ICU DB collation.
-		return ` ORDER BY entity_id COLLATE "C"`
+		return []orderTerm{byID}, nil
 	}
-	clauses := make([]string, 0, len(order)+1)
+	terms := make([]orderTerm, 0, len(order)+1)
 	for _, spec := range order {
-		expr := orderByFieldExpr(spec)
-		if spec.Desc {
-			expr += " DESC"
+		of, err := orderSpecTerms(spec, d)
+		if err != nil {
+			return nil, err
 		}
-		clauses = append(clauses, expr+" NULLS LAST")
+		terms = append(terms, of...)
 	}
 	// Append entity_id tiebreaker unless the last spec already IS entity_id.
 	// COLLATE "C": byte-order semantics consistent with @id sort key and
 	// sqlite/memory paths; guards against nondeterministic ICU DB collation.
 	if last := order[len(order)-1]; !(last.Source == spi.SourceMeta && last.Path == "id") {
-		clauses = append(clauses, `entity_id COLLATE "C"`)
+		terms = append(terms, byID)
 	}
-	return " ORDER BY " + strings.Join(clauses, ", ")
+	return terms, nil
 }
 
-// orderByFieldExpr returns the SQL ordering expression for an OrderSpec.
+// orderSpecTerms returns the ORDER BY terms of an OrderSpec, each with its
+// direction and NULLS LAST.
 //
-// SourceMeta "id" → entity_id column (direct, no JSONB extraction).
-// SourceMeta other → JSONB extraction on doc->'_meta' with the canonical key
-// from metaJSONKey (guaranteed valid by validateOrderSpecs).
-// SourceData → JSONB extraction on doc.
+// SourceMeta → the field's column (metaFieldColumn); a meta name with no
+// column is an error. validateOrderSpecs refuses one at the Search()/Iterate()
+// boundary, so the error is a planning failure, never a fallback.
 //
-// Kind wraps the base expression:
-//   - OrderNumeric  → cyoda_try_float8(base): NULL-safe coercion (not a raw
-//     ::double precision cast which would error on non-numeric text); the
-//     helper is already used elsewhere in this plugin.
-//   - OrderTemporal → cyoda_epoch_millis(base) (migration 000005): converts
-//     RFC3339 text to epoch-milliseconds (canonical resolution for
-//     cross-backend parity), NULL-safe on offset-less/malformed stored text
-//     rather than raising — the same IMMUTABLE function used by temporal
-//     filter pushdown in query_planner.go, so ORDER BY and WHERE agree on a
-//     single epoch-ms SQL form.
-//   - OrderBool     → (base)::boolean
-//   - OrderText     → (base) COLLATE "C" (byte-order comparison)
+// A metadata column sorts as it is stored, whatever Kind: an instant at its
+// full precision, a text in byte order, an empty text as the absent value it
+// stands for. entity_id is never empty and stays bare, for its index.
 //
-// Safety invariant: spec.Path is interpolated into a JSON-key literal and
-// MUST have been validated by validateOrderSpecs at the Search() boundary.
-func orderByFieldExpr(spec spi.OrderSpec) string {
-	var base string
-	switch {
-	case spec.Source == spi.SourceMeta && spec.Path == "id":
-		base = "entity_id"
-	case spec.Source == spi.SourceMeta:
-		if col, ok := directTemporalMetaColumns[spec.Path]; ok {
-			// See directTemporalMetaColumns' doc comment (query_planner.go):
-			// creationDate/lastUpdateTime are TIMESTAMPTZ columns now, not
-			// JSONB text.
-			base = col
-		} else if key, ok := metaJSONKey[spec.Path]; ok {
-			base = jsonbExtractText("doc->'_meta'", key)
-		} else {
-			// Unreachable: validateOrderSpecs rejects any meta path outside the
-			// canonical set before Search() builds SQL. Panic surfaces a bypass
-			// (e.g. a future refactor) instead of silently interpolating input.
-			panic(fmt.Sprintf("orderByFieldExpr: unmapped meta sort path %q", spec.Path))
-		}
-	default:
-		base = jsonbExtractText("doc", spec.Path)
+// A data field sorts as spi.LessByOrder does: its own values first, by the
+// key of its class, then the values of another kind (a stray, which only a
+// stale schema lets in), grouped by kind, then absent and JSON null. The
+// requested direction applies inside each group; the groups keep their order.
+//
+//  1. The class's key, NULL for anything but the class's own values:
+//     OrderNumeric  cyoda_number_order(v), the kernel's spi.NumberSortValue;
+//     OrderText     cyoda_string_key(v) COLLATE "C", in byte order;
+//     OrderBool     cyoda_bool_key(v);
+//     OrderTemporal cyoda_date_key(v, 'T'), the instant of a value of the
+//     spec's type T.
+//  2. The strays: the rank of the stray's kind (1 number, 2 string, 3 boolean,
+//     4 object or array) ascending in both directions, then the stray number by
+//     its sort value, the stray string by its bytes and the stray boolean. Each
+//     is NULL for an own value, so two own values equal on the key (5 and 5.0,
+//     two spellings of one date) tie here too, and a term that is NULL for
+//     every value of the field (the own kind's) is left out.
+//
+// The strays' terms order only what the key leaves tied or NULL. Every term
+// reads the decompressed document (docReader.whole), which no index on a data
+// field matches: a read returns every match, or is refused, so a walk of an
+// index in the order of the sort could not stop early.
+//
+// Safety invariant: a data spec.Path is interpolated into a JSON-key literal
+// and MUST have been validated by validateOrderSpecs at the Search() boundary.
+func orderSpecTerms(spec spi.OrderSpec, d *docReader) ([]orderTerm, error) {
+	direction := " NULLS LAST"
+	if spec.Desc {
+		direction = " DESC NULLS LAST"
 	}
+	if spec.Source == spi.SourceMeta {
+		col, err := metaColumnFor(spec.Path)
+		switch {
+		case err != nil:
+			return nil, err
+		case metaColumnIsTimestamp(col):
+		case col == "entity_id":
+			col += ` COLLATE "C"`
+		default:
+			col = "NULLIF(" + col + `, '') COLLATE "C"`
+		}
+		return []orderTerm{{col, direction}}, nil
+	}
+
+	v := jsonbExtractJSONB(d.whole(), spec.Path)
+	text := func(value string) string { return "cyoda_string_key(" + value + `) COLLATE "C"` }
+	boolean := func(value string) string { return "cyoda_bool_key(" + value + ")" }
+	// The rank of each kind of stray, and its terms, by the kind's name in
+	// jsonb_typeof.
+	ranks := map[string]string{"number": "1", "string": "2", "boolean": "3", "object": "4", "array": "4"}
+
+	var key string
+	var strays []string
 	switch spec.Kind {
 	case spi.OrderNumeric:
-		// cyoda_try_float8 returns NULL on non-numeric text (→ NULLS LAST),
-		// matching sqlite's lenient CAST; a raw ::double precision cast would
-		// error the whole query on non-numeric stored values.
-		return "cyoda_try_float8(" + base + ")"
-	case spi.OrderTemporal:
-		// temporalEpochMillisExpr floors the instant to epoch-milliseconds
-		// (the canonical cross-backend resolution) so all backends agree,
-		// whether base is JSONB RFC3339 text (cyoda_epoch_millis) or a native
-		// TIMESTAMPTZ column (a plain epoch extraction — see that function's
-		// doc comment, query_planner.go).
-		return temporalEpochMillisExpr(spec.Source, spec.Path, base)
+		key = numberOrderSQL(v)
+		delete(ranks, "number")
+		strays = []string{text(v), boolean(v)}
 	case spi.OrderBool:
-		return "(" + base + ")::boolean"
+		key = boolean(v)
+		delete(ranks, "boolean")
+		strays = []string{numberOrderSQL(v), text(v)}
+	case spi.OrderTemporal:
+		// The type's name is one of spi.DataType's own. A string that is no
+		// value of the type is a stray.
+		key = dateKeySQL(v, spec.Type)
+		notOwn := "CASE WHEN " + key + " IS NULL THEN "
+		ranks["string"] = notOwn + "2 END"
+		strays = []string{numberOrderSQL(v), notOwn + "cyoda_string_key(" + v + `) END COLLATE "C"`, boolean(v)}
 	default: // OrderText (zero value)
-		// For non-id meta text fields, postgres stores state/transition/transaction_id
-		// without omitempty, so an empty value lands as "" (a present, non-null empty
-		// string) rather than an absent key. Under COLLATE "C", "" sorts FIRST
-		// ascending, diverging from sqlite (absent key → NULL → NULLS LAST) and the
-		// in-memory comparator (metaLeaf treats empty string as MISSING → LAST).
-		// NULLIF converts "" to NULL so NULLS LAST takes effect, restoring parity.
-		// Data paths and the entity_id column never store empty-means-missing values
-		// this way, so NULLIF is not applied to them.
-		if spec.Source == spi.SourceMeta && spec.Path != "id" {
-			if _, ok := directTemporalMetaColumns[spec.Path]; ok {
-				// base is a TIMESTAMPTZ column, not text: NULLIF(base, '')
-				// below does not typecheck against it (empty string has no
-				// natural cast to a timestamp), and the column is NOT NULL
-				// with no "empty means missing" convention to restore parity
-				// for. Every canonical caller sorts these two paths with
-				// Kind=OrderTemporal; a caller that left Kind at its
-				// zero-value default still gets a temporally-correct order
-				// rather than SQL that fails to typecheck.
-				return temporalEpochMillisExpr(spec.Source, spec.Path, base)
-			}
-			return `NULLIF(` + base + `, '') COLLATE "C"`
-		}
-		return "(" + base + `) COLLATE "C"`
+		key = text(v)
+		delete(ranks, "string")
+		strays = []string{numberOrderSQL(v), boolean(v)}
 	}
+
+	rank := "CASE jsonb_typeof(" + v + ")"
+	for _, kind := range []string{"number", "string", "boolean", "object", "array"} {
+		if r, ok := ranks[kind]; ok {
+			rank += " WHEN '" + kind + "' THEN " + r
+		}
+	}
+	rank += " END"
+
+	terms := []orderTerm{{key, direction}, {rank, " NULLS LAST"}}
+	for _, t := range strays {
+		terms = append(terms, orderTerm{t, direction})
+	}
+	return terms, nil
 }

@@ -565,6 +565,7 @@ func TestDurableEnter_OpenRefusals(t *testing.T) {
 	}{
 		{"superseded", spi.ErrCalloutSuperseded, http.StatusGone, common.ErrCodeCalloutSuperseded},
 		{"transaction not found", spi.ErrTxNotFound, http.StatusNotFound, common.ErrCodeTransactionNotFound},
+		{"session ended", deadSession{}, http.StatusNotFound, common.ErrCodeTransactionNotFound},
 		{"anything else", errors.New("the coordinator's store is unreachable"), http.StatusInternalServerError, common.ErrCodeServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -574,6 +575,9 @@ func TestDurableEnter_OpenRefusals(t *testing.T) {
 				t.Fatal("a refused Enter returned a scope")
 			}
 			mustCode(t, err, tc.status, tc.code, false)
+			if errors.Is(tc.open, spi.ErrStorageUnavailable) {
+				mustLogOutage(t, err)
+			}
 		})
 	}
 }

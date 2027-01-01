@@ -204,6 +204,29 @@ func TestWriteError_OperationalLogsCause(t *testing.T) {
 	}
 }
 
+// A storage outage is the server failing, so its one line is an ERROR, whether
+// the site built the 503 itself or Internal found the outage in the chain.
+func TestStorageUnavailable_IsLoggedAtError(t *testing.T) {
+	down := fmt.Errorf("failed to read: %w: connection refused", spi.ErrStorageUnavailable)
+	for name, appErr := range map[string]*common.AppError{
+		"StorageUnavailable": common.StorageUnavailable(down),
+		"Internal":           common.Internal("failed to read", down),
+	} {
+		t.Run(name, func(t *testing.T) {
+			buf := captureSlog(t)
+			w := httptest.NewRecorder()
+			common.WriteError(w, httptest.NewRequest("GET", "/test", nil), appErr)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", w.Code)
+			}
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 || !strings.Contains(lines[0], `"level":"ERROR"`) || !strings.Contains(lines[0], "connection refused") {
+				t.Errorf("log = %q, want one ERROR line carrying the cause", lines)
+			}
+		})
+	}
+}
+
 // TestWriteError_OperationalCarriesItsLogLevel — a site that sets the level
 // of an operational error's line (WithLogLevel) gets that one line at that
 // level, and no INFO line besides.
@@ -434,6 +457,22 @@ func TestErrCodeSearchResultLimit(t *testing.T) {
 	}
 }
 
+// A write or commit refused because the entity exists under another model is
+// a 400 on every route, with the store's text, which names
+// the entity, kept for the log only.
+func TestInternal_EntityModelMismatch(t *testing.T) {
+	e := common.Internal("commit", fmt.Errorf("entity e-1: %w", spi.ErrEntityModelMismatch))
+	if e.Status != http.StatusBadRequest || e.Code != common.ErrCodeEntityModelMismatch || e.Retryable {
+		t.Fatalf("Internal = %d %s retryable=%t, want 400 %s, not retryable", e.Status, e.Code, e.Retryable, common.ErrCodeEntityModelMismatch)
+	}
+	if e.OperationalLogLevel() != slog.LevelError {
+		t.Fatalf("log level = %v, want ERROR: no request can cause this, so it is a defect", e.OperationalLogLevel())
+	}
+	if !strings.Contains(e.Detail, "e-1") || strings.Contains(e.Message, "e-1") {
+		t.Fatalf("detail = %q, message = %q, want the entity named in the detail only", e.Detail, e.Message)
+	}
+}
+
 // TestInternal_UniqueViolation verifies that an error wrapping spi.ErrUniqueViolation
 // is routed to a non-retryable 409 UNIQUE_VIOLATION — not a 500 SERVER_ERROR.
 func TestInternal_UniqueViolation(t *testing.T) {
@@ -449,6 +488,9 @@ func TestInternal_UniqueViolation(t *testing.T) {
 	}
 	if e.Level != common.LevelOperational {
 		t.Fatalf("level = %v, want Operational", e.Level)
+	}
+	if want := "UNIQUE_VIOLATION: a unique key constraint was violated"; e.Message != want {
+		t.Errorf("message = %q, want %q", e.Message, want)
 	}
 }
 
@@ -479,12 +521,11 @@ func TestInternal_ConflictStillRetryable(t *testing.T) {
 	}
 }
 
-// stubUnavailable is a storage error carrying the transient-unavailability
-// marker. The marker is an interface by design — no package owns the type — so
-// a plugin opts in simply by returning this shape.
+// stubUnavailable is a storage error of a plugin's own type that reports
+// spi.ErrStorageUnavailable, as a plugin's outage does.
 type stubUnavailable struct{ error }
 
-func (stubUnavailable) StorageUnavailable() bool { return true }
+func (stubUnavailable) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // TestInternal_StorageUnavailableBecomes503 — the marker has to be honoured on
 // the generic 500 funnel, not only at the transaction-Begin call sites. A
@@ -868,3 +909,33 @@ var uuidText = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 // withoutUUIDs removes every UUID from s. A leak check removes them first: a
 // random ticket can contain a short marker such as a port number by chance.
 func withoutUUIDs(s string) string { return uuidText.ReplaceAllString(s, "") }
+
+// A client can ask for a path of any length, before it is authenticated.
+func TestShortenPath(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                             "",
+		"/api/entity/1":                "/api/entity/1",
+		strings.Repeat("a", 256):       strings.Repeat("a", 256),
+		strings.Repeat("a", 257):       strings.Repeat("a", 256) + "...",
+		strings.Repeat("a", 255) + "é": strings.Repeat("a", 255) + "...",
+	} {
+		if got := common.ShortenPath(in); got != want {
+			t.Errorf("ShortenPath(%.300q) = %.300q, want %.300q", in, got, want)
+		}
+	}
+}
+
+func TestWriteError_CutsALongPathInTheLogOnly(t *testing.T) {
+	buf := captureSlog(t)
+	path := "/" + strings.Repeat("x", 700<<10)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/", nil)
+	r.URL.Path = path
+	common.WriteError(w, r, common.Operational(http.StatusNotFound, common.ErrCodeBadRequest, "none"))
+	if buf.Len() == 0 || buf.Len() > 1<<10 {
+		t.Errorf("logged %d bytes, want one short line", buf.Len())
+	}
+	if !strings.Contains(w.Body.String(), path) {
+		t.Error("the answer does not name the whole path")
+	}
+}

@@ -16,7 +16,7 @@
 # not to work around.
 set -euo pipefail
 
-PROBE_IMAGE="${PROBE_IMAGE:-postgres:17-alpine}"
+PROBE_IMAGE="${PROBE_IMAGE:-postgres:18-alpine}"
 
 fail() {
   echo "" >&2

@@ -36,18 +36,17 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/cyoda/cyoda-go/internal/testpg"
-	"github.com/cyoda/cyoda-go/plugins/postgres"
 )
 
-// pgPool is the shared PostgreSQL pool for the postgres backend, or nil when a
-// container could not be started (short mode / Docker unavailable). When nil,
-// the postgres sub-test skips; memory and sqlite always run.
-var pgPool *pgxpool.Pool
+// pgURL is the URL of the shared PostgreSQL database for the postgres backend,
+// or empty when a container could not be started (short mode / Docker
+// unavailable). When empty, the postgres sub-test skips; memory and sqlite
+// always run.
+var pgURL string
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -64,7 +63,7 @@ func TestMain(m *testing.M) {
 		tcpostgres.WithUsername("testuser"),
 	}, testpg.HardenedOptions()...)
 
-	pgContainer, err := tcpostgres.Run(ctx, "postgres:17-alpine", opts...)
+	pgContainer, err := tcpostgres.Run(ctx, "postgres:18-alpine", opts...)
 	if err != nil {
 		// Docker not available: run memory+sqlite only (postgres sub-test skips).
 		log.Printf("txsearchryw: postgres container unavailable, running memory+sqlite only: %v", err)
@@ -75,19 +74,11 @@ func TestMain(m *testing.M) {
 		_ = pgContainer.Terminate(ctx)
 	}()
 
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	connStr, err := testpg.ConnectionString(ctx, pgContainer, "sslmode=disable")
 	if err != nil {
 		log.Fatalf("txsearchryw: connection string: %v", err)
 	}
-	pool, err := postgres.NewPool(ctx, postgres.DBConfig{URL: connStr, MaxConns: 5, MinConns: 1})
-	if err != nil {
-		log.Fatalf("txsearchryw: pool: %v", err)
-	}
-	defer pool.Close()
-	if err := postgres.Migrate(pool); err != nil {
-		log.Fatalf("txsearchryw: migrate: %v", err)
-	}
-	pgPool = pool
+	pgURL = connStr
 
 	os.Exit(m.Run())
 }

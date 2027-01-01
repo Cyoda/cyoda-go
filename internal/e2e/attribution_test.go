@@ -115,7 +115,8 @@ func (h *callbackHarness) DoAuthBearer(t *testing.T, method, path, body, txToken
 // callbackBearer is the goroutine-safe callback counterpart of DoAuthBearer: it
 // runs off the test goroutine (from inside a processor) and presents an explicit
 // bearer, so a processor can make an OBO (user-token) callback instead of using
-// the member's cached service credentials.
+// the member's cached service credentials. An empty bearer sends no
+// Authorization.
 func (h *callbackHarness) callbackBearer(method, path, body, txToken, bearer string) (callbackResult, error) {
 	var r io.Reader
 	if body != "" {
@@ -125,12 +126,18 @@ func (h *callbackHarness) callbackBearer(method, path, body, txToken, bearer str
 	if err != nil {
 		return callbackResult{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if txToken != "" {
 		req.Header.Set("X-Tx-Token", txToken)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := h.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return callbackResult{}, err
 	}

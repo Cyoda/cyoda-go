@@ -8,9 +8,8 @@ import (
 )
 
 // TestSearch_ConditionTypeMismatch_Rejects verifies that a search condition
-// whose comparison operand parses into none of the declared types its
-// operator applies to is rejected with HTTP 400 and error code
-// CONDITION_TYPE_MISMATCH.
+// whose comparison operand has no type among those the field declares is
+// rejected with HTTP 400 and error code CONDITION_TYPE_MISMATCH.
 //
 // Regression for the 14/06 parity finding: cyoda-go previously accepted
 // string values against DOUBLE fields and silently returned empty results.
@@ -130,19 +129,15 @@ func TestSearch_ConditionTypeMatch_DoubleField_Accepted(t *testing.T) {
 	}
 }
 
-// TestSearch_ConditionType_IntegerFieldWithStringValue verifies parse-based
-// (spec §6) type validation on the operand, in two cases:
-//
-//   - an INTEGER-only field with a non-numeric string operand is REJECTED:
-//     "text-value" parses into no declared type (INTEGER).
-//   - a polymorphic [INTEGER, STRING] field with the same string operand is
-//     ACCEPTED: the operand parses as STRING, one of the declared types.
+// TestSearch_ConditionType_IntegerFieldWithStringValue: a string operand is
+// refused on a field that declares numbers only, also when the string spells a
+// number. On a field that declares STRING too it is text.
 func TestSearch_ConditionType_IntegerFieldWithStringValue(t *testing.T) {
 	const condition = `{
-		"type":"simple","jsonPath":"$.station_id","operatorType":"EQUALS","value":"text-value"
+		"type":"simple","jsonPath":"$.station_id","operatorType":"EQUALS","value":"42"
 	}`
 
-	t.Run("integer-only field rejects non-numeric string", func(t *testing.T) {
+	t.Run("integer-only field rejects a string", func(t *testing.T) {
 		srv := newTestServer(t)
 		importAndLockModel(t, srv.URL, "stationsInt", 1, `{"station_id": 42}`)
 
@@ -158,9 +153,9 @@ func TestSearch_ConditionType_IntegerFieldWithStringValue(t *testing.T) {
 		}
 	})
 
-	t.Run("polymorphic int|string field accepts string", func(t *testing.T) {
+	t.Run("a field of numbers and text accepts a string", func(t *testing.T) {
 		srv := newTestServer(t)
-		// Two samples before lock make station_id polymorphic [INTEGER, STRING].
+		// Two samples before the lock give station_id the types [INTEGER, STRING].
 		importSample(t, srv.URL, "stationsPoly", 1, `{"station_id": 42}`)
 		importSample(t, srv.URL, "stationsPoly", 1, `{"station_id": "s-1"}`)
 		lockModel(t, srv.URL, "stationsPoly", 1)
@@ -170,7 +165,7 @@ func TestSearch_ConditionType_IntegerFieldWithStringValue(t *testing.T) {
 		body := readBody(t, resp)
 
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("string on [int,string] field: expected 200 (parses as STRING), got %d; body: %s", resp.StatusCode, body)
+			t.Fatalf("string on [int,string] field: expected 200 (the operand is text), got %d; body: %s", resp.StatusCode, body)
 		}
 	})
 }
@@ -233,7 +228,7 @@ func TestSearch_ConditionType_NullValue_Accepted(t *testing.T) {
 }
 
 // TestSearch_ConditionType_LifecycleCondition_Accepted verifies that lifecycle
-// conditions (not subject to data-field type checking) are accepted.
+// conditions on a built-in field are accepted.
 func TestSearch_ConditionType_LifecycleCondition_Accepted(t *testing.T) {
 	srv := newTestServer(t)
 	importAndLockModel(t, srv.URL, "lifecycleModel", 1, `{"price": 100.0}`)
@@ -287,12 +282,9 @@ func TestSearch_IsNullNotNull_SkipTypeCheck(t *testing.T) {
 	}
 }
 
-// TestSearch_StringFieldWithNumericValue_Accepted verifies that a numeric
-// condition value against a STRING-only field is accepted. String fields
-// accept any comparison value (numeric or string) to support lexicographic
-// and coerced comparisons. Only numeric/boolean field types are strictly
-// validated against the value's DataType.
-func TestSearch_StringFieldWithNumericValue_Accepted(t *testing.T) {
+// TestSearch_StringFieldWithNumericValue_Refused: a number is not text, so a
+// field that declares only STRING has no value to compare it with.
+func TestSearch_StringFieldWithNumericValue_Refused(t *testing.T) {
 	srv := newTestServer(t)
 	importAndLockModel(t, srv.URL, "strOnlyModel", 1, `{"name": "Alice"}`)
 
@@ -303,8 +295,7 @@ func TestSearch_StringFieldWithNumericValue_Accepted(t *testing.T) {
 	defer resp.Body.Close()
 	body := readBody(t, resp)
 
-	// Numeric value against STRING field is accepted (lexicographic comparison).
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("numeric on string field: expected 200 (accepted), got %d; body: %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "CONDITION_TYPE_MISMATCH") {
+		t.Fatalf("number on a text field: got %d, want 400 CONDITION_TYPE_MISMATCH; body: %s", resp.StatusCode, body)
 	}
 }

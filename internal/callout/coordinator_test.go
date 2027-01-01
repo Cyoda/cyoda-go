@@ -395,7 +395,7 @@ func TestOwner_SecondCnode_TheFirstIsShutOutAndWaitedForBeforeTheNextHandOff(t *
 	e := newEnv(t, Config{FixedNumRetries: 1})
 	var first *cnode
 	holding := make(chan txcoord.Scope, 1)
-	first = e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, _ string) {
+	first = e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, _, _ string) {
 		// m-1's callback is in progress on the transaction.
 		_, passes := first.seen()
 		s, _ := e.callback(t, txcoord.Write, pairOf(t, e, passes[0]))
@@ -583,7 +583,7 @@ func TestOwner_CallerGoesAwayDuringATry_CtxErrMarkedClientGone(t *testing.T) {
 func TestOwner_ReleasedByTheFenceDuringATry_IsCalloutSuperseded(t *testing.T) {
 	e := newEnv(t, Config{FixedNumRetries: 3})
 	tried := make(chan struct{})
-	e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string) {
+	e.attach(t, "m-1", tenantA, "x", func(*internalgrpc.MemberRegistry, *internalgrpc.Member, string, string) {
 		close(tried) // takes the work and never answers
 	})
 
@@ -721,7 +721,7 @@ func TestCoordinator_AnsweredAfterAFailedCallbackWrite_Succeeds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, Config{})
 			var only *cnode
-			only = e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string) {
+			only = e.attach(t, "m-1", tenantA, "x", func(_ *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string) {
 				_, passes := only.seen()
 				claims := claimsOf(t, e, passes[0])
 				pairs := []txcoord.Pair{{Callout: claims.Callout, Major: claims.Major, Minor: claims.Minor}}
@@ -730,7 +730,7 @@ func TestCoordinator_AnsweredAfterAFailedCallbackWrite_Succeeds(t *testing.T) {
 				if ans := s.End(&common.Outcome{Status: http.StatusBadRequest, Code: common.ErrCodeWorkflowFailed}); ans != nil {
 					t.Errorf("the failed callback's answer was rewritten: %v", ans)
 				}
-				answers("m-1")(nil, m, requestID)
+				answers("m-1")(nil, m, requestID, answerType)
 			})
 
 			ctx := userCtx(tenantA)

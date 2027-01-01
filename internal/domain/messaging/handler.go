@@ -258,13 +258,13 @@ func (h *Handler) DeleteMessage(w http.ResponseWriter, r *http.Request, messageI
 			common.WriteError(w, r, appErr)
 			return
 		}
-		common.WriteError(w, r, common.Internal("failed to check message", err))
+		common.WriteError(w, r, common.Internal("failed to check message", markClientGone(r.Context(), err)))
 		return
 	}
 	rc.Close()
 
 	if err := store.Delete(r.Context(), msgIDStr); err != nil {
-		common.WriteError(w, r, common.Internal("failed to delete message", err))
+		common.WriteError(w, r, common.Internal("failed to delete message", markClientGone(r.Context(), err)))
 		return
 	}
 
@@ -339,7 +339,7 @@ func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request, params 
 
 	if batchSize == 0 {
 		if err := store.DeleteBatch(r.Context(), ids); err != nil {
-			common.WriteError(w, r, common.Internal("failed to delete messages", err))
+			common.WriteError(w, r, common.Internal("failed to delete messages", markClientGone(r.Context(), err)))
 			return
 		}
 
@@ -368,18 +368,34 @@ func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request, params 
 		// error the whole request rather than fabricate elements — success
 		// or failure — for chunks that were never attempted.
 		if ctxErr := r.Context().Err(); ctxErr != nil {
-			common.WriteError(w, r, common.Internal("delete aborted by context cancellation", ctxErr))
+			common.WriteError(w, r, common.Internal("delete aborted by context cancellation", common.ClientGone(ctxErr)))
 			return
 		}
 		end := min(start+batchSize, len(ids))
 		chunk := ids[start:end]
 		err := store.DeleteBatch(r.Context(), chunk)
 		if err != nil {
-			slog.Warn("message delete batch failed", "pkg", "messaging", "batchStart", start, "err", err)
+			// The element says only success:false, so this line is the one
+			// report of the cause.
+			appErr := common.Internal("failed to delete a batch of messages", markClientGone(r.Context(), err))
+			if appErr.OperationalLogLevel() < slog.LevelWarn {
+				appErr.WithLogLevel(slog.LevelWarn)
+			}
+			common.LogError(r.Context(), appErr, "pkg", "messaging", "batchStart", start)
 		}
 		resp = append(resp, map[string]any{"entityIds": chunk, "success": err == nil})
 	}
 	common.WriteJSON(w, http.StatusOK, resp)
+}
+
+// markClientGone marks the error of a store call that ran on the request's own
+// context when that context's cancellation is what ended it: the client went
+// away.
+func markClientGone(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return common.ClientGone(err)
+	}
+	return err
 }
 
 func derefStr(s *string) string {

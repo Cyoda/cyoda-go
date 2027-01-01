@@ -42,16 +42,15 @@ import (
 // workflow is never re-validated (path-grammar.md's own rationale for
 // checking a criterion only at import: "A stored workflow is not
 // re-checked"), and workflow/criterion_eval.go (prepareLocalUnits) does not re-run the import-time
-// operator check on a save — match.Prepare's own refusal of an operator it
+// operator check on a save — the filter kernel's own refusal of an operator it
 // cannot evaluate is what fails it. A criterion
 // imported before a validation tightening, or through any future gap in the
 // operator mapping, still reaches that path today.
 // TestCriterion_LegacyUnevaluableCriterion_FailsSaveAndRollsBack pins that
 // property directly: it seeds a criterion shaped exactly like
 // unevaluableCriterionWorkflow's, but writes it straight to the
-// WorkflowStore — bypassing the HTTP import boundary entirely, the same
-// deliberate-bypass pattern internal/match's own equivalence tests use to
-// reach match.Prepare with an input the validation boundary would refuse —
+// WorkflowStore — bypassing the HTTP import boundary entirely, the only
+// way to reach the engine with an input the validation boundary would refuse —
 // and then drives a save over HTTP and asserts both halves: the save fails,
 // and nothing is persisted.
 // ---------------------------------------------------------------------------
@@ -196,8 +195,7 @@ func legacyStorageTenantCtx() context.Context {
 // unevaluableCriterionWorkflow's AND[state == "NEVER_REACHED", $.amount
 // FROBNICATE 1] criterion directly to the WorkflowStore, bypassing the HTTP
 // import boundary (and therefore search.ValidateCriterionCondition)
-// entirely. This is the deliberate-bypass pattern internal/match's own
-// equivalence tests use for the temporal-meta case: the only way to
+// entirely: the only way to
 // construct the shape a "stored before a validation tightening, never
 // re-validated" criterion is in today, since import itself now refuses it.
 func seedLegacyUnevaluableCriterionWorkflow(t *testing.T, entityName, wfName string) {
@@ -249,7 +247,7 @@ func seedLegacyUnevaluableCriterionWorkflow(t *testing.T, entityName, wfName str
 // rejection does NOT retire: a stored workflow is never re-validated
 // (path-grammar.md: "A stored workflow is not re-checked"), and
 // workflow/criterion_eval.go (prepareLocalUnits) does not re-run the import-time operator check on a
-// save — match.Prepare's own refusal is what fails it. A criterion imported
+// save — the filter kernel's own refusal is what fails it. A criterion imported
 // before a validation tightening,
 // or through any future gap in the operator-name mapping, still reaches
 // that path today and must still fail closed with a full rollback, exactly

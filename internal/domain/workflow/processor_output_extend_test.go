@@ -67,8 +67,8 @@ func (s *extendDoubleStore) ExtendSchema(ctx context.Context, ref spi.ModelRef, 
 
 type unavailableErr struct{}
 
-func (unavailableErr) Error() string            { return "store unavailable" }
-func (unavailableErr) StorageUnavailable() bool { return true }
+func (unavailableErr) Error() string        { return "store unavailable" }
+func (unavailableErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // extendEngine builds an engine over an extensible model whose pipeline has one
 // externalized sync processor per entry of procData.

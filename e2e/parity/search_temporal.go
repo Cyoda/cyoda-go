@@ -12,10 +12,9 @@ import (
 )
 
 // Cross-backend parity scenarios for chronological temporal search filters:
-// creationDate/lastUpdateTime compared via epoch-ms flooring
-// (spi.ParseTemporalMillis / cyoda_epoch_millis), not lexical string
-// equality. These prove memory/sqlite/postgres (+ commercial) agree on the
-// same chronological ordering and the same millisecond-floor semantics.
+// creationDate/lastUpdateTime compare as instants, at the precision the
+// store reports them with, not as text. These prove memory/sqlite/postgres (+
+// commercial) agree on the same chronological ordering.
 // Companion to internal/e2e/search_temporal_test.go (running-postgres-only
 // error-code table) — this file is the backend-agnostic slice.
 
@@ -66,13 +65,9 @@ func assertResultIDSet(t *testing.T, label string, results []client.EntityResult
 // search, and then asserts the full GT/GE/LT/LE/EQ/NE/BETWEEN chronological
 // matrix against a lifecycle condition on creationDate.
 //
-// The final case in the matrix is the key cross-backend guard: an EQUALS
-// operand truncated to millisecond precision must still match B even though
-// it differs textually from the stored full-precision value. This proves
-// every backend floors to milliseconds consistently — postgres via
-// cyoda_epoch_millis, sqlite via integer-division-by-1000, memory via
-// time.Time.UnixMilli — rather than comparing lexically or at native
-// (possibly sub-ms) precision.
+// The last cases prove that the comparison is of instants at full precision:
+// B's creationDate in another offset still names B, and an operand a
+// microsecond away from it does not.
 func RunSearchTemporalCreationDate(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)
@@ -114,11 +109,8 @@ func RunSearchTemporalCreationDate(t *testing.T, fixture BackendFixture) {
 	}
 	times := [3]time.Time{sorted[0].Meta.CreationDate, sorted[1].Meta.CreationDate, sorted[2].Meta.CreationDate}
 	op := func(tm time.Time) string { return tm.UTC().Format(time.RFC3339Nano) }
-	// opMillis truncates to millisecond precision (same offset-bearing
-	// RFC3339 form spi.ParseTemporalMillis requires) — the mixed-precision
-	// operand for the EQUALS-floor guard.
-	opMillis := func(tm time.Time) string {
-		return tm.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z07:00")
+	east := func(tm time.Time) string {
+		return tm.In(time.FixedZone("", 5*60*60+30*60)).Format(time.RFC3339Nano)
 	}
 
 	cases := []struct {
@@ -140,9 +132,10 @@ func RunSearchTemporalCreationDate(t *testing.T, fixture BackendFixture) {
 		// BETWEEN_INCLUSIVE is the inclusive twin: the same window keeps both
 		// on-boundary rows plus B.
 		{"creationDate BETWEEN_INCLUSIVE tA-tC", "BETWEEN_INCLUSIVE", []string{op(times[0]), op(times[2])}, []string{ids[0], ids[1], ids[2]}},
-		// Mixed-precision EQ: ms-truncated form of tB must still match B —
-		// the cross-backend flooring-consistency guard.
-		{"creationDate EQ tB (ms-truncated)", "EQUALS", opMillis(times[1]), []string{ids[1]}},
+		{"creationDate EQ tB (another offset)", "EQUALS", east(times[1]), []string{ids[1]}},
+		{"creationDate EQ tB + 1us", "EQUALS", op(times[1].Add(time.Microsecond)), nil},
+		{"creationDate LT tB + 1us", "LESS_THAN", op(times[1].Add(time.Microsecond)), []string{ids[0], ids[1]}},
+		{"creationDate GT tB - 1us", "GREATER_THAN", op(times[1].Add(-time.Microsecond)), []string{ids[1], ids[2]}},
 	}
 
 	for _, tc := range cases {
@@ -358,8 +351,8 @@ func RunSearchScalarOnContainerPath400(t *testing.T, fixture BackendFixture) {
 // fields (id, transactionId, state, transitionForLatestSave) resolve
 // identically across backends when filtered with a lifecycle condition —
 // the meta-key mapping reconciliation companion to the temporal (date-typed)
-// fields above. These fields compare as their stored text form regardless
-// of operator (see condition_type_validate.go:validateLifecycleType).
+// fields above. state and transitionForLatestSave are text; id and
+// transactionId are UUIDs, which only EQUALS and NOT_EQUAL apply to.
 func RunSearchStringMetaVocabulary(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)
 	c := client.NewClient(fixture.BaseURL(), tenant.Token)

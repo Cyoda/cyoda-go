@@ -290,9 +290,9 @@ func TestOwner_PlatformTimeIsTakenOnceAndEveryHandOverCarriesIt(t *testing.T) {
 func TestOwner_EveryTrySendsThePlatformTimeTakenOnce(t *testing.T) {
 	router := newScriptedRouter("p-1")
 	e := newClusterEnv(t, Config{FixedNumRetries: 3, HandoverAllowance: time.Second}, router)
-	movesThenDetaches := func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID string) {
+	movesThenDetaches := func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, requestID, answerType string) {
 		e.clock.Advance(24 * time.Hour)
-		detaches()(reg, m, requestID)
+		detaches()(reg, m, requestID, answerType)
 	}
 	first := e.attach(t, "m-1", tenantA, "x", movesThenDetaches)
 	second := e.attach(t, "m-2", tenantA, "x", movesThenDetaches)
@@ -487,7 +487,7 @@ func TestOwner_EarlierCallbackOutlastsTheDeadline_NoHandOverAndTheLocalTryOnReco
 	e := newClusterEnv(t, Config{FixedNumRetries: 1, HandoverAllowance: 50 * time.Millisecond}, router)
 	var first *cnode
 	inProgress := make(chan txcoord.Scope, 1)
-	first = e.attach(t, "m-1", tenantA, "x", func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, _ string) {
+	first = e.attach(t, "m-1", tenantA, "x", func(reg *internalgrpc.MemberRegistry, m *internalgrpc.Member, _, _ string) {
 		_, passes := first.seen()
 		s, _ := e.callback(t, txcoord.Write, pairOf(t, e, passes[0]))
 		inProgress <- s

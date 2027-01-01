@@ -39,7 +39,7 @@ func NewStatusHandler(auth PeerAuth, src StatusSource) *StatusHandler {
 
 // Register registers the status route on mux.
 func (h *StatusHandler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+StatusPath, h.handle)
+	handlePeerRoute(mux, StatusPath, h.handle)
 }
 
 func (h *StatusHandler) handle(w http.ResponseWriter, r *http.Request) {

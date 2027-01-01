@@ -183,11 +183,11 @@ func containsAll(got []string, want []string) bool {
 	return true
 }
 
-// TestSearchTemporal_GRPC_CreationDate_Equals_MixedPrecision proves EQUALS
-// matches across mixed operand precision (a millisecond-truncated operand
-// still matches the full-precision stored creationDate), exercising the
-// epoch-ms flooring compare over the gRPC envelope.
-func TestSearchTemporal_GRPC_CreationDate_Equals_MixedPrecision(t *testing.T) {
+// TestSearchTemporal_GRPC_CreationDate_Equals_FullPrecision: EQUALS compares
+// instants at full precision over the gRPC envelope. The stored creationDate
+// is found at its own spelling and at another offset of the same instant, and
+// not at an instant one microsecond later.
+func TestSearchTemporal_GRPC_CreationDate_Equals_FullPrecision(t *testing.T) {
 	svc, ctx := newTestEnv(t)
 	const model = "grpc-search-temporal-cd-eq"
 	importAndLockModel(t, svc, ctx, model, "1", map[string]any{"name": "A"})
@@ -233,25 +233,35 @@ func TestSearchTemporal_GRPC_CreationDate_Equals_MixedPrecision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse creationDate %q: %v", cd, err)
 	}
-	truncated := parsed.Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z07:00")
-
-	cond := lifecycleCondGRPC("creationDate", "EQUALS", truncated)
-	ce := makeCE(EntitySearchRequest, map[string]any{
-		"id":        "eq-search",
-		"model":     map[string]any{"name": model, "version": 1},
-		"condition": cond,
-	})
-	stream := &mockEntityStream{ctx: ctx}
-	if err := svc.EntitySearchCollection(ce, stream); err != nil {
-		t.Fatalf("unexpected stream error: %v", err)
-	}
-	if len(stream.sent) != 1 {
-		t.Fatalf("expected 1 result for EQUALS mixed-precision, got %d", len(stream.sent))
-	}
-	var gotTyped events.EntityResponseJson
-	validateResponse(t, stream.sent[0], &gotTyped)
-	if !gotTyped.Success {
-		t.Fatalf("expected success=true; error: %v", gotTyped.Error)
+	for _, tc := range []struct {
+		name, operand string
+		want          int
+	}{
+		{"as returned", cd, 1},
+		{"at another offset", parsed.In(time.FixedZone("", 2*60*60)).Format(time.RFC3339Nano), 1},
+		{"one microsecond later", parsed.Add(time.Microsecond).Format(time.RFC3339Nano), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := makeCE(EntitySearchRequest, map[string]any{
+				"id":        "eq-search",
+				"model":     map[string]any{"name": model, "version": 1},
+				"condition": lifecycleCondGRPC("creationDate", "EQUALS", tc.operand),
+			})
+			stream := &mockEntityStream{ctx: ctx}
+			if err := svc.EntitySearchCollection(ce, stream); err != nil {
+				t.Fatalf("unexpected stream error: %v", err)
+			}
+			if len(stream.sent) != tc.want {
+				t.Fatalf("EQUALS %s: got %d results, want %d", tc.operand, len(stream.sent), tc.want)
+			}
+			for _, sent := range stream.sent {
+				var gotTyped events.EntityResponseJson
+				validateResponse(t, sent, &gotTyped)
+				if !gotTyped.Success {
+					t.Fatalf("expected success=true; error: %v", gotTyped.Error)
+				}
+			}
+		})
 	}
 }
 

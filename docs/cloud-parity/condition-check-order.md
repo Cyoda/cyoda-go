@@ -21,7 +21,7 @@ The first step that fails gives the answer. A later step does not run.
 | 3. Structure | First the size: at most 10,000 tested entries, counted before anything is expanded (an `array` clause counts one per entry in `values`, `null` entries included; a `function` clause counts one plus the entries of its pre-check; every other clause counts one). Then operators, operand shapes, `BETWEEN` pairs, group operators, the `array` clause's shape, `function` clauses (refused in search), path grammar | `400 INVALID_CONDITION`; `400 INVALID_FIELD_PATH` for a path that is not valid path grammar |
 | 4. Patterns | Every `LIKE` and `MATCHES_PATTERN` operand compiles | `400 INVALID_CONDITION` |
 | 5. Model paths | Every path the condition names is declared by the model | `400 INVALID_FIELD_PATH` |
-| 6. Types | Every operator applies to at least one declared type of its field, and every comparison or range operand parses into one of the declared types its operator applies to; a `lifecycle` clause names a known meta field | `400 CONDITION_TYPE_MISMATCH`; `400 INVALID_FIELD_PATH` for a `lifecycle` field that is not a meta field |
+| 6. Types | Every operand has a type on its field that its operator applies to (`operator-semantics.md` section 1); a `lifecycle` clause names a known meta field; no operand is on a path that is only an object or an array; every number operand can be read | `400 CONDITION_TYPE_MISMATCH`; `400 INVALID_FIELD_PATH` for a `lifecycle` field that is not a meta field or an operand on an object or array path; `400 INVALID_CONDITION` for a number operand too large to read |
 
 Steps 3 and 4 need no model. Steps 5 and 6 need the model's schema. Because
 the checks that need no model come first, a structural or pattern fault gets
@@ -33,8 +33,11 @@ does not parse is refused at step 1, before the model is looked up, so a body
 that does not parse is `400 INVALID_CONDITION` even for an unknown model.
 
 Grouped statistics also checks its own request members (`groupBy`,
-aggregations) before step 2, and checks their paths together with the
-condition's paths in step 5.
+aggregations) before step 2, checks their paths together with the
+condition's paths in step 5, and checks their types right after step 6: a
+`groupBy` path the model declares only as an object, an array or null is
+`400 INVALID_GROUP_BY_PATH`, an aggregation field that declares no numeric
+type `400 INVALID_AGGREGATION_FIELD`.
 
 Over gRPC, a condition that does not parse is the transport status
 `InvalidArgument`. Steps 2 to 6 answer in the response's error envelope

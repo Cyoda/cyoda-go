@@ -5,7 +5,8 @@ paths:
 # Race Detector Discipline
 
 `go test -race` is not a local gate. CI's `race` job runs `make race` on every PR
-push; that is the race check. Do not run it locally as well (CLAUDE.md Gate 5).
+push; that is the race check. Do not run it locally as well. When to run which
+tests is CLAUDE.md Gate 5; this file adds what is special about `-race`.
 
 Use `make race` (defined in `Makefile`) when you do run it, so local and CI run
 exactly the same scope.
@@ -13,19 +14,20 @@ exactly the same scope.
 ## Rules
 
 - **During iteration** (subagent dispatch, single-task verification, between commits):
-  use a scoped run like `go test ./internal/foo/...`, or `make test` for the
-  full iteration tier (unit + cross-backend parity; `make help` shows current timings). No `-race`.
+  use a scoped run like `go test ./internal/foo/...`, or `make test` (unit +
+  cross-backend parity) when the change reaches across packages. No `-race`.
   Do NOT reach for `go test -short ./...`: it reports `ok` for the parity
   suites and `internal/e2e` while running none of them, so its green means
   less than it appears to. See `scripts/testreport`.
-- **Before and after PR creation**: push and let CI's `race` job run. Run
-  `make race` locally only to reproduce a race CI reported, or before a change
-  lands without a PR (a direct push to a release branch).
+- **Before and after a push**, to a PR or to a release branch: let CI's `race`
+  job run. Reproduce a race it reports with `-race` on the package concerned;
+  `make race` only if the race shows nowhere else, or once at the end of a
+  change that no CI run follows.
 - **If a race-related bug is suspected**: run `-race` on the specific package
   while debugging, then drop it once the fix lands.
 - **If you touch `internal/e2e`** and want race coverage on the change:
-  `go test -race -timeout=20m ./internal/e2e/...` locally. Don't add E2E to
-  the `make race` scope — see "Scope" below.
+  `go test -race -run 'TestFoo' ./internal/e2e/` with the tests you changed.
+  Don't add E2E to the `make race` scope — see "Scope" below.
 
 ## Scope
 

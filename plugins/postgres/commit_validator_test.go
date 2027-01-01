@@ -24,9 +24,9 @@ func TestValidateInChunks_SingleChunk(t *testing.T) {
 	tm, pool := newTestTxManager(t)
 	ctx := ctxWithTenant("t1")
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-		VALUES ('t1', 'e1', 'M', '1', 3, false, '{}'::jsonb, now(), now()),
-		       ('t1', 'e2', 'M', '1', 7, false, '{}'::jsonb, now(), now())
+		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified, `+seedMetaColumns+`)
+		VALUES ('t1', 'e1', 'M', '1', 3, false, '{}'::jsonb, now(), now(), `+seedMetaValues+`),
+		       ('t1', 'e2', 'M', '1', 7, false, '{}'::jsonb, now(), now(), `+seedMetaValues+`)
 	`); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -46,8 +46,8 @@ func TestValidateInChunks_MultipleChunks(t *testing.T) {
 	ctx := ctxWithTenant("t1")
 	for i, id := range []string{"a", "b", "c", "d", "e"} {
 		if _, err := pool.Exec(ctx, `
-			INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-			VALUES ('t1', $1, 'M', '1', $2, false, '{}'::jsonb, now(), now())
+			INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified, `+seedMetaColumns+`)
+			VALUES ('t1', $1, 'M', '1', $2, false, '{}'::jsonb, now(), now(), `+seedMetaValues+`)
 		`, id, int64(i+1)); err != nil {
 			t.Fatalf("seed %s: %v", id, err)
 		}
@@ -68,9 +68,9 @@ func TestValidateInChunks_TenantScoped(t *testing.T) {
 	tm, pool := newTestTxManager(t)
 	ctx := ctxWithTenant("t1")
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified)
-		VALUES ('t1', 'e1', 'M', '1', 1, false, '{}'::jsonb, now(), now()),
-		       ('t2', 'e1', 'M', '1', 99, false, '{}'::jsonb, now(), now())
+		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, doc, creation_date, last_modified, `+seedMetaColumns+`)
+		VALUES ('t1', 'e1', 'M', '1', 1, false, '{}'::jsonb, now(), now(), `+seedMetaValues+`),
+		       ('t2', 'e1', 'M', '1', 99, false, '{}'::jsonb, now(), now(), `+seedMetaValues+`)
 	`); err != nil {
 		t.Fatalf("seed: %v", err)
 	}

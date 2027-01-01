@@ -48,7 +48,7 @@ func ucEntity(id, email string) *spi.Entity {
 
 // emailKeys returns a single composite unique key over the $.email field.
 func ucEmailKeys() []spi.UniqueKey {
-	return []spi.UniqueKey{{ID: "email-key", Fields: []string{"$.email"}}}
+	return []spi.UniqueKey{{ID: "email-key", Fields: []string{"$.email"}, DateTypes: []spi.DateTypeSet{{}}}}
 }
 
 // TestUniqueClaims_DuplicateSignature verifies that saving two distinct entities
@@ -140,8 +140,8 @@ func TestUniqueClaims_MixedModelBatch(t *testing.T) {
 		t.Fatalf("TransactionManager: %v", err)
 	}
 
-	keyA := spi.UniqueKey{ID: "key-a", Fields: []string{"$.emailA"}}
-	keyB := spi.UniqueKey{ID: "key-b", Fields: []string{"$.emailB"}}
+	keyA := spi.UniqueKey{ID: "key-a", Fields: []string{"$.emailA"}, DateTypes: []spi.DateTypeSet{{}}}
+	keyB := spi.UniqueKey{ID: "key-b", Fields: []string{"$.emailB"}, DateTypes: []spi.DateTypeSet{{}}}
 	spitest.EnsureLockedModel(t, factory, baseCtx, spi.ModelRef{EntityName: "M1", ModelVersion: "1"}, keyA)
 	spitest.EnsureLockedModel(t, factory, baseCtx, spi.ModelRef{EntityName: "M2", ModelVersion: "1"}, keyB)
 
@@ -491,7 +491,7 @@ func TestUniqueClaims_PartialKeyAnswersBeforeDuplicate(t *testing.T) {
 	baseCtx := ctxWithTenant("uc-tenant")
 	pair := spi.ModelRef{EntityName: "UCPair", ModelVersion: "1"}
 	spitest.EnsureLockedModel(t, factory, baseCtx, pair,
-		spi.UniqueKey{ID: "ab", Fields: []string{"$.a", "$.b"}})
+		spi.UniqueKey{ID: "ab", Fields: []string{"$.a", "$.b"}, DateTypes: []spi.DateTypeSet{{}, {}}})
 	store, err := factory.EntityStore(baseCtx)
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)

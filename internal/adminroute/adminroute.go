@@ -12,15 +12,19 @@ import (
 	"net/url"
 	pathpkg "path"
 	"strings"
+
+	"github.com/go-chi/chi/v5"
 )
 
 // routes matches every state-changing model and workflow administration
 // route: import, delete, change level, lock, unlock, unique keys and workflow
 // import. The read-only model and workflow routes — list, export, validate,
 // workflow export — are not administration and are absent. The patterns are
-// the API document's paths without the context path.
-var routes = func() *http.ServeMux {
-	mux := http.NewServeMux()
+// the API document's paths without the context path. They are matched by chi,
+// as the API router matches them: net/http's ServeMux reads some encoded names
+// in another way.
+var routes = func() chi.Router {
+	mux := chi.NewRouter()
 	for _, route := range []string{
 		"POST /model/import/{dataFormat}/{converter}/{entityName}/{modelVersion}",
 		"DELETE /model/{entityName}/{modelVersion}",
@@ -40,28 +44,38 @@ var routes = func() *http.ServeMux {
 // the asking layer, with no trailing slash ("/api" above the strip, "" below
 // it); a path outside it is not an API request and is not administration.
 //
+// The path is the one chi routes on, the raw path where the request has one, so
+// a name with an encoded slash (/model/a%2Fb/1/lock) is one segment.
+//
 // A path in non-canonical form — an empty segment (/model//1/lock), a dot
 // segment (/model/x/1/../1/lock) — is not administration. The API router (chi)
 // would route such a path, but it never sees one: the ServeMux mounted above
 // it answers a non-canonical path with a redirect to the canonical one, and
 // the redirected request is what gets asked again. This predicate depends on
-// that mount and says so here; ServeMux.Handler alone would not do, since it
-// reports the pattern the CLEANED path matches together with its redirect. A
-// method no route registers is an empty pattern.
+// that mount.
 func IsAdministration(r *http.Request, contextPath string) bool {
-	path := r.URL.Path
+	u := &url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath}
 	if contextPath != "" {
-		if !strings.HasPrefix(path, contextPath+"/") {
+		if !strings.HasPrefix(u.Path, contextPath+"/") {
 			return false
 		}
-		path = strings.TrimPrefix(path, contextPath)
+		u.Path = strings.TrimPrefix(u.Path, contextPath)
+		if u.RawPath != "" {
+			// As http.StripPrefix, which serves no path whose prefix is encoded.
+			if !strings.HasPrefix(u.RawPath, contextPath+"/") {
+				return false
+			}
+			u.RawPath = strings.TrimPrefix(u.RawPath, contextPath)
+		}
 	}
-	if cleanPath(path) != path {
+	if path := u.EscapedPath(); cleanPath(path) != path {
 		return false
 	}
-	probe := &http.Request{Method: r.Method, Host: r.Host, URL: &url.URL{Path: path}}
-	_, pattern := routes.Handler(probe)
-	return pattern != ""
+	routed := u.RawPath
+	if routed == "" {
+		routed = u.Path
+	}
+	return routes.Match(chi.NewRouteContext(), r.Method, routed)
 }
 
 // cleanPath is the canonical form net/http's ServeMux redirects to: path.Clean

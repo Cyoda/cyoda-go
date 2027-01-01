@@ -150,7 +150,7 @@ Unchanged and inherited, listed so the table is a complete checklist:
 | Case | Code |
 |---|---|
 | path inside a `NOT` outside the grammar, or not declared by the model | `400 INVALID_FIELD_PATH` |
-| operator inside a `NOT` that applies to none of the field's declared types, or comparison or range operand inside a `NOT` that parses into none of the types the operator applies to | `400 CONDITION_TYPE_MISMATCH` |
+| operand inside a `NOT` that has no type on its field that the operator applies to | `400 CONDITION_TYPE_MISMATCH` |
 | unrecognised group operator | `400 INVALID_CONDITION` |
 | criterion naming an undeclared path, at evaluation | `400 WORKFLOW_FAILED`, rolled back — see `unevaluable-criterion-fails-save.md` |
 
@@ -182,8 +182,8 @@ children, not on a fixed list of recognised branch operators.
 ## Cloud obligations
 
 Cloud implements every section above. Two points need implementing rather
-than inheriting, because cyoda-go's in-tree backends satisfy them through
-shared code a self-executing backend does not run:
+than inheriting, because every cyoda-go backend satisfies them through the
+SPI's shared filter kernel, which Cloud does not run:
 
 - **Evaluate `FilterNot`** if Cloud self-executes a search: exactly one
   child, inverting a two-valued result, failing rather than matching for a
@@ -205,12 +205,6 @@ rather than diverging silently.
 - The kernel: `FilterNot`, its arity guard and its universal-quantifier
   semantics, in `cyoda-go-spi`'s `prepared_filter_test.go` and
   `condition_filter_test.go`.
-- The engine's own evaluator, kept aligned to the SPI kernel:
-  `internal/match/prepared_test.go`; the equivalence corpus extended to emit
-  `NOT` groups in `internal/match/prepared_equivalence_test.go`. The SPI's
-  own `prepared_filter_equivalence_test.go` is not extended to emit `NOT` —
-  see `cyoda-go-spi/prepared_filter_equivalence_test.go`'s `genFilter` for
-  why and where the real gate lives.
 - Filter-path validation recursing through `NOT`:
   `plugins/memory/path_validation_internal_test.go`,
   `plugins/sqlite/path_validation_test.go`,

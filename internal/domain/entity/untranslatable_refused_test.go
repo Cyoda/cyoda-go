@@ -50,7 +50,7 @@ func TestQueryGroupedStats_FunctionCondition_Is400(t *testing.T) {
 	store := &fakeIterable{entities: nil}
 
 	_, err := svc.QueryGroupedStats(context.Background(), store, spi.ModelRef{},
-		map[string]schema.FieldDescriptor{}, req)
+		map[string]schema.FieldDescriptor{}, req, nil)
 
 	var appErr *common.AppError
 	if !errors.As(err, &appErr) {

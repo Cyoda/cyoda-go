@@ -53,11 +53,7 @@ type clockStack struct {
 // newClockStack starts a fresh stack, or skips when the fixture cannot.
 func newClockStack(t *testing.T, fixture BackendFixture, env map[string]string) *clockStack {
 	t.Helper()
-	f, ok := fixture.(FreshStackFixture)
-	if !ok {
-		t.Skip("the fixture does not implement FreshStackFixture: the platform clock needs a stack of its own")
-	}
-	stack := f.NewFreshStack(t, env)
+	stack := requireFreshStack(t, fixture).NewFreshStack(t, env)
 	tenant := stack.NewTenant(t).Token
 	return &clockStack{
 		base:     stack.BaseURL(),

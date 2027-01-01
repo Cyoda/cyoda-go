@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +215,26 @@ func TestParseRSAPrivateKeyFromPEM(t *testing.T) {
 	_, err = auth.ParseRSAPrivateKeyFromPEM([]byte("not a pem"))
 	if err == nil {
 		t.Fatal("expected error for invalid PEM, got nil")
+	}
+}
+
+// TestValidateClaims_RefusesMalformedTimes: a time claim that is not a number
+// in range is refused by name, never converted to another time.
+func TestValidateClaims_RefusesMalformedTimes(t *testing.T) {
+	now := time.Now().Unix()
+	for _, claim := range []string{"exp", "iat", "nbf"} {
+		for _, value := range []any{1e300, 9.3e18, 9.2e18, -1e300, -9.3e18, "1"} {
+			t.Run(fmt.Sprintf("%s %v", claim, value), func(t *testing.T) {
+				claims := map[string]any{"exp": float64(now + 60), "iat": float64(now), "nbf": float64(now)}
+				if err := auth.ValidateClaims(claims, 30*time.Second); err != nil {
+					t.Fatalf("the claims must pass before the change under test: %v", err)
+				}
+				claims[claim] = value
+				err := auth.ValidateClaims(claims, 30*time.Second)
+				if err == nil || !strings.Contains(err.Error(), claim+" claim") {
+					t.Errorf("error = %v, want it to name the %s claim", err, claim)
+				}
+			})
+		}
 	}
 }

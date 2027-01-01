@@ -16,7 +16,7 @@
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:18-alpine
     container_name: cyoda-dev-postgres
     environment:
       POSTGRES_DB: minicyoda
@@ -25,7 +25,7 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     # Required by `docker compose up --wait` in the dev-up target: without a
     # healthcheck the wait returns as soon as the container starts, before
     # postgres is accepting connections.

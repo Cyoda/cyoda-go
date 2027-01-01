@@ -28,11 +28,11 @@ import (
 // subscripted paths would answer from its own evaluator, so "the elements
 // decide" is a claim about all of them at once.
 //
-// The shared-evaluator argument does NOT extend to the commercial backend,
-// which self-executes search with an evaluator of its own (COMPATIBILITY.md,
-// v0.8.4 row). It owes its own element-wise resolution of a trailing wildcard,
-// and this scenario is what surfaces the gap on its next dependency update
-// rather than letting it pass silently. See
+// A backend that runs async search itself takes its filter from the engine's
+// async search runner and re-checks rows with the SPI kernel, so the same
+// element-wise resolution of a trailing wildcard holds there too; this
+// scenario is what surfaces a backend that does otherwise on its next
+// dependency update rather than letting it pass silently. See
 // docs/cloud-parity/path-grammar.md.
 func RunSearchTrailingWildcardPathResolves(t *testing.T, fixture BackendFixture) {
 	tenant := fixture.NewTenant(t)

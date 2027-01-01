@@ -118,6 +118,11 @@ type HTTPConfig struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
+	// ServeGRPC (CYODA_HTTP_SERVE_GRPC, default false) makes the API listener
+	// serve gRPC as well as HTTP. ReadTimeout and WriteTimeout do not apply to
+	// gRPC requests. The health Check, which needs no token, keeps WriteTimeout
+	// and has a short read limit of its own.
+	ServeGRPC bool
 }
 
 // SearchAsyncConfig bounds the async-search worker pool
@@ -192,6 +197,13 @@ type SchedulerConfig struct {
 // CalloutConfig holds the server-side settings of a compute-node callout
 // (a processor, criterion or function request).
 type CalloutConfig struct {
+	// EndpointsFile (CYODA_CALLOUT_ENDPOINTS_FILE) names the operator's list
+	// of compute-node endpoints. Empty, the default, means no endpoints.
+	EndpointsFile string
+	// ReadyTimeout is how long one callout waits, over all its tries of
+	// endpoints, for an endpoint to say it is ready.
+	// CYODA_CALLOUT_READY_TIMEOUT_MS, default 20000, must be >= 1.
+	ReadyTimeout time.Duration
 	// FixedNumRetries is the number of retries after the first try for a
 	// callout whose retryPolicy is FIXED or unset; NONE always means one try.
 	// CYODA_RETRY_FIXED_NUM_RETRIES, default 3, must be >= 0.
@@ -472,6 +484,8 @@ func DefaultConfig() Config {
 			ShutdownDrain:     envDuration("CYODA_SCHEDULER_SHUTDOWN_DRAIN", 20*time.Second),
 		},
 		Callout: CalloutConfig{
+			EndpointsFile:          envString("CYODA_CALLOUT_ENDPOINTS_FILE", ""),
+			ReadyTimeout:           envMillis("CYODA_CALLOUT_READY_TIMEOUT_MS", 20*time.Second),
 			FixedNumRetries:        envInt("CYODA_RETRY_FIXED_NUM_RETRIES", 3),
 			ResponseTimeout:        envMillis("CYODA_CALLOUT_RESPONSE_TIMEOUT_MS", 30*time.Second),
 			ResponseTimeoutMax:     envMillis("CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS", 60*time.Second),
@@ -486,6 +500,7 @@ func DefaultConfig() Config {
 			ReadTimeout:       envDuration("CYODA_HTTP_READ_TIMEOUT", 5*time.Minute),
 			WriteTimeout:      envDuration("CYODA_HTTP_WRITE_TIMEOUT", 0),
 			IdleTimeout:       envDuration("CYODA_HTTP_IDLE_TIMEOUT", 120*time.Second),
+			ServeGRPC:         envBool("CYODA_HTTP_SERVE_GRPC", false),
 		},
 	}
 }
@@ -927,6 +942,9 @@ func ValidateCallout(c CalloutConfig) error {
 	if c.ResponseTimeout > c.ResponseTimeoutMax {
 		return fmt.Errorf("CYODA_CALLOUT_RESPONSE_TIMEOUT_MS (%d) must not exceed CYODA_CALLOUT_RESPONSE_TIMEOUT_MAX_MS (%d)",
 			c.ResponseTimeout.Milliseconds(), c.ResponseTimeoutMax.Milliseconds())
+	}
+	if c.ReadyTimeout < time.Millisecond {
+		return fmt.Errorf("CYODA_CALLOUT_READY_TIMEOUT_MS must be >= 1, got %d", c.ReadyTimeout.Milliseconds())
 	}
 	if c.HandoverAllowance <= 0 {
 		return fmt.Errorf("CYODA_CALLOUT_HANDOVER_ALLOWANCE must be > 0, got %s", c.HandoverAllowance)

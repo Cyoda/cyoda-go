@@ -2,14 +2,11 @@ package memory
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
-	"github.com/tidwall/gjson"
 )
 
 // This file implements spi.EntityStore.Iterate and spi.GroupedAggregator on
@@ -23,24 +20,20 @@ import (
 //     afterwards (see entityVersion's invariant godoc). This lets iterators
 //     walk the snapshot lock-free after the read-lock is released.
 //
-//   - D11: in-tx callers (spi.GetTransaction(ctx) != nil) overlay tx.Buffer
-//     and exclude tx.Deletes, matching the Search/GetPage in-tx branch in
-//     entity_store.go.
+//   - D11: in-tx callers (spi.GetTransaction(ctx) != nil) read the
+//     transaction's view (liveInTx), as Search and GetPage do.
 //
-//   - D14: the read lock is held only for the snapshot build (one append per
-//     matching entity). Filter evaluation and bucket tally happen lock-free.
+//   - D14: the read lock is held only to find the model's tree (liveAt). The
+//     walk, the filter evaluation and the bucket tally happen lock-free.
 //
-//   - D18: encodeGroupKey produces the spec-mandated collision-free encoding
-//     (sentinel byte 0x00=null / 0x01=string + 8-byte big-endian length +
-//     raw bytes). This MUST stay bit-for-bit identical with
-//     internal/domain/entity/grouped_stats_accumulator.go::buildGroupKey —
-//     the two encoders feed independent code paths but represent the same
-//     contract.
+//   - D18: the bucket map is keyed by spi.EncodeGroupKey, the encoding the
+//     engine's tally keys its buckets by: the number 5 and the text "5" are
+//     two keys. A bucket's response key is its spi.GroupKeyEntry values.
 //
-//   - D4: scalar group-key extraction uses res.Raw for numbers and booleans
-//     so the canonical JSON text (e.g. "1", "true") is the bucket key,
-//     matching the service-layer's buildGroupKeyFromEntity. Object/array/
-//     missing values coerce to nil.
+//   - D4: a group-key value is spi.GroupKeyValue's and an aggregate's sample
+//     spi.AggregateSample's, the rules the engine's tally applies too. A
+//     stored date the request's declared types do not cover fails the request
+//     with spi.ErrStaleSchema.
 //
 //   - Filter evaluation delegates to the shared spi.Prepare/PreparedFilter
 //     kernel — the same evaluator plugins/sqlite/post_filter.go and
@@ -53,8 +46,8 @@ import (
 // evaluated per row by the shared kernel — the same evaluator the sqlite
 // (plugins/sqlite/post_filter.go) and postgres (plugins/postgres/
 // grouped_stats.go) backends use, so all three backends agree bit-for-bit on
-// filter semantics, including CoerceTemporal and the canonical client-name
-// meta vocabulary. A zero-value filter prepares to match-all, matching the
+// filter semantics, including dates and the canonical client-name meta
+// vocabulary. A zero-value filter prepares to match-all, matching the
 // historical "no filter" contract.
 func (s *EntityStore) Iterate(
 	ctx context.Context,
@@ -128,140 +121,43 @@ func (s *EntityStore) Iterate(
 // contributed to the snapshot (nil outside a transaction). Those are
 // own-writes: already write-set entries, never read-set entries.
 func (s *EntityStore) buildSnapshot(ctx context.Context, model spi.ModelRef, pit *time.Time) ([]*spi.Entity, map[string]struct{}, error) {
-	// PIT path: historical read, bypass tx overlay.
-	if pit != nil {
-		var snapshot []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			snapshot, snapErr = s.getAllSnapshotPointersUnlocked(ctx, model, *pit)
-		}()
-		if snapErr != nil {
-			return nil, nil, fmt.Errorf("Iterate: %w", snapErr)
+	tx := spi.GetTransaction(ctx)
+	if pit != nil || tx == nil {
+		live, err := s.liveAt(ctx, model, pit)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Iterate: %w", err)
+		}
+		snapshot, err := live.rows(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Iterate: %w", err)
 		}
 		return snapshot, nil, nil
 	}
 
-	tx := spi.GetTransaction(ctx)
-	if tx != nil {
-		// Mirror Search's in-tx branch: hold tx.OpMu.RLock across the
-		// snapshot read AND the buffer/deletes overlay so Commit/Rollback
-		// (tx.OpMu.Lock) can't race with us. Lock order: tx.OpMu before
-		// factory.entityMu.
-		tx.OpMu.RLock()
-		defer tx.OpMu.RUnlock()
-		if tx.RolledBack {
-			return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
-		}
-		if tx.Closed {
-			return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
-		}
-
-		var mainEntities []*spi.Entity
-		var snapErr error
-		func() {
-			s.factory.entityMu.RLock()
-			defer s.factory.entityMu.RUnlock()
-			mainEntities, snapErr = s.getAllSnapshotPointersUnlocked(ctx, model, tx.SnapshotTime)
-		}()
-		if snapErr != nil {
-			return nil, nil, fmt.Errorf("Iterate: %w", snapErr)
-		}
-
-		merged := make(map[string]*spi.Entity, len(mainEntities))
-		for _, e := range mainEntities {
-			if !tx.Deletes[e.Meta.ID] {
-				merged[e.Meta.ID] = e
-			}
-		}
-		// Overlay tx.Buffer. The buffered *spi.Entity is owned by the tx
-		// and not yet committed; for snapshot semantics we copy it so the
-		// iterator can read it lock-free without aliasing live tx state.
-		bufferedIDs := make(map[string]struct{}, len(tx.Buffer))
-		for id, e := range tx.Buffer {
-			if e.Meta.ModelRef == model {
-				merged[id] = copyEntity(e)
-				bufferedIDs[id] = struct{}{}
-			}
-		}
-
-		snapshot := make([]*spi.Entity, 0, len(merged))
-		for _, e := range merged {
-			snapshot = append(snapshot, e)
-		}
-		return snapshot, bufferedIDs, nil
+	// Mirror Search's in-tx branch: hold tx.OpMu.RLock across the snapshot
+	// read AND the buffer/deletes overlay so Commit/Rollback (tx.OpMu.Lock)
+	// can't race with us. Lock order: tx.OpMu before factory.entityMu.
+	tx.OpMu.RLock()
+	defer tx.OpMu.RUnlock()
+	if tx.RolledBack {
+		return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxRolledBack, tx.ID)
 	}
-
-	// Non-tx: latest committed version per entity matching the model.
-	var snapshot []*spi.Entity
-	func() {
-		s.factory.entityMu.RLock()
-		defer s.factory.entityMu.RUnlock()
-		snapshot = make([]*spi.Entity, 0)
-		for _, versions := range s.factory.entityData[s.tenant] {
-			if len(versions) == 0 {
-				continue
-			}
-			latest := versions[len(versions)-1]
-			if latest.deleted {
-				continue
-			}
-			if latest.entity.Meta.ModelRef != model {
-				continue
-			}
-			// D20: capture the *spi.Entity pointer directly. The entityVersion
-			// invariant (immutable post-publish) guarantees lock-free read
-			// safety after we release the lock.
-			snapshot = append(snapshot, latest.entity)
-		}
-	}()
-	return snapshot, nil, nil
-}
-
-// getAllSnapshotPointersUnlocked returns all entities matching modelRef
-// that were visible at snapshotTime, as *spi.Entity pointers (not copies).
-// For Iterate / GroupedAggregate / Search / GetPage we deliberately do NOT
-// copy — the *spi.Entity pointer is heap-stable and the entityVersion
-// immutability invariant makes lock-free read safe.
-//
-// ctx gates the same amortized cancellation check the copying variant runs:
-// every 1024 entities (i&1023==0, true at i==0 too) so an already-expired or
-// since-expired ctx aborts the scan rather than walking the whole tenant
-// first. ctx.Err() is a lock-free atomic read, so running it under
-// entityMu.RLock() changes no locking structure.
-//
-// Caller must hold at least s.factory.entityMu.RLock().
-func (s *EntityStore) getAllSnapshotPointersUnlocked(ctx context.Context, modelRef spi.ModelRef, snapshotTime time.Time) ([]*spi.Entity, error) {
-	var result []*spi.Entity
-	i := 0
-	for _, versions := range s.factory.entityData[s.tenant] {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		i++
-		if len(versions) == 0 {
-			continue
-		}
-		var found *spi.Entity
-		for _, v := range versions {
-			if !v.submitTime.After(snapshotTime) {
-				if v.deleted {
-					found = nil
-				} else {
-					found = v.entity
-				}
-			} else {
-				break
-			}
-		}
-		if found != nil && found.Meta.ModelRef == modelRef {
-			result = append(result, found)
-		}
+	if tx.Closed {
+		return nil, nil, fmt.Errorf("Iterate: %w (txID=%s)", spi.ErrTxAlreadyCommitted, tx.ID)
 	}
-	return result, nil
+	live, err := s.liveInTx(ctx, tx, model)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Iterate: %w", err)
+	}
+	snapshot, err := live.rows(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Iterate: %w", err)
+	}
+	bufferedIDs := make(map[string]struct{}, len(tx.Buffer))
+	for id := range tx.Buffer {
+		bufferedIDs[id] = struct{}{}
+	}
+	return snapshot, bufferedIDs, nil
 }
 
 // memoryIter walks a pre-built snapshot, applying the filter inside Next()
@@ -394,7 +290,7 @@ func (s *EntityStore) GroupedAggregate(
 	// legitimate "no field" shape the AND/OR tree operators carry (and
 	// validateFilterPaths skips it before ever reaching validateJSONPath),
 	// a group-by or aggregate path always names a real field — there is no
-	// operator-node reading for it. validateJSONPath alone now admits ""
+	// operator-node reading for it. validateJSONPath alone admits ""
 	// (it delegates to the one grammar, which is right for a filter leaf),
 	// so this catches the empty case itself rather than silently letting a
 	// meaningless "group by nothing" request through. Mirrors sqlite's and
@@ -449,16 +345,19 @@ func (s *EntityStore) GroupedAggregate(
 		if !pf.Match(e.Data, e.Meta) {
 			continue
 		}
-		rawVals, keys := extractGroupKey(groupBy, e)
-		k := encodeGroupKey(rawVals)
+		keys, err := groupKeyOf(groupBy, e)
+		if err != nil {
+			return nil, fmt.Errorf("GroupedAggregate: %w", err)
+		}
+		k := spi.EncodeGroupKey(keys)
 		b, ok := buckets[k]
 		if !ok {
 			if opts.MaxBuckets > 0 && len(buckets) >= opts.MaxBuckets {
 				return nil, spi.ErrGroupCardinalityExceeded
 			}
-			b = &memBucket{groupKey: keys, aggs: make([]*memAcc, len(opts.Aggregations))}
+			b = &memBucket{groupKey: keys, aggs: make([]memAgg, len(opts.Aggregations))}
 			for i, a := range opts.Aggregations {
-				b.aggs[i] = &memAcc{op: a.Op, alias: a.Alias, field: a.Field}
+				b.aggs[i] = memAgg{field: a.Field, acc: spi.NewAggregateAccumulator(a.Op)}
 			}
 			buckets[k] = b
 		}
@@ -477,64 +376,26 @@ func (s *EntityStore) GroupedAggregate(
 type memBucket struct {
 	groupKey []spi.GroupKeyEntry
 	count    int64
-	aggs     []*memAcc
+	aggs     []memAgg
 }
 
-// memAcc holds running per-aggregation stats: count, sum, min, max, and
-// the Welford n/mean/m2 recurrence for stable sample stdev (spec D9).
-// Bit-for-bit parity with internal/domain/entity/grouped_stats_accumulator.go
-// is required.
-type memAcc struct {
-	op    spi.AggregateOp
-	alias string
+// memAgg is one requested aggregation over one field. spi.AggregateAccumulator
+// is the engine tally's accumulator too, so both answer the same value.
+type memAgg struct {
 	field string
-
-	n    int64
-	sum  float64
-	minV float64
-	maxV float64
-	mean float64
-	m2   float64
-	init bool
+	acc   *spi.AggregateAccumulator
 }
 
 func (b *memBucket) observe(data []byte) {
 	b.count++
 	for _, a := range b.aggs {
 		// a.field passed validateJSONPath at the GroupedAggregate boundary, so
-		// it is already the bare dotted-identifier form spi.ParseFilterPath
+		// it is already the bare dotted-identifier form spi.AggregateSample
 		// expects.
-		res := resolveScalarPath(data, a.field)
-		if !res.Exists() || res.Type != gjson.Number {
-			continue
-		}
-		x := res.Float()
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			continue
-		}
-		a.observeFloat(x)
-	}
-}
-
-func (a *memAcc) observeFloat(x float64) {
-	a.n++
-	a.sum += x
-	if !a.init {
-		a.minV, a.maxV = x, x
-		a.init = true
-	} else {
-		if x < a.minV {
-			a.minV = x
-		}
-		if x > a.maxV {
-			a.maxV = x
+		if x, ok := spi.AggregateSample(data, a.field); ok {
+			a.acc.Observe(x)
 		}
 	}
-	// Welford recurrence — spec §4, D9.
-	delta := x - a.mean
-	a.mean += delta / float64(a.n)
-	delta2 := x - a.mean
-	a.m2 += delta * delta2
 }
 
 func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucket {
@@ -542,7 +403,12 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 	if len(aggs) > 0 {
 		aggMap = make(map[string]any, len(aggs))
 		for i, a := range aggs {
-			aggMap[a.Alias] = b.aggs[i].result()
+			if v, ok := b.aggs[i].acc.Result(); ok {
+				aggMap[a.Alias] = v
+			} else {
+				// No numeric samples, or fewer than two for stdev: JSON null.
+				aggMap[a.Alias] = nil
+			}
 		}
 	}
 	return spi.GroupedAggregateBucket{
@@ -552,145 +418,21 @@ func (b *memBucket) toBucket(aggs []spi.AggregateExpr) spi.GroupedAggregateBucke
 	}
 }
 
-// result returns the aggregation value, or nil for "no numeric samples"
-// (or n<2 for stdev). nil here propagates to a JSON null in the response,
-// matching the service-layer accumulator.
-func (a *memAcc) result() any {
-	switch a.op {
-	case spi.AggSum:
-		if a.n == 0 {
-			return nil
-		}
-		return a.sum
-	case spi.AggAvg:
-		if a.n == 0 {
-			return nil
-		}
-		return a.sum / float64(a.n)
-	case spi.AggMin:
-		if a.n == 0 {
-			return nil
-		}
-		return a.minV
-	case spi.AggMax:
-		if a.n == 0 {
-			return nil
-		}
-		return a.maxV
-	case spi.AggStdev:
-		if a.n < 2 {
-			return nil
-		}
-		return math.Sqrt(a.m2 / float64(a.n-1))
-	}
-	return nil
-}
-
-// resolveScalarPath resolves a bare dotted-identifier groupBy/aggregation
-// field (the plugin-facing form validateJSONPath admits — no "$." leader,
-// no subscript) against data through [spi.ParseFilterPath] and
-// [spi.ResolvePath] — the same addressing rule every other resolver in the
-// stack applies — rather than gjson.GetBytes's own path syntax, which
-// resolves an all-digit segment against an ARRAY receiver as a positional
-// index. That divergence let "obj.0" over {"obj":["X","Y"]} return "X" here
-// while spi.ResolvePath, and both SQL backends, correctly report it absent (a
-// field literally named "0" is not the same address as element 0).
-//
-// The GroupedAggregate boundary has already rejected any subscript on this
-// surface, so this is always a 0-or-1-value resolution: absent, or the
-// single value the path names.
-func resolveScalarPath(data []byte, path string) gjson.Result {
-	hops, err := spi.ParseFilterPath(path)
-	if err != nil {
-		return gjson.Result{}
-	}
-	results := spi.ResolvePath(data, hops)
-	if len(results) != 1 {
-		return gjson.Result{}
-	}
-	return results[0]
-}
-
-// extractGroupKey returns the raw key values (for map-key encoding) and
-// the response group-key entries. D4 coercion: scalar values become
-// strings (using res.Raw for numbers/booleans so the canonical JSON text
-// is preserved); objects/arrays/missing/null coerce to nil.
-//
-// Parity with internal/domain/entity/grouped_stats_service.go::
-// buildGroupKeyFromEntity is required — group-key identity must match
-// across pushdown and streaming paths.
-func extractGroupKey(groups []spi.GroupExpr, e *spi.Entity) ([]any, []spi.GroupKeyEntry) {
-	rawVals := make([]any, len(groups))
+// groupKeyOf returns e's group key, one entry per dimension. Every value is
+// spi.GroupKeyValue's; each g.Path passed validateJSONPath at the
+// GroupedAggregate boundary.
+func groupKeyOf(groups []spi.GroupExpr, e *spi.Entity) ([]spi.GroupKeyEntry, error) {
 	keys := make([]spi.GroupKeyEntry, len(groups))
 	for i, g := range groups {
-		var path string
-		var val any
+		path := g.Path
 		if g.Kind == spi.GroupExprState {
 			path = "state"
-			if e.Meta.State != "" {
-				val = e.Meta.State
-			}
-		} else {
-			path = g.Path
-			// g.Path passed validateJSONPath at the GroupedAggregate boundary.
-			res := resolveScalarPath(e.Data, g.Path)
-			switch {
-			case !res.Exists():
-				val = nil
-			case res.Type == gjson.String:
-				val = res.String()
-			case res.Type == gjson.Number:
-				// Canonical JSON-text representation, matching the postgres
-				// `doc->>'field'` cast and the service-layer extractor.
-				val = res.Raw
-			case res.Type == gjson.True || res.Type == gjson.False:
-				val = res.Raw
-			default:
-				// gjson.Null, gjson.JSON (object/array): null per D4.
-				val = nil
-			}
 		}
-		rawVals[i] = val
-		keys[i] = spi.GroupKeyEntry{Path: path, Value: val}
+		value, err := spi.GroupKeyValue(g, e)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = spi.GroupKeyEntry{Path: path, Value: value}
 	}
-	return rawVals, keys
-}
-
-// encodeGroupKey produces the collision-free encoding of a group-key
-// tuple as a Go string. MUST stay bit-for-bit identical to
-// internal/domain/entity/grouped_stats_accumulator.go::buildGroupKey
-// (spec D18): sentinel byte 0x00=null / 0x01=string + 8-byte big-endian
-// length prefix + raw bytes.
-func encodeGroupKey(values []any) string {
-	var size int
-	for _, v := range values {
-		if v == nil {
-			size++
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			size++
-			continue
-		}
-		size += 1 + 8 + len(s)
-	}
-	buf := make([]byte, 0, size)
-	var lenBuf [8]byte
-	for _, v := range values {
-		if v == nil {
-			buf = append(buf, 0x00)
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			buf = append(buf, 0x00)
-			continue
-		}
-		buf = append(buf, 0x01)
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		buf = append(buf, lenBuf[:]...)
-		buf = append(buf, s...)
-	}
-	return string(buf)
+	return keys, nil
 }

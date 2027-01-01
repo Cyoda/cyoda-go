@@ -605,8 +605,7 @@ func TestKVM2M_StoreFailureIsNeverNotFoundOrInvalid(t *testing.T) {
 	}
 	// The store error keeps its storage-unavailable marker, so the adapter
 	// can answer 503.
-	var su interface{ StorageUnavailable() bool }
-	if _, err := s.List(systemCtx(), "acme"); !errors.As(err, &su) || !su.StorageUnavailable() {
+	if _, err := s.List(systemCtx(), "acme"); !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("list error lost its storage-unavailable marker: %v", err)
 	}
 }
@@ -616,8 +615,8 @@ type brokenKV struct{}
 
 type unavailable struct{}
 
-func (unavailable) Error() string            { return "storage down" }
-func (unavailable) StorageUnavailable() bool { return true }
+func (unavailable) Error() string        { return "storage down" }
+func (unavailable) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 func (brokenKV) Put(context.Context, string, string, []byte) error       { return unavailable{} }
 func (brokenKV) Get(context.Context, string, string) ([]byte, error)     { return nil, unavailable{} }
@@ -703,8 +702,7 @@ func TestKVM2M_SecretGenerationStartsAtRandom(t *testing.T) {
 func TestKVM2MClientStore_LookupKeepsUnavailableMarker(t *testing.T) {
 	s := auth.NewKVM2MClientStore(brokenKV{}, 0, testSecretLimit)
 	_, err := s.Lookup(systemCtx(), "acme", "C1")
-	var su interface{ StorageUnavailable() bool }
-	if !errors.As(err, &su) || !su.StorageUnavailable() {
+	if !errors.Is(err, spi.ErrStorageUnavailable) {
 		t.Fatalf("Lookup error lost its storage-unavailable marker: %v", err)
 	}
 }

@@ -18,8 +18,16 @@ import (
 
 // shutdownDrainBudget bounds graceful HTTP/admin server drain. Matches the
 // gRPC graceful-stop budget in app.App.Close so total stop time is
-// predictable as ~max(http, admin, grpc) drain.
+// predictable as ~max(http, admin, grpc) drain, plus at most grpcWindDown when
+// the HTTP port serves gRPC.
 const shutdownDrainBudget = 10 * time.Second
+
+// grpcWindDown is what the HTTP server gets on top of shutdownDrainBudget when it
+// serves gRPC. A member's stream never ends by itself, nor does an answer that
+// its client does not read: App.StopGRPC cuts them off when its own budget, the
+// same one, is spent. That takes up to half a second, and Shutdown looks only
+// every half second whether the requests have ended.
+const grpcWindDown = 2 * time.Second
 
 // serverListeners are the bound sockets runServers serves on. The caller
 // binds all three before any server starts, so a port that cannot be bound
@@ -95,7 +103,8 @@ func warnMockIAMExposure(iamMode string, ls serverListeners) {
 // blocks until rootCtx is cancelled (typically by SIGINT/SIGTERM via
 // signal.NotifyContext in runServe). On cancel it first drains the scheduler
 // through drainScheduler, while every server still serves, and then drains
-// each server within shutdownDrainBudget, invokes a.Shutdown() to release
+// each server within shutdownDrainBudget (the HTTP server, when it serves gRPC,
+// within grpcWindDown more), invokes a.Shutdown() to release
 // background goroutines and cluster resources, and a.Close() to release the
 // storage factory + run the gRPC graceful-stop dance with deadline. Every
 // server closes its own listener on the way out, on the serve-failure paths
@@ -166,7 +175,8 @@ func runServers(
 		//   1. rootCtx.Done fires (signal.NotifyContext); the scheduler
 		//      drains (a.DrainScheduler); stopCtx is cancelled
 		//   2. http.Shutdown / admin.Shutdown drain in their own goroutines
-		//   3. this watcher graceful-stops gRPC so Serve returns
+		//   3. this watcher graceful-stops gRPC so Serve returns; that ends
+		//      the gRPC requests on the HTTP port too, which 2. waits for
 		//   4. errgroup.Wait returns
 		//   5. caller invokes a.Shutdown() then a.Close()
 		//   6. a.Close()'s StopGRPC short-circuits via the once.
@@ -175,7 +185,7 @@ func runServers(
 	})
 
 	// HTTP server (the application surface).
-	httpServer := newHTTPServer(a.Handler(), cfg.HTTP)
+	httpServer := newAPIServer(a.Handler(), cfg)
 	g.Go(func() error {
 		slog.Info("HTTP server starting", "addr", ls.http.Addr().String())
 		if err := httpServer.Serve(ls.http); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -183,9 +193,13 @@ func runServers(
 		}
 		return nil
 	})
+	httpDrainBudget := shutdownDrainBudget
+	if cfg.HTTP.ServeGRPC {
+		httpDrainBudget += grpcWindDown
+	}
 	g.Go(func() error {
 		<-stopCtx.Done()
-		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownDrainBudget)
+		drainCtx, cancel := context.WithTimeout(context.Background(), httpDrainBudget)
 		defer cancel()
 		if err := httpServer.Shutdown(drainCtx); err != nil {
 			slog.Error("HTTP server shutdown failed", "error", err)

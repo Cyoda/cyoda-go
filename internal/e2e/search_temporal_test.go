@@ -61,19 +61,6 @@ func assertIDSet(t *testing.T, results []map[string]any, want []string) {
 	}
 }
 
-// truncateToMillis re-serializes an RFC3339(Nano) instant string truncated to
-// millisecond precision, preserving the offset. Used to prove EQUALS compares
-// via epoch-ms flooring (spi.ParseTemporalMillis / cyoda_epoch_millis), not
-// lexical string equality against the full-precision stored representation.
-func truncateToMillis(t *testing.T, rfc3339 string) string {
-	t.Helper()
-	parsed, err := time.Parse(time.RFC3339Nano, rfc3339)
-	if err != nil {
-		t.Fatalf("parse timestamp %q: %v", rfc3339, err)
-	}
-	return parsed.Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z07:00")
-}
-
 // setupTemporalEntities creates three entities A, B, C on model with a 50ms
 // gap between each (guaranteeing distinct, chronologically ordered
 // creationDate/lastUpdateTime), then reads back their meta.creationDate via
@@ -182,22 +169,29 @@ func TestSearchTemporal_CreationDate_Equals(t *testing.T) {
 	assertIDSet(t, results, []string{ids[1]})
 }
 
-// TestSearchTemporal_CreationDate_Equals_MixedPrecision proves EQUALS compares
-// via epoch-ms flooring (cyoda_epoch_millis / spi.ParseTemporalMillis), not
-// lexical string equality: a millisecond-truncated form of B's exact instant
-// must still match B even though the operand string differs textually from
-// the stored full-precision value.
-func TestSearchTemporal_CreationDate_Equals_MixedPrecision(t *testing.T) {
-	const model = "e2e-search-temporal-cd-eq-mixed"
+// TestSearchTemporal_CreationDate_Equals_FullPrecision: EQUALS compares the
+// instant, so it finds B in another offset and not a microsecond after B.
+func TestSearchTemporal_CreationDate_Equals_FullPrecision(t *testing.T) {
+	const model = "e2e-search-temporal-cd-eq-full"
 	ids, times := setupTemporalEntities(t, model)
-
-	truncated := truncateToMillis(t, times[1])
-	cond := lifecycleCond(t, "creationDate", "EQUALS", truncated)
-	status, results := directSearch(t, model, 1, cond)
-	if status != http.StatusOK {
-		t.Fatalf("expected 200, got %d", status)
+	b, err := time.Parse(time.RFC3339Nano, times[1])
+	if err != nil {
+		t.Fatalf("parse creationDate %q: %v", times[1], err)
 	}
-	assertIDSet(t, results, []string{ids[1]})
+
+	for _, tc := range []struct {
+		operand string
+		want    []string
+	}{
+		{b.In(time.FixedZone("", 2*60*60)).Format(time.RFC3339Nano), []string{ids[1]}},
+		{b.Add(time.Microsecond).Format(time.RFC3339Nano), nil},
+	} {
+		status, results := directSearch(t, model, 1, lifecycleCond(t, "creationDate", "EQUALS", tc.operand))
+		if status != http.StatusOK {
+			t.Fatalf("EQUALS %s: expected 200, got %d", tc.operand, status)
+		}
+		assertIDSet(t, results, tc.want)
+	}
 }
 
 func TestSearchTemporal_CreationDate_NotEqual(t *testing.T) {
@@ -217,8 +211,7 @@ func TestSearchTemporal_CreationDate_NotEqual(t *testing.T) {
 // operands pinned to A's and C's exact instants, EXCLUSIVE BETWEEN drops both
 // on-boundary rows (A == lo, C == hi) and keeps only B, which lies strictly
 // inside; BETWEEN_INCLUSIVE keeps all three. Mirrors the numeric convention in
-// plugins/*/searcher_test.go (FilterBetween is exclusive, the boundary rows are
-// re-checked away by the kernel).
+// plugins/*/searcher_test.go (FilterBetween excludes its bounds).
 func TestSearchTemporal_CreationDate_Between(t *testing.T) {
 	const model = "e2e-search-temporal-cd-between"
 	ids, times := setupTemporalEntities(t, model)
@@ -311,22 +304,23 @@ func TestSearchTemporal_400_BadOperand(t *testing.T) {
 	commontest.ExpectErrorCode(t, resp, "CONDITION_TYPE_MISMATCH")
 }
 
-// TestSearchTemporal_200_OffsetLessOperand verifies an offset-less RFC3339
-// date-time operand is now ACCEPTED (parse-based, spec §4): it parses as a
-// LocalDateTime and upscales to ZonedDateTime at UTC rather than being
-// rejected. The single entity (created well after 2021) matches GREATER_THAN
-// the upscaled instant, so the request succeeds with one result.
-func TestSearchTemporal_200_OffsetLessOperand(t *testing.T) {
-	const model = "e2e-search-temporal-200-no-offset"
+// TestSearchTemporal_400_OperandOfAnotherDateType: creationDate is a date-time
+// with an offset, so a date-time without one, a date and a year are refused.
+func TestSearchTemporal_400_OperandOfAnotherDateType(t *testing.T) {
+	const model = "e2e-search-temporal-400-date-type"
 	setupSearchModel(t, model)
-	id := createEntityE2E(t, model, 1, `{"name":"A","amount":1,"status":"new"}`)
+	createEntityE2E(t, model, 1, `{"name":"A","amount":1,"status":"new"}`)
 
-	cond := lifecycleCond(t, "creationDate", "GREATER_THAN", "2021-01-01T00:00:00")
-	status, results := directSearch(t, model, 1, cond)
-	if status != http.StatusOK {
-		t.Fatalf("expected 200, got %d", status)
+	for _, operand := range []string{"2021-01-01T00:00:00", "2021-01-01", "2021"} {
+		t.Run(operand, func(t *testing.T) {
+			resp := doAuth(t, http.MethodPost, fmt.Sprintf("/api/search/direct/%s/%d", model, 1), lifecycleCond(t, "creationDate", "GREATER_THAN", operand))
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d; body: %s", resp.StatusCode, readBody(t, resp))
+			}
+			commontest.ExpectErrorCode(t, resp, "CONDITION_TYPE_MISMATCH")
+		})
 	}
-	assertIDSet(t, results, []string{id})
 }
 
 // TestSearchTemporal_400_BetweenScalarOperand verifies a BETWEEN condition

@@ -51,6 +51,11 @@ type config struct {
 	// model reads, schema extensions and model administration. Extensions use
 	// at most half of it.
 	ModelConns int32
+
+	// EntityPeriods is the installation mode the operator asks for
+	// (entity_periods.go). It is checked against the database at startup;
+	// StoreFactory.periods is the mode in force.
+	EntityPeriods bool
 }
 
 // Ceiling defaults. Named here rather than inline so parseConfig,
@@ -159,10 +164,13 @@ func parseConfig(getenv func(string) string) (config, error) {
 	if cfg.ModelConns, err = envModelConns(getenv); err != nil {
 		return config{}, err
 	}
+	if cfg.EntityPeriods, err = envEntityPeriods(getenv); err != nil {
+		return config{}, err
+	}
 	return cfg, nil
 }
 
-// Mirrors app.ResolveSecretEnv (separate go.mod; keep behavior in sync).
+// Mirrors common.ResolveSecretEnv (separate go.mod; keep behavior in sync).
 //
 // resolveSecretWith honours the _FILE suffix pattern using the injected getenv
 // for the var name lookup, and os.ReadFile for the actual file read.
@@ -309,6 +317,7 @@ func (d DBConfig) toInternal() config {
 		SearchStatementTimeout: defaultSearchStatementTimeout,
 		SchedulerConns:         defaultSchedulerConns,
 		ModelConns:             defaultModelConns,
+		EntityPeriods:          defaultEntityPeriods,
 	}
 }
 

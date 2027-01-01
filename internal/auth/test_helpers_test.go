@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 )
@@ -28,7 +27,7 @@ type staticKeySource map[string]*rsa.PublicKey
 func (s staticKeySource) GetKey(kid string) (*rsa.PublicKey, error) {
 	pub, ok := s[kid]
 	if !ok {
-		return nil, fmt.Errorf("%w: kid %q not in source", ErrKeyNotFound, kid)
+		return nil, ErrKeyNotFound
 	}
 	return pub, nil
 }

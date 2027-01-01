@@ -25,14 +25,14 @@ Every feature follows this flow:
    b. Implement minimal code (GREEN) — run it, verify it passes
    c. Refactor — all tests stay green
    d. Commit
-3. Run E2E tests:
-   - If Docker socket is available: run directly (`go test -timeout 30m ./internal/e2e/...` — the package takes ~10 min, which is `go test`'s default timeout), or `make test-full` for the whole suite. In a `-run`-filtered run, an OpenAPI response mismatch fails the test that made the request, and a mismatch that no test reported (a request that named no test, or a response that arrived after its test returned) fails the run: through `TestOpenAPIConformanceReport` when the filter includes it, otherwise when `TestMain` ends. Include it in the filter (`-run 'TestFoo|TestOpenAPIConformanceReport'`) to have the report file written
+3. Run the E2E tests of the change:
+   - If Docker socket is available: run the tests you added or changed (`go test -run 'TestFoo' ./internal/e2e/`). CI runs the whole package, which takes ~10 min, on the PR. In a `-run`-filtered run, an OpenAPI response mismatch fails the test that made the request, and a mismatch that no test reported (a request that named no test, or a response that arrived after its test returned) fails the run: through `TestOpenAPIConformanceReport` when the filter includes it, otherwise when `TestMain` ends. Include it in the filter (`-run 'TestFoo|TestOpenAPIConformanceReport'`) to have the report file written
    - If sandboxed without Docker: human operator runs E2E tests and provides feedback
 4. Code review (code-reviewer)
    -> Fix all Critical/Important findings
 5. Security audit (security-auditor)
    -> Fix all Critical/Important findings
-6. Create PR to the release branch
+6. Create PR to the release branch; CI runs the full suites
 7. Squash merge
 ```
 
@@ -46,7 +46,11 @@ Every feature must have tests at the appropriate level before it can be merged.
 
 **Reconciliation tests** (`test/recon/`, build tag `cyoda_recon`) compare Cyoda-Go responses against Cyoda Cloud to verify API-level compatibility. These are optional and require Cloud credentials.
 
-- `make test` — the iteration tier: unit + cross-backend parity (~115s cold, ~85s warm).
+Run tests pragmatically: the tests of what you touched while you work, and the
+full suites once, at the end of the change. With a PR, CI does that run, so do not
+run them locally just before you open it.
+
+- `make test` — for a change that reaches across packages: unit + cross-backend parity (~115s cold, ~85s warm).
 - `make test-full` — everything: the root module and all three plugin submodules (~15 min).
 - `make race` — the race detector (CI-parity scope); CI runs it on every PR push.
 - `go test -tags cyoda_recon ./test/recon/` — reconciliation (optional, needs Cloud).
@@ -55,7 +59,11 @@ Both tiers require Docker and there is no Docker-free alternative: if Docker
 cannot serve the suites, `make preflight` fails with what to fix. The
 `plugins/postgres` suite is database-backed throughout and provisions its own
 PostgreSQL container when `CYODA_TEST_DB_URL` is unset — CI sets that variable
-and its service container is used instead. Prefer these
+and its service container is used instead. The container runs
+`CYODA_TEST_PG_IMAGE` (default `postgres:18-alpine`); the variable is ignored
+when `CYODA_TEST_DB_URL` is set. CI runs the index and golden-function tests
+again with `postgres:18`, a glibc image. Add `-count=1` when you change the
+image: the test cache does not see the variable. Prefer these
 targets over a hand-rolled `go test ./...`, which reports `ok` for a suite that
 never ran — a `TestMain` calling `os.Exit(0)` prints `ok  pkg  2.80s` having
 executed nothing. The targets pipe through `scripts/testreport`, which fails
@@ -68,8 +76,8 @@ fixtures build the server binary in a subprocess the test cache cannot see, so
 a cached pass could be replayed over a server built from the old code.
 
 `make race` runs `go test -race -timeout=15m` over every package except
-`internal/e2e` and is what CI invokes — running it locally before a PR
-predicts CI. See `.claude/rules/race-testing.md` for the scope rationale
+`internal/e2e` and is what CI invokes, so there is no need to run it before a
+PR. See `.claude/rules/race-testing.md` for the scope rationale
 and when to run `-race` against `./internal/e2e/...` manually.
 
 ## Common Commands
@@ -78,11 +86,12 @@ and when to run `-race` against `./internal/e2e/...` manually.
 |---------|-------------|
 | `go run ./cmd/cyoda` | Run from source |
 | `go build -o bin/cyoda ./cmd/cyoda` | Build executable |
-| `make test` | Iteration tier: unit + parity (~115s cold, ~85s warm — parity always re-runs) |
+| `make test` | Unit + parity (~115s cold, ~85s warm — parity always re-runs) |
 | `make test-full` | Everything, root + plugin submodules (~15 min) |
 | `make race` | Run tests with race detector (CI-parity scope; excludes `internal/e2e`) |
 | `go test -coverprofile=coverage.out ./...` | Test coverage |
 | `./scripts/dev/run-docker-dev.sh` | Start with Docker + PostgreSQL |
+| `./scripts/perf.sh -t S` | PostgreSQL plugin performance harness, by hand only (see `plugins/postgres/perf/README.md`) |
 
 ## CI checks
 
@@ -90,7 +99,9 @@ Every PR must pass the following gates before it can be merged:
 
 | Job | Workflow | Purpose |
 |-----|----------|---------|
-| `test` | `ci.yml` | Unit + integration tests, race detector, `go build`. |
+| `test` | `ci.yml` | Root module: unit and E2E tests, `go build`. |
+| `plugins` | `ci.yml` | The test suites of the three plugin modules. |
+| `race` | `ci.yml` | `make race`: the race detector, cross-backend parity suites included. |
 | `per-module-hygiene` | `ci.yml` | Each plugin module builds and vets independently with `GOWORK=off` (protects downstream consumers). |
 | `security` | `ci.yml` | `govulncheck` against the root module and each plugin submodule; `actions/dependency-review-action` on PR diffs. |
 | `Analyze Go` | `codeql.yml` | CodeQL static analysis (`security-and-quality` pack). Findings surface in the Security tab and as PR annotations. Also runs on a weekly cron. |

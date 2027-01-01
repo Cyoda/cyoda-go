@@ -24,8 +24,8 @@ const kvOutageDSN = "postgres://u:p@db/cyoda"
 
 type kvOutageErr struct{}
 
-func (kvOutageErr) Error() string            { return "acquire timed out: " + kvOutageDSN }
-func (kvOutageErr) StorageUnavailable() bool { return true }
+func (kvOutageErr) Error() string        { return "acquire timed out: " + kvOutageDSN }
+func (kvOutageErr) Is(target error) bool { return target == spi.ErrStorageUnavailable }
 
 // outageTrustedKeyStore fails every mutation the way KVTrustedKeyStore does when
 // the KV write itself fails: the store already wraps the cause, it was the

@@ -49,12 +49,13 @@ The following variables support the `_FILE` suffix. Setting `CYODA_FOO_FILE=<pat
 - `CYODA_HMAC_SECRET` / `CYODA_HMAC_SECRET_FILE`
 - `CYODA_POSTGRES_URL` / `CYODA_POSTGRES_URL_FILE` (postgres backend)
 - `CYODA_METRICS_BEARER` / `CYODA_METRICS_BEARER_FILE`
+- `CYODA_SIDECAR_CLIENT_SECRET` / `CYODA_SIDECAR_CLIENT_SECRET_FILE` (`cyoda sidecar`)
 
 ### Profile loader
 
 `CYODA_PROFILES` is a comma-separated list of profile names. For each name `N`, a file `.env.N` is loaded from the working directory. This supports local development without exporting many variables. `CYODA_PROFILES` selects profile files only when it is set in the process environment.
 
-The server, `cyoda migrate`, `cyoda token` and `cyoda health` load env files in this order, a later file overriding an earlier one:
+The server, `cyoda migrate`, `cyoda index`, `cyoda token`, `cyoda health` and `cyoda sidecar` load env files in this order, a later file overriding an earlier one:
 
 1. The system config: `/etc/cyoda/cyoda.env` on Linux, `%ProgramData%\cyoda\cyoda.env` on Windows, none on macOS.
 2. The user config, written by `cyoda init`: `$XDG_CONFIG_HOME/cyoda/cyoda.env`, else `~/.config/cyoda/cyoda.env`; on Windows `%AppData%\cyoda\cyoda.env`.
@@ -79,6 +80,7 @@ loads `.env`, `.env.postgres` and `.env.otel` from the working directory.
 - `CYODA_HTTP_READ_TIMEOUT` (duration, default: `5m`) — time allowed to receive a whole request, body included. Does not limit handler execution. 0 disables.
 - `CYODA_HTTP_WRITE_TIMEOUT` (duration, default: `0s`) — time from the end of the request headers to the end of the response. Limits handler execution, so it ships disabled; set only if you want the server to cut off long-running requests.
 - `CYODA_HTTP_IDLE_TIMEOUT` (duration, default: `2m`) — how long an idle keep-alive connection is held open between requests. 0 falls back to `CYODA_HTTP_READ_TIMEOUT`.
+- `CYODA_HTTP_SERVE_GRPC` (bool, default: `false`) — with `true` the HTTP port answers gRPC requests as well, with the same methods and the same authentication as the gRPC port, which stays open. Use it where only one port can be reached. gRPC here is HTTP/2 without TLS, with prior knowledge (no `Upgrade: h2c`): a load balancer in front must speak HTTP/2 to this port. gRPC methods have no context path. REST requests may use HTTP/2 on this port too. A request's headers may be 64 KiB in all, REST requests included; without the setting the limit is 1 MiB. `CYODA_HTTP_READ_TIMEOUT` and `CYODA_HTTP_WRITE_TIMEOUT` do not apply to gRPC requests. The exception is the health `Check`, which needs no token: the write timeout applies to it, and its message must arrive within 5 seconds and be at most 4 KiB. Over HTTP/2 the answer to a request without a valid token must be read within 5 seconds, on REST and on gRPC, or the request is reset. The same holds, with or without a token, for what needs none, such as the public documents and the health routes. All other answers may be read slowly by a client with a valid token, and HTTP/1.1 has no such limit. In a cluster, the routes that nodes use among themselves (`/internal/dispatch/`) take HTTP/1.1 only, and over HTTP/2 answer `505`: a proxy or service mesh between the nodes must pass HTTP/1.1 on as it is. These limits bound what a caller without a token can hold and for how long, not the number of requests or connections: protection from floods belongs to the load balancer in front. `CYODA_KEEPALIVE_INTERVAL` and `CYODA_KEEPALIVE_TIMEOUT` apply to HTTP/2 connections; one that takes no data is closed after at most twice the sum of both. One connection carries at most 250 requests at a time; the open stream of a compute node is one of them. At shutdown the HTTP server drains for up to 12 seconds instead of 10 (`cyoda help run`, SHUTDOWN TIMING).
 - `CYODA_CONTEXT_PATH` (string, default: `/api`) — URL prefix for all routes.
 - `CYODA_ERROR_RESPONSE_MODE` (string, default: `sanitized`) — error detail level: `sanitized` (generic message + ticket UUID for an unexpected server error) or `verbose` (internal error detail included in problem responses, never in an error inside a `200` body; development use only).
 - `CYODA_LOG_LEVEL` (string, default: `info`) — accepted: `debug|info|warn|error`.
@@ -111,6 +113,10 @@ loads `.env`, `.env.postgres` and `.env.otel` from the working directory.
 ### Cluster and dispatch
 
 See `config.cluster` for multi-node clustering, gossip, and cross-node dispatch variables.
+
+### Sidecar
+
+`cyoda sidecar` reads these variables, and the server does not. See `cyoda help cli sidecar` for their meaning and defaults: `CYODA_SIDECAR_APP_URL`, `CYODA_SIDECAR_CYODA_URL`, `CYODA_SIDECAR_CYODA_GRPC_URL`, `CYODA_SIDECAR_AUDIENCE`, `CYODA_SIDECAR_TENANT_ID`, `CYODA_SIDECAR_CLIENT_ID`, `CYODA_SIDECAR_CLIENT_SECRET`, `CYODA_SIDECAR_BIND_ADDRESS`, `CYODA_SIDECAR_PORT`, `CYODA_SIDECAR_CALLBACK_PORT`, `CYODA_SIDECAR_CALLER_CHECK`.
 
 ## SEE ALSO
 

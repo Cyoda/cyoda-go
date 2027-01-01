@@ -2,9 +2,12 @@ package api
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+
+	genapi "github.com/cyoda/cyoda-go/api"
 )
 
 // ChiMux adapts a chi.Router to satisfy the generated api.ServeMux interface.
@@ -37,6 +40,9 @@ func (c *ChiMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *h
 	if !ok {
 		panic("api: route pattern without a method: " + pattern)
 	}
+	// The generator ends an exact trailing-slash path in net/http's "{$}". A chi
+	// path is exact already, and chi would read the marker as a parameter.
+	path = strings.TrimSuffix(path, "{$}")
 	h := c.query.Route(method, path)(http.HandlerFunc(handler))
 	for i := len(c.inner) - 1; i >= 0; i-- {
 		h = c.inner[i](h)
@@ -44,7 +50,26 @@ func (c *ChiMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *h
 	if !IsAllowListed(method, path) {
 		h = RequireM2M(h)
 	}
-	c.r.Method(method, path, h)
+	c.r.Method(method, path, decodePathValues(h))
+}
+
+// decodePathValues gives the handler each path value decoded once, as
+// http.ServeMux does and the generated binding expects. Chi matches on the
+// raw path when the request has one and then hands over the raw segment.
+func decodePathValues(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawPath != "" {
+			for _, key := range chi.RouteContext(r.Context()).URLParams.Keys {
+				value, err := url.PathUnescape(r.PathValue(key))
+				if err != nil { // net/url keeps no malformed RawPath, so only a rewritten URL gets here
+					BindingErrorHandler(w, r, &genapi.InvalidParamFormatError{ParamName: key, Err: err})
+					return
+				}
+				r.SetPathValue(key, value)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ServeHTTP delegates to the underlying chi router.

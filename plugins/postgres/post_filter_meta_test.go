@@ -3,107 +3,50 @@ package postgres
 import (
 	"encoding/json"
 	"testing"
-	"time"
 
 	spi "github.com/cyoda/cyoda-go-spi"
-	"github.com/google/uuid"
 )
 
-// The residual evaluator must see the same document every other backend's
-// evaluator sees: the entity's domain data, without the storage-layer _meta
-// block postgres merges into its JSONB column.
-//
-// memory and sqlite pass entity.Data, which has no _meta key at all, so a
-// condition naming a data path under _meta cannot match there. Postgres must
-// agree — a matchable path on one backend and not another is a divergence,
-// and it exposes storage-layer internals as a queryable surface.
-//
-// Meta fields remain reachable the supported way, through Source: SourceMeta,
-// which reads entity.Meta and is unaffected by this.
-func TestEvalPostFilter_MetaBlockIsNotAMatchableDataPath(t *testing.T) {
-	now := time.Now().UTC()
+// The residual evaluator sees the entity's domain data and its metadata
+// apart, as every other backend's evaluator does. A data-source condition on
+// "_meta.state" reads the entity's own "_meta" field; it never reads the
+// entity's workflow state, which only a SourceMeta condition reaches.
+func TestEvalPostFilter_DataPathUnderMetaReadsTheData(t *testing.T) {
 	ent := &spi.Entity{
-		Data: json.RawMessage(`{"status":"OPEN"}`),
+		Data: json.RawMessage(`{"_meta":{"state":"mine"},"status":"OPEN"}`),
 		Meta: spi.EntityMeta{
-			ID:               uuid.NewString(),
-			TenantID:         "t1",
-			ModelRef:         spi.ModelRef{EntityName: "Order", ModelVersion: "1"},
-			State:            "active",
-			CreationDate:     now,
-			LastModifiedDate: now,
+			ID:       "e1",
+			TenantID: "t1",
+			ModelRef: spi.ModelRef{EntityName: "Order", ModelVersion: "1"},
+			State:    "active",
 		},
 	}
 
-	doc, err := marshalEntityDoc(ent, false)
-	if err != nil {
-		t.Fatalf("marshalEntityDoc: %v", err)
+	match := func(f spi.Filter) bool {
+		t.Helper()
+		pf, err := spi.Prepare(f)
+		if err != nil {
+			t.Fatalf("spi.Prepare: %v", err)
+		}
+		return evalPostFilter(pf, ent)
 	}
-	// Precondition: the stored document really does carry _meta.state.
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(doc, &probe); err != nil {
-		t.Fatalf("unmarshal doc: %v", err)
-	}
-	if _, ok := probe["_meta"]; !ok {
-		t.Fatal("precondition failed: stored doc has no _meta block")
-	}
-
-	decoded, err := unmarshalEntityDoc(doc, now, now)
-	if err != nil {
-		t.Fatalf("unmarshalEntityDoc: %v", err)
+	eq := func(source spi.FieldSource, path, value string) spi.Filter {
+		return spi.Filter{Op: spi.FilterEq, Path: path, Source: source, Value: value,
+			Declared: []spi.DataType{spi.String}}
 	}
 
-	metaAsData := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "_meta.state",
-		Source:   spi.SourceData,
-		Value:    "active",
-		Declared: []spi.DataType{spi.String},
+	if !match(eq(spi.SourceData, "_meta.state", "mine")) {
+		t.Error("a data-source condition on _meta.state did not match the entity's own _meta field")
 	}
-
-	metaAsDataPF, err := spi.Prepare(metaAsData)
-	if err != nil {
-		t.Fatalf("spi.Prepare: %v", err)
+	if match(eq(spi.SourceData, "_meta.state", "active")) {
+		t.Error("a data-source condition on _meta.state matched the entity's workflow state")
 	}
-	got := evalPostFilter(metaAsDataPF, decoded)
-	if got {
-		t.Error("a data-source condition on _meta.state matched: postgres is exposing the storage-layer meta block as a queryable data path, which memory and sqlite do not")
-	}
-
-	// The domain data must still match, so the fix is not simply starving the
-	// evaluator of the document.
-	domain := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "status",
-		Source:   spi.SourceData,
-		Value:    "OPEN",
-		Declared: []spi.DataType{spi.String},
-	}
-	domainPF, err := spi.Prepare(domain)
-	if err != nil {
-		t.Fatalf("spi.Prepare: %v", err)
-	}
-	ok := evalPostFilter(domainPF, decoded)
-	if !ok {
+	if !match(eq(spi.SourceData, "status", "OPEN")) {
 		t.Error("domain data condition failed to match")
 	}
-
-	// And a SourceMeta condition on the same field must still work — that is
-	// the supported way to filter on state.
 	// Declared mirrors what lifecycleToFilter stamps on a non-temporal meta
 	// leaf; without it the comparison expands into no declared type.
-	metaProper := spi.Filter{
-		Op:       spi.FilterEq,
-		Path:     "state",
-		Source:   spi.SourceMeta,
-		Value:    "active",
-		Declared: []spi.DataType{spi.String},
-	}
-	metaProperPF, err := spi.Prepare(metaProper)
-	if err != nil {
-		t.Fatalf("spi.Prepare: %v", err)
-	}
-	ok = evalPostFilter(metaProperPF, decoded)
-	if !ok {
+	if !match(eq(spi.SourceMeta, "state", "active")) {
 		t.Error("SourceMeta condition on state failed to match")
 	}
 }

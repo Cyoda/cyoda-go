@@ -231,14 +231,18 @@ const (
 	searchCeilingTenant = "search-ceiling-tenant"
 	searchCeilingModel  = "search-ceiling-model"
 
-	// searchCeilingSeedRows is not a stress figure — it is what gives the scan a
-	// cost the two ceilings can be placed either side of. Every async search is a
-	// point-in-time read (SubmitAsync stamps one), so the scan probes every
-	// seeded entity through the PIT lateral join and takes hundreds of
-	// milliseconds. How many hundreds is a property of the machine, which is why
-	// the scenario needing a ceiling below the scan measures instead of assuming —
-	// see searchCeilingInteractiveFor.
-	searchCeilingSeedRows = 50000
+	// searchCeilingSlowRows and searchCeilingFewRows are the entities behind the
+	// scan. Every async search is a point-in-time read (SubmitAsync stamps one).
+	// Every seeded entity has changed since the instant the scan reads at, so the
+	// scan reads a replaced version of each.
+	//
+	// The slow one takes about a second, so that a ceiling fits between the
+	// scan's preamble and the scan. How long exactly is a property of the
+	// machine, which is why the scenario that uses it measures instead of
+	// assuming — see searchCeilingInteractiveFor. The other needs only to take
+	// well over a search ceiling of 1ms.
+	searchCeilingSlowRows = 300_000
+	searchCeilingFewRows  = 20_000
 
 	// searchCeilingGenerous is the "not this one" side of each pairing below:
 	// large enough that the ceiling under test is unambiguously the one that
@@ -274,7 +278,7 @@ const (
 // settled figure is the ceiling; if that leaves less than a threefold margin
 // under the scan, the seed no longer discriminates on this machine and the
 // scenario says so rather than pretending to prove something.
-func searchCeilingInteractiveFor(t *testing.T, dsn string) time.Duration {
+func searchCeilingInteractiveFor(t *testing.T, dsn string, rows int) time.Duration {
 	t.Helper()
 	es, _ := searchCeilingStores(t, dsn, map[string]string{
 		"CYODA_POSTGRES_STATEMENT_TIMEOUT":        searchCeilingGenerous,
@@ -284,7 +288,7 @@ func searchCeilingInteractiveFor(t *testing.T, dsn string) time.Duration {
 	var scan time.Duration
 	for i := 0; i < 2; i++ {
 		start := time.Now()
-		if _, err := searchCeilingScan(t, es, searchCeilingCtx()); err != nil {
+		if _, err := searchCeilingScan(t, es, searchCeilingCtx(), rows); err != nil {
 			t.Fatalf("calibration scan: %v", err)
 		}
 		if d := time.Since(start); i == 0 || d < scan {
@@ -296,7 +300,7 @@ func searchCeilingInteractiveFor(t *testing.T, dsn string) time.Duration {
 	if scan < 3*ceiling {
 		t.Fatalf("the seeded scan settles at %v, which leaves no ceiling both clear of the scan's "+
 			"preamble (at least %v) and far enough below the scan to stop it; raise "+
-			"searchCeilingSeedRows until it does", scan, searchCeilingPreambleFloor)
+			"searchCeilingSlowRows until it does", scan, searchCeilingPreambleFloor)
 	}
 	t.Logf("calibrated: seeded scan settles at %v, interactive ceiling %v", scan, ceiling)
 	return ceiling
@@ -310,18 +314,18 @@ func searchCeilingCtx() context.Context {
 	})
 }
 
-// seedSearchCeilingModel migrates a clean schema and puts searchCeilingSeedRows
-// entities (one version each) behind one model. It runs on a plain pool so
-// neither the migration nor the seeding is subject to the ceilings a scenario
-// configures.
+// seedSearchCeilingModel migrates a clean schema and puts rows entities (two
+// versions each), and the one they are copies of, behind one model. It runs on
+// a plain pool so neither the migration nor the seeding is subject to the
+// ceilings a scenario configures.
 //
 // The versions are copies of one real Save, so the stored document is exactly
 // the shape the scanner expects rather than hand-written JSON that could
-// drift. Both entity_versions and entities are seeded: the PIT scan drives
-// off entities (search_base.go), so a synthetic entity_id present only in
-// entity_versions would be invisible to it and the scan would settle on the
-// single real "seed" row instead of searchCeilingSeedRows+1.
-func seedSearchCeilingModel(t *testing.T, dsn string) {
+// drift. The entities, their versions and the periods of the replaced ones are
+// seeded, as a commit writes them: the scan reads at the instant of the first
+// versions (searchCeilingScan), which it finds through their periods
+// (pit_read.go).
+func seedSearchCeilingModel(t *testing.T, dsn string, rows int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -348,7 +352,7 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 		}
 	})
 
-	factory := newStoreFactoryWithConfig(pool, defaultStoreConfig())
+	factory := newTestStoreFactory(t, pool, defaultStoreConfig(), newTenantKeys())
 	t.Cleanup(factory.closeModelPool)
 	ref := spi.ModelRef{EntityName: searchCeilingModel, ModelVersion: "1"}
 	spitest.EnsureLockedModel(t, factory, searchCeilingCtx(), ref)
@@ -356,60 +360,77 @@ func seedSearchCeilingModel(t *testing.T, dsn string) {
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
 	}
-	if _, err := store.Save(searchCeilingCtx(), &spi.Entity{
-		Meta: spi.EntityMeta{
-			ID:       "seed",
-			ModelRef: ref,
-			State:    "NEW",
-		},
-		Data: []byte(`{"name":"Alice","city":"Berlin"}`),
-	}); err != nil {
-		t.Fatalf("seed Save: %v", err)
+	for range 2 {
+		if _, err := store.Save(searchCeilingCtx(), &spi.Entity{
+			Meta: spi.EntityMeta{
+				ID:       "seed",
+				ModelRef: ref,
+				State:    "NEW",
+			},
+			Data: []byte(`{"name":"Alice","city":"Berlin"}`),
+		}); err != nil {
+			t.Fatalf("seed Save: %v", err)
+		}
 	}
 
-	// entities holds one current-state row per entity; the PIT scan under test
-	// joins laterally FROM it, so each synthetic entity_id below needs a match
-	// here too, or it never enters the scan. This block must run BEFORE the
-	// entity_versions copy that follows: entity_versions_entity_fk (migration
-	// 000012) requires a version row's entities row to already exist, the
-	// same order every real Save keeps.
+	// entities holds one current-state row per entity. This block must run
+	// BEFORE the entity_versions copy that follows: entity_versions_entity_fk
+	// (migration 000012) requires a version row's entities row to already
+	// exist, the same order every real Save keeps.
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc)
-		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version, deleted, creation_date, last_modified,
-		       jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g))
+		INSERT INTO entities (tenant_id, entity_id, model_name, model_version, version, deleted, creation_date, last_modified, doc,
+		                      state, transition, change_type, change_user, change_user_kind,
+		                      change_executor_id, change_executor_kind, transaction_id)
+		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version, deleted, creation_date, last_modified, doc,
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entities, generate_series(1, $1) AS g
 		WHERE tenant_id = $2 AND entity_id = 'seed'`,
-		searchCeilingSeedRows, searchCeilingTenant); err != nil {
-		t.Fatalf("seed %d entities: %v", searchCeilingSeedRows, err)
+		rows, searchCeilingTenant); err != nil {
+		t.Fatalf("seed %d entities: %v", rows, err)
 	}
 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO entity_versions (tenant_id, entity_id, model_name, model_version, version,
-		                             valid_time, transaction_time, wall_clock_time, creation_date, doc)
+		                             valid_time, transaction_time, wall_clock_time, creation_date, doc,
+		                             state, transition, change_type, change_user, change_user_kind,
+		                             change_executor_id, change_executor_kind, transaction_id)
 		SELECT tenant_id, entity_id || '-' || g, model_name, model_version, version,
-		       valid_time, transaction_time, wall_clock_time, creation_date,
-		       jsonb_set(doc, '{_meta,id}', to_jsonb(entity_id || '-' || g))
+		       valid_time, transaction_time, wall_clock_time, creation_date, doc,
+		       state, transition, change_type, change_user, change_user_kind,
+		       change_executor_id, change_executor_kind, transaction_id
 		FROM entity_versions, generate_series(1, $1) AS g
 		WHERE tenant_id = $2 AND entity_id = 'seed'`,
-		searchCeilingSeedRows, searchCeilingTenant); err != nil {
-		t.Fatalf("seed %d versions: %v", searchCeilingSeedRows, err)
+		rows, searchCeilingTenant); err != nil {
+		t.Fatalf("seed %d versions: %v", rows, err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO entity_periods (tenant_id, entity_id, version, model_name, model_version, state, model_key, period)
+		SELECT tenant_id, entity_id || '-' || g, version, model_name, model_version, state, model_key, period
+		FROM entity_periods, generate_series(1, $1) AS g
+		WHERE tenant_id = $2 AND entity_id = 'seed'`,
+		rows, searchCeilingTenant); err != nil {
+		t.Fatalf("seed %d periods: %v", rows, err)
 	}
 
 	// A real deployment reaches this row count one Save/Delete at a time, so
 	// autovacuum keeps planner statistics current as it goes. This helper
-	// instead lands searchCeilingSeedRows rows in one bulk INSERT, which
+	// instead lands all its rows in one bulk INSERT, which
 	// autovacuum has had no chance to react to yet — left stale, the planner
-	// under-costs the per-entity lateral probe against idx_ev_model (an
-	// index that can't use entity_id as a search key) instead of
-	// idx_ev_bitemporal, turning it into an unselective scan repeated once
-	// per seeded entity. ANALYZE closes that gap the same way autovacuum
-	// would in production, so the seeded scan measures the query's real
-	// shape rather than an artifact of the seeding method.
+	// plans on the statistics of near-empty tables and can choose a
+	// sequential scan of entity_versions per seeded entity. ANALYZE closes that
+	// gap the same way autovacuum would in production, so the seeded scan
+	// measures the query's real shape rather than an artifact of the seeding
+	// method.
 	if _, err := pool.Exec(ctx, `ANALYZE entities`); err != nil {
 		t.Fatalf("analyze entities: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `ANALYZE entity_versions`); err != nil {
 		t.Fatalf("analyze entity_versions: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE entity_periods`); err != nil {
+		t.Fatalf("analyze entity_periods: %v", err)
 	}
 }
 
@@ -424,7 +445,7 @@ func searchCeilingStores(t *testing.T, dsn string, overrides map[string]string) 
 		t.Fatalf("parseConfig: %v", err)
 	}
 	pool := openCeilingPool(t, getenv)
-	f := newStoreFactoryWithConfig(pool, cfg)
+	f := newTestStoreFactory(t, pool, cfg, newTenantKeys())
 	es, err := f.EntityStore(searchCeilingCtx())
 	if err != nil {
 		t.Fatalf("EntityStore: %v", err)
@@ -437,19 +458,23 @@ func searchCeilingStores(t *testing.T, dsn string, overrides map[string]string) 
 }
 
 // searchCeilingScan runs the scan an async search job runs: a point-in-time read
-// over the seeded model, matching everything. Limit is exactly the seeded
-// count (searchCeilingSeedRows+1, including the original "seed" entity) —
-// Search is bounded-or-fail (opts.Limit >= 1 is required; exactly-at-limit
-// succeeds), so an unbounded Limit is no longer available to ask for
-// "everything" with.
-func searchCeilingScan(t *testing.T, es spi.EntityStore, ctx context.Context) ([]*spi.Entity, error) {
+// over the seeded model, matching everything, at the instant every entity was
+// created, since which every one has changed. Limit is exactly the seeded count
+// (rows+1, including the original "seed" entity) — Search is bounded-or-fail
+// (opts.Limit >= 1 is required; exactly-at-limit succeeds), so an unbounded
+// Limit is no longer available to ask for "everything" with.
+func searchCeilingScan(t *testing.T, es spi.EntityStore, ctx context.Context, rows int) ([]*spi.Entity, error) {
 	t.Helper()
-	now := time.Now()
+	seed, err := es.Get(searchCeilingCtx(), "seed")
+	if err != nil {
+		t.Fatalf("read the seed entity: %v", err)
+	}
+	created := seed.Meta.CreationDate
 	return es.Search(ctx, spi.Filter{}, spi.SearchOptions{
 		ModelName:    searchCeilingModel,
 		ModelVersion: "1",
-		PointInTime:  &now,
-		Limit:        searchCeilingSeedRows + 1,
+		PointInTime:  &created,
+		Limit:        rows + 1,
 	})
 }
 
@@ -467,9 +492,9 @@ type asyncScanMarker interface {
 // the ceiling the pool carries — which the unmarked control below proves it does.
 func TestE2E_SearchCeiling_BoundsTheScanTheInteractiveCeilingWouldNot(t *testing.T) {
 	dsn := testDBURL(t)
-	seedSearchCeilingModel(t, dsn)
+	seedSearchCeilingModel(t, dsn, searchCeilingSlowRows)
 
-	interactive := searchCeilingInteractiveFor(t, dsn)
+	interactive := searchCeilingInteractiveFor(t, dsn, searchCeilingSlowRows)
 	es, ass := searchCeilingStores(t, dsn, map[string]string{
 		"CYODA_POSTGRES_STATEMENT_TIMEOUT":        interactive.String(),
 		"CYODA_POSTGRES_SEARCH_STATEMENT_TIMEOUT": searchCeilingGenerous,
@@ -479,18 +504,18 @@ func TestE2E_SearchCeiling_BoundsTheScanTheInteractiveCeilingWouldNot(t *testing
 		t.Fatal("the postgres AsyncSearchStore does not mark a context as an async scan")
 	}
 
-	got, err := searchCeilingScan(t, es, marker.AsyncScanContext(searchCeilingCtx()))
+	got, err := searchCeilingScan(t, es, marker.AsyncScanContext(searchCeilingCtx()), searchCeilingSlowRows)
 	if err != nil {
 		t.Fatalf("the async scan died under the interactive ceiling: %v", err)
 	}
-	if len(got) != searchCeilingSeedRows+1 {
-		t.Fatalf("scan returned %d entities, want %d", len(got), searchCeilingSeedRows+1)
+	if len(got) != searchCeilingSlowRows+1 {
+		t.Fatalf("scan returned %d entities, want %d", len(got), searchCeilingSlowRows+1)
 	}
 
 	// The control. The same scan on an unmarked context gets the pool's
 	// interactive ceiling, so it is cancelled — which is what makes the pass
 	// above evidence of the raise rather than of a fast machine.
-	if _, err := searchCeilingScan(t, es, searchCeilingCtx()); err == nil {
+	if _, err := searchCeilingScan(t, es, searchCeilingCtx(), searchCeilingSlowRows); err == nil {
 		t.Fatalf("an unmarked scan completed under a %v interactive ceiling; the scenario above proves nothing", interactive)
 	} else if !isStatementTimeout(err) {
 		t.Fatalf("unmarked scan failed with %v, want the interactive ceiling's cancellation", err)
@@ -504,7 +529,7 @@ func TestE2E_SearchCeiling_BoundsTheScanTheInteractiveCeilingWouldNot(t *testing
 // borrowed it next.
 func TestE2E_SearchCeiling_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	dsn := testDBURL(t)
-	seedSearchCeilingModel(t, dsn)
+	seedSearchCeilingModel(t, dsn, searchCeilingFewRows)
 
 	// The 1ms is safe on this side: the scan's preamble runs under the generous
 	// interactive ceiling, and the search ceiling only takes effect from the
@@ -518,23 +543,22 @@ func TestE2E_SearchCeiling_FiresOnTheScanAndNowhereElse(t *testing.T) {
 		t.Fatal("the postgres AsyncSearchStore does not mark a context as an async scan")
 	}
 
-	_, err := searchCeilingScan(t, es, marker.AsyncScanContext(searchCeilingCtx()))
+	_, err := searchCeilingScan(t, es, marker.AsyncScanContext(searchCeilingCtx()), searchCeilingFewRows)
 	if err == nil {
 		t.Fatal("the async scan completed under a 1ms search ceiling; nothing bounded it")
 	}
-	var exceeded interface{ SearchCeilingExceeded() bool }
-	if !errors.As(err, &exceeded) || !exceeded.SearchCeilingExceeded() {
+	if !errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		t.Fatalf("scan failed with %v, which the domain cannot recognise as the search ceiling firing", err)
 	}
 
 	// The interactive path is unaffected: the same store, on an unmarked
 	// context, runs the same scan to completion under the pool's generous ceiling.
-	got, err := searchCeilingScan(t, es, searchCeilingCtx())
+	got, err := searchCeilingScan(t, es, searchCeilingCtx(), searchCeilingFewRows)
 	if err != nil {
 		t.Fatalf("the search ceiling leaked onto the interactive path: %v", err)
 	}
-	if len(got) != searchCeilingSeedRows+1 {
-		t.Fatalf("interactive scan returned %d entities, want %d", len(got), searchCeilingSeedRows+1)
+	if len(got) != searchCeilingFewRows+1 {
+		t.Fatalf("interactive scan returned %d entities, want %d", len(got), searchCeilingFewRows+1)
 	}
 }
 
@@ -575,7 +599,7 @@ func searchCeilingIterate(t *testing.T, es spi.EntityStore, ctx context.Context)
 // Search's single return point) names the ceiling correctly.
 func TestE2E_SearchCeiling_Iterate_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	dsn := testDBURL(t)
-	seedSearchCeilingModel(t, dsn)
+	seedSearchCeilingModel(t, dsn, searchCeilingFewRows)
 
 	// The 1ms is safe on this side: the scan's preamble runs under the generous
 	// interactive ceiling, and the search ceiling only takes effect from the
@@ -593,8 +617,7 @@ func TestE2E_SearchCeiling_Iterate_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	if err == nil {
 		t.Fatal("the async iterate completed under a 1ms search ceiling; nothing bounded it")
 	}
-	var exceeded interface{ SearchCeilingExceeded() bool }
-	if !errors.As(err, &exceeded) || !exceeded.SearchCeilingExceeded() {
+	if !errors.Is(err, spi.ErrSearchCeilingExceeded) {
 		t.Fatalf("iterate failed with %v, which the domain cannot recognise as the search ceiling firing", err)
 	}
 
@@ -607,7 +630,7 @@ func TestE2E_SearchCeiling_Iterate_FiresOnTheScanAndNowhereElse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the search ceiling leaked onto the interactive path: %v", err)
 	}
-	if len(got) != searchCeilingSeedRows+1 {
-		t.Fatalf("interactive iterate returned %d entities, want %d", len(got), searchCeilingSeedRows+1)
+	if len(got) != searchCeilingFewRows+1 {
+		t.Fatalf("interactive iterate returned %d entities, want %d", len(got), searchCeilingFewRows+1)
 	}
 }

@@ -26,9 +26,9 @@ func ValidateValue(doc *openapi3.T, schema *openapi3.Schema, value any, opts ...
 }
 
 // schemaOptions returns the options openapi3filter.ValidateResponse passes to
-// VisitJSON for a response body (kin-openapi v0.153.0
-// openapi3filter/validate_response.go:63-78 and :154). The unexported custom
-// error-message option is not reproducible; the Validator does not set it.
+// VisitJSON for a response body (openapi3filter/validate_response.go).
+// The unexported custom error-message option is not reproducible; the Validator
+// does not set it.
 func schemaOptions(o *openapi3filter.Options, doc *openapi3.T) []openapi3.SchemaValidationOption {
 	var opts []openapi3.SchemaValidationOption
 	if o.MultiError {
@@ -36,6 +36,9 @@ func schemaOptions(o *openapi3filter.Options, doc *openapi3.T) []openapi3.Schema
 	}
 	if o.ExcludeWriteOnlyValidations {
 		opts = append(opts, openapi3.DisableWriteOnlyValidation())
+	}
+	if o.RegexCompiler != nil {
+		opts = append(opts, openapi3.SetSchemaRegexCompiler(o.RegexCompiler))
 	}
 	opts = append(opts, o.SchemaValidationOptions...)
 	if doc.IsOpenAPI31OrLater() {
