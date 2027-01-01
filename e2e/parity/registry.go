@@ -2,7 +2,7 @@ package parity
 
 import "testing"
 
-// allTests holds 312 scenarios in this package: the entries of its literal
+// allTests holds 313 scenarios in this package: the entries of its literal
 // below, and those that files of this package add with Register from init()
 // (callback_txjoin_conflict.go,
 // schema_extension_contract.go).
@@ -44,6 +44,7 @@ var allTests = []NamedTest{
 	{"ModelLockAndUnlock", RunModelLockAndUnlock},
 	{"ModelListModels", RunModelListModels},
 	{"ModelDelete", RunModelDelete},
+	{"ModelPathEncoding", RunModelPathEncoding},
 	{"UnlockWithEntities", RunUnlockWithEntities},
 	{"WorkflowImportExport", RunWorkflowImportExport},
 	{"WorkflowImportManualRequired", RunWorkflowImportManualRequired},

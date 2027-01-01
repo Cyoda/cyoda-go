@@ -20,9 +20,9 @@ import (
 // the matched operation's declared schema.
 //
 // IncludeResponseStatus=true is load-bearing: openapi3filter's default
-// behavior is to silently pass undeclared status codes (kin-openapi v0.153.0
-// openapi3filter/validate_response.go:52-58). Without
-// this flag the validator misses an entire class of drift.
+// behavior is to silently pass undeclared status codes (ValidateResponse
+// in openapi3filter/validate_response.go). Without this flag the validator
+// misses an entire class of drift.
 //
 // MultiError=true accumulates all schema errors per response rather than
 // failing on the first.

@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-
 	spi "github.com/cyoda/cyoda-go-spi"
 	genapi "github.com/cyoda/cyoda-go/api"
 	"github.com/cyoda/cyoda-go/cmd/cyoda/help"
@@ -794,7 +792,7 @@ func New(cfg Config) *App {
 	// generated API routes, and a request forwarded to its transaction's owner
 	// as much as one served here.
 	if cfg.OTelEnabled {
-		a.handler = otelhttp.NewMiddleware("cyoda")(a.handler)
+		a.handler = observability.HTTPMiddleware(a.handler)
 	}
 
 	// CORS sits outside cluster routing so preflights short-circuit at the

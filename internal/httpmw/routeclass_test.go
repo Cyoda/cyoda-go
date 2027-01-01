@@ -20,14 +20,15 @@ import (
 // standard ServeMux, with the same middleware chain as the generated routes.
 const groupedStatsRoute = "POST /entity/stats/{entityName}/{modelVersion}/query"
 
-// recordingMux records every route the generated code registers.
+// recordingMux records every route the generated code registers, as ChiMux
+// names it: without net/http's "{$}" on an exact trailing-slash path.
 type recordingMux struct {
 	http.Handler
 	routes []string
 }
 
 func (m *recordingMux) HandleFunc(pattern string, _ func(http.ResponseWriter, *http.Request)) {
-	m.routes = append(m.routes, pattern)
+	m.routes = append(m.routes, strings.TrimSuffix(pattern, "{$}"))
 }
 
 // everyDataRoute is every route that reaches the join layer.

@@ -4,6 +4,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 
 ## [Unreleased]
 
+## [0.10.0] — 2027-01-01
+
 ### Breaking
 
 - **A cascade sees one value in `transitionForLatestSave`, on every door.**
@@ -124,7 +126,23 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   increasing order, as v0.8.x could write them. It changes nothing, but leaves
   the version marked dirty at 28, and the database must be created anew. Back
   up the database before the upgrade: the earlier version cannot start on an
-  upgraded one.
+  upgraded or a refused one, only on the restored backup.
+
+- **PostgreSQL: `sslmode=verify-ca` without a root certificate also checks the
+  host name.** A database whose certificate names another host is refused.
+  Migration: set `sslrootcert` to the server's root certificate, or connect by
+  the name in the certificate.
+
+- **OpenTelemetry: the scheme of the collector URL alone decides about TLS.**
+  `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and
+  `OTEL_EXPORTER_OTLP_METRICS_INSECURE` no longer change it for an `http` or
+  `https` URL. An `http` URL with one of them set to anything but `true` used
+  TLS; its traces, metrics and headers, an API key among them, now go in plain
+  text, and with a CA or client certificate set for the exporter the node does
+  not start (`insecure HTTP endpoint cannot use TLS client configuration`). An
+  `https` URL with one of them set to `true` was sent plain text and now gets
+  TLS. Migration: before the upgrade, write `https` for a collector with TLS and
+  `http` for one without.
 
 - **PostgreSQL: the extension `btree_gist` is needed by default.** The
   migration installs it when its role has `CREATE` on the database. Otherwise
@@ -260,8 +278,26 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   to 30 ms at an old one. Migration `000018` changes the indexes at the first
   start. It refuses a database whose entities hold history from before v0.9.0
   that such a read would misread: the data is unchanged, the migration version
-  is left marked dirty at 18, and the database must be created anew.
+  is left marked dirty at 18, and the database must be created anew. The earlier
+  version cannot start on it either: to keep running that version, use a copy of
+  the file from before the upgrade.
 
+- **OpenTelemetry: metrics and attributes that changed.** With
+  `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
+  `http.server.response.body.size` are no longer recorded, and the HTTP server
+  metrics carry no `server.address` and `server.port`, which a caller could
+  choose. On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is
+  now `rpc_status_code`), and the gRPC duration histogram has more and finer
+  buckets, up to 100 s instead of 10 s. Change alerts and dashboards that name a
+  renamed or removed metric or label. `OTEL_SEMCONV_STABILITY_OPT_IN` with
+  `rpc/old` or `rpc/dup` has no effect any more.
+- **OpenTelemetry: how telemetry is exported.** `OTEL_EXPORTER_OTLP_TIMEOUT`
+  (default 10 s) now limits one whole export with its retries, not each attempt:
+  a collector that asks for retries for longer loses the batch. Traces are now
+  also sent again after a refused or reset connection.
+  `OTEL_EXPORTER_OTLP_COMPRESSION` is read in any letter case, and a value other
+  than `gzip` and `none` is ignored with a warning. See also Breaking.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
@@ -318,6 +354,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   that answered a processor callout with a criterion's or a function's response was
   taken to have succeeded with no data, and the operation went on. The callout now
   fails with `400 WORKFLOW_FAILED`, not retryable.
+- **A name in a request path is decoded exactly once.** A name that holds a
+  percent sign, such as the model `100%` sent as `100%25`, was refused or taken
+  for another name, because a path that a client encoded in the usual way was
+  decoded twice: `a%252Fb` named `a/b` and now names `a%2Fb`. Encode each name
+  once; a client that encoded twice to get around this must stop.
+- **A model whose name holds a slash is protected inside a transaction too.** A
+  request with a transaction token that changes a model is refused with
+  `400 MODEL_ADMIN_IN_JOINED_TRANSACTION`. With an encoded slash in the name
+  (`/model/a%2Fb/1/unlock`) it was carried out instead, outside the transaction.
 - **A long request path is cut in the log.** The log line of a refused request held
   its whole path, up to about 1 MiB, also before authentication.
 - **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
@@ -561,8 +606,15 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - Bumped the Go toolchain `go 1.27.4` → `go 1.27.5` (root, all three plugin
   modules and `go.work`) to clear GO-2026-7037, -7038, -7039, -7049, -7051 and
   -7052 in `mime/multipart`, `encoding/json` and `net/http`, fixed in go1.27.5.
-- Bumped `golang.org/x/net` `v0.62.0` → `v0.64.0` (with `golang.org/x/crypto`
-  `v0.59.0` → `v0.60.0`) to clear GO-2026-7051 in `idna`.
+- Bumped `golang.org/x/net` `v0.62.0` → `v0.65.0` (with `golang.org/x/crypto`
+  `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 and GO-2026-7052.
+- Bumped the OpenTelemetry modules `v1.47.0` → `v1.48.0`, which fixes the
+  published advisories for the OTLP HTTP trace and metric exporters.
+- Bumped `jackc/pgx` `v5.13.0` → `v5.14.1`, which fixes GHSA-w722-7wvf-5whx,
+  GHSA-xj8m-whmx-jxhc, GHSA-6h54-xp68-7vc5 and GHSA-m6r9-8553-h4xj. With
+  `sslmode=verify-ca` and no root certificate, a server certificate of any
+  publicly trusted host was accepted; the host name is now checked too (see
+  Breaking).
 
 ## [0.9.1] — 2026-11-25
 

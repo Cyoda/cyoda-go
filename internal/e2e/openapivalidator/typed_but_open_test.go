@@ -17,7 +17,7 @@ func TestTypedButOpen_AdditionalPropertiesSemantics(t *testing.T) {
 	}
 
 	sealed := openapi3.NewObjectSchema().WithProperty("id", openapi3.NewStringSchema())
-	sealed.AdditionalProperties = openapi3.AdditionalProperties{Has: openapi3.BoolPtr(false)}
+	sealed.AdditionalProperties = openapi3.AdditionalProperties{Has: new(false)}
 	if err := sealed.VisitJSON(body); err == nil {
 		t.Fatal("additionalProperties:false must REJECT an additive field")
 	}
