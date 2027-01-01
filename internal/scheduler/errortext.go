@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 
@@ -11,6 +12,7 @@ import (
 	spi "github.com/cyoda/cyoda-go-spi"
 	"github.com/cyoda/cyoda-go/internal/common"
 	"github.com/cyoda/cyoda-go/internal/contract"
+	"github.com/cyoda/cyoda-go/internal/domain/workflow"
 )
 
 const (
@@ -58,6 +60,10 @@ func recordedError(err error) (text string, ticket uuid.UUID, warnOnly bool) {
 	var appErr *common.AppError
 	if errors.As(err, &appErr) && appErr.Level == common.LevelOperational {
 		return appErr.Message, uuid.Nil, true
+	}
+	// The text a client save gets for the same criterion.
+	if errors.Is(err, workflow.ErrCriterionRefused) {
+		return common.Operational(http.StatusBadRequest, common.ErrCodeWorkflowFailed, err.Error()).Message, uuid.Nil, true
 	}
 	ticket = uuid.New()
 	return internalErrorText(ticket), ticket, false

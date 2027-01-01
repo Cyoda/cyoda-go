@@ -128,11 +128,20 @@ An index created in the same migration as its own table needs no `CONCURRENTLY`:
 
 The refusal changes no data and leaves the database marked dirty at version 18. Later runs report only `database migration state is dirty at version 18`, so look for the refusal in the log of the first failed run.
 
+## SQLITE RUN KILLED DURING MIGRATIONS 15 TO 18
+
+A node that is killed during migrations 15 to 18 leaves the file marked dirty at that version N. SQLite applies each of them completely or not at all, so there is nothing to undo, and it can have completed one before the node was killed. Reset the version to N-1 and start the node again. If that start reports one of these, migration N was complete:
+
+- N is 15: `no such column: meta`
+- N is 18: `index idx_entities_model_changed already exists`
+
+Then set the version to N with `dirty = false`, and start the node again. Migrations 16 and 17 can run a second time.
+
 ## RECOVERING FROM A DIRTY MIGRATION STATE
 
 A migration that dies partway leaves the schema half-applied and the migration state marked dirty. Startup then refuses with `database migration state is dirty at version N`, on both PostgreSQL and SQLite.
 
-A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS; for SQLite version 18, see SQLITE HISTORY REFUSAL). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
+A migration that refused the stored data fails again on every run until the data is dealt with, so read the error of the first failed run (for PostgreSQL versions 28 and 29, see POSTGRESQL INSTALLATION ERRORS; for SQLite versions 15 to 18, see SQLITE HISTORY REFUSAL and SQLITE RUN KILLED DURING MIGRATIONS 15 TO 18). Otherwise recovery is three steps: undo what the failed migration left behind, point the recorded version back at the last good migration, re-run.
 
 **1. Undo the partial work.** On PostgreSQL the usual cause is a `CREATE INDEX CONCURRENTLY` that failed, which leaves an INVALID index behind. Find it and drop it — concurrently, so live traffic is unaffected:
 

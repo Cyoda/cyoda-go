@@ -276,7 +276,9 @@ row held by another open transaction — or `internal error [ticket: <uuid>]`. A
 conflict records the conflict text on every backend, and a busy task row the
 busy-row text; both are retried. A commit refused on a duplicate or partial
 unique key records the coded text a client write gets for it
-(`UNIQUE_VIOLATION: …` or `INVALID_UNIQUE_KEY: …`), with no ticket.
+(`UNIQUE_VIOLATION: …` or `INVALID_UNIQUE_KEY: …`), with no ticket. So does a
+criterion the entity's model refuses, such as an operand with no type of its
+field: `WORKFLOW_FAILED: …` with the refusal.
 
 | Status | Code | When |
 |---|---|---|

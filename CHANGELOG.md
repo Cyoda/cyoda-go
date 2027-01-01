@@ -744,7 +744,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A scheduled fire seals after its schedule functions.** Their callbacks are
   admitted; before, every one was refused `410`. A fire refused at commit on
   a unique key records the doors' text (for example `UNIQUE_VIOLATION:
-  ...`) in the task's `lastError`, logged at warn level.
+  ...`) in the task's `lastError`, logged at warn level. A fire whose
+  criterion the model refuses records `WORKFLOW_FAILED: ...` with the refusal.
 - **SPI.** `WithUniqueKeys` and `UniqueKeysFromContext` are removed.
   New conformance cases: `OneVersionPerTx/*`, `Unique/*`, `Save/ModelReference*`, `Save/NonTx*`,
   `Save/PendingReadCarriesStoreMetadata` and `Save/InTxIgnoresCallerChangeType`;

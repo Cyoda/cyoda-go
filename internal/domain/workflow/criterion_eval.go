@@ -213,7 +213,7 @@ func (e *Engine) dispatchCriterionFunction(cc *criterionContext, entity *spi.Ent
 // refresh when the schema this node holds refuses. A model may be declared or
 // widened after the workflow that names it, so import cannot decide them.
 //
-// A refusal is a plain error, which the save answers as 400 WORKFLOW_FAILED
+// A refusal matches ErrCriterionRefused, and the save answers it as 400 WORKFLOW_FAILED
 // with the refusal as its detail: the client asked to save an entity and did
 // not send the criterion. A model that cannot be read or refreshed wraps
 // ErrCriterionTypingInfra. It is checked first, so an outage is never
@@ -248,22 +248,25 @@ func (e *Engine) prepareLocalUnits(ctx context.Context, entity *spi.Entity, unit
 			}
 			return fields, nil
 		})
+	if errors.Is(err, ErrCriterionTypingInfra) {
+		return err
+	}
 	if errors.Is(err, search.ErrPathRefreshInfra) {
 		return fmt.Errorf("%w: %w", ErrCriterionTypingInfra, err)
 	}
 	if err != nil {
-		return err
+		return &criterionRefusedError{err}
 	}
 
 	// Typed by the fields the conditions were accepted on.
 	for _, u := range units {
 		filter, err := spi.ConditionToFilter(u.cond, fields)
 		if err != nil {
-			return err
+			return &criterionRefusedError{err}
 		}
 		prepared, err := spi.Prepare(filter)
 		if err != nil {
-			return err
+			return &criterionRefusedError{err}
 		}
 		u.prepared = &prepared
 	}
