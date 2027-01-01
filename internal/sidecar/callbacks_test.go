@@ -1375,6 +1375,11 @@ func TestCallbacks_RefusedTokenForgottenBeforeTheAnswer(t *testing.T) {
 	rest := make(chan struct{})
 	end := sync.OnceFunc(func() { close(rest) })
 	defer end()
+	limit := time.AfterFunc(10*time.Second, func() {
+		t.Error("the status was held back until the end of the answer")
+		end()
+	})
+	defer limit.Stop()
 	o := public(t, listen(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = http.NewResponseController(w).Flush()
