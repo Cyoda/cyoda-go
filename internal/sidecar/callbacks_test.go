@@ -1375,11 +1375,6 @@ func TestCallbacks_RefusedTokenForgottenBeforeTheAnswer(t *testing.T) {
 	rest := make(chan struct{})
 	end := sync.OnceFunc(func() { close(rest) })
 	defer end()
-	limit := time.AfterFunc(10*time.Second, func() {
-		t.Error("the status was held back until the end of the answer")
-		end()
-	})
-	defer limit.Stop()
 	o := public(t, listen(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = http.NewResponseController(w).Flush()
@@ -1388,7 +1383,12 @@ func TestCallbacks_RefusedTokenForgottenBeforeTheAnswer(t *testing.T) {
 	o.Bearer = func(context.Context) (string, error) { return "tok", nil }
 	var forgotten atomic.Int32
 	o.Forget = func(string) { forgotten.Add(1) }
-	resp := do(t, 1, http.MethodGet, "http://"+door(t, o)+"/", nil, http.Header{})
+	// The limit ends the test if the status is held back until the answer's end.
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + door(t, o) + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
 	before := forgotten.Load()
 	end()
 	_, _ = io.Copy(io.Discard, resp.Body)
