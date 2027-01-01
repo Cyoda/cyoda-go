@@ -133,6 +133,17 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   Migration: set `sslrootcert` to the server's root certificate, or connect by
   the name in the certificate.
 
+- **OpenTelemetry: the scheme of the collector URL alone decides about TLS.**
+  `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` and
+  `OTEL_EXPORTER_OTLP_METRICS_INSECURE` no longer change it for an `http` or
+  `https` URL. An `http` URL with one of them set to anything but `true` used
+  TLS; its traces, metrics and headers, an API key among them, now go in plain
+  text, and with a CA or client certificate set for the exporter the node does
+  not start (`insecure HTTP endpoint cannot use TLS client configuration`). An
+  `https` URL with one of them set to `true` was sent plain text and now gets
+  TLS. Migration: before the upgrade, write `https` for a collector with TLS and
+  `http` for one without.
+
 - **PostgreSQL: the extension `btree_gist` is needed by default.** The
   migration installs it when its role has `CREATE` on the database. Otherwise
   have an administrator run `CREATE EXTENSION btree_gist`, or set
@@ -271,29 +282,22 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   version cannot start on it either: to keep running that version, use a copy of
   the file from before the upgrade.
 
-- **OpenTelemetry: what the HTTP and gRPC instrumentation emits.** With
+- **OpenTelemetry: metrics and attributes that changed.** With
   `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
   `http.server.response.body.size` are no longer recorded, and the HTTP server
   metrics carry no `server.address` and `server.port`, which a caller could
-  choose. An `http` or `https` scheme in `OTEL_EXPORTER_OTLP_ENDPOINT`, or in
-  the variable of one signal, decides about TLS, and
-  `OTEL_EXPORTER_OTLP_INSECURE` no longer changes it. **With an `http` endpoint
-  and `OTEL_EXPORTER_OTLP_INSECURE=false`, traces, metrics and the headers, an
-  API key among them, were sent over TLS and are now sent in plain text: change
-  the URL to `https` before the upgrade.** With a CA or client certificate set
-  for the exporter as well, the node does not start: `insecure HTTP endpoint
-  cannot use TLS client configuration`. The other way round, an `https` endpoint
-  with `OTEL_EXPORTER_OTLP_INSECURE=true` was sent plain text and now gets TLS:
-  for a collector without TLS, write `http`. On gRPC spans and metrics the attribute `rpc.response.status_code` is
-  now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is now
-  `rpc_status_code`), and the gRPC duration histogram has more and finer buckets,
-  up to 100 s instead of 10 s. `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 s) now
-  limits one whole export with its retries, not each attempt: a collector that
-  asks for retries for longer loses the batch. Traces are now also sent again
-  after a refused or reset connection. Change alerts and dashboards that
-  name a renamed or removed metric or label.
-  `OTEL_SEMCONV_STABILITY_OPT_IN` with `rpc/old` or `rpc/dup` has no effect any
-  more.
+  choose. On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is
+  now `rpc_status_code`), and the gRPC duration histogram has more and finer
+  buckets, up to 100 s instead of 10 s. Change alerts and dashboards that name a
+  renamed or removed metric or label. `OTEL_SEMCONV_STABILITY_OPT_IN` with
+  `rpc/old` or `rpc/dup` has no effect any more.
+- **OpenTelemetry: how telemetry is exported.** `OTEL_EXPORTER_OTLP_TIMEOUT`
+  (default 10 s) now limits one whole export with its retries, not each attempt:
+  a collector that asks for retries for longer loses the batch. Traces are now
+  also sent again after a refused or reset connection.
+  `OTEL_EXPORTER_OTLP_COMPRESSION` is read in any letter case, and a value other
+  than `gzip` and `none` is ignored with a warning. See also Breaking.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
