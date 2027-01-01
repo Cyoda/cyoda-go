@@ -7,19 +7,32 @@ import (
 	"strings"
 )
 
-// checkOTLPEndpoints refuses an http collector URL next to an INSECURE variable
-// that asks for TLS. The exporters let the URL's scheme decide, so telemetry and
-// its headers, which can hold an API key, would go in plain text.
+// checkOTLPEndpoints refuses collector settings with which telemetry would go in
+// plain text although they ask for TLS: its headers can hold an API key. The
+// exporters let the URL's scheme decide, and only log a URL they cannot parse or
+// a certificate they cannot read and go on without it. So a URL that does not
+// parse is refused, and so is an http URL next to an INSECURE variable other
+// than true or to any certificate variable, whether its file can be read or not.
 func checkOTLPEndpoints() error {
+	for _, signal := range []string{"", "TRACES_", "METRICS_"} {
+		// The error leaves out the URL, which can hold a password.
+		key := "OTEL_EXPORTER_OTLP_" + signal + "ENDPOINT"
+		if _, err := url.Parse(strings.TrimSpace(os.Getenv(key))); err != nil {
+			return fmt.Errorf("%s is not a valid URL", key)
+		}
+	}
 	for _, signal := range []string{"TRACES_", "METRICS_"} {
 		endpointVar, endpoint := otlpEnv(signal, "ENDPOINT")
-		insecureVar, insecure := otlpEnv(signal, "INSECURE")
-		if insecure == "" || strings.EqualFold(insecure, "true") {
+		if u, err := url.Parse(endpoint); err != nil || u.Scheme != "http" {
 			continue
 		}
-		if u, err := url.Parse(endpoint); err == nil && u.Scheme == "http" {
+		for _, name := range []string{"INSECURE", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+			tlsVar, value := otlpEnv(signal, name)
+			if value == "" || name == "INSECURE" && strings.EqualFold(value, "true") {
+				continue
+			}
 			return fmt.Errorf("%s is an http URL, which is sent in plain text, but %s asks for TLS: write https in the URL, or unset %s",
-				endpointVar, insecureVar, insecureVar)
+				endpointVar, tlsVar, tlsVar)
 		}
 	}
 	return nil

@@ -233,8 +233,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `https` URL. An `http` URL with one of them set to anything but `true` used
   TLS. The node now refuses to start with these settings, and with an `http` URL
   and a CA or client certificate for the exporter, because telemetry and its
-  headers, an API key among them, would go in plain text. An
-  `https` URL with one of them set to `true` was sent plain text and now gets
+  headers, an API key among them, would go in plain text. It also refuses a
+  collector URL that is not valid, which was only logged before. An `https` URL with one of them set to `true` was sent plain text and now gets
   TLS. Migration: before the upgrade, write `https` for a collector with TLS and
   `http` for one without.
 
