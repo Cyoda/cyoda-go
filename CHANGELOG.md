@@ -264,6 +264,14 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   that such a read would misread: the data is unchanged, the migration version
   is left marked dirty at 18, and the database must be created anew.
 
+- **OpenTelemetry: what the HTTP instrumentation emits.** With
+  `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
+  `http.server.response.body.size` are no longer recorded, and the HTTP server
+  metrics carry no `server.address` and `server.port`, which a caller could
+  choose. An `http` or `https` scheme in `OTEL_EXPORTER_OTLP_ENDPOINT`, or in
+  the variable of one signal, decides about TLS:
+  `OTEL_EXPORTER_OTLP_INSECURE=true` no longer turns it off for an `https`
+  endpoint. `OTEL_SEMCONV_STABILITY_OPT_IN=rpc/old` has no effect any more.
 - **PostgreSQL 18 is the supported baseline (17 is the oldest that works).**
   The function `cyoda_try_float8` catches an exception and is
   `PARALLEL SAFE`, which PostgreSQL allows only from version 17, and
@@ -320,6 +328,10 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   that answered a processor callout with a criterion's or a function's response was
   taken to have succeeded with no data, and the operation went on. The callout now
   fails with `400 WORKFLOW_FAILED`, not retryable.
+- **A name in a request path is decoded exactly once.** A name that holds a
+  percent sign, such as the model `100%` sent as `100%25`, was refused or taken
+  for another name, because a path that a client encoded in the usual way was
+  decoded twice.
 - **A long request path is cut in the log.** The log line of a refused request held
   its whole path, up to about 1 MiB, also before authentication.
 - **PostgreSQL: a database that is down answers `503 STORAGE_UNAVAILABLE`,
@@ -567,6 +579,13 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   `v0.59.0` → `v0.62.0`) to clear GO-2026-7051 in `idna`.
 - Bumped the OpenTelemetry modules `v1.47.0` → `v1.48.0`, which fixes the
   published advisories for the OTLP HTTP trace and metric exporters.
+- Bumped `jackc/pgx` `v5.13.0` → `v5.14.1`, which fixes GHSA-w722-7wvf-5whx,
+  GHSA-xj8m-whmx-jxhc, GHSA-6h54-xp68-7vc5 and GHSA-m6r9-8553-h4xj. With
+  `sslmode=verify-ca` and no root certificate, a server certificate of any
+  publicly trusted host was accepted; the host name is now checked too. A
+  database whose certificate names another host is then refused: set
+  `sslrootcert` to the server's root certificate, or connect by the name in the
+  certificate.
 
 ## [0.9.1] — 2026-11-25
 

@@ -32,3 +32,35 @@ func TestChiMux_ExactTrailingSlashPattern(t *testing.T) {
 		}
 	}
 }
+
+// The generated binding takes a path value as the router gives it, so the
+// router has to decode it, exactly once, however the client encoded the path.
+func TestChiMux_DecodesPathValuesOnce(t *testing.T) {
+	spec, err := genapi.GetSwagger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := api.NewChiMux(api.NewQueryRules(spec))
+	var name, version string
+	mux.HandleFunc("DELETE /model/{entityName}/{modelVersion}", func(_ http.ResponseWriter, r *http.Request) {
+		name, version = r.PathValue("entityName"), r.PathValue("modelVersion")
+	})
+	for segment, want := range map[string]string{
+		"Order":          "Order",
+		"a%20b":          "a b",
+		"acme%3AOrder":   "acme:Order",
+		"a%2Fb":          "a/b",
+		"a%252Fb":        "a%2Fb",
+		"100%25":         "100%",
+		"100%25%3A":      "100%:",
+		"a%2Bb+c":        "a+b+c",
+		"send%20%28x%29": "send (x)",
+	} {
+		name, version = "", ""
+		req := withRoles(httptest.NewRequest(http.MethodDelete, "/model/"+segment+"/1", nil), "ROLE_M2M")
+		mux.ServeHTTP(httptest.NewRecorder(), req)
+		if name != want || version != "1" {
+			t.Errorf("%s: got %q version %q, want %q version 1", segment, name, version, want)
+		}
+	}
+}
