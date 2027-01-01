@@ -126,7 +126,7 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   increasing order, as v0.8.x could write them. It changes nothing, but leaves
   the version marked dirty at 28, and the database must be created anew. Back
   up the database before the upgrade: the earlier version cannot start on an
-  upgraded one.
+  upgraded or a refused one, only on the restored backup.
 
 - **PostgreSQL: `sslmode=verify-ca` without a root certificate also checks the
   host name.** A database whose certificate names another host is refused.
@@ -267,16 +267,20 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
   to 30 ms at an old one. Migration `000018` changes the indexes at the first
   start. It refuses a database whose entities hold history from before v0.9.0
   that such a read would misread: the data is unchanged, the migration version
-  is left marked dirty at 18, and the database must be created anew.
+  is left marked dirty at 18, and the database must be created anew. The earlier
+  version cannot start on it either: to keep running that version, use a copy of
+  the file from before the upgrade.
 
 - **OpenTelemetry: what the HTTP and gRPC instrumentation emits.** With
   `CYODA_OTEL_ENABLED=true` the metrics `http.server.request.body.size` and
   `http.server.response.body.size` are no longer recorded, and the HTTP server
   metrics carry no `server.address` and `server.port`, which a caller could
   choose. An `http` or `https` scheme in `OTEL_EXPORTER_OTLP_ENDPOINT`, or in
-  the variable of one signal, decides about TLS:
-  `OTEL_EXPORTER_OTLP_INSECURE=true` no longer turns it off for an `https`
-  endpoint. On gRPC spans and metrics the attribute `rpc.response.status_code` is
+  the variable of one signal, decides about TLS, and
+  `OTEL_EXPORTER_OTLP_INSECURE` no longer changes it. **With an `http` endpoint
+  and `OTEL_EXPORTER_OTLP_INSECURE=false`, traces, metrics and the headers, an
+  API key among them, were sent over TLS and are now sent in plain text: change
+  the URL to `https` before the upgrade.** On gRPC spans and metrics the attribute `rpc.response.status_code` is
   now `rpc.status_code` (at `/metrics` the label `rpc_response_status_code` is now
   `rpc_status_code`), and the gRPC duration histogram has more and finer buckets,
   up to 100 s instead of 10 s. `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 s) now
@@ -345,7 +349,8 @@ All notable changes to Cyoda-Go are documented here. The project follows [Keep a
 - **A name in a request path is decoded exactly once.** A name that holds a
   percent sign, such as the model `100%` sent as `100%25`, was refused or taken
   for another name, because a path that a client encoded in the usual way was
-  decoded twice.
+  decoded twice: `a%252Fb` named `a/b` and now names `a%2Fb`. Encode each name
+  once; a client that encoded twice to get around this must stop.
 - **A model whose name holds a slash is protected inside a transaction too.** A
   request with a transaction token that changes a model is refused with
   `400 MODEL_ADMIN_IN_JOINED_TRANSACTION`. With an encoded slash in the name
