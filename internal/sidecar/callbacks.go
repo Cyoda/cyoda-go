@@ -216,9 +216,15 @@ func (c *callbacks) forward(w http.ResponseWriter, r *http.Request, address *url
 			if _, named := resp.Header["Content-Type"]; !named {
 				w.Header()["Content-Type"] = nil // or the server guesses one
 			}
+			// Before the answer goes on: the application can try again at once.
+			refused := token != "" && unauthenticated(resp)
+			if refused {
+				c.Forget(token)
+			}
 			answer := &cyodaAnswer{ReadCloser: resp.Body}
 			answer.ended = func(err error) {
-				if token != "" && unauthenticated(resp) {
+				// The status of an RPC can come after the body.
+				if token != "" && !refused && unauthenticated(resp) {
 					c.Forget(token)
 				}
 				if err != io.EOF && !givenUp(r, err) {

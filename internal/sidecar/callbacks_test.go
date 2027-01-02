@@ -1369,6 +1369,35 @@ func TestCallbacks_RefusedTokenForgotten(t *testing.T) {
 	}
 }
 
+// The application can try again as soon as it has the status, so the token is
+// out of use by then, also if the rest of the answer is still to come.
+func TestCallbacks_RefusedTokenForgottenBeforeTheAnswer(t *testing.T) {
+	rest := make(chan struct{})
+	end := sync.OnceFunc(func() { close(rest) })
+	defer end()
+	o := public(t, listen(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = http.NewResponseController(w).Flush()
+		<-rest
+	}), false))
+	o.Bearer = func(context.Context) (string, error) { return "tok", nil }
+	var forgotten atomic.Int32
+	o.Forget = func(string) { forgotten.Add(1) }
+	// The limit ends the test if the status is held back until the answer's end.
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + door(t, o) + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := forgotten.Load()
+	end()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if before != 1 || forgotten.Load() != 1 {
+		t.Errorf("forgot the token %d times before the answer and %d in all, want once, before it", before, forgotten.Load())
+	}
+}
+
 func TestCallbacks_NoContentTypeAdded(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header()["Content-Type"] = nil // or this server guesses one itself
